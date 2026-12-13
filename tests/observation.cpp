@@ -654,6 +654,86 @@ TEST_CASE("analyze voice probe drains preroll and preserves requested window sam
         [](const Json& sample) { return sample.value("active", false); }));
 }
 
+TEST_CASE("analyze and compare metric time series use absolute nonzero window frames") {
+    TemporaryRepository repository;
+    IndependentObservationProvider provider;
+    Project reference = make_demo_project(DemoVariant::dry, false);
+    reference.revisionId = "metric-window-reference";
+    reference.sampleRate = 8'000;
+    Project candidate = reference;
+    candidate.revisionId = "metric-window-candidate";
+    const ClientContext client = observer("metric-window-client");
+    constexpr std::uint64_t startFrame = 256'000; // 17:1 at 8 kHz / 120 BPM.
+    constexpr std::uint64_t endFrame = 320'000; // 21:1.
+    constexpr std::uint64_t frameCount = endFrame - startFrame;
+    const std::array<std::string_view, 3> seriesNames{
+        "levels", "momentary_loudness", "short_term_loudness"};
+    auto checkSeries = [&](const Json& metrics) {
+        for (const std::string_view name : seriesNames) {
+            const Json& series = metrics.at(std::string(name));
+            CHECK_FALSE(series.empty());
+            if (series.empty()) continue;
+            CHECK(series.front().at("start_frame") == startFrame);
+            CHECK(series.front().at("offset_start_frame") == 0);
+            CHECK(series.back().at("end_frame") == endFrame);
+            CHECK(series.back().at("offset_end_frame") == frameCount);
+            for (const auto& point : series) {
+                const auto offsetStart = point.at("offset_start_frame").get<std::uint64_t>();
+                const auto offsetEnd = point.at("offset_end_frame").get<std::uint64_t>();
+                CHECK(point.at("start_frame") == startFrame + offsetStart);
+                CHECK(point.at("end_frame") == startFrame + offsetEnd);
+                CHECK(point.at("start_frame").get<std::uint64_t>() >= startFrame);
+                CHECK(point.at("end_frame").get<std::uint64_t>() <= endFrame);
+                CHECK(offsetEnd > offsetStart);
+            }
+        }
+    };
+
+    const Json analyzeParams{
+        {"idempotency_key", "metric-window-analyze"},
+        {"branch", "main"}, {"revision", reference.revisionId},
+        {"start_frame", startFrame}, {"end_frame", endFrame},
+        {"sample_rate", 8'000}, {"signal", {{"kind", "master"}}},
+        {"outputs", Json::array({"metrics"})},
+    };
+    const Json analyzeAccepted = provider.submit(
+        "analyze", analyzeParams, reference, repository.path(), client);
+    REQUIRE(analyzeAccepted.value("accepted", false));
+    const Json analyzeResult = waitFor(
+        provider, analyzeAccepted, reference, repository.path(), client,
+        std::chrono::seconds{120});
+    CHECK(analyzeResult.at("frame_start") == startFrame);
+    CHECK(analyzeResult.at("frame_end") == endFrame);
+    checkSeries(analyzeResult.at("metrics"));
+
+    const std::array<Project, 2> snapshots{reference, candidate};
+    const ClientContext studio = ClientContext::trustedStudio();
+    const Json compareParams{
+        {"idempotency_key", "metric-window-compare"},
+        {"members", Json::array({
+            Json{{"member_id", "reference"}, {"branch", "main"},
+                 {"revision", reference.revisionId}, {"preview", false}, {"committed", true}},
+            Json{{"member_id", "candidate"}, {"branch", "main"},
+                 {"revision", candidate.revisionId}, {"preview", false}, {"committed", true}},
+        })},
+        {"start_frame", startFrame}, {"end_frame", endFrame},
+        {"sample_rate", 8'000}, {"signal", {{"kind", "master"}}},
+        {"outputs", Json::array({"metrics"})},
+    };
+    const Json compareAccepted = provider.submitGroup(
+        "compare", compareParams, snapshots, repository.path(), studio);
+    REQUIRE(compareAccepted.value("accepted", false));
+    const Json compareResult = waitFor(
+        provider, compareAccepted, reference, repository.path(), studio,
+        std::chrono::seconds{120});
+    REQUIRE(compareResult.at("members").size() == 2);
+    for (const auto& member : compareResult.at("members")) {
+        CHECK(member.at("frame_start") == startFrame);
+        CHECK(member.at("frame_end") == endFrame);
+        checkSeries(member.at("metrics"));
+    }
+}
+
 TEST_CASE("compare keeps immutable member provenance and exposes audition PCM only through trusted accessor") {
     TemporaryRepository repository;
     IndependentObservationProvider provider;

@@ -1848,7 +1848,8 @@ struct IndependentObservationProvider::Impl {
                     {"true_peak", value.truePeak}, {"true_peak_dbtp", value.truePeakDbtp}};
     }
 
-    [[nodiscard]] Json analysisJson(const analysis::Analysis& value) const {
+    [[nodiscard]] Json analysisJson(const analysis::Analysis& value,
+                                    std::uint64_t windowStartFrame) const {
         Json result{{"sample_rate", value.sampleRate}, {"frame_count", value.frameCount},
                     {"peak", value.peak}, {"peak_dbfs", value.peakDbfs},
                     {"rms", value.rms}, {"rms_dbfs", value.rmsDbfs},
@@ -1869,15 +1870,22 @@ struct IndependentObservationProvider::Impl {
         result["bands"] = std::move(bands);
         Json levels = Json::array();
         for (const auto& point : value.levels) {
-            levels.push_back({{"start_frame", point.startFrame}, {"end_frame", point.endFrame},
+            levels.push_back({{"start_frame", windowStartFrame + point.startFrame},
+                              {"end_frame", windowStartFrame + point.endFrame},
+                              {"offset_start_frame", point.startFrame},
+                              {"offset_end_frame", point.endFrame},
                               {"peak_dbfs", point.peakDbfs}, {"rms_dbfs", point.rmsDbfs},
                               {"crest_factor_db", point.crestFactorDb}});
         }
         result["levels"] = std::move(levels);
-        const auto loudnessJson = [](const std::vector<analysis::LoudnessPoint>& points) {
+        const auto loudnessJson = [windowStartFrame](
+            const std::vector<analysis::LoudnessPoint>& points) {
             Json output = Json::array();
             for (const auto& point : points) {
-                output.push_back({{"start_frame", point.startFrame}, {"end_frame", point.endFrame},
+                output.push_back({{"start_frame", windowStartFrame + point.startFrame},
+                                  {"end_frame", windowStartFrame + point.endFrame},
+                                  {"offset_start_frame", point.startFrame},
+                                  {"offset_end_frame", point.endFrame},
                                   {"lufs", point.lufs}});
             }
             return output;
@@ -2197,7 +2205,7 @@ struct IndependentObservationProvider::Impl {
                 {"fft_hop_size", analysisResult->spectrum.hopSize},
                 {"level_window_ms", params.contains("analysis")
                     ? unsignedInteger(params.at("analysis"), "level_window_ms").value_or(100) : 100}};
-            if (wantMetrics) result["metrics"] = analysisJson(*analysisResult);
+            if (wantMetrics) result["metrics"] = analysisJson(*analysisResult, startFrame);
         } else if (rendered.scalarPrimary && wantMetrics && rendered.primaryProbeIndex) {
             result["metrics"] = scalarMetricsJson(rendered.probes[*rendered.primaryProbeIndex]);
             result["analysis_settings"] = {{"version", "graph-probe-v1"}};
@@ -2336,7 +2344,7 @@ struct IndependentObservationProvider::Impl {
                     {"fft_hop_size", analysisResult->spectrum.hopSize},
                     {"level_window_ms", params.contains("analysis")
                         ? unsignedInteger(params.at("analysis"), "level_window_ms").value_or(100) : 100}};
-                if (wantMetrics) member["metrics"] = analysisJson(*analysisResult);
+                if (wantMetrics) member["metrics"] = analysisJson(*analysisResult, startFrame);
             } else if (scalarPrimary && wantMetrics && window.primaryProbeIndex) {
                 member["metrics"] = scalarMetricsJson(window.probes[*window.primaryProbeIndex]);
                 member["analysis_settings"] = {{"version", "graph-probe-v1"}};

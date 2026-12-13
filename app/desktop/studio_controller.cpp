@@ -1,33 +1,50 @@
 #include "studio_controller.hpp"
+#include "delivery_controller.hpp"
 
 #include <divisi/commands.hpp>
+#include <divisi/catalog.hpp>
 #include <divisi/live.hpp>
+#include <divisi/pipewire.hpp>
 #include <divisi/model.hpp>
+#include <divisi/synth.hpp>
+#include <divisi/midi.hpp>
+#include <divisi/take.hpp>
 #include <divisi/session.hpp>
 #include <divisi/observation.hpp>
+#include <divisi/media.hpp>
 
 #include <nlohmann/json.hpp>
 
 #include <QByteArray>
+#include <QUrl>
 #include <QDir>
 #include <QJsonDocument>
 #include <QJsonParseError>
 #include <QMetaObject>
 #include <QPointer>
+#include <QRunnable>
 #include <QStandardPaths>
 #include <QUuid>
 #include <QVariant>
 #include <QSet>
+#include <QStringList>
 #include <QVector>
 
 #include <algorithm>
 #include <cmath>
 #include <filesystem>
 #include <optional>
+#include <chrono>
 #include <utility>
 #include <limits>
 #include <numeric>
 #include <string_view>
+#include <map>
+#include <functional>
+#include <set>
+#include <mutex>
+#include <span>
+#include <stdexcept>
 
 namespace divisi::desktop {
 namespace {
@@ -38,7 +55,13 @@ QString uuid() {
 }
 
 std::filesystem::path fsPath(const QString& text) {
-    const QByteArray utf8 = text.toUtf8();
+    QString localPath = text;
+    if (text.startsWith(QStringLiteral("file:"), Qt::CaseInsensitive)) {
+        const QUrl url(text);
+        if (!url.isLocalFile()) throw std::invalid_argument("trusted local operation requires a file URL or path");
+        localPath = url.toLocalFile();
+    }
+    const QByteArray utf8 = localPath.toUtf8();
     return std::filesystem::path(std::string(utf8.constData(), static_cast<std::size_t>(utf8.size())));
 }
 
@@ -60,6 +83,41 @@ QJsonArray toQJsonArray(const Json& json) {
     const QJsonDocument document = QJsonDocument::fromJson(bytes, &error);
     return error.error == QJsonParseError::NoError && document.isArray()
         ? document.array() : QJsonArray{};
+}
+
+QJsonArray waveformPeakArray(std::span<const divisi::Stereo> samples,
+                             std::uint64_t firstFrame, int requestedBins) {
+    QJsonArray peaks;
+    if (samples.empty()) return peaks;
+    const std::size_t count = samples.size();
+    const std::size_t bins = std::min<std::size_t>(
+        count, static_cast<std::size_t>(std::clamp(requestedBins, 1, 4096)));
+    for (std::size_t index = 0; index < bins; ++index) {
+        const std::size_t begin = count * index / bins;
+        const std::size_t end = count * (index + 1) / bins;
+        float minLeft = std::numeric_limits<float>::infinity();
+        float maxLeft = -std::numeric_limits<float>::infinity();
+        float minRight = std::numeric_limits<float>::infinity();
+        float maxRight = -std::numeric_limits<float>::infinity();
+        for (std::size_t frame = begin; frame < end; ++frame) {
+            const auto sample = samples[frame];
+            if (!std::isfinite(sample.l) || !std::isfinite(sample.r))
+                throw std::runtime_error("source PCM contains a non-finite sample");
+            minLeft = std::min(minLeft, sample.l);
+            maxLeft = std::max(maxLeft, sample.l);
+            minRight = std::min(minRight, sample.r);
+            maxRight = std::max(maxRight, sample.r);
+        }
+        peaks.append(QJsonObject{
+            {QStringLiteral("start_frame"), static_cast<qint64>(firstFrame + begin)},
+            {QStringLiteral("frames"), static_cast<qint64>(end - begin)},
+            {QStringLiteral("min_left"), static_cast<double>(minLeft)},
+            {QStringLiteral("max_left"), static_cast<double>(maxLeft)},
+            {QStringLiteral("min_right"), static_cast<double>(minRight)},
+            {QStringLiteral("max_right"), static_cast<double>(maxRight)},
+        });
+    }
+    return peaks;
 }
 
 Json fromQJsonObject(const QJsonObject& object) {
@@ -115,11 +173,57 @@ QJsonObject createDeviceCatalog() {
                 projection["defaultValue"] = projection.at("default");
                 projection.erase("default");
             }
+            if (kind == QStringLiteral("synth")) {
+                const auto key = parameter.value("key", std::string{});
+                const auto parentKey = divisi::legacy_synth_parent_key(key);
+                if (!parentKey.empty()) projection["legacy_parent_key"] = std::string(parentKey);
+            }
             parameters.append(toQJsonObject(projection));
         }
         catalog.insert(kind, parameters);
     }
     return catalog;
+}
+
+QJsonObject createModulationSourceCatalog() {
+    QJsonObject catalog;
+    const Json actual = divisi::deviceCatalog();
+    for (const auto& device : actual) {
+        const QString kind = qString(device.value("kind", std::string{}));
+        QJsonArray sources;
+        for (const auto& source : device.value("modulation_sources", Json::array())) {
+            Json projection = source;
+            projection["device_kind"] = kind.toStdString();
+            projection["scope"] = "global";
+            projection["port"] = projection.value("key", std::string{});
+            sources.append(toQJsonObject(projection));
+        }
+        catalog.insert(kind, sources);
+    }
+    return catalog;
+}
+
+QJsonArray createSynthModulationSourceCatalog() {
+    QJsonArray sources;
+    for (const auto& source : divisi::synth_modulation_source_specs()) {
+        const auto asQString = [](std::string_view text) {
+            return QString::fromUtf8(text.data(), static_cast<qsizetype>(text.size()));
+        };
+        sources.append(QJsonObject{
+            {QStringLiteral("device_kind"), QStringLiteral("synth")},
+            {QStringLiteral("source_id"), static_cast<int>(source.id)},
+            {QStringLiteral("key"), asQString(source.key)},
+            {QStringLiteral("name"), asQString(source.name)},
+            {QStringLiteral("unit"), asQString(source.unit)},
+            {QStringLiteral("min"), source.min},
+            {QStringLiteral("max"), source.max},
+            {QStringLiteral("default_value"), source.defaultValue},
+            {QStringLiteral("scope"), source.scope == divisi::SynthModScope::per_note
+                ? QStringLiteral("per_note") : QStringLiteral("global")},
+            {QStringLiteral("graph_port"), false},
+        });
+    }
+    return sources;
 }
 
 double quarterNotes(const QJsonValue& value) {
@@ -288,14 +392,17 @@ QJsonArray modulationSources(const QJsonObject& project,
     const QJsonArray modulations = project.value(QStringLiteral("modulations")).toArray();
     for (const auto& source : observations) {
         const QString sourceId = qString(source.sourceDeviceId);
+        const QString sourcePort = qString(source.sourcePort);
         QJsonObject entry{{QStringLiteral("source_device_id"), sourceId},
+                          {QStringLiteral("source_port"), sourcePort},
                           {QStringLiteral("value"), source.value}};
         for (const auto& value : modulations) {
             const QJsonObject modulation = value.toObject();
             const QJsonObject target = modulation.value(QStringLiteral("target")).toObject();
             if (target.value(QStringLiteral("device_id")).toString() == deviceId &&
                 target.value(QStringLiteral("key")).toString() == key &&
-                modulation.value(QStringLiteral("source_device_id")).toString() == sourceId) {
+                modulation.value(QStringLiteral("source_device_id")).toString() == sourceId &&
+                modulation.value(QStringLiteral("source_port")).toString(QStringLiteral("out")) == sourcePort) {
                 entry.insert(QStringLiteral("amount"), modulation.value(QStringLiteral("amount")));
                 entry.insert(QStringLiteral("bipolar"), modulation.value(QStringLiteral("bipolar")));
                 entry.insert(QStringLiteral("mapping"), modulation.value(QStringLiteral("mapping")));
@@ -311,6 +418,27 @@ QString errorMessage(const divisi::SessionResult& result) {
     const QString code = qString(result.code);
     const QString message = qString(result.message);
     return code.isEmpty() ? message : QStringLiteral("%1：%2").arg(code, message);
+}
+
+Json sessionResultJson(const divisi::SessionResult& result) {
+    Json projected{
+        {"ok", result.ok},
+        {"code", result.code},
+        {"message", result.message},
+        {"branch", result.branch},
+        {"revision_id", result.revisionId},
+        {"transaction_id", result.transactionId},
+        {"target", result.target},
+        {"asset_id", result.assetId},
+        {"clip_id", result.clipId},
+        {"track_id", result.trackId},
+        {"device_id", result.deviceId},
+        {"content_hash", result.contentHash},
+        {"asset_ids", result.assetIds},
+        {"pad_ids", result.padIds},
+    };
+    if (result.assetIndex) projected["asset_index"] = *result.assetIndex;
+    return projected;
 }
 
 QString generatedId(const QString& prefix) {
@@ -347,15 +475,123 @@ struct StudioController::State {
     QJsonArray branches;
     QJsonObject capabilities;
     QJsonObject engineStats;
+    QJsonArray midiTakes;
+    QJsonArray assetStatuses;
+    QJsonArray midiInputDevices;
+    QString midiInputDeviceId;
+    QString midiInputDeviceName;
+    QString midiInputError;
+    QJsonArray audioOutputDevices;
+    QString audioOutputDeviceId;
+    QString audioOutputError;
+    QString armedMidiTrackId;
+    bool midiMonitorEnabled{};
+    bool metronomeEnabled{};
+};
+
+struct StudioController::WaveformCache {
+    struct Entry {
+        QJsonArray peaks;
+        qint64 firstFrame{};
+        qint64 frameCount{};
+        int sourceSampleRate{};
+        qint64 sourceFrameCount{};
+    };
+    std::mutex mutex;
+    std::map<std::string, Entry, std::less<>> entries;
 };
 
 struct StudioController::Worker {
+    struct ActiveTake {
+        std::uint64_t numericId{};
+        std::string takeId;
+        std::string projectId;
+        std::string branch;
+        QString repositoryRoot;
+        std::string expectedHead;
+        std::string trackId;
+        divisi::MidiTakeStart start;
+        std::unique_ptr<divisi::MidiTakeRecorder> recorder;
+        std::uint64_t pendingDroppedEvents{};
+        std::uint64_t droppedEvents{};
+        std::set<std::uint32_t> sourceSlots;
+        std::uint64_t observedNoteOns{};
+        std::optional<double> startQuarterNotes;
+        bool awaitingTransportStart{};
+        bool startedTransportForTake{};
+        std::chrono::steady_clock::time_point startDeadline{};
+        bool stopRequested{};
+        bool partial{};
+        bool interrupted{};
+        bool sourceTerminated{};
+        bool droppedEventsExact{true};
+        std::uint64_t lossStartFrame{};
+        std::uint64_t lossEndFrame{};
+        std::uint64_t lossFirstSequence{};
+        std::uint64_t lossLastSequence{};
+        QString lossReason;
+        QString terminationReason;
+        QString error;
+    };
+    struct RetainedTakePlan {
+        divisi::TakePlan plan;
+        QString repositoryRoot;
+        QString status;
+        QString lastError;
+        std::set<std::uint32_t> sourceSlots;
+        bool partialAccepted{};
+        bool partial{};
+        bool interrupted{};
+        bool sourceTerminated{};
+        bool droppedEventsExact{true};
+        std::uint64_t droppedEvents{};
+        std::uint64_t lossStartFrame{};
+        std::uint64_t lossEndFrame{};
+        std::uint64_t lossFirstSequence{};
+        std::uint64_t lossLastSequence{};
+        QString lossReason;
+        QString terminationReason;
+        bool submissionAttempted{};
+        std::uint32_t attempts{};
+    };
+    struct TakeCaptureSummary {
+        bool partial{};
+        bool interrupted{};
+        bool sourceTerminated{};
+        bool droppedEventsExact{true};
+        std::uint64_t droppedEvents{};
+        std::uint64_t lossStartFrame{};
+        std::uint64_t lossEndFrame{};
+        std::uint64_t lossFirstSequence{};
+        std::uint64_t lossLastSequence{};
+        QString lossReason;
+        QString terminationReason;
+    };
+    QJsonArray assetStatuses;
     StudioController* owner{};
     QObject* context{};
     LaunchOptions options;
     std::unique_ptr<divisi::Session> session;
     std::unique_ptr<divisi::LiveRuntime> live;
     std::shared_ptr<divisi::IndependentObservationProvider> observations;
+    std::unique_ptr<divisi::MidiInput> midiInput;
+    QString midiInputError;
+    QJsonArray midiInputDevices;
+    QString midiInputDeviceId;
+    QString midiInputDeviceName;
+    std::uint32_t midiInputSourceSlot{};
+    QJsonArray audioOutputDevices;
+    QString audioOutputDeviceId;
+    QString audioOutputError;
+    QString armedMidiTrackId;
+    QString armedMidiRepositoryRoot;
+    bool midiMonitorEnabled{};
+    bool metronomeEnabled{};
+    std::optional<ActiveTake> activeTake;
+    std::function<bool(divisi::LiveRuntime&)> deferredTransportAction;
+    QString deferredTransportLabel;
+    std::map<std::string, RetainedTakePlan, std::less<>> retainedTakePlans;
+    std::uint64_t nextTakeId{1};
     bool audioAvailable{};
     divisi::LiveStats previousLiveStats{};
     bool havePreviousLiveStats{};
@@ -386,6 +622,8 @@ struct StudioController::Worker {
     bool demoSeekReissued{};
     bool demoSelectionPending{};
     bool demoTransportPending{};
+    double loopSelectionStartQuarterNotes{};
+    double loopSelectionEndQuarterNotes{16.0};
 
     void postState(State state) {
         auto* target = owner;
@@ -413,6 +651,40 @@ struct StudioController::Worker {
         auto* target = owner;
         QMetaObject::invokeMethod(target, [target, method, error] {
             emit target->serviceError(method, error);
+        }, Qt::QueuedConnection);
+    }
+
+    void postWaveformPeaksReady(const QString& sourceId, const QString& requestId,
+                                const StudioController::WaveformCache::Entry& entry,
+                                const QString& root, const QString& branch,
+                                const QString& revision) {
+        auto* target = owner;
+        if (!target) return;
+        const QPointer<StudioController> guard(target);
+        QMetaObject::invokeMethod(target, [guard, sourceId, requestId, entry, root, branch, revision] {
+            if (!guard) return;
+            if ((!root.isEmpty() && guard->projectPath() != root) ||
+                (!branch.isEmpty() && guard->branchName() != branch) ||
+                (!revision.isEmpty() && guard->revisionId() != revision))
+                return;
+            emit guard->waveformPeaksReady(sourceId, requestId, entry.peaks,
+                entry.firstFrame, entry.frameCount, entry.sourceSampleRate, entry.sourceFrameCount);
+        }, Qt::QueuedConnection);
+    }
+
+    void postWaveformPeaksFailed(const QString& sourceId, const QString& requestId,
+                                 const QString& error, const QString& root,
+                                 const QString& branch, const QString& revision) {
+        auto* target = owner;
+        if (!target) return;
+        const QPointer<StudioController> guard(target);
+        QMetaObject::invokeMethod(target, [guard, sourceId, requestId, error, root, branch, revision] {
+            if (!guard) return;
+            if ((!root.isEmpty() && guard->projectPath() != root) ||
+                (!branch.isEmpty() && guard->branchName() != branch) ||
+                (!revision.isEmpty() && guard->revisionId() != revision))
+                return;
+            emit guard->waveformPeaksFailed(sourceId, requestId, error);
         }, Qt::QueuedConnection);
     }
 
@@ -611,6 +883,128 @@ struct StudioController::Worker {
         if (!parameterGestureUnit.isEmpty()) label += QLatin1Char(' ') + parameterGestureUnit;
         return label;
     }
+    QJsonArray takeStateArray() const {
+        QJsonArray result;
+        const auto slotsJson = [](const std::set<std::uint32_t>& inputSlots) {
+            QJsonArray values;
+            for (const auto slot : inputSlots) values.append(static_cast<int>(slot));
+            return values;
+        };
+        if (activeTake) {
+            const QString status = activeTake->stopRequested ? QStringLiteral("stopping")
+                : activeTake->recorder ? QStringLiteral("recording") : QStringLiteral("starting");
+            QJsonObject item{
+                {QStringLiteral("id"), qString(activeTake->takeId)},
+                {QStringLiteral("track_id"), qString(activeTake->trackId)},
+                {QStringLiteral("status"), status},
+                {QStringLiteral("branch"), qString(activeTake->branch)},
+                {QStringLiteral("base_revision"), qString(activeTake->expectedHead)},
+                {QStringLiteral("project_id"), qString(activeTake->projectId)},
+                {QStringLiteral("note_count"), static_cast<qint64>(activeTake->observedNoteOns)},
+                {QStringLiteral("start_qn"), activeTake->startQuarterNotes
+                    ? QJsonValue(*activeTake->startQuarterNotes) : QJsonValue(QJsonValue::Null)},
+                {QStringLiteral("end_qn"), QJsonValue(QJsonValue::Null)},
+                {QStringLiteral("reason"), activeTake->error},
+                {QStringLiteral("input_slots"), slotsJson(activeTake->sourceSlots)},
+                {QStringLiteral("overflowed"), activeTake->droppedEvents > 0 ||
+                                               !activeTake->droppedEventsExact},
+                {QStringLiteral("dropped_events"), static_cast<qint64>(activeTake->droppedEvents)},
+                {QStringLiteral("rejected_events"), QJsonValue(QJsonValue::Null)},
+                {QStringLiteral("partial"), activeTake->partial},
+                {QStringLiteral("interrupted"), activeTake->interrupted},
+                {QStringLiteral("source_terminal"), activeTake->sourceTerminated},
+                {QStringLiteral("dropped_events_exact"), activeTake->droppedEventsExact},
+                {QStringLiteral("loss_start_frame"), static_cast<qint64>(activeTake->lossStartFrame)},
+                {QStringLiteral("loss_end_frame"), static_cast<qint64>(activeTake->lossEndFrame)},
+                {QStringLiteral("loss_first_sequence"), static_cast<qint64>(activeTake->lossFirstSequence)},
+                {QStringLiteral("loss_last_sequence"), static_cast<qint64>(activeTake->lossLastSequence)},
+                {QStringLiteral("loss_reason"), activeTake->lossReason},
+                {QStringLiteral("termination_reason"), activeTake->terminationReason},
+            };
+            result.append(item);
+        }
+        const auto timeQn = [](const Json& value) {
+            if (value.is_number()) return value.get<double>();
+            if (!value.is_object()) return 0.0;
+            const double denominator = value.value("denominator", 1.0);
+            return denominator == 0.0 ? 0.0 : value.value("numerator", 0.0) / denominator;
+        };
+        for (const auto& [takeId, retained] : retainedTakePlans) {
+            const divisi::TakePlan& plan = retained.plan;
+            QJsonValue start(QJsonValue::Null);
+            QJsonValue end(QJsonValue::Null);
+            for (const auto& operation : plan.operations) {
+                if (!operation.is_object() || operation.value("op", std::string{}) != "clip.create") continue;
+                const Json clip = operation.value("clip", Json::object());
+                const double startQn = timeQn(clip.value("start", Json::object()));
+                const double lengthQn = timeQn(clip.value("length", Json::object()));
+                start = startQn;
+                end = startQn + lengthQn;
+                break;
+            }
+            QString status = retained.status;
+            if (status.isEmpty()) {
+                switch (plan.state) {
+                case divisi::TakePlanState::ready: status = QStringLiteral("ready"); break;
+                case divisi::TakePlanState::incomplete: status = QStringLiteral("incomplete"); break;
+                case divisi::TakePlanState::empty: status = QStringLiteral("empty"); break;
+                case divisi::TakePlanState::invalid: status = QStringLiteral("invalid"); break;
+                }
+            }
+            QString reason = retained.lastError;
+            if (reason.isEmpty()) reason = qString(plan.error);
+            QJsonObject item{
+                {QStringLiteral("id"), qString(takeId)},
+                {QStringLiteral("track_id"), qString(plan.trackId)},
+                {QStringLiteral("status"), status},
+                {QStringLiteral("base_revision"), qString(plan.expectedHead)},
+                {QStringLiteral("branch"), qString(plan.branch)},
+                {QStringLiteral("overflowed"), plan.overflowed || retained.droppedEvents > 0 ||
+                                               !retained.droppedEventsExact},
+                {QStringLiteral("dropped_events"), static_cast<qint64>(retained.droppedEvents)},
+                {QStringLiteral("rejected_events"), static_cast<qint64>(plan.rejectedEvents)},
+                {QStringLiteral("partial"), retained.partial || plan.state == divisi::TakePlanState::incomplete},
+                {QStringLiteral("interrupted"), retained.interrupted},
+                {QStringLiteral("source_terminal"), retained.sourceTerminated},
+                {QStringLiteral("dropped_events_exact"), retained.droppedEventsExact},
+                {QStringLiteral("loss_start_frame"), static_cast<qint64>(retained.lossStartFrame)},
+                {QStringLiteral("loss_end_frame"), static_cast<qint64>(retained.lossEndFrame)},
+                {QStringLiteral("loss_first_sequence"), static_cast<qint64>(retained.lossFirstSequence)},
+                {QStringLiteral("loss_last_sequence"), static_cast<qint64>(retained.lossLastSequence)},
+                {QStringLiteral("loss_reason"), retained.lossReason},
+                {QStringLiteral("termination_reason"), retained.terminationReason},
+                {QStringLiteral("project_id"), qString(plan.projectId)},
+                {QStringLiteral("note_count"), static_cast<qint64>(plan.notes.size())},
+                {QStringLiteral("start_qn"), start},
+                {QStringLiteral("end_qn"), end},
+                {QStringLiteral("reason"), reason},
+                {QStringLiteral("input_slots"), slotsJson(retained.sourceSlots)},
+                {QStringLiteral("partial_accepted"), retained.partialAccepted},
+                {QStringLiteral("submission_attempted"), retained.submissionAttempted},
+                {QStringLiteral("attempts"), static_cast<int>(retained.attempts)},
+                {QStringLiteral("operations"), toQJsonArray(plan.operations)},
+            };
+            result.append(item);
+        }
+        return result;
+    }
+
+    void reloadAssetStatuses(std::string_view branch, std::string_view revision) {
+        assetStatuses = {};
+        if (!session) return;
+        for (const auto& asset : session->assetStatuses(client, branch, revision)) {
+            assetStatuses.append(QJsonObject{
+                {QStringLiteral("asset_id"), qString(asset.assetId)},
+                {QStringLiteral("sha256"), qString(asset.sha256)},
+                {QStringLiteral("media_type"), qString(asset.mediaType)},
+                {QStringLiteral("sample_rate"), static_cast<int>(asset.sampleRate)},
+                {QStringLiteral("channels"), static_cast<int>(asset.channels)},
+                {QStringLiteral("frames"), static_cast<qint64>(asset.frames)},
+                {QStringLiteral("status"), qString(asset.status)},
+                {QStringLiteral("message"), qString(asset.message)},
+            });
+        }
+    }
 
     State captureState(bool resetSelection, bool refreshServiceState = false) {
         State state;
@@ -618,10 +1012,24 @@ struct StudioController::Worker {
         state.errorText = lastError;
         state.statusText = lastError.isEmpty() ? QStringLiteral("工程已就绪") : QStringLiteral("工程操作失败");
         state.resetSelection = resetSelection;
+        state.loopStartQuarterNotes = loopSelectionStartQuarterNotes;
+        state.loopEndQuarterNotes = loopSelectionEndQuarterNotes;
         state.parameterReadouts = {};
         state.engineStats = QJsonObject{{QStringLiteral("audio_available"), false},
                                         {QStringLiteral("pipewire_connected"), false}};
         state.trackPeaks = {};
+        state.midiTakes = takeStateArray();
+        state.assetStatuses = assetStatuses;
+        state.midiInputDevices = midiInputDevices;
+        state.midiInputDeviceId = midiInputDeviceId;
+        state.midiInputDeviceName = midiInputDeviceName;
+        state.midiInputError = midiInputError;
+        state.audioOutputDevices = audioOutputDevices;
+        state.audioOutputDeviceId = audioOutputDeviceId;
+        state.audioOutputError = audioOutputError;
+        state.armedMidiTrackId = armedMidiTrackId;
+        state.midiMonitorEnabled = midiMonitorEnabled;
+        state.metronomeEnabled = metronomeEnabled;
         if (!session) {
             state.statusText = state.errorText.isEmpty() ? QStringLiteral("等待工程服务") : QStringLiteral("工程服务不可用");
             return state;
@@ -640,6 +1048,11 @@ struct StudioController::Worker {
             cachedRevision = qString(service.headRevision);
             cachedCanUndo = session->canUndo(client, service.activeBranch);
             cachedCanRedo = session->canRedo(client, service.activeBranch);
+            try {
+                reloadAssetStatuses(service.activeBranch, service.headRevision);
+            } catch (...) {
+                assetStatuses = {};
+            }
             cachedBranches = {};
             for (const auto& branch : session->branches(client)) {
                 cachedBranches.append(QJsonObject{
@@ -656,6 +1069,7 @@ struct StudioController::Worker {
             if (historyOk && historyResult.is_object() && historyResult.contains("revisions"))
                 cachedHistory = toQJsonArray(historyResult.at("revisions"));
         }
+        state.assetStatuses = assetStatuses;
         state.project = cachedProject;
         const QString jsonName = state.project.value(QStringLiteral("name")).toString();
         if (!jsonName.isEmpty()) state.projectName = jsonName;
@@ -663,6 +1077,10 @@ struct StudioController::Worker {
         state.canRedo = cachedCanRedo;
         state.branches = cachedBranches;
         state.history = cachedHistory;
+        const bool audioOutputStreaming = audioAvailable && live &&
+            live->stats().pipewire.state == divisi::PipeWireState::streaming;
+        const bool midiInputStreaming = midiInput &&
+            midiInput->state() == divisi::MidiInputState::streaming;
         state.capabilities = QJsonObject{
             {QStringLiteral("project_service"), true},
             {QStringLiteral("history"), true},
@@ -672,20 +1090,98 @@ struct StudioController::Worker {
             {QStringLiteral("undo"), true},
             {QStringLiteral("redo"), true},
             {QStringLiteral("parameter_gestures"), true},
-            {QStringLiteral("audio"), audioAvailable},
-            {QStringLiteral("save_as"), false},
+            {QStringLiteral("audio"), audioOutputStreaming},
+            {QStringLiteral("midi_input"), midiInputStreaming},
+            {QStringLiteral("midi_input_error"), midiInputError},
+            {QStringLiteral("audio_output_error"), audioOutputError},
+            {QStringLiteral("keyboard_audition"), audioOutputStreaming},
+            {QStringLiteral("meters_available"), false},
+            {QStringLiteral("asset_import"), true},
+            {QStringLiteral("asset_waveforms"), true},
+            {QStringLiteral("save_as"), true},
         };
         if (live) {
-            const auto currentStats = live->stats();
+            auto currentStats = live->stats();
             const auto graph = live->graph_status();
             const bool activeProjectGraph = graph.activeBranch == service.activeBranch &&
-                graph.activeRevision == service.headRevision;
+                graph.activeRevision == service.headRevision && graph.request != 0 &&
+                graph.activeRequest == graph.request && !graph.compiling && graph.error.empty();
             const bool pipewireFailed = currentStats.pipewire.state == divisi::PipeWireState::error;
             const bool audioStreaming = audioAvailable && activeProjectGraph &&
                 currentStats.pipewire.state == divisi::PipeWireState::streaming;
+            state.capabilities.insert(QStringLiteral("meters_available"), audioStreaming);
+            if (midiInput && midiInput->state() == divisi::MidiInputState::error) {
+                midiInputError = qString(midiInput->last_error());
+                if (midiInputError.isEmpty()) midiInputError = QStringLiteral("MIDI 输入设备已断开");
+                if (midiMonitorEnabled) (void)live->set_midi_monitor_enabled(false);
+                midiMonitorEnabled = false;
+                state.midiInputError = midiInputError;
+                state.midiMonitorEnabled = false;
+                state.capabilities.insert(QStringLiteral("midi_input"), false);
+                state.capabilities.insert(QStringLiteral("midi_input_error"), midiInputError);
+                if (activeTake && !activeTake->stopRequested) {
+                    activeTake->error = QStringLiteral("MIDI 输入设备已断开，录音内容不完整");
+                    if (live->end_take(activeTake->numericId)) activeTake->stopRequested = true;
+                }
+            }
             if (pipewireFailed) {
+                const QString disconnectedTakeId = activeTake ? qString(activeTake->takeId) : QString{};
+                const bool disconnectedTakeWasPending =
+                    activeTake && activeTake->awaitingTransportStart;
+                bool disconnectedTakeRetained = false;
+                audioOutputError = qString(live->pipewire_error());
+                if (audioOutputError.isEmpty()) audioOutputError = QStringLiteral("音频设备不可用");
+                if (midiInput) {
+                    midiInput->stop();
+                    midiInputError = QStringLiteral("音频输出断开，MIDI 输入已停止");
+                }
+                if (midiMonitorEnabled) (void)live->set_midi_monitor_enabled(false);
+                if (metronomeEnabled) (void)live->set_metronome_enabled(false);
+                midiMonitorEnabled = false;
+                metronomeEnabled = false;
+                (void)live->release_keyboard_notes();
+                live->stop_pipewire();
                 audioAvailable = false;
+                const QString disconnectedTransportLabel = std::move(deferredTransportLabel);
+                deferredTransportAction = {};
+                deferredTransportLabel.clear();
+                if (activeTake && activeTake->awaitingTransportStart) {
+                    activeTake.reset();
+                    fail(QStringLiteral("PipeWire 在录音开始前断开；MIDI Take 未开始且没有录音数据"));
+                } else if (activeTake) {
+                    activeTake->partial = true;
+                    activeTake->interrupted = true;
+                    activeTake->error = QStringLiteral("PipeWire 音频输出断开；Take 保留为不完整录音");
+                    const bool finalized = live->finalize_interrupted_take(activeTake->numericId);
+                    if (finalized) activeTake->stopRequested = true;
+                    else activeTake->error += QStringLiteral("（Live 未能排入中断结束记录）");
+                    drainTakeCapture();
+                    disconnectedTakeRetained =
+                        retainedTakePlans.contains(disconnectedTakeId.toStdString());
+                }
+                currentStats = live->stats();
+                state.midiTakes = takeStateArray();
                 state.capabilities.insert(QStringLiteral("audio"), false);
+                state.capabilities.insert(QStringLiteral("midi_input"), false);
+                state.capabilities.insert(QStringLiteral("midi_input_error"), midiInputError);
+                state.capabilities.insert(QStringLiteral("audio_output_error"), audioOutputError);
+                state.capabilities.insert(QStringLiteral("meters_available"), false);
+                state.audioOutputError = audioOutputError;
+                state.midiInputError = midiInputError;
+                state.midiMonitorEnabled = false;
+                state.metronomeEnabled = false;
+                state.statusText = disconnectedTakeId.isEmpty()
+                    ? QStringLiteral("PipeWire 音频连接已断开")
+                    : disconnectedTakeRetained
+                        ? QStringLiteral("PipeWire 断开；MIDI Take %1 已保留供选择").arg(disconnectedTakeId)
+                        : disconnectedTakeWasPending
+                            ? QStringLiteral("PipeWire 断开；MIDI Take %1 尚未开始，没有录音数据")
+                                  .arg(disconnectedTakeId)
+                            : QStringLiteral("PipeWire 断开；MIDI Take %1 尚未完成保留，请查看 Take 状态")
+                                  .arg(disconnectedTakeId);
+                if (!disconnectedTransportLabel.isEmpty())
+                    state.statusText += QStringLiteral("；音频断开，未执行%1").arg(disconnectedTransportLabel);
+                state.errorText = audioOutputError;
             }
             if (demoTransportPending && (!audioAvailable || pipewireFailed)) {
                 demoTransportPending = false;
@@ -717,16 +1213,27 @@ struct StudioController::Worker {
             state.playheadQuarterNotes = frameToQn(transport.timelineFrame, state.project);
             state.loopEnabled = transport.loop.has_value();
             if (transport.loop) {
-                state.loopStartQuarterNotes = frameToQn(transport.loop->startFrame, state.project);
-                state.loopEndQuarterNotes = frameToQn(transport.loop->endFrame, state.project);
+                loopSelectionStartQuarterNotes =
+                    frameToQn(transport.loop->startFrame, state.project);
+                loopSelectionEndQuarterNotes =
+                    frameToQn(transport.loop->endFrame, state.project);
             }
+            state.loopStartQuarterNotes = loopSelectionStartQuarterNotes;
+            state.loopEndQuarterNotes = loopSelectionEndQuarterNotes;
             if (audioStreaming) {
+            QSet<QString> currentTrackIds;
+            for (const auto& value : state.project.value(QStringLiteral("tracks")).toArray()) {
+                const QString id = value.toObject().value(QStringLiteral("id")).toString();
+                if (!id.isEmpty()) currentTrackIds.insert(id);
+            }
             QJsonObject trackPeaks;
             for (const auto& meter : live->track_meters()) {
-                trackPeaks.insert(qString(meter.trackId), QJsonArray{meter.peakLeft, meter.peakRight});
+                const QString trackId = qString(meter.trackId);
+                if (!currentTrackIds.contains(trackId)) continue;
+                trackPeaks.insert(trackId, QJsonArray{meter.peakLeft, meter.peakRight});
                 for (const auto& track : state.project.value(QStringLiteral("tracks")).toArray()) {
                     const auto object = track.toObject();
-                    if (object.value(QStringLiteral("id")).toString() == qString(meter.trackId) &&
+                    if (object.value(QStringLiteral("id")).toString() == trackId &&
                         object.value(QStringLiteral("kind")).toString() == QStringLiteral("master")) {
                         state.masterPeakLeft = meter.peakLeft;
                         state.masterPeakRight = meter.peakRight;
@@ -734,12 +1241,29 @@ struct StudioController::Worker {
                 }
             }
             state.trackPeaks = std::move(trackPeaks);
+            const QJsonObject parameterCatalog = createDeviceCatalog();
+            const QChar addressSeparator(0x1f);
+            QSet<QString> currentParameterAddresses;
+            for (const auto& value : state.project.value(QStringLiteral("devices")).toArray()) {
+                const QJsonObject device = value.toObject();
+                const QString deviceId = device.value(QStringLiteral("id")).toString();
+                const QString kind = device.value(QStringLiteral("kind")).toString();
+                if (deviceId.isEmpty()) continue;
+                const auto addKey = [&](const QString& key) {
+                    if (!key.isEmpty()) currentParameterAddresses.insert(deviceId + addressSeparator + key);
+                };
+                for (const auto& spec : parameterCatalog.value(kind).toArray())
+                    addKey(spec.toObject().value(QStringLiteral("key")).toString());
+                const QJsonObject storedParameters = device.value(QStringLiteral("parameters")).toObject();
+                for (const QString& key : storedParameters.keys()) addKey(key);
+            }
             const double currentQn = state.playheadQuarterNotes;
             QJsonObject readouts;
             for (const auto& parameter : live->parameter_snapshots()) {
                 if (parameter.target.branch != service.activeBranch) continue;
                 const QString deviceId = qString(parameter.target.address.deviceId);
                 const QString key = qString(parameter.target.address.key);
+                if (!currentParameterAddresses.contains(deviceId + addressSeparator + key)) continue;
                 const QString address = qString(divisi::formatParameterAddress(parameter.target.address));
                 QJsonValue automationValue(QJsonValue::Null);
                 if (const auto value = automationAt(state.project, deviceId, key, currentQn))
@@ -773,6 +1297,17 @@ struct StudioController::Worker {
                 : diagnosticTransport.state == divisi::LiveTransportSnapshot::State::paused
                     ? QStringLiteral("paused") : QStringLiteral("stopped");
             const auto count = [](std::uint64_t value) { return static_cast<qint64>(value); };
+            const divisi::MidiInputStats midiDeviceStats = midiInput
+                ? midiInput->stats() : divisi::MidiInputStats{};
+            const QString midiDeviceState = [&] {
+                switch (midiDeviceStats.state) {
+                case divisi::MidiInputState::connecting: return QStringLiteral("connecting");
+                case divisi::MidiInputState::streaming: return QStringLiteral("streaming");
+                case divisi::MidiInputState::error: return QStringLiteral("error");
+                case divisi::MidiInputState::stopped: return QStringLiteral("stopped");
+                }
+                return QStringLiteral("unknown");
+            }();
             state.engineStats = QJsonObject{
                 {QStringLiteral("audio_available"), audioAvailable},
                 {QStringLiteral("pipewire_connected"), currentStats.pipewire.state == divisi::PipeWireState::streaming},
@@ -794,6 +1329,16 @@ struct StudioController::Worker {
                     {QStringLiteral("render_failures"), count(currentStats.renderFailures)},
                     {QStringLiteral("rejected_agent_events"), count(currentStats.rejectedAgentEvents)},
                     {QStringLiteral("dropped_manual_events"), count(currentStats.droppedManualEvents)},
+                    {QStringLiteral("midi_input_events"), count(currentStats.midiInputEvents)},
+                    {QStringLiteral("midi_input_rejected_events"), count(currentStats.midiInputRejectedEvents)},
+                    {QStringLiteral("midi_input_dropped_events"), count(currentStats.midiInputDroppedEvents)},
+                    {QStringLiteral("midi_late_events"), count(currentStats.midiLateEvents)},
+                    {QStringLiteral("midi_panic_releases"), count(currentStats.midiPanicReleases)},
+                    {QStringLiteral("midi_active_notes"), count(currentStats.midiActiveNotes)},
+                    {QStringLiteral("midi_monitor_blocks"), count(currentStats.midiMonitorBlocks)},
+                    {QStringLiteral("metronome_clicks"), count(currentStats.metronomeClicks)},
+                    {QStringLiteral("take_captured_events"), count(currentStats.takeCapturedEvents)},
+                    {QStringLiteral("take_dropped_events"), count(currentStats.takeDroppedEvents)},
                     {QStringLiteral("pipewire_callbacks"), count(currentStats.pipewire.callbacks)},
                     {QStringLiteral("pipewire_frames"), count(currentStats.pipewire.frames_processed)},
                     {QStringLiteral("xruns"), count(currentStats.pipewire.xruns)},
@@ -808,6 +1353,15 @@ struct StudioController::Worker {
                     {QStringLiteral("render_failures"), count(previousValue(currentStats.renderFailures, previousLiveStats.renderFailures))},
                     {QStringLiteral("rejected_agent_events"), count(previousValue(currentStats.rejectedAgentEvents, previousLiveStats.rejectedAgentEvents))},
                     {QStringLiteral("dropped_manual_events"), count(previousValue(currentStats.droppedManualEvents, previousLiveStats.droppedManualEvents))},
+                    {QStringLiteral("midi_input_events"), count(previousValue(currentStats.midiInputEvents, previousLiveStats.midiInputEvents))},
+                    {QStringLiteral("midi_input_rejected_events"), count(previousValue(currentStats.midiInputRejectedEvents, previousLiveStats.midiInputRejectedEvents))},
+                    {QStringLiteral("midi_input_dropped_events"), count(previousValue(currentStats.midiInputDroppedEvents, previousLiveStats.midiInputDroppedEvents))},
+                    {QStringLiteral("midi_late_events"), count(previousValue(currentStats.midiLateEvents, previousLiveStats.midiLateEvents))},
+                    {QStringLiteral("midi_panic_releases"), count(previousValue(currentStats.midiPanicReleases, previousLiveStats.midiPanicReleases))},
+                    {QStringLiteral("midi_monitor_blocks"), count(previousValue(currentStats.midiMonitorBlocks, previousLiveStats.midiMonitorBlocks))},
+                    {QStringLiteral("metronome_clicks"), count(previousValue(currentStats.metronomeClicks, previousLiveStats.metronomeClicks))},
+                    {QStringLiteral("take_captured_events"), count(previousValue(currentStats.takeCapturedEvents, previousLiveStats.takeCapturedEvents))},
+                    {QStringLiteral("take_dropped_events"), count(previousValue(currentStats.takeDroppedEvents, previousLiveStats.takeDroppedEvents))},
                     {QStringLiteral("pipewire_callbacks"), count(previousValue(currentStats.pipewire.callbacks, previousLiveStats.pipewire.callbacks))},
                     {QStringLiteral("pipewire_frames"), count(previousValue(currentStats.pipewire.frames_processed, previousLiveStats.pipewire.frames_processed))},
                     {QStringLiteral("xruns"), count(previousValue(currentStats.pipewire.xruns, previousLiveStats.pipewire.xruns))},
@@ -825,6 +1379,20 @@ struct StudioController::Worker {
                     {QStringLiteral("p99_callback_ns"), count(currentStats.pipewire.p99_callback_ns)},
                     {QStringLiteral("p999_callback_ns"), count(currentStats.pipewire.p999_callback_ns)},
                     {QStringLiteral("device_delay_frames"), static_cast<qint64>(currentStats.pipewire.device_delay_frames)},
+                }},
+                {QStringLiteral("take_capture_active"), currentStats.takeCaptureActive},
+                {QStringLiteral("midi_input"), QJsonObject{
+                    {QStringLiteral("state"), midiDeviceState},
+                    {QStringLiteral("device_id"), midiInputDeviceId},
+                    {QStringLiteral("source_slot"), static_cast<int>(midiInputSourceSlot)},
+                    {QStringLiteral("error"), midiInputError},
+                    {QStringLiteral("events"), count(midiDeviceStats.events)},
+                    {QStringLiteral("rejected_events"), count(midiDeviceStats.rejected_events)},
+                    {QStringLiteral("malformed_packets"), count(midiDeviceStats.malformed_packets)},
+                    {QStringLiteral("unsupported_packets"), count(midiDeviceStats.unsupported_packets)},
+                    {QStringLiteral("input_overflows"), count(midiDeviceStats.input_overflows)},
+                    {QStringLiteral("unavailable_buffers"), count(midiDeviceStats.unavailable_buffers)},
+                    {QStringLiteral("source_sample_rate"), static_cast<int>(midiDeviceStats.source_sample_rate)},
                 }},
             };
             previousLiveStats = currentStats;
@@ -903,10 +1471,97 @@ struct StudioController::Worker {
         });
     }
 
-    void replaceSession(std::unique_ptr<divisi::Session> candidate, bool resetSelection) {
+    QString repositoryIdentity() const {
+        if (!session) return {};
+        const auto root = session->projectRoot();
+        std::error_code error;
+        auto canonical = std::filesystem::weakly_canonical(root, error);
+        if (error) {
+            error.clear();
+            canonical = std::filesystem::absolute(root, error);
+        }
+        if (error) canonical = root;
+        return pathString(canonical.lexically_normal());
+    }
+
+    void clearMidiArm() {
+        armedMidiTrackId.clear();
+        armedMidiRepositoryRoot.clear();
+        midiMonitorEnabled = false;
+        if (live) {
+            (void)live->release_keyboard_notes();
+            (void)live->set_midi_monitor_enabled(false);
+        }
+    }
+
+    bool rejectProjectSwitchDuringTake(const QString& operation) {
+        if (!activeTake) return false;
+        const QString phase = activeTake->stopRequested ? QStringLiteral("正在结束")
+            : activeTake->awaitingTransportStart ? QStringLiteral("正在等待播放启动")
+            : QStringLiteral("正在录制");
+        fail(QStringLiteral("MIDI Take %1；请先结束录制后再%2工程").arg(phase, operation));
+        return true;
+    }
+
+    double safeFirstLoopEndQuarterNotes(const QJsonObject& project) const {
+        // Project currently stores no transport-loop field; use a safe four-bar span.
+        double quarterNotesPerBar = 4.0;
+        const QJsonArray meters = project.value(QStringLiteral("time_signature_map")).toArray();
+        for (const auto& value : meters) {
+            const QJsonObject meter = value.toObject();
+            if (quarterNotes(meter.value(QStringLiteral("at"))) > 0.0) continue;
+            const double numerator = meter.value(QStringLiteral("numerator")).toDouble(4.0);
+            const double denominator = meter.value(QStringLiteral("denominator")).toDouble(4.0);
+            if (std::isfinite(numerator) && std::isfinite(denominator) &&
+                numerator > 0.0 && denominator > 0.0) {
+                quarterNotesPerBar = numerator * 4.0 / denominator;
+            }
+            break;
+        }
+        const double endQuarterNotes = quarterNotesPerBar * 4.0;
+        return std::isfinite(endQuarterNotes) && endQuarterNotes > 0.0
+            ? endQuarterNotes : 16.0;
+    }
+
+    QString resetTransportForProject(const QJsonObject& project) {
+        demoTransportPending = false;
+        demoTransportRequestSent = false;
+        demoSeekReissued = false;
+        loopSelectionStartQuarterNotes = 0.0;
+        loopSelectionEndQuarterNotes = safeFirstLoopEndQuarterNotes(project);
+        if (!live) return {};
+        const bool stopAccepted = live->stop(false);
+        const bool loopCleared = live->clear_loop();
+        const bool seekAccepted = live->seek(0);
+        QStringList failures;
+        if (!stopAccepted) failures.append(QStringLiteral("停止旧工程走带未被实时引擎接受"));
+        if (!loopCleared) failures.append(QStringLiteral("无法清除旧工程循环"));
+        if (!seekAccepted) failures.append(QStringLiteral("无法将新工程定位到第 1 小节"));
+        return failures.join(QStringLiteral("；"));
+    }
+
+    QString replaceSession(std::unique_ptr<divisi::Session> candidate, bool resetSelection) {
+        bool sameContent = false;
+        if (session && candidate) {
+            try {
+                const auto previous = session->state(client);
+                const auto incoming = candidate->state(client);
+                if (previous.activeBranch == incoming.activeBranch &&
+                    previous.headRevision == incoming.headRevision) {
+                    const auto previousProject = session->snapshot(
+                        client, previous.activeBranch, previous.headRevision);
+                    const auto incomingProject = candidate->snapshot(
+                        client, incoming.activeBranch, incoming.headRevision);
+                    sameContent = previousProject.id == incomingProject.id;
+                }
+            } catch (...) {
+                sameContent = false;
+            }
+        }
         if (session && subscription) session->unsubscribe(subscription);
         subscription = 0;
         session = std::move(candidate);
+        clearMidiArm();
         cachedProject = {};
         cachedHistory = {};
         cachedBranches = {};
@@ -918,8 +1573,13 @@ struct StudioController::Worker {
         parameterGestureActive = false;
         parameterGestureToken.clear();
         gestureKind.clear();
+        QString transportError;
+        if (!sameContent && !demoTransportPending)
+            transportError = resetTransportForProject(currentProject());
+        if (!transportError.isEmpty()) lastError = transportError;
         subscribeSession();
-        publishState(resetSelection, true);
+        publishState(sameContent ? false : resetSelection, true);
+        return transportError;
     }
 
     std::unique_ptr<divisi::Session> openSession(const QString& path) {
@@ -930,6 +1590,7 @@ struct StudioController::Worker {
     }
 
     void openPath(const QString& path, bool resetSelection = true, bool demoStartup = false) {
+        if (rejectProjectSwitchDuringTake(QStringLiteral("打开"))) return;
         if (path.trimmed().isEmpty()) { fail(QStringLiteral("工程路径为空")); return; }
         try {
             if (demoStartup) demoSelectionPending = true;
@@ -947,7 +1608,7 @@ struct StudioController::Worker {
                     startAudioIfRequested(true);
                     if (!audioAvailable) return;
                 }
-                publishState(resetSelection, true);
+                publishState(demoStartup && resetSelection, true);
                 succeed(QStringLiteral("工程已打开"));
                 return;
             }
@@ -957,12 +1618,12 @@ struct StudioController::Worker {
                 const QJsonDocument doc = QJsonDocument::fromJson(QByteArray::fromStdString(text));
                 if (doc.isObject()) primeDemoTransport(doc.object());
             }
-            startAudioIfRequested(false);
-            replaceSession(std::move(candidate), resetSelection);
+            const QString transportError = replaceSession(std::move(candidate), resetSelection);
             if (options.audio && live && !audioAvailable) {
                 startAudioIfRequested(true);
                 if (!audioAvailable) return;
             }
+            if (!transportError.isEmpty()) { fail(transportError); return; }
             succeed(QStringLiteral("已打开工程"));
         } catch (const std::exception& error) {
             fail(QStringLiteral("无法打开工程：%1").arg(QString::fromUtf8(error.what())));
@@ -970,6 +1631,8 @@ struct StudioController::Worker {
     }
 
     void primeDemoTransport(const QJsonObject& project) {
+        loopSelectionStartQuarterNotes = 64.0;
+        loopSelectionEndQuarterNotes = 96.0;
         if (!live || !options.audio) {
             demoTransportPending = false;
             demoTransportRequestSent = false;
@@ -987,6 +1650,7 @@ struct StudioController::Worker {
     }
 
     void createDemoProject() {
+        if (rejectProjectSwitchDuringTake(QStringLiteral("加载示例工程"))) return;
         const QString path = demoProjectPath();
         try {
             demoSelectionPending = true;
@@ -1002,11 +1666,12 @@ struct StudioController::Worker {
             const QJsonDocument doc = QJsonDocument::fromJson(QByteArray::fromStdString(text));
             if (doc.isObject()) primeDemoTransport(doc.object());
             startAudioIfRequested(false);
-            replaceSession(std::move(candidate), true);
+            const QString transportError = replaceSession(std::move(candidate), true);
             if (options.audio && live && !audioAvailable) {
                 startAudioIfRequested(true);
                 if (!audioAvailable) return;
             }
+            if (!transportError.isEmpty()) { fail(transportError); return; }
             succeed(QStringLiteral("已载入示例工程"));
         } catch (const std::exception& error) {
             fail(QStringLiteral("无法创建示例工程：%1").arg(QString::fromUtf8(error.what())));
@@ -1014,6 +1679,7 @@ struct StudioController::Worker {
     }
 
     void createNewProject() {
+        if (rejectProjectSwitchDuringTake(QStringLiteral("创建新工程"))) return;
         try {
             demoTransportPending = false;
             demoTransportRequestSent = false;
@@ -1028,11 +1694,12 @@ struct StudioController::Worker {
             auto candidate = divisi::Session::createNew(fsPath(newProjectPath()), std::move(project),
                                                         std::move(sessionOptions));
             startAudioIfRequested(false);
-            replaceSession(std::move(candidate), true);
+            const QString transportError = replaceSession(std::move(candidate), true);
             if (options.audio && live && !audioAvailable) {
                 startAudioIfRequested(true);
                 if (!audioAvailable) return;
             }
+            if (!transportError.isEmpty()) { fail(transportError); return; }
             succeed(QStringLiteral("已创建新工程"));
         } catch (const std::exception& error) {
             fail(QStringLiteral("无法创建新工程：%1").arg(QString::fromUtf8(error.what())));
@@ -1045,18 +1712,501 @@ struct StudioController::Worker {
             if (options.audio) live = std::make_unique<divisi::LiveRuntime>();
             if (!options.projectPath.isEmpty()) openPath(options.projectPath, true);
             else createDemoProject();
+            refreshAudioOutputDevices();
+            refreshMidiInputDevices();
         } catch (const std::exception& error) {
             fail(QStringLiteral("桌面宿主初始化失败：%1").arg(QString::fromUtf8(error.what())));
         }
     }
 
+    bool ensureMidiInput() {
+        if (!options.audio || !live || !audioAvailable) {
+            midiInputError = QStringLiteral("音频引擎不可用");
+            return false;
+        }
+        if (!midiInput) midiInput = std::make_unique<divisi::MidiInput>();
+        if (midiInput->state() == divisi::MidiInputState::streaming) {
+            midiInputError.clear();
+            return true;
+        }
+        divisi::MidiInputConfig config;
+        config.source_id = midiInputDeviceId.toStdString();
+        config.source_slot = midiInputSourceSlot;
+        if (!midiInput->start(config, &divisi::LiveRuntime::midi_input_callback, live.get())) {
+            midiInputError = qString(midiInput->last_error());
+            if (midiInputError.isEmpty()) midiInputError = QStringLiteral("未连接可用的 MIDI 输入设备");
+            return false;
+        }
+        midiInputError.clear();
+        return true;
+    }
+
+    void refreshMidiInputDevices() {
+        try {
+            QJsonArray devices;
+            const auto sources = divisi::MidiInput::enumerate_sources();
+            std::uint32_t slot = 0;
+            midiInputDeviceName.clear();
+            if (midiInputError == QStringLiteral("MIDI 输入设备数量超过实时引擎可用槽位"))
+                midiInputError.clear();
+            for (const auto& source : sources) {
+                if (slot > divisi::midiInputMaxSourceSlot) {
+                    midiInputError = QStringLiteral("MIDI 输入设备数量超过实时引擎可用槽位");
+                    break;
+                }
+                const QString id = qString(source.id.empty() ? source.name : source.id);
+                const QString name = qString(source.name);
+                devices.append(QJsonObject{
+                    {QStringLiteral("id"), id},
+                    {QStringLiteral("name"), name},
+                    {QStringLiteral("description"), qString(source.description)},
+                    {QStringLiteral("source_slot"), static_cast<qint64>(slot)},
+                });
+                if (!midiInputDeviceId.isEmpty() && midiInputDeviceId == id)
+                    midiInputDeviceName = name;
+                ++slot;
+            }
+            midiInputDevices = std::move(devices);
+            if (!midiInputDeviceId.isEmpty() && midiInputDeviceName.isEmpty()) {
+                midiInputError = QStringLiteral("所选 MIDI 输入设备当前不可用");
+            } else if (midiInputError == QStringLiteral("所选 MIDI 输入设备当前不可用")) {
+                midiInputError.clear();
+            }
+        } catch (const std::exception& error) {
+            midiInputDevices = {};
+            midiInputDeviceName.clear();
+            midiInputError = QString::fromUtf8(error.what());
+        }
+        publishState(false);
+    }
+
+    void refreshAudioOutputDevices() {
+        try {
+            QJsonArray devices;
+            for (const auto& device : divisi::PipeWireOutput::enumerate_devices()) {
+                devices.append(QJsonObject{
+                    {QStringLiteral("id"), qString(device.id.empty() ? device.name : device.id)},
+                    {QStringLiteral("name"), qString(device.name)},
+                    {QStringLiteral("description"), qString(device.description)},
+                });
+            }
+            audioOutputDevices = std::move(devices);
+            if (audioAvailable && live &&
+                live->stats().pipewire.state == divisi::PipeWireState::streaming)
+                audioOutputError.clear();
+        } catch (const std::exception& error) {
+            audioOutputDevices = {};
+            audioOutputError = QString::fromUtf8(error.what());
+        }
+        publishState(false);
+    }
+
+    void selectMidiInputDevice(const QString& sourceId, int sourceSlot) {
+        if (activeTake) { fail(QStringLiteral("录制期间不能切换 MIDI 输入设备")); return; }
+        if (sourceSlot < 0 ||
+            static_cast<std::uint32_t>(sourceSlot) > divisi::midiInputMaxSourceSlot ||
+            (sourceId.isEmpty() && sourceSlot != 0)) {
+            fail(QStringLiteral("MIDI 输入源编号无效"));
+            return;
+        }
+        if (!sourceId.isEmpty()) {
+            bool found = false;
+            bool slotMatches = false;
+            for (const auto& item : midiInputDevices) {
+                const QJsonObject device = item.toObject();
+                if (device.value(QStringLiteral("id")).toString() == sourceId) {
+                    found = true;
+                    slotMatches = device.value(QStringLiteral("source_slot")).toInt(-1) == sourceSlot;
+                    break;
+                }
+            }
+            if (!found) {
+                refreshMidiInputDevices();
+                for (const auto& item : midiInputDevices) {
+                    const QJsonObject device = item.toObject();
+                    if (device.value(QStringLiteral("id")).toString() == sourceId) {
+                        found = true;
+                        slotMatches = device.value(QStringLiteral("source_slot")).toInt(-1) == sourceSlot;
+                        break;
+                    }
+                }
+            }
+            if (!found) { fail(QStringLiteral("MIDI 输入设备已不可用，请刷新设备列表")); return; }
+            if (!slotMatches) { fail(QStringLiteral("MIDI 输入 source_slot 与设备列表不匹配")); return; }
+        }
+        if (midiInput) midiInput->stop();
+        midiInputDeviceId = sourceId;
+        midiInputSourceSlot = static_cast<std::uint32_t>(sourceSlot);
+        midiInputDeviceName.clear();
+        for (const auto& item : midiInputDevices) {
+            const QJsonObject device = item.toObject();
+            if (device.value(QStringLiteral("id")).toString() == sourceId)
+                midiInputDeviceName = device.value(QStringLiteral("name")).toString();
+        }
+        if (audioAvailable && !ensureMidiInput()) {
+            fail(QStringLiteral("无法连接 MIDI 输入设备：%1").arg(midiInputError));
+            return;
+        }
+        succeed(sourceId.isEmpty() ? QStringLiteral("已选择系统默认 MIDI 输入")
+                                   : QStringLiteral("已选择 MIDI 输入：%1").arg(midiInputDeviceName));
+    }
+
+    void selectAudioOutputDevice(const QString& deviceId) {
+        if (activeTake) { fail(QStringLiteral("录制期间不能切换音频输出设备")); return; }
+        if (!deviceId.isEmpty()) {
+            bool found = false;
+            for (const auto& item : audioOutputDevices) {
+                if (item.toObject().value(QStringLiteral("id")).toString() == deviceId) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                refreshAudioOutputDevices();
+                for (const auto& item : audioOutputDevices) {
+                    if (item.toObject().value(QStringLiteral("id")).toString() == deviceId) {
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            if (!found) { fail(QStringLiteral("音频输出设备已不可用，请刷新设备列表")); return; }
+        }
+        if (deviceId == audioOutputDeviceId && audioAvailable) {
+            succeed(QStringLiteral("音频输出设备未更改"));
+            return;
+        }
+        if (!options.audio || !live) {
+            audioOutputDeviceId = deviceId;
+            succeed(QStringLiteral("已保存音频输出设备选择；当前以无音频模式运行"));
+            return;
+        }
+        (void)live->release_keyboard_notes();
+        if (midiInput) midiInput->stop();
+        if (live) {
+            (void)live->set_midi_monitor_enabled(false);
+            (void)live->set_metronome_enabled(false);
+            live->stop_pipewire();
+        }
+        midiMonitorEnabled = false;
+        metronomeEnabled = false;
+        audioAvailable = false;
+        audioOutputDeviceId = deviceId;
+        audioOutputError.clear();
+        startAudioIfRequested(true);
+        if (!audioAvailable) {
+            audioOutputError = lastError;
+            publishState(false);
+            fail(QStringLiteral("无法启动所选音频设备：%1").arg(audioOutputError));
+            return;
+        }
+        succeed(deviceId.isEmpty() ? QStringLiteral("已连接系统默认音频输出")
+                                   : QStringLiteral("已连接所选音频输出设备"));
+    }
+
+    void armMidiTrack(const QString& trackId) {
+        if (activeTake) {
+            fail(QStringLiteral("MIDI Take 录制或结束处理中，不能更改布置轨道"));
+            return;
+        }
+        if (!session || !live || !audioAvailable) {
+            fail(QStringLiteral("布置 MIDI 输入需要可用的实时音频引擎"));
+            return;
+        }
+        if (trackId.isEmpty()) { fail(QStringLiteral("请先选择乐器轨道")); return; }
+        if (!ensureMidiInput()) {
+            fail(QStringLiteral("MIDI 输入不可用：%1").arg(midiInputError));
+            return;
+        }
+        try {
+            const QString repository = repositoryIdentity();
+            const auto service = session->state(client);
+            const divisi::Project project =
+                session->snapshot(client, service.activeBranch, service.headRevision);
+            const auto track = std::find_if(project.tracks.begin(), project.tracks.end(),
+                [&](const divisi::Track& item) { return item.id == trackId.toStdString(); });
+            if (track == project.tracks.end() || track->kind != divisi::TrackKind::instrument) {
+                fail(QStringLiteral("MIDI 输入只能布置到现有乐器轨道"));
+                return;
+            }
+            if (!live->set_active_input_track(trackId.toStdString())) {
+                fail(QStringLiteral("实时引擎未接受 MIDI 输入目标轨道"));
+                return;
+            }
+            armedMidiTrackId = trackId;
+            armedMidiRepositoryRoot = repository;
+            succeed(QStringLiteral("MIDI 输入已布置到轨道：%1").arg(qString(track->name)));
+        } catch (const std::exception& error) {
+            fail(QStringLiteral("布置 MIDI 输入失败：%1").arg(QString::fromUtf8(error.what())));
+        }
+    }
+
+    void beginMidiTake() {
+        startMidiTake(armedMidiTrackId);
+    }
+
+    void endMidiTake() {
+        stopMidiTake();
+    }
+
+    void setMidiMonitorEnabled(bool enabled) {
+        if (!live || !audioAvailable) {
+            fail(QStringLiteral("MIDI 监听需要可用的实时音频引擎"));
+            return;
+        }
+        if (enabled && armedMidiTrackId.isEmpty()) {
+            fail(QStringLiteral("请先将 MIDI 输入布置到乐器轨道"));
+            return;
+        }
+        if (enabled && !ensureMidiInput()) {
+            fail(QStringLiteral("MIDI 输入不可用：%1").arg(midiInputError));
+            return;
+        }
+        if (!live->set_midi_monitor_enabled(enabled)) {
+            fail(QStringLiteral("实时引擎未接受 MIDI 监听设置"));
+            return;
+        }
+        midiMonitorEnabled = enabled;
+        succeed(enabled ? QStringLiteral("已开启 MIDI 监听") : QStringLiteral("已关闭 MIDI 监听"));
+    }
+
+    void setMetronomeEnabled(bool enabled) {
+        if (!live || !audioAvailable) {
+            fail(QStringLiteral("节拍器需要可用的实时音频引擎"));
+            return;
+        }
+        if (!live->set_metronome_enabled(enabled)) {
+            fail(QStringLiteral("实时引擎未接受节拍器设置"));
+            return;
+        }
+        metronomeEnabled = enabled;
+        succeed(enabled ? QStringLiteral("已开启节拍器") : QStringLiteral("已关闭节拍器"));
+    }
+
+    void auditionMidiNote(const QString& trackId, int pitch, int velocity, bool pressed) {
+        if (!session || !live || !audioAvailable) {
+            fail(QStringLiteral("键盘试听需要可用的实时音频引擎"));
+            return;
+        }
+        if (trackId.isEmpty() || pitch < 0 || pitch > 127 || velocity < 0 || velocity > 127) {
+            fail(QStringLiteral("键盘试听轨道或 MIDI 音符参数无效"));
+            return;
+        }
+        try {
+            const auto service = session->state(client);
+            const auto graph = live->graph_status();
+            if (graph.activeBranch != service.activeBranch || graph.activeRevision != service.headRevision ||
+                graph.compiling || !graph.error.empty()) {
+                fail(QStringLiteral("实时音频图尚未与当前工程版本同步"));
+                return;
+            }
+            const QJsonArray tracks = currentProject().value(QStringLiteral("tracks")).toArray();
+            const auto track = std::find_if(tracks.begin(), tracks.end(), [&](const QJsonValue& value) {
+                const QJsonObject item = value.toObject();
+                return item.value(QStringLiteral("id")).toString() == trackId &&
+                       item.value(QStringLiteral("kind")).toString() == QStringLiteral("instrument");
+            });
+            if (track == tracks.end()) { fail(QStringLiteral("键盘试听只能发送到现有乐器轨道")); return; }
+            if (!live->submit_keyboard_note(trackId.toStdString(),
+                    static_cast<std::uint8_t>(pitch), static_cast<std::uint8_t>(velocity), pressed)) {
+                fail(QStringLiteral("实时引擎键盘队列已满或未接受音符"));
+                return;
+            }
+            succeed(pressed ? QStringLiteral("键盘试听已触发") : QStringLiteral("键盘试听音符已释放"));
+        } catch (const std::exception& error) {
+            fail(QStringLiteral("键盘试听失败：%1").arg(QString::fromUtf8(error.what())));
+        }
+    }
+
+    void keyboardMidiNote(int pitch, int velocity, bool pressed) {
+        if (armedMidiTrackId.isEmpty()) {
+            fail(QStringLiteral("请先将 MIDI 输入布置到乐器轨道"));
+            return;
+        }
+        auditionMidiNote(armedMidiTrackId, pitch, velocity, pressed);
+    }
+
+    void releaseKeyboardMidiNotes() {
+        if (live && !live->release_keyboard_notes()) {
+            fail(QStringLiteral("实时引擎未接受键盘音符清理请求"));
+            return;
+        }
+        succeed(QStringLiteral("键盘试听音符已全部释放"));
+    }
+    bool beginTakeAtCurrentTransport(ActiveTake& take) {
+        try {
+            const auto service = session->state(client);
+            if (repositoryIdentity() != take.repositoryRoot ||
+                service.activeBranch != take.branch || service.headRevision != take.expectedHead) {
+                fail(QStringLiteral("MIDI Take 启动期间工程库或基线已变化，未开始录制"));
+                return false;
+            }
+            const auto graph = live->graph_status();
+            if (graph.activeBranch != service.activeBranch ||
+                graph.activeRevision != service.headRevision || graph.compiling || !graph.error.empty()) {
+                fail(QStringLiteral("实时音频图尚未与当前工程版本同步"));
+                return false;
+            }
+            const auto liveStats = live->stats();
+            if (liveStats.pipewire.state != divisi::PipeWireState::streaming) {
+                fail(QStringLiteral("MIDI Take 需要正在流式传输的 PipeWire 音频设备"));
+                return false;
+            }
+            const auto transport = live->transport();
+            if (transport.state != divisi::LiveTransportSnapshot::State::playing) {
+                fail(QStringLiteral("实时播放尚未启动；MIDI Take 未开始"));
+                return false;
+            }
+            take.start.monotonicStartFrame = transport.monotonicFrame;
+            take.start.timelineStartFrame = transport.timelineFrame;
+            take.start.loopPassStart = transport.loopPass;
+            take.start.loop = transport.loop;
+            take.start.sampleRate = static_cast<double>(liveStats.pipewire.sample_rate);
+            if (!live->begin_take(take.numericId)) {
+                fail(QStringLiteral("实时引擎未接受 MIDI Take 开始标记"));
+                return false;
+            }
+            take.awaitingTransportStart = false;
+            take.startedTransportForTake = false;
+            return true;
+        } catch (const std::exception& error) {
+            fail(QStringLiteral("无法开始 MIDI Take：%1").arg(QString::fromUtf8(error.what())));
+            return false;
+        }
+    }
+
+    void startMidiTake(const QString& trackId) {
+        if (!session || !live || !audioAvailable) {
+            fail(QStringLiteral("MIDI Take 需要已连接的音频引擎"));
+            return;
+        }
+        if (activeTake) { fail(QStringLiteral("当前已有正在录制的 MIDI Take")); return; }
+        if (trackId.isEmpty()) { fail(QStringLiteral("请先选择乐器轨道")); return; }
+        try {
+            const QString repository = repositoryIdentity();
+            if (repository.isEmpty()) {
+                fail(QStringLiteral("无法确定当前工程库身份，不能安全开始 MIDI Take"));
+                return;
+            }
+            if (trackId == armedMidiTrackId && !armedMidiRepositoryRoot.isEmpty() &&
+                armedMidiRepositoryRoot != repository) {
+                fail(QStringLiteral("MIDI 布置目标属于另一工程库；请重新布置轨道"));
+                return;
+            }
+            const auto service = session->state(client);
+            const auto graph = live->graph_status();
+            const auto liveStats = live->stats();
+            if (liveStats.pipewire.state != divisi::PipeWireState::streaming) {
+                fail(QStringLiteral("MIDI Take 需要正在流式传输的 PipeWire 音频设备"));
+                return;
+            }
+            if (graph.activeBranch != service.activeBranch || graph.activeRevision != service.headRevision ||
+                graph.compiling || !graph.error.empty()) {
+                fail(QStringLiteral("实时音频图尚未与当前工程版本同步"));
+                return;
+            }
+            if (!ensureMidiInput()) {
+                fail(QStringLiteral("MIDI 输入不可用：%1").arg(midiInputError));
+                return;
+            }
+            divisi::Project frozenProject =
+                session->snapshot(client, service.activeBranch, service.headRevision);
+            const auto track = std::find_if(frozenProject.tracks.begin(), frozenProject.tracks.end(),
+                [&](const divisi::Track& item) { return item.id == trackId.toStdString(); });
+            if (track == frozenProject.tracks.end() || track->kind != divisi::TrackKind::instrument) {
+                fail(QStringLiteral("MIDI Take 只能录制到现有乐器轨道"));
+                return;
+            }
+            if (nextTakeId == 0 || nextTakeId == std::numeric_limits<std::uint64_t>::max()) {
+                fail(QStringLiteral("MIDI Take 编号空间已耗尽"));
+                return;
+            }
+            const std::uint64_t id = nextTakeId++;
+            const std::string idText = std::to_string(id);
+            if (!live->set_active_input_track(trackId.toStdString())) {
+                fail(QStringLiteral("实时引擎未接受 MIDI 输入目标轨道"));
+                return;
+            }
+            armedMidiTrackId = trackId;
+            armedMidiRepositoryRoot = repository;
+            ActiveTake take;
+            take.numericId = id;
+            take.takeId = idText;
+            take.projectId = frozenProject.id;
+            take.repositoryRoot = repository;
+            take.branch = service.activeBranch;
+            take.expectedHead = service.headRevision;
+            take.trackId = trackId.toStdString();
+            take.start.takeId = idText;
+            take.start.branch = take.branch;
+            take.start.headRevision = take.expectedHead;
+            take.start.trackId = take.trackId;
+            take.start.project = std::move(frozenProject);
+            if (live->transport().state == divisi::LiveTransportSnapshot::State::playing) {
+                if (!beginTakeAtCurrentTransport(take)) return;
+                activeTake = std::move(take);
+                succeed(QStringLiteral("正在录制 MIDI Take"));
+                return;
+            }
+            if (!live->play()) {
+                fail(QStringLiteral("实时引擎未接受播放请求；MIDI Take 未开始"));
+                return;
+            }
+            take.awaitingTransportStart = true;
+            take.startedTransportForTake = true;
+            take.startDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            activeTake = std::move(take);
+            succeed(QStringLiteral("正在启动播放；等待实时引擎就绪后开始 MIDI Take"));
+        } catch (const std::exception& error) {
+            fail(QStringLiteral("无法开始 MIDI Take：%1").arg(QString::fromUtf8(error.what())));
+        }
+    }
+
+    void stopMidiTake() {
+        if (!activeTake) { fail(QStringLiteral("当前没有正在录制的 MIDI Take")); return; }
+        if (activeTake->awaitingTransportStart) {
+            activeTake.reset();
+            succeed(QStringLiteral("实时播放启动前已取消 MIDI Take；没有录音数据"));
+            return;
+        }
+        if (!live) { fail(QStringLiteral("实时引擎不可用")); return; }
+        if (activeTake->stopRequested) { fail(QStringLiteral("MIDI Take 已在结束处理中")); return; }
+        if (!live->end_take(activeTake->numericId)) {
+            fail(QStringLiteral("实时引擎未接受 MIDI Take 结束标记"));
+            return;
+        }
+        activeTake->stopRequested = true;
+        succeed(QStringLiteral("正在完成 MIDI Take"));
+    }
+
+    void acceptTake(const QString& takeId) {
+        submitTakePlan(takeId, true, false);
+    }
+
+    void retryTake(const QString& takeId) {
+        submitTakePlan(takeId, false, true);
+    }
+
+    void discardTake(const QString& takeId) {
+        const auto found = retainedTakePlans.find(takeId.toStdString());
+        if (found == retainedTakePlans.end()) {
+            fail(QStringLiteral("找不到保留的 MIDI Take"));
+            return;
+        }
+        retainedTakePlans.erase(found);
+        succeed(QStringLiteral("已丢弃保留的 MIDI Take"));
+    }
+
     void startAudioIfRequested(bool reportStatus = true) {
         if (!options.audio || !live || audioAvailable) return;
-        audioAvailable = live->start_pipewire();
+        divisi::PipeWireConfig config;
+        config.device_id = audioOutputDeviceId.toStdString();
+        audioAvailable = live->start_pipewire(config);
         if (!audioAvailable) {
             demoTransportPending = false;
             const QString detail = qString(live->pipewire_error());
             lastError = detail.isEmpty() ? QStringLiteral("无法连接 PipeWire 音频设备") : detail;
+            audioOutputError = lastError;
             if (reportStatus) {
                 State state = captureState(false, false);
                 state.errorText = lastError;
@@ -1064,10 +2214,13 @@ struct StudioController::Worker {
                 postState(std::move(state));
             }
         } else {
+            audioOutputError.clear();
             lastError.clear();
+            (void)ensureMidiInput();
             if (reportStatus) publishState(false, false);
         }
     }
+
 
 
     void save() {
@@ -1077,11 +2230,358 @@ struct StudioController::Worker {
         succeed(QStringLiteral("所有已提交更改均已保存"));
     }
 
-    void saveAs(const QString& path) {
+    void saveAs(const QString& path, bool confirmed) {
+        if (rejectProjectSwitchDuringTake(QStringLiteral("另存为"))) return;
         if (!session) { fail(QStringLiteral("没有打开的工程")); return; }
-        const auto result = session->saveAs(fsPath(path), client);
-        if (!result.ok) { fail(errorMessage(result)); return; }
-        succeed(QStringLiteral("工程已另存为"));
+        try {
+            const QString previousRoot = repositoryIdentity();
+            const auto result = session->saveAs(fsPath(path), client, confirmed);
+            if (!result.ok) { fail(errorMessage(result)); return; }
+            if (repositoryIdentity() != previousRoot) clearMidiArm();
+            succeed(QStringLiteral("工程已另存为"));
+        } catch (const std::exception& error) {
+            fail(QStringLiteral("另存为失败：%1").arg(QString::fromUtf8(error.what())));
+        }
+    }
+
+    void refreshAssetStatuses() {
+        if (!session) { fail(QStringLiteral("没有打开的工程")); return; }
+        try {
+            const auto service = session->state(client);
+            reloadAssetStatuses(service.activeBranch, service.headRevision);
+            succeed(QStringLiteral("素材状态已刷新"), QStringLiteral("assetStatuses"),
+                    Json{{"assets", fromQJsonObject(QJsonObject{{"assets", assetStatuses}}).at("assets")}});
+        } catch (const std::exception& error) {
+            fail(QStringLiteral("无法读取素材状态：%1").arg(QString::fromUtf8(error.what())),
+                 QStringLiteral("assetStatuses"));
+        }
+    }
+
+    void requestAssetWaveformPeaks(const QString& assetId, const QString& requestId,
+                                   std::uint64_t startFrame, std::uint64_t endFrame,
+                                   int bins) {
+        if (!session) {
+            postWaveformPeaksFailed(assetId, requestId, QStringLiteral("没有打开的工程"), {}, {}, {});
+            return;
+        }
+        if (assetId.isEmpty() || requestId.isEmpty()) {
+            postWaveformPeaksFailed(assetId, requestId, QStringLiteral("波形请求缺少素材 ID 或 requestId"), {}, {}, {});
+            return;
+        }
+        try {
+            const auto service = session->state(client);
+            const QString root = pathString(service.projectRoot);
+            const QString branch = qString(service.activeBranch);
+            const QString revision = qString(service.headRevision);
+            const auto statuses = session->assetStatuses(client, service.activeBranch, service.headRevision);
+            const auto status = std::find_if(statuses.begin(), statuses.end(), [&](const auto& item) {
+                return item.assetId == assetId.toStdString();
+            });
+            if (status == statuses.end()) {
+                postWaveformPeaksFailed(assetId, requestId, QStringLiteral("工程中找不到该素材"), root, branch, revision);
+                return;
+            }
+            if (status->status != "available") {
+                QString reason = qString(status->message);
+                if (reason.isEmpty()) reason = QStringLiteral("素材状态为 %1").arg(qString(status->status));
+                postWaveformPeaksFailed(assetId, requestId, reason, root, branch, revision);
+                return;
+            }
+            divisi::Project project = session->snapshot(client, service.activeBranch, service.headRevision);
+            const auto assetIt = std::find_if(project.assets.begin(), project.assets.end(),
+                [&](const divisi::Asset& item) { return item.id == assetId.toStdString(); });
+            if (assetIt == project.assets.end()) {
+                postWaveformPeaksFailed(assetId, requestId, QStringLiteral("素材元数据已从工程移除"), root, branch, revision);
+                return;
+            }
+            divisi::Asset asset = std::move(*assetIt);
+            if (endFrame <= startFrame || endFrame > asset.frames) {
+                postWaveformPeaksFailed(assetId, requestId, QStringLiteral("波形源帧范围必须是有效的半开区间"), root, branch, revision);
+                return;
+            }
+            const std::uint64_t rangeFrames = endFrame - startFrame;
+            const int actualBins = static_cast<int>(std::min<std::uint64_t>(
+                static_cast<std::uint64_t>(std::clamp(bins, 1, 4096)), rangeFrames));
+            const QString cacheKeyText = root + QLatin1Char('|') + qString(asset.id) +
+                QLatin1Char('|') + qString(asset.contentHash) + QLatin1Char('|') +
+                qString(asset.uri) + QLatin1Char('|') + QString::number(startFrame) +
+                QLatin1Char('|') + QString::number(endFrame) + QLatin1Char('|') +
+                QString::number(actualBins);
+            const std::string cacheKey = cacheKeyText.toUtf8().toStdString();
+            const auto cache = owner->waveformCache_;
+            if (!asset.contentHash.empty()) {
+                std::lock_guard lock(cache->mutex);
+                const auto cached = cache->entries.find(cacheKey);
+                if (cached != cache->entries.end()) {
+                    postWaveformPeaksReady(assetId, requestId, cached->second, root, branch, revision);
+                    return;
+                }
+            }
+
+            project.assets.clear();
+            project.assets.push_back(asset);
+            const std::filesystem::path projectRoot = fsPath(root);
+            const QPointer<StudioController> lifetime(owner);
+            const std::uint64_t sourceStart = startFrame;
+            const std::uint64_t sourceEnd = endFrame;
+            const bool verified = !asset.contentHash.empty();
+            Worker* const worker = this;
+            owner->waveformPool_.start(QRunnable::create(
+                [worker, cache, cacheKey, project = std::move(project), projectRoot,
+                 asset = std::move(asset), sourceId = assetId, request = requestId, root,
+                 branch, revision, sourceStart, sourceEnd, actualBins, verified, lifetime]() mutable {
+                    try {
+                        divisi::AssetLoadOptions options;
+                        options.targetSampleRate = 0;
+                        const auto decoded = divisi::load_project_assets(project, projectRoot, options);
+                        if (!decoded) {
+                            worker->postWaveformPeaksFailed(sourceId, request,
+                                qString(decoded.error().message), root, branch, revision);
+                            return;
+                        }
+                        const auto audio = decoded->find(asset.id);
+                        if (audio == decoded->end()) {
+                            worker->postWaveformPeaksFailed(sourceId, request,
+                                QStringLiteral("媒体层未返回素材音频"), root, branch, revision);
+                            return;
+                        }
+                        const divisi::AudioBuffer& buffer = audio->second;
+                        const std::uint64_t actualFrames = buffer.sourceFrames;
+                        const std::uint32_t actualRate = buffer.sourceSampleRate;
+                        if ((asset.frames != 0 && actualFrames != asset.frames) ||
+                            (asset.sampleRate != 0 && actualRate != asset.sampleRate) ||
+                            sourceEnd > buffer.samples.size() || sourceStart >= sourceEnd) {
+                            worker->postWaveformPeaksFailed(sourceId, request,
+                                QStringLiteral("解码素材与工程记录的源帧元数据不一致"), root, branch, revision);
+                            return;
+                        }
+                        const auto* firstSample = buffer.samples.data() + static_cast<std::size_t>(sourceStart);
+                        const auto sampleCount = static_cast<std::size_t>(sourceEnd - sourceStart);
+                        const QJsonArray peaks = waveformPeakArray(
+                            std::span<const divisi::Stereo>(firstSample, sampleCount),
+                            sourceStart, actualBins);
+                        StudioController::WaveformCache::Entry entry{
+                            peaks, static_cast<qint64>(sourceStart),
+                            static_cast<qint64>(sourceEnd - sourceStart),
+                            static_cast<int>(actualRate), static_cast<qint64>(actualFrames)};
+                        if (verified) {
+                            std::lock_guard lock(cache->mutex);
+                            cache->entries[cacheKey] = entry;
+                            while (cache->entries.size() > 128U) cache->entries.erase(cache->entries.begin());
+                        }
+                        if (lifetime)
+                            worker->postWaveformPeaksReady(sourceId, request, entry, root, branch, revision);
+                    } catch (const std::exception& error) {
+                        worker->postWaveformPeaksFailed(sourceId, request,
+                            QStringLiteral("无法生成素材波形：%1").arg(QString::fromUtf8(error.what())),
+                            root, branch, revision);
+                    } catch (...) {
+                        worker->postWaveformPeaksFailed(sourceId, request,
+                            QStringLiteral("无法生成素材波形"), root, branch, revision);
+                    }
+                }));
+        } catch (const std::exception& error) {
+            postWaveformPeaksFailed(assetId, requestId,
+                QStringLiteral("波形请求失败：%1").arg(QString::fromUtf8(error.what())), {}, {}, {});
+        }
+    }
+
+    void requestWaveformPeaks(const QString& sourceId, const QString& requestId, int bins) {
+        if (!session || sourceId.isEmpty() || requestId.isEmpty()) {
+            postWaveformPeaksFailed(sourceId, requestId,
+                QStringLiteral("波形请求缺少工程、来源 ID 或 requestId"), {}, {}, {});
+            return;
+        }
+        try {
+            const auto service = session->state(client);
+            const QString root = pathString(service.projectRoot);
+            const QString branch = qString(service.activeBranch);
+            const QString revision = qString(service.headRevision);
+            const divisi::Project project = session->snapshot(client, service.activeBranch, service.headRevision);
+            const auto asset = std::find_if(project.assets.begin(), project.assets.end(),
+                [&](const divisi::Asset& item) { return item.id == sourceId.toStdString(); });
+            if (asset != project.assets.end()) {
+                if (asset->frames == 0) {
+                    postWaveformPeaksFailed(sourceId, requestId, QStringLiteral("素材源帧数为零"), root, branch, revision);
+                    return;
+                }
+                requestAssetWaveformPeaks(sourceId, requestId, 0, asset->frames, bins);
+                return;
+            }
+            if (!live || !audioAvailable) {
+                postWaveformPeaksFailed(sourceId, requestId, QStringLiteral("音频引擎不可用，无法读取实时波形"), root, branch, revision);
+                return;
+            }
+            const auto stats = live->stats();
+            if (stats.pipewire.state != divisi::PipeWireState::streaming || stats.pipewire.sample_rate == 0) {
+                postWaveformPeaksFailed(sourceId, requestId, QStringLiteral("PipeWire 音频输出未流式传输"), root, branch, revision);
+                return;
+            }
+            const auto tap = live->tap_snapshot(sourceId.toStdString());
+            if (!tap || tap->samples.empty()) {
+                postWaveformPeaksFailed(sourceId, requestId, QStringLiteral("找不到该来源的实时波形 tap"), root, branch, revision);
+                return;
+            }
+            const QJsonArray peaks = waveformPeakArray(
+                std::span<const divisi::Stereo>(tap->samples.data(), tap->samples.size()),
+                tap->firstFrame, bins);
+            const StudioController::WaveformCache::Entry entry{
+                peaks, static_cast<qint64>(tap->firstFrame),
+                static_cast<qint64>(tap->samples.size()), static_cast<int>(stats.pipewire.sample_rate),
+                static_cast<qint64>(tap->samples.size())};
+            postWaveformPeaksReady(sourceId, requestId, entry, root, branch, revision);
+        } catch (const std::exception& error) {
+            postWaveformPeaksFailed(sourceId, requestId,
+                QStringLiteral("实时波形请求失败：%1").arg(QString::fromUtf8(error.what())), {}, {}, {});
+        }
+    }
+
+    void importAudioClip(const QString& sourcePath, const QString& branch,
+                         const QString& expectedHead, const QString& trackId,
+                         double startQuarterNotes, std::uint64_t sourceStartFrame,
+                         std::uint64_t sourceEndFrame, bool referenceTrack) {
+        const QString method = QStringLiteral("importAudioClip");
+        if (!session) { fail(QStringLiteral("没有打开的工程"), method); return; }
+        try {
+            const Json start = rationalTime(startQuarterNotes);
+            divisi::AudioClipImportRequest request;
+            request.sourcePath = fsPath(sourcePath);
+            request.branch = branch.toStdString();
+            request.expectedHead = expectedHead.toStdString();
+            request.trackId = trackId.toStdString();
+            request.referenceTrack = referenceTrack;
+            request.start = divisi::MusicalTime(start.at("numerator").get<std::int64_t>(),
+                                                start.at("denominator").get<std::int64_t>());
+            request.sourceStartFrame = sourceStartFrame;
+            request.sourceEndFrame = sourceEndFrame;
+            request.label = referenceTrack ? "导入参考音频" : "导入音频片段";
+            const auto result = session->importAudioClip(client, request);
+            if (!result.ok) { fail(errorMessage(result), method); return; }
+            succeed(QStringLiteral("音频已导入"), method, sessionResultJson(result));
+        } catch (const std::exception& error) {
+            fail(QStringLiteral("导入音频失败：%1").arg(QString::fromUtf8(error.what())), method);
+        }
+    }
+
+    void importSamplerPad(const QString& sourcePath, const QString& branch,
+                          const QString& expectedHead, const QString& deviceId,
+                          const QString& trackId, const QString& deviceKind,
+                          int key, int rootKey, std::uint64_t sourceStartFrame,
+                          std::uint64_t sourceEndFrame, double gain,
+                          const QString& chokeGroup, const QString& label) {
+        const QString method = QStringLiteral("importSamplerPad");
+        if (!session) { fail(QStringLiteral("没有打开的工程"), method); return; }
+        if (key < 0 || key > 127 || rootKey < 0 || rootKey > 127 ||
+            !std::isfinite(gain) || gain < 0.0) {
+            fail(QStringLiteral("采样 Pad 的音高、根音或增益无效"), method);
+            return;
+        }
+        try {
+            divisi::SamplerPadImportRequest request;
+            request.sourcePath = fsPath(sourcePath);
+            request.branch = branch.toStdString();
+            request.expectedHead = expectedHead.toStdString();
+            request.deviceId = deviceId.toStdString();
+            request.trackId = trackId.toStdString();
+            request.deviceKind = deviceKind.toStdString();
+            request.key = static_cast<std::uint8_t>(key);
+            request.rootKey = static_cast<std::uint8_t>(rootKey);
+            request.sourceStartFrame = sourceStartFrame;
+            request.sourceEndFrame = sourceEndFrame;
+            request.gain = gain;
+            request.chokeGroup = chokeGroup.toStdString();
+            request.label = label.isEmpty() ? "导入采样 Pad" : label.toStdString();
+            const auto result = session->importSamplerPad(client, request);
+            if (!result.ok) { fail(errorMessage(result), method); return; }
+            succeed(QStringLiteral("采样 Pad 已导入"), method, sessionResultJson(result));
+        } catch (const std::exception& error) {
+            fail(QStringLiteral("导入采样 Pad 失败：%1").arg(QString::fromUtf8(error.what())), method);
+        }
+    }
+
+    void importWavetableAsset(const QString& sourcePath, const QString& branch,
+                              const QString& expectedHead, const QString& deviceId,
+                              int assetIndex) {
+        const QString method = QStringLiteral("importWavetableAsset");
+        if (!session) { fail(QStringLiteral("没有打开的工程"), method); return; }
+        if (assetIndex < -1) { fail(QStringLiteral("波表槽位无效"), method); return; }
+        try {
+            divisi::WavetableImportRequest request;
+            request.sourcePath = fsPath(sourcePath);
+            request.branch = branch.toStdString();
+            request.expectedHead = expectedHead.toStdString();
+            request.deviceId = deviceId.toStdString();
+            if (assetIndex >= 0) request.assetIndex = static_cast<std::size_t>(assetIndex);
+            request.label = "导入波表";
+            const auto result = session->importWavetableAsset(client, request);
+            if (!result.ok) { fail(errorMessage(result), method); return; }
+            succeed(QStringLiteral("波表已导入"), method, sessionResultJson(result));
+        } catch (const std::exception& error) {
+            fail(QStringLiteral("导入波表失败：%1").arg(QString::fromUtf8(error.what())), method);
+        }
+    }
+
+    void instantiateBuiltInKit(const QString& kitId, const QString& branch,
+                               const QString& expectedHead, const QString& trackId,
+                               std::uint64_t seed) {
+        const QString method = QStringLiteral("instantiateBuiltInKit");
+        if (!session) { fail(QStringLiteral("没有打开的工程"), method); return; }
+        try {
+            divisi::BuiltInKitRequest request;
+            request.kitId = kitId.isEmpty() ? "builtin.drop" : kitId.toStdString();
+            request.branch = branch.toStdString();
+            request.expectedHead = expectedHead.toStdString();
+            request.trackId = trackId.toStdString();
+            request.seed = seed;
+            request.label = "生成并安装鼓组";
+            const auto result = session->instantiateBuiltInKit(client, request);
+            if (!result.ok) { fail(errorMessage(result), method); return; }
+            succeed(QStringLiteral("鼓组已安装"), method, sessionResultJson(result));
+        } catch (const std::exception& error) {
+            fail(QStringLiteral("安装鼓组失败：%1").arg(QString::fromUtf8(error.what())), method);
+        }
+    }
+
+    void relinkAssetSource(const QString& assetId, const QString& sourcePath,
+                           const QString& expectedSha256, const QString& branch,
+                           const QString& expectedHead) {
+        const QString method = QStringLiteral("relinkAssetSource");
+        if (!session) { fail(QStringLiteral("没有打开的工程"), method); return; }
+        try {
+            divisi::AssetRelinkRequest request;
+            request.assetId = assetId.toStdString();
+            request.sourcePath = fsPath(sourcePath);
+            request.expectedSha256 = expectedSha256.toStdString();
+            request.branch = branch.toStdString();
+            request.expectedHead = expectedHead.toStdString();
+            request.label = "重新连接素材";
+            const auto result = session->relinkAssetSource(client, request);
+            if (!result.ok) { fail(errorMessage(result), method); return; }
+            succeed(QStringLiteral("素材已重新连接"), method, sessionResultJson(result));
+        } catch (const std::exception& error) {
+            fail(QStringLiteral("重新连接素材失败：%1").arg(QString::fromUtf8(error.what())), method);
+        }
+    }
+
+    void replaceAsset(const QString& assetId, const QString& sourcePath,
+                      bool confirmed, const QString& branch,
+                      const QString& expectedHead) {
+        const QString method = QStringLiteral("replaceAsset");
+        if (!session) { fail(QStringLiteral("没有打开的工程"), method); return; }
+        try {
+            divisi::AssetReplacementRequest request;
+            request.assetId = assetId.toStdString();
+            request.sourcePath = fsPath(sourcePath);
+            request.confirmed = confirmed;
+            request.branch = branch.toStdString();
+            request.expectedHead = expectedHead.toStdString();
+            request.label = "替换素材";
+            const auto result = session->replaceAsset(client, request);
+            if (!result.ok) { fail(errorMessage(result), method); return; }
+            succeed(QStringLiteral("素材已替换"), method, sessionResultJson(result));
+        } catch (const std::exception& error) {
+            fail(QStringLiteral("替换素材失败：%1").arg(QString::fromUtf8(error.what())), method);
+        }
     }
 
     void selectBranchNamed(const QString& name) {
@@ -1092,14 +2592,55 @@ struct StudioController::Worker {
         succeed(QStringLiteral("已切换分支：%1").arg(name));
     }
 
-    void setTransport(const std::function<bool(divisi::LiveRuntime&)>& action, const QString& label) {
-        if (!audioAvailable || !live) { fail(QStringLiteral("音频设备不可用；请检查 PipeWire 或使用正常音频启动")); return; }
+    void executeTransportAction(const std::function<bool(divisi::LiveRuntime&)>& action,
+                                const QString& label) {
         if (!action(*live)) { fail(QStringLiteral("%1 请求未被实时引擎接受").arg(label)); return; }
         State state = captureState(false);
         state.statusText = label;
         state.errorText.clear();
         postState(std::move(state));
         postResult(true, {});
+    }
+
+    void applyDeferredTransportAction() {
+        if (!deferredTransportAction) return;
+        auto action = std::move(deferredTransportAction);
+        const QString label = std::move(deferredTransportLabel);
+        deferredTransportAction = {};
+        deferredTransportLabel.clear();
+        if (!audioAvailable || !live) {
+            fail(QStringLiteral("MIDI Take 已结束，但音频连接中断，未执行%1").arg(label));
+            return;
+        }
+        executeTransportAction(action, label);
+    }
+
+    void setTransport(const std::function<bool(divisi::LiveRuntime&)>& action,
+                      const QString& label, bool closeTakeFirst = false) {
+        if (!audioAvailable || !live) {
+            fail(QStringLiteral("音频设备不可用；请检查 PipeWire 或使用正常音频启动"));
+            return;
+        }
+        if (deferredTransportAction) {
+            fail(QStringLiteral("已有传输操作等待 MIDI Take 结束"));
+            return;
+        }
+        if (closeTakeFirst && activeTake) {
+            if (activeTake->awaitingTransportStart) {
+                activeTake.reset();
+            } else {
+                if (!activeTake->stopRequested && !live->end_take(activeTake->numericId)) {
+                    fail(QStringLiteral("实时引擎未接受 MIDI Take 结束标记；未执行%1").arg(label));
+                    return;
+                }
+                activeTake->stopRequested = true;
+                deferredTransportAction = action;
+                deferredTransportLabel = label;
+                succeed(QStringLiteral("MIDI Take 结束后将执行：%1").arg(label));
+                return;
+            }
+        }
+        executeTransportAction(action, label);
     }
 
     void seek(double qn) {
@@ -1112,17 +2653,34 @@ struct StudioController::Worker {
     }
 
     void loop(bool enabled, double startQn, double endQn) {
-        if (!audioAvailable || !live || !session) { fail(QStringLiteral("音频设备不可用")); return; }
-        if (enabled && (!std::isfinite(startQn) || !std::isfinite(endQn) || startQn < 0.0 || endQn <= startQn)) {
-            fail(QStringLiteral("循环范围无效")); return;
+        if (!session) { fail(QStringLiteral("没有打开的工程")); return; }
+        const bool validRange = std::isfinite(startQn) && std::isfinite(endQn) &&
+            startQn >= 0.0 && endQn > startQn;
+        if (enabled && !validRange) {
+            fail(QStringLiteral("循环范围无效"));
+            return;
         }
+        if (validRange) {
+            loopSelectionStartQuarterNotes = startQn;
+            loopSelectionEndQuarterNotes = endQn;
+        }
+        if (!live || !audioAvailable) {
+            if (!enabled) {
+                succeed(QStringLiteral("循环已关闭；选择范围已保留，无音频时不会走带"));
+                return;
+            }
+            fail(QStringLiteral("音频设备不可用；循环范围已保留但未启用"));
+            return;
+        }
+        const QJsonObject project = currentProject();
         const bool ok = enabled
-            ? live->set_loop(divisi::LoopRegion{qnToFrame(startQn, currentProject()),
-                                               qnToFrame(endQn, currentProject()),
+            ? live->set_loop(divisi::LoopRegion{qnToFrame(startQn, project),
+                                               qnToFrame(endQn, project),
                                                divisi::LoopMode::restartFromPreRoll})
             : live->clear_loop();
         if (!ok) { fail(QStringLiteral("实时引擎未接受循环设置")); return; }
-        succeed(enabled ? QStringLiteral("循环已启用") : QStringLiteral("循环已关闭"));
+        succeed(enabled ? QStringLiteral("循环已启用")
+                        : QStringLiteral("循环已关闭；所选范围已保留"));
     }
 
     void runUndo(bool redo) {
@@ -1210,6 +2768,156 @@ struct StudioController::Worker {
         } catch (const std::exception& error) {
             fail(QStringLiteral("编辑事务失败：%1").arg(QString::fromUtf8(error.what())));
         }
+    }
+
+    void dispatchBatch(const QJsonArray& operations, const QString& label,
+                       const QString& expectedHead, const QString& branch) {
+        if (!session) { fail(QStringLiteral("没有打开的工程")); return; }
+        if (operations.isEmpty()) { fail(QStringLiteral("批量编辑没有任何操作")); return; }
+        if (expectedHead.isEmpty() || branch.isEmpty()) {
+            fail(QStringLiteral("批量编辑缺少分支或 expected head"));
+            return;
+        }
+        try {
+            const auto service = session->state(client);
+            if (service.activeBranch != branch.toStdString() ||
+                service.headRevision != expectedHead.toStdString()) {
+                fail(QStringLiteral("工程版本已变化；批量编辑已拒绝，未自动重基"));
+                return;
+            }
+            const Json operationList =
+                fromQJsonObject(QJsonObject{{QStringLiteral("operations"), operations}}).at("operations");
+            Json editParams{{"branch", branch.toStdString()},
+                            {"base_revision", expectedHead.toStdString()},
+                            {"idempotency_key", "studio.batch.edit." + uuid().toStdString()},
+                            {"label", label.isEmpty() ? "批量编辑" : label.toStdString()},
+                            {"ops", operationList}};
+            QString error;
+            const auto [editOk, editResult] = rpcResult(QStringLiteral("edit"), editParams, &error);
+            if (!editOk) { fail(error); return; }
+            const std::string transactionId = editResult.value("transaction_id", std::string{});
+            if (transactionId.empty()) { fail(QStringLiteral("Session 未返回批量编辑事务标识")); return; }
+            Json commitParams{{"branch", branch.toStdString()},
+                              {"transaction_id", transactionId},
+                              {"expected_head", expectedHead.toStdString()},
+                              {"idempotency_key", "studio.batch.commit." + uuid().toStdString()}};
+            const auto [commitOk, commitResult] = rpcResult(QStringLiteral("commit"), commitParams, &error);
+            if (!commitOk) { fail(error); return; }
+            lastError.clear();
+            publishState(false, true);
+            postResult(true, {});
+            postServiceResult(QStringLiteral("commit"), commitResult);
+        } catch (const std::exception& error) {
+            fail(QStringLiteral("批量编辑事务失败：%1").arg(QString::fromUtf8(error.what())));
+        }
+    }
+    bool applyTakeOperationsAtBase(const RetainedTakePlan& retained, const QString& label) {
+        const divisi::TakePlan& plan = retained.plan;
+        if (repositoryIdentity() != retained.repositoryRoot) {
+            fail(QStringLiteral("MIDI Take 基线工程库身份已变化；计划保留，未提交到其他工程"));
+            return false;
+        }
+        if (!session) { fail(QStringLiteral("没有打开的工程")); return false; }
+        if (plan.takeId.empty() || !plan.operations.is_array() || plan.operations.empty()) {
+            fail(QStringLiteral("MIDI Take 计划没有可提交的操作"));
+            return false;
+        }
+        try {
+            const auto service = session->state(client);
+            const QJsonObject project = currentProject();
+            const std::string projectId = project.value(QStringLiteral("id")).toString().toStdString();
+            if (!plan.matchesBase(projectId, service.activeBranch, service.headRevision)) {
+                fail(QStringLiteral("MIDI Take 基线已变化；计划已保留，未按新版本重建"));
+                return false;
+            }
+            const std::string takeId = plan.takeId;
+            Json editParams{{"branch", plan.branch}, {"base_revision", plan.expectedHead},
+                            {"idempotency_key", "studio.take.edit." + takeId},
+                            {"label", label.toStdString()}, {"ops", plan.operations}};
+            QString error;
+            const auto [editOk, editResult] = rpcResult(QStringLiteral("edit"), editParams, &error);
+            if (!editOk) { fail(error); return false; }
+            const std::string transactionId = editResult.value("transaction_id", std::string{});
+            if (transactionId.empty()) {
+                fail(QStringLiteral("Session 未返回 MIDI Take 事务标识"));
+                return false;
+            }
+            Json commitParams{{"branch", plan.branch}, {"transaction_id", transactionId},
+                              {"expected_head", plan.expectedHead},
+                              {"idempotency_key", "studio.take.commit." + takeId}};
+            const auto [commitOk, commitResult] = rpcResult(QStringLiteral("commit"), commitParams, &error);
+            if (!commitOk) { fail(error); return false; }
+            lastError.clear();
+            if (editScope == QStringLiteral("this_copy")) editScope = QStringLiteral("shared");
+            publishState(false, true);
+            postResult(true, {});
+            postServiceResult(QStringLiteral("commit"), commitResult);
+            return true;
+        } catch (const std::exception& error) {
+            fail(QStringLiteral("提交 MIDI Take 失败：%1").arg(QString::fromUtf8(error.what())));
+            return false;
+        }
+    }
+    void submitTakePlan(const QString& takeId, bool acceptPartial, bool explicitRetry) {
+        const auto found = retainedTakePlans.find(takeId.toStdString());
+        if (found == retainedTakePlans.end()) {
+            fail(QStringLiteral("找不到保留的 MIDI Take"));
+            return;
+        }
+        RetainedTakePlan& retained = found->second;
+        if (repositoryIdentity() != retained.repositoryRoot) {
+            const QString message =
+                QStringLiteral("MIDI Take 基线工程库身份已变化；计划保留，未提交到其他工程");
+            retained.status = QStringLiteral("stale");
+            retained.lastError = message;
+            fail(message);
+            publishState(false);
+            return;
+        }
+        if (explicitRetry && !retained.submissionAttempted) {
+            fail(QStringLiteral("该 MIDI Take 尚未提交；不需要重试"));
+            return;
+        }
+        if (!explicitRetry && retained.submissionAttempted) {
+            fail(QStringLiteral("该 MIDI Take 已尝试提交；不会自动重复提交"));
+            return;
+        }
+        if (retained.plan.state == divisi::TakePlanState::incomplete && acceptPartial)
+            retained.partialAccepted = true;
+        if (!retained.plan.commitEligible(retained.partialAccepted)) {
+            const QString reason = qString(retained.plan.error);
+            fail(retained.plan.state == divisi::TakePlanState::incomplete
+                ? QStringLiteral("MIDI Take 不完整；请显式接受部分录音后提交")
+                : (reason.isEmpty() ? QStringLiteral("MIDI Take 计划不可提交") : reason));
+            return;
+        }
+
+        retained.submissionAttempted = true;
+        ++retained.attempts;
+        retained.status = QStringLiteral("committing");
+        retained.lastError.clear();
+        const QString trackName = trackDisplayName(
+            cachedProject, qString(retained.plan.trackId));
+        const QString label = retained.plan.state == divisi::TakePlanState::incomplete
+            ? QStringLiteral("提交部分 MIDI Take · %1").arg(trackName)
+            : QStringLiteral("录制 MIDI Take · %1").arg(trackName);
+        const bool committed = applyTakeOperationsAtBase(retained, label);
+        if (committed) {
+            retainedTakePlans.erase(found);
+            lastError.clear();
+            succeed(QStringLiteral("MIDI Take 已提交"));
+            return;
+        }
+        const auto failed = retainedTakePlans.find(takeId.toStdString());
+        if (failed != retainedTakePlans.end()) {
+            failed->second.lastError = lastError;
+            const QString message = lastError.toLower();
+            failed->second.status = message.contains(QStringLiteral("基线")) ||
+                                    message.contains(QStringLiteral("stale")) ||
+                                    message.contains(QStringLiteral("conflict"))
+                ? QStringLiteral("stale") : QStringLiteral("failed");
+        }
+        publishState(false);
     }
 
     void dispatchOperation(const QString& operation, const QJsonObject& arguments) {
@@ -1393,20 +3101,39 @@ struct StudioController::Worker {
         if (kind == QStringLiteral("clip")) {
             QStringList selected = ids;
             if (selected.isEmpty() && !clipId.isEmpty()) selected.push_back(clipId);
+            const QJsonArray clips = project.value(QStringLiteral("clips")).toArray();
             for (const auto& id : selected) {
-                const QJsonArray clips = project.value(QStringLiteral("clips")).toArray();
                 const auto found = std::find_if(clips.begin(), clips.end(), [&](const QJsonValue& value) {
                     return value.toObject().value(QStringLiteral("id")).toString() == id;
                 });
                 if (found == clips.end()) continue;
                 const QJsonObject source = found->toObject();
                 const QString newId = generatedId(QStringLiteral("clip"));
-                const QString scope = editScope == QStringLiteral("this_copy") ? QStringLiteral("independent") : QStringLiteral("shared");
-                Json op{{"op", "clip.copy"}, {"clip_id", id.toStdString()}, {"id", newId.toStdString()},
-                        {"scope", scope.toStdString()},
-                        {"start", rationalTime(quarterNotes(source.value(QStringLiteral("start"))) + quarterNotes(source.value(QStringLiteral("length"))))}};
-                if (scope == QStringLiteral("independent")) op["new_pattern_id"] = generatedId(QStringLiteral("pattern")).toStdString();
-                operations.push_back(std::move(op));
+                const double startQn = quarterNotes(source.value(QStringLiteral("start"))) +
+                                       quarterNotes(source.value(QStringLiteral("length")));
+                if (!std::isfinite(startQn) || startQn < 0.0) {
+                    fail(QStringLiteral("片段副本的新位置无效"));
+                    return;
+                }
+                if (!source.value(QStringLiteral("asset_id")).toString().isEmpty()) {
+                    Json body = fromQJsonObject(source);
+                    body["id"] = newId.toStdString();
+                    body["start"] = rationalTime(startQn);
+                    if (source.value(QStringLiteral("timebase")).toString() == QStringLiteral("absolute"))
+                        body["absolute_frame_anchor"] = qnToFrame(startQn, project);
+                    operations.push_back({{"op", "clip.create"}, {"clip", std::move(body)}});
+                } else if (!source.value(QStringLiteral("pattern_id")).toString().isEmpty()) {
+                    const QString scope = editScope == QStringLiteral("this_copy")
+                        ? QStringLiteral("independent") : QStringLiteral("shared");
+                    Json op{{"op", "clip.copy"}, {"clip_id", id.toStdString()}, {"id", newId.toStdString()},
+                            {"scope", scope.toStdString()}, {"start", rationalTime(startQn)}};
+                    if (scope == QStringLiteral("independent"))
+                        op["new_pattern_id"] = generatedId(QStringLiteral("pattern")).toStdString();
+                    operations.push_back(std::move(op));
+                } else {
+                    fail(QStringLiteral("片段没有可复制的素材或 Pattern"));
+                    return;
+                }
             }
         } else if (kind == QStringLiteral("note")) {
             const QJsonArray clips = project.value(QStringLiteral("clips")).toArray();
@@ -1494,9 +3221,23 @@ struct StudioController::Worker {
             const double start = std::isfinite(delta)
                 ? quarterNotes(source.value(QStringLiteral("start"))) + delta
                 : args.value(QStringLiteral("startQuarterNotes")).toDouble();
-            Json operation{{"op", "clip.move"}, {"clip_id", id.toStdString()}, {"start", rationalTime(start)}};
-            if (!trackId.isEmpty()) operation["track_id"] = trackId.toStdString();
-            operations.push_back(std::move(operation));
+            if (!std::isfinite(start) || start < 0.0) {
+                fail(QStringLiteral("片段的新位置无效"));
+                return;
+            }
+            const QString timebase = source.value(QStringLiteral("timebase")).toString();
+            if (timebase == QStringLiteral("absolute")) {
+                Json fields{{"start", rationalTime(start)},
+                            {"absolute_frame_anchor", qnToFrame(start, project)}};
+                if (!trackId.isEmpty()) fields["track_id"] = trackId.toStdString();
+                operations.push_back({{"op", "clip.update"}, {"clip_id", id.toStdString()},
+                                      {"fields", std::move(fields)}});
+            } else {
+                Json operation{{"op", "clip.move"}, {"clip_id", id.toStdString()},
+                               {"start", rationalTime(start)}};
+                if (!trackId.isEmpty()) operation["track_id"] = trackId.toStdString();
+                operations.push_back(std::move(operation));
+            }
         }
         applyOperations(operations, QStringLiteral("移动片段"));
     }
@@ -1670,7 +3411,344 @@ struct StudioController::Worker {
         publishState(false, commit);
         succeed(commit ? QStringLiteral("参数更改已提交") : QStringLiteral("已取消参数更改"));
     }
+    QString captureLossReasonText(divisi::MidiCaptureLossReason reason) const {
+        switch (reason) {
+        case divisi::MidiCaptureLossReason::none: return QStringLiteral("未知的 MIDI 输入缺口");
+        case divisi::MidiCaptureLossReason::eventLimit: return QStringLiteral("MIDI 周期事件数超限");
+        case divisi::MidiCaptureLossReason::bufferLimit: return QStringLiteral("MIDI 输入缓冲不足");
+        case divisi::MidiCaptureLossReason::malformedPacket: return QStringLiteral("MIDI 数据包格式错误");
+        case divisi::MidiCaptureLossReason::unsupportedMessage: return QStringLiteral("MIDI 消息不受支持");
+        case divisi::MidiCaptureLossReason::downstreamRejected: return QStringLiteral("实时引擎拒绝 MIDI 事件");
+        case divisi::MidiCaptureLossReason::sourceDisconnected: return QStringLiteral("MIDI 输入源断开");
+        }
+        return QStringLiteral("未知的 MIDI 输入缺口");
+    }
 
+    QString terminationReasonText(divisi::MidiSourceTerminationReason reason) const {
+        switch (reason) {
+        case divisi::MidiSourceTerminationReason::none: return QStringLiteral("未知原因");
+        case divisi::MidiSourceTerminationReason::explicitStop: return QStringLiteral("MIDI 输入已停止");
+        case divisi::MidiSourceTerminationReason::disconnected: return QStringLiteral("MIDI 设备断开");
+        case divisi::MidiSourceTerminationReason::streamError: return QStringLiteral("MIDI 流错误");
+        case divisi::MidiSourceTerminationReason::startFailure: return QStringLiteral("MIDI 流启动失败");
+        }
+        return QStringLiteral("未知原因");
+    }
+
+    void recordCaptureLoss(ActiveTake& take, const divisi::LiveTakeCaptureEvent& captured) {
+        take.partial = true;
+        take.droppedEventsExact = take.droppedEventsExact && captured.droppedEventsExact;
+        take.sourceSlots.insert(captured.sourceSlot);
+        const std::uint64_t unknown = divisi::midiInputDroppedEventCountUnknown;
+        const std::uint64_t amount = captured.droppedEvents == unknown
+            ? 1U : std::max<std::uint64_t>(captured.droppedEvents, 1U);
+        const auto addSaturated = [](std::uint64_t current, std::uint64_t extra) {
+            return extra > std::numeric_limits<std::uint64_t>::max() - current
+                ? std::numeric_limits<std::uint64_t>::max() : current + extra;
+        };
+        take.droppedEvents = addSaturated(take.droppedEvents, amount);
+        if (take.recorder) take.recorder->markOverflow(amount);
+        else take.pendingDroppedEvents = addSaturated(take.pendingDroppedEvents, amount);
+        if (take.lossReason.isEmpty()) {
+            take.lossStartFrame = captured.lossStartFrame;
+            take.lossFirstSequence = captured.lossFirstSequence;
+        } else {
+            take.lossStartFrame = std::min(take.lossStartFrame, captured.lossStartFrame);
+            if (captured.lossFirstSequence != 0 &&
+                (take.lossFirstSequence == 0 || captured.lossFirstSequence < take.lossFirstSequence))
+                take.lossFirstSequence = captured.lossFirstSequence;
+        }
+        take.lossEndFrame = std::max(take.lossEndFrame, captured.lossEndFrame);
+        take.lossLastSequence = std::max(take.lossLastSequence, captured.lossLastSequence);
+        take.lossReason = captureLossReasonText(captured.lossReason);
+        const QString quantity = captured.droppedEventsExact
+            ? QStringLiteral("%1 个事件").arg(static_cast<qulonglong>(amount))
+            : QStringLiteral("至少 %1 个事件").arg(static_cast<qulonglong>(amount));
+        take.error = QStringLiteral("%1，丢失%2").arg(take.lossReason, quantity);
+    }
+
+    void recordSourceTermination(ActiveTake& take, const divisi::LiveTakeCaptureEvent& captured) {
+        take.sourceTerminated = true;
+        take.partial = true;
+        take.interrupted = take.interrupted || captured.interrupted;
+        take.partial = take.partial || captured.partial;
+        take.droppedEventsExact = take.droppedEventsExact && captured.droppedEventsExact;
+        take.sourceSlots.insert(captured.sourceSlot);
+        take.terminationReason = terminationReasonText(captured.terminationReason);
+        if (captured.droppedEvents != 0) {
+            const std::uint64_t amount = captured.droppedEvents == divisi::midiInputDroppedEventCountUnknown
+                ? 1U : captured.droppedEvents;
+            take.droppedEvents = std::max(take.droppedEvents, amount);
+        }
+        if (take.error.isEmpty()) {
+            take.error = QStringLiteral("MIDI 输入流已结束：%1").arg(take.terminationReason);
+        }
+    }
+    divisi::TakePlan invalidTakePlan(const ActiveTake& take, const QString& message) const {
+        divisi::TakePlan plan;
+        plan.state = divisi::TakePlanState::invalid;
+        plan.error = message.toStdString();
+        plan.takeId = take.takeId;
+        plan.projectId = take.projectId;
+        plan.branch = take.branch;
+        plan.expectedHead = take.expectedHead;
+        plan.trackId = take.trackId;
+        plan.operations = Json::array();
+        return plan;
+    }
+
+    void retainTakePlan(divisi::TakePlan plan, std::set<std::uint32_t> sourceSlots,
+                        const TakeCaptureSummary& capture, QString repositoryRoot) {
+        const std::string id = plan.takeId;
+        auto planState = plan.state;
+        QString planError = qString(plan.error);
+        RetainedTakePlan retained;
+        retained.plan = std::move(plan);
+        retained.repositoryRoot = std::move(repositoryRoot);
+        retained.sourceSlots = std::move(sourceSlots);
+        retained.partial = capture.partial || planState == divisi::TakePlanState::incomplete;
+        retained.interrupted = capture.interrupted;
+        retained.sourceTerminated = capture.sourceTerminated;
+        retained.droppedEventsExact = capture.droppedEventsExact;
+        retained.droppedEvents = std::max(capture.droppedEvents, retained.plan.droppedEvents);
+        retained.lossStartFrame = capture.lossStartFrame;
+        retained.lossEndFrame = capture.lossEndFrame;
+        retained.lossFirstSequence = capture.lossFirstSequence;
+        retained.lossLastSequence = capture.lossLastSequence;
+        retained.lossReason = capture.lossReason;
+        retained.terminationReason = capture.terminationReason;
+        if (capture.partial && retained.plan.state == divisi::TakePlanState::ready) {
+            retained.plan.state = divisi::TakePlanState::incomplete;
+            if (retained.plan.error.empty()) {
+                const QString reason = !capture.lossReason.isEmpty() ? capture.lossReason
+                    : !capture.terminationReason.isEmpty() ? capture.terminationReason
+                    : capture.interrupted ? QStringLiteral("PipeWire 音频流中断；MIDI Take 需显式接受部分录音")
+                    : QStringLiteral("MIDI 输入不完整；Take 需显式接受部分录音");
+                retained.plan.error = reason.toStdString();
+            }
+        }
+        planState = retained.plan.state;
+        planError = qString(retained.plan.error);
+        switch (planState) {
+        case divisi::TakePlanState::ready: retained.status = QStringLiteral("ready"); break;
+        case divisi::TakePlanState::incomplete: retained.status = QStringLiteral("incomplete"); break;
+        case divisi::TakePlanState::empty: retained.status = QStringLiteral("empty"); break;
+        case divisi::TakePlanState::invalid: retained.status = QStringLiteral("invalid"); break;
+        }
+        retainedTakePlans.insert_or_assign(id, std::move(retained));
+        if (planState == divisi::TakePlanState::ready) {
+            submitTakePlan(qString(id), false, false);
+            return;
+        }
+        QString error = planError;
+        if (error.isEmpty() && !capture.lossReason.isEmpty()) error = capture.lossReason;
+        if (error.isEmpty() && !capture.terminationReason.isEmpty()) error = capture.terminationReason;
+        if (error.isEmpty() && capture.interrupted)
+            error = QStringLiteral("PipeWire 音频流中断；Take 已保留为部分录音");
+        if (error.isEmpty()) error = QStringLiteral("MIDI Take 没有可提交的完整计划");
+        lastError = planState == divisi::TakePlanState::incomplete
+            ? QStringLiteral("MIDI Take 不完整，需显式接受部分录音：%1").arg(error) : error;
+        postResult(false, lastError);
+    }
+
+    void advancePendingTakeStart() {
+        if (!activeTake || !activeTake->awaitingTransportStart) return;
+        if (!live || !audioAvailable) {
+            activeTake.reset();
+            fail(QStringLiteral("实时音频引擎不可用；MIDI Take 未开始"));
+            return;
+        }
+        if (std::chrono::steady_clock::now() >= activeTake->startDeadline) {
+            const bool startedPlayback = activeTake->startedTransportForTake;
+            activeTake.reset();
+            if (startedPlayback &&
+                live->transport().state == divisi::LiveTransportSnapshot::State::playing)
+                (void)live->pause();
+            fail(QStringLiteral("实时播放未在期限内就绪；MIDI Take 未开始"));
+            return;
+        }
+        if (live->transport().state != divisi::LiveTransportSnapshot::State::playing) return;
+        const bool startedPlayback = activeTake->startedTransportForTake;
+        if (!beginTakeAtCurrentTransport(*activeTake)) {
+            activeTake.reset();
+            if (startedPlayback &&
+                live->transport().state == divisi::LiveTransportSnapshot::State::playing)
+                (void)live->pause();
+            return;
+        }
+        succeed(QStringLiteral("正在录制 MIDI Take"));
+    }
+
+
+    void drainTakeCapture() {
+        if (!live) return;
+        advancePendingTakeStart();
+        if (!activeTake || activeTake->awaitingTransportStart) return;
+        const auto mergeBoundaryMetadata = [this](ActiveTake& take,
+                                                    const divisi::LiveTakeCaptureEvent& event) {
+            take.partial = take.partial || event.partial || event.interrupted || event.sourceTerminal;
+            take.interrupted = take.interrupted || event.interrupted;
+            take.sourceTerminated = take.sourceTerminated || event.sourceTerminal;
+            take.droppedEventsExact = take.droppedEventsExact && event.droppedEventsExact;
+            if (event.sourceTerminal || event.lossReason != divisi::MidiCaptureLossReason::none)
+                take.sourceSlots.insert(event.sourceSlot);
+            if (event.droppedEvents != 0) {
+                const std::uint64_t amount = event.droppedEvents ==
+                    divisi::midiInputDroppedEventCountUnknown ? 1U : event.droppedEvents;
+                take.droppedEvents = std::max(take.droppedEvents, amount);
+            }
+            if (event.lossReason != divisi::MidiCaptureLossReason::none) {
+                if (take.lossReason.isEmpty()) {
+                    take.lossStartFrame = event.lossStartFrame;
+                    take.lossFirstSequence = event.lossFirstSequence;
+                } else {
+                    take.lossStartFrame = std::min(take.lossStartFrame, event.lossStartFrame);
+                    if (event.lossFirstSequence != 0 &&
+                        (take.lossFirstSequence == 0 || event.lossFirstSequence < take.lossFirstSequence))
+                        take.lossFirstSequence = event.lossFirstSequence;
+                }
+                take.lossEndFrame = std::max(take.lossEndFrame, event.lossEndFrame);
+                take.lossLastSequence = std::max(take.lossLastSequence, event.lossLastSequence);
+                take.lossReason = captureLossReasonText(event.lossReason);
+            }
+            if (event.terminationReason != divisi::MidiSourceTerminationReason::none)
+                take.terminationReason = terminationReasonText(event.terminationReason);
+        };
+
+        divisi::LiveTakeCaptureEvent captured;
+        while (live->poll_take_capture(captured)) {
+            if (!activeTake || captured.takeId != activeTake->numericId) continue;
+            ActiveTake& take = *activeTake;
+            if (captured.captureKind == divisi::LiveTakeCaptureKind::overflow) {
+                recordCaptureLoss(take, captured);
+                continue;
+            }
+            if (captured.captureKind == divisi::LiveTakeCaptureKind::sourceTerminal) {
+                mergeBoundaryMetadata(take, captured);
+                recordSourceTermination(take, captured);
+                if (!take.stopRequested && !take.interrupted) {
+                    if (live->end_take(take.numericId)) take.stopRequested = true;
+                    else if (take.error.isEmpty())
+                        take.error = QStringLiteral("实时引擎未接受 MIDI source 终止后的 Take 结束标记");
+                }
+                continue;
+            }
+            if (captured.captureKind == divisi::LiveTakeCaptureKind::startBoundary) {
+                mergeBoundaryMetadata(take, captured);
+                if (take.recorder) continue;
+                take.start.monotonicStartFrame = captured.monotonicFrame;
+                take.start.timelineStartFrame = captured.timelineFrame;
+                take.start.loopPassStart = captured.loopPass;
+                take.start.sampleRate = static_cast<double>(captured.sampleRate);
+                if (captured.sampleRate == 0) {
+                    take.partial = true;
+                    take.error = QStringLiteral("Live 的 MIDI Take 起始边界缺少采样率");
+                    continue;
+                }
+                try {
+                    const QJsonObject frozenProject = toQJsonObject(divisi::toJson(take.start.project));
+                    take.startQuarterNotes = frameToQn(captured.timelineFrame, frozenProject);
+                    take.recorder = std::make_unique<divisi::MidiTakeRecorder>(std::move(take.start));
+                    if (take.pendingDroppedEvents != 0)
+                        take.recorder->markOverflow(take.pendingDroppedEvents);
+                    take.pendingDroppedEvents = 0;
+                } catch (const std::exception& error) {
+                    take.partial = true;
+                    take.error = QString::fromUtf8(error.what());
+                }
+                continue;
+            }
+            if (captured.captureKind == divisi::LiveTakeCaptureKind::midi) {
+                std::optional<divisi::MidiTakeEventKind> kind;
+                switch (captured.midiKind) {
+                case divisi::MidiInputKind::noteOn: kind = divisi::MidiTakeEventKind::noteOn; break;
+                case divisi::MidiInputKind::noteOff: kind = divisi::MidiTakeEventKind::noteOff; break;
+                case divisi::MidiInputKind::sustain: kind = divisi::MidiTakeEventKind::sustain; break;
+                case divisi::MidiInputKind::allNotesOff: kind = divisi::MidiTakeEventKind::allNotesOff; break;
+                case divisi::MidiInputKind::captureLoss:
+                    recordCaptureLoss(take, captured);
+                    continue;
+                case divisi::MidiInputKind::sourceTerminated:
+                    mergeBoundaryMetadata(take, captured);
+                    recordSourceTermination(take, captured);
+                    if (!take.stopRequested && !take.interrupted &&
+                        live->end_take(take.numericId)) take.stopRequested = true;
+                    continue;
+                case divisi::MidiInputKind::watermark:
+                case divisi::MidiInputKind::controlChange:
+                case divisi::MidiInputKind::pitchBend:
+                    continue;
+                }
+                if (!take.recorder) {
+                    take.partial = true;
+                    take.droppedEventsExact = false;
+                    take.error = QStringLiteral("MIDI 输入事件早于 Take 起始边界");
+                    if (take.pendingDroppedEvents != std::numeric_limits<std::uint64_t>::max())
+                        ++take.pendingDroppedEvents;
+                    if (take.droppedEvents != std::numeric_limits<std::uint64_t>::max())
+                        ++take.droppedEvents;
+                    continue;
+                }
+                take.sourceSlots.insert(captured.sourceSlot);
+                const divisi::MidiTakeEvent event{
+                    *kind, captured.channel, captured.pitch, captured.velocity, captured.token,
+                    captured.sequence, captured.monotonicFrame, captured.timelineFrame, captured.loopPass};
+                try {
+                    if (!take.recorder->record(event)) {
+                        take.recorder->markOverflow();
+                        take.partial = true;
+                        if (take.droppedEvents != std::numeric_limits<std::uint64_t>::max())
+                            ++take.droppedEvents;
+                        take.error = QStringLiteral("部分 MIDI 输入事件无法纳入 Take");
+                    } else if (*kind == divisi::MidiTakeEventKind::noteOn && captured.velocity != 0) {
+                        ++take.observedNoteOns;
+                    }
+                } catch (const std::exception& error) {
+                    take.recorder->markOverflow();
+                    take.partial = true;
+                    if (take.droppedEvents != std::numeric_limits<std::uint64_t>::max())
+                        ++take.droppedEvents;
+                    take.error = QString::fromUtf8(error.what());
+                }
+                continue;
+            }
+            if (captured.captureKind == divisi::LiveTakeCaptureKind::stopBoundary) {
+                mergeBoundaryMetadata(take, captured);
+                if (captured.interrupted && take.error.isEmpty())
+                    take.error = QStringLiteral("PipeWire 音频流中断；Take 已保留为部分录音");
+                else if (take.sourceTerminated && take.error.isEmpty())
+                    take.error = QStringLiteral("MIDI 输入流已结束：%1").arg(take.terminationReason);
+                divisi::TakePlan plan;
+                if (take.recorder) {
+                    plan = take.recorder->finish(divisi::MidiTakeBoundary{
+                        captured.monotonicFrame, captured.timelineFrame, captured.loopPass});
+                } else {
+                    const QString reason = take.error.isEmpty()
+                        ? QStringLiteral("Live 未返回 MIDI Take 起始边界") : take.error;
+                    plan = invalidTakePlan(take, reason);
+                }
+                plan.droppedEvents = std::max(plan.droppedEvents, take.droppedEvents);
+                plan.overflowed = plan.overflowed || take.droppedEvents > 0;
+                if (take.partial && plan.state == divisi::TakePlanState::ready)
+                    plan.state = divisi::TakePlanState::incomplete;
+                if (!take.error.isEmpty()) {
+                    if (plan.state == divisi::TakePlanState::ready)
+                        plan.state = divisi::TakePlanState::incomplete;
+                    if (plan.error.empty()) plan.error = take.error.toStdString();
+                }
+                const TakeCaptureSummary summary{
+                    take.partial, take.interrupted, take.sourceTerminated,
+                    take.droppedEventsExact, take.droppedEvents, take.lossStartFrame,
+                    take.lossEndFrame, take.lossFirstSequence, take.lossLastSequence,
+                    take.lossReason, take.terminationReason};
+                const QString repositoryRoot = take.repositoryRoot;
+                auto sourceSlots = std::move(take.sourceSlots);
+                activeTake.reset();
+                retainTakePlan(std::move(plan), std::move(sourceSlots), summary, repositoryRoot);
+                applyDeferredTransportAction();
+            }
+        }
+    }
     void cleanup() {
         if (session && subscription) session->unsubscribe(subscription);
         subscription = 0;
@@ -1678,6 +3756,12 @@ struct StudioController::Worker {
             (void)session->cancelGesture(client, parameterGestureToken);
             parameterGestureActive = false;
         }
+        if (live) (void)live->release_keyboard_notes();
+        if (midiInput) {
+            midiInput->stop();
+            midiInput.reset();
+        }
+        if (activeTake && live) (void)live->end_take(activeTake->numericId);
         if (observations) observations->shutdown();
         session.reset();
         if (live) live->stop_pipewire();
@@ -1689,6 +3773,11 @@ struct StudioController::Worker {
 StudioController::StudioController(LaunchOptions options, QObject* parent)
     : QObject(parent), options_(std::move(options)), worker_(new Worker) {
     deviceCatalog_ = createDeviceCatalog();
+    modulationSourceCatalog_ = createModulationSourceCatalog();
+    synthModulationSourceCatalog_ = createSynthModulationSourceCatalog();
+    delivery_ = new DeliveryController(this);
+    waveformCache_ = std::make_shared<WaveformCache>();
+    waveformPool_.setMaxThreadCount(2);
     worker_->owner = this;
     worker_->options = options_;
     worker_->context = new QObject;
@@ -1700,6 +3789,7 @@ StudioController::StudioController(LaunchOptions options, QObject* parent)
     QObject::connect(&livePollTimer_, &QTimer::timeout, this, [this] {
         if (livePollPending_.exchange(true)) return;
         invokeWorker([this](Worker& worker) {
+            worker.drainTakeCapture();
             worker.publishState(false);
             livePollPending_.store(false);
         });
@@ -1715,6 +3805,7 @@ StudioController::~StudioController() {
         workerThread_.quit();
         workerThread_.wait();
     }
+    waveformPool_.waitForDone();
     delete worker_;
 }
 
@@ -1743,8 +3834,12 @@ void StudioController::saveProject() {
 }
 
 void StudioController::saveProjectAs(const QString& path) {
+    saveProjectAs(path, false);
+}
+
+void StudioController::saveProjectAs(const QString& path, bool confirmed) {
     setStatus(QStringLiteral("正在保存工程副本…"));
-    invokeWorker([path](Worker& worker) { worker.saveAs(path); });
+    invokeWorker([path, confirmed](Worker& worker) { worker.saveAs(path, confirmed); });
 }
 
 void StudioController::newProject() {
@@ -1758,6 +3853,173 @@ void StudioController::loadDemo() {
     setError({}); setStatus(QStringLiteral("正在载入示例工程…"));
     invokeWorker([](Worker& worker) { worker.createDemoProject(); });
 }
+void StudioController::refreshAssetStatuses() {
+    invokeWorker([](Worker& worker) { worker.refreshAssetStatuses(); });
+}
+void StudioController::importAudioClip(const QString& sourcePath, const QString& branch,
+                                       const QString& expectedHead, const QString& trackId,
+                                       double startQuarterNotes, quint64 sourceStartFrame,
+                                       quint64 sourceEndFrame) {
+    importAudioClip(sourcePath, branch, expectedHead, trackId, startQuarterNotes,
+                    sourceStartFrame, sourceEndFrame, false);
+}
+
+void StudioController::importAudioClip(const QString& sourcePath, const QString& branch,
+                                       const QString& expectedHead, const QString& trackId,
+                                       double startQuarterNotes, quint64 sourceStartFrame,
+                                       quint64 sourceEndFrame, bool referenceTrack) {
+    invokeWorker([sourcePath, branch, expectedHead, trackId, startQuarterNotes,
+                  sourceStartFrame, sourceEndFrame, referenceTrack](Worker& worker) {
+        worker.importAudioClip(sourcePath, branch, expectedHead, trackId, startQuarterNotes,
+                               sourceStartFrame, sourceEndFrame, referenceTrack);
+    });
+}
+void StudioController::importSamplerPad(const QString& sourcePath, const QString& branch,
+                                        const QString& expectedHead, const QString& deviceId,
+                                        const QString& trackId, const QString& deviceKind,
+                                        int key, int rootKey, quint64 sourceStartFrame,
+                                        quint64 sourceEndFrame, double gain,
+                                        const QString& chokeGroup, const QString& label) {
+    invokeWorker([sourcePath, branch, expectedHead, deviceId, trackId, deviceKind,
+                  key, rootKey, sourceStartFrame, sourceEndFrame, gain, chokeGroup, label](Worker& worker) {
+        worker.importSamplerPad(sourcePath, branch, expectedHead, deviceId, trackId, deviceKind,
+                                key, rootKey, sourceStartFrame, sourceEndFrame, gain, chokeGroup, label);
+    });
+}
+void StudioController::importWavetableAsset(const QString& sourcePath, const QString& branch,
+                                            const QString& expectedHead, const QString& deviceId) {
+    importWavetableAsset(sourcePath, branch, expectedHead, deviceId, -1);
+}
+
+void StudioController::importWavetableAsset(const QString& sourcePath, const QString& branch,
+                                            const QString& expectedHead, const QString& deviceId,
+                                            int assetIndex) {
+    invokeWorker([sourcePath, branch, expectedHead, deviceId, assetIndex](Worker& worker) {
+        worker.importWavetableAsset(sourcePath, branch, expectedHead, deviceId, assetIndex);
+    });
+}
+void StudioController::instantiateBuiltInKit(const QString& kitId, const QString& branch,
+                                             const QString& expectedHead) {
+    instantiateBuiltInKit(kitId, branch, expectedHead, QString{}, 0);
+}
+void StudioController::instantiateBuiltInKit(const QString& kitId, const QString& branch,
+                                             const QString& expectedHead, const QString& trackId) {
+    instantiateBuiltInKit(kitId, branch, expectedHead, trackId, 0);
+}
+
+void StudioController::instantiateBuiltInKit(const QString& kitId, const QString& branch,
+                                             const QString& expectedHead, const QString& trackId,
+                                             quint64 seed) {
+    invokeWorker([kitId, branch, expectedHead, trackId, seed](Worker& worker) {
+        worker.instantiateBuiltInKit(kitId, branch, expectedHead, trackId, seed);
+    });
+}
+void StudioController::relinkAssetSource(const QString& assetId, const QString& sourcePath,
+                                         const QString& expectedSha256, const QString& branch,
+                                         const QString& expectedHead) {
+    invokeWorker([assetId, sourcePath, expectedSha256, branch, expectedHead](Worker& worker) {
+        worker.relinkAssetSource(assetId, sourcePath, expectedSha256, branch, expectedHead);
+    });
+}
+void StudioController::replaceAsset(const QString& assetId, const QString& sourcePath,
+                                    bool confirmed, const QString& branch,
+                                    const QString& expectedHead) {
+    invokeWorker([assetId, sourcePath, confirmed, branch, expectedHead](Worker& worker) {
+        worker.replaceAsset(assetId, sourcePath, confirmed, branch, expectedHead);
+    });
+}
+QString StudioController::newEntityId(const QString& prefix) const {
+    QString safePrefix;
+    for (const QChar character : prefix) {
+        if (character.isLetterOrNumber() || character == QLatin1Char('_') ||
+            character == QLatin1Char('-') || character == QLatin1Char('.'))
+            safePrefix.append(character);
+    }
+    if (safePrefix.isEmpty()) safePrefix = QStringLiteral("entity");
+    return generatedId(safePrefix);
+}
+void StudioController::startMidiTake(const QString& trackId) {
+    invokeWorker([trackId](Worker& worker) { worker.startMidiTake(trackId); });
+}
+void StudioController::stopMidiTake() { invokeWorker([](Worker& worker) { worker.stopMidiTake(); }); }
+void StudioController::acceptTake(const QString& takeId) {
+    invokeWorker([takeId](Worker& worker) { worker.acceptTake(takeId); });
+}
+void StudioController::retryTake(const QString& takeId) {
+    invokeWorker([takeId](Worker& worker) { worker.retryTake(takeId); });
+}
+void StudioController::discardTake(const QString& takeId) {
+    invokeWorker([takeId](Worker& worker) { worker.discardTake(takeId); });
+}
+void StudioController::refreshMidiInputDevices() {
+    invokeWorker([](Worker& worker) { worker.refreshMidiInputDevices(); });
+}
+void StudioController::selectMidiInputDevice(const QString& sourceId, int sourceSlot) {
+    invokeWorker([sourceId, sourceSlot](Worker& worker) {
+        worker.selectMidiInputDevice(sourceId, sourceSlot);
+    });
+}
+void StudioController::refreshAudioOutputDevices() {
+    invokeWorker([](Worker& worker) { worker.refreshAudioOutputDevices(); });
+}
+void StudioController::selectAudioOutputDevice(const QString& deviceId) {
+    invokeWorker([deviceId](Worker& worker) { worker.selectAudioOutputDevice(deviceId); });
+}
+void StudioController::armMidiTake(const QString& trackId) {
+    invokeWorker([trackId](Worker& worker) { worker.armMidiTrack(trackId); });
+}
+void StudioController::beginMidiTake() { invokeWorker([](Worker& worker) { worker.beginMidiTake(); }); }
+void StudioController::endMidiTake() { invokeWorker([](Worker& worker) { worker.endMidiTake(); }); }
+void StudioController::setMidiMonitorEnabled(bool enabled) {
+    invokeWorker([enabled](Worker& worker) { worker.setMidiMonitorEnabled(enabled); });
+}
+void StudioController::setMetronomeEnabled(bool enabled) {
+    invokeWorker([enabled](Worker& worker) { worker.setMetronomeEnabled(enabled); });
+}
+void StudioController::auditionMidiNote(const QString& trackId, int pitch, int velocity, bool pressed) {
+    invokeWorker([trackId, pitch, velocity, pressed](Worker& worker) {
+        worker.auditionMidiNote(trackId, pitch, velocity, pressed);
+    });
+}
+void StudioController::keyboardMidiNote(int pitch, int velocity, bool pressed) {
+    invokeWorker([pitch, velocity, pressed](Worker& worker) {
+        worker.keyboardMidiNote(pitch, velocity, pressed);
+    });
+}
+void StudioController::releaseKeyboardMidiNotes() {
+    invokeWorker([](Worker& worker) { worker.releaseKeyboardMidiNotes(); });
+}
+void StudioController::dispatchBatch(const QJsonArray& operations, const QString& label,
+                                    const QString& expectedHead, const QString& branch) {
+    invokeWorker([operations, label, expectedHead, branch](Worker& worker) {
+        worker.dispatchBatch(operations, label, expectedHead, branch);
+    });
+}
+void StudioController::requestWaveformPeaks(const QString& sourceId, const QString& requestId) {
+    requestWaveformPeaks(sourceId, requestId, 256);
+}
+
+void StudioController::requestWaveformPeaks(const QString& sourceId,
+                                            const QString& requestId, int bins) {
+    invokeWorker([sourceId, requestId, bins](Worker& worker) {
+        worker.requestWaveformPeaks(sourceId, requestId, bins);
+    });
+}
+void StudioController::requestAssetWaveformPeaks(const QString& assetId,
+                                                 const QString& requestId,
+                                                 quint64 startFrame, quint64 endFrame) {
+    requestAssetWaveformPeaks(assetId, requestId, startFrame, endFrame, 256);
+}
+
+void StudioController::requestAssetWaveformPeaks(const QString& assetId,
+                                                 const QString& requestId,
+                                                 quint64 startFrame, quint64 endFrame,
+                                                 int bins) {
+    invokeWorker([assetId, requestId, startFrame, endFrame, bins](Worker& worker) {
+        worker.requestAssetWaveformPeaks(assetId, requestId, startFrame, endFrame, bins);
+    });
+}
+
 
 void StudioController::play() {
     invokeWorker([](Worker& worker) {
@@ -1766,12 +4028,16 @@ void StudioController::play() {
 }
 void StudioController::pause() {
     invokeWorker([](Worker& worker) {
-        worker.setTransport([](divisi::LiveRuntime& live) { return live.pause(); }, QStringLiteral("暂停"));
+        worker.releaseKeyboardMidiNotes();
+        worker.setTransport([](divisi::LiveRuntime& live) { return live.pause(); },
+                            QStringLiteral("暂停"), true);
     });
 }
 void StudioController::stop() {
     invokeWorker([](Worker& worker) {
-        worker.setTransport([](divisi::LiveRuntime& live) { return live.stop(true); }, QStringLiteral("停止"));
+        worker.releaseKeyboardMidiNotes();
+        worker.setTransport([](divisi::LiveRuntime& live) { return live.stop(true); },
+                            QStringLiteral("停止"), true);
     });
 }
 void StudioController::seek(double qn) { invokeWorker([qn](Worker& worker) { worker.seek(qn); }); }
@@ -1959,11 +4225,26 @@ DIVISI_GETTER(masterPeakRight, masterPeakRight_, double)
 DIVISI_GETTER(trackPeaks, trackPeaks_, QJsonObject)
 DIVISI_GETTER(parameterReadouts, parameterReadouts_, QJsonObject)
 DIVISI_GETTER(deviceCatalog, deviceCatalog_, QJsonObject)
+DIVISI_GETTER(modulationSourceCatalog, modulationSourceCatalog_, QJsonObject)
+DIVISI_GETTER(synthModulationSourceCatalog, synthModulationSourceCatalog_, QJsonArray)
 DIVISI_GETTER(canUndo, canUndo_, bool)
 DIVISI_GETTER(canRedo, canRedo_, bool)
 DIVISI_GETTER(history, history_, QJsonArray)
 DIVISI_GETTER(branches, branches_, QJsonArray)
 DIVISI_GETTER(capabilities, capabilities_, QJsonObject)
+DIVISI_GETTER(midiTakes, midiTakes_, QJsonArray)
+DIVISI_GETTER(assetStatuses, assetStatuses_, QJsonArray)
+DIVISI_GETTER(midiInputDevices, midiInputDevices_, QJsonArray)
+DIVISI_GETTER(midiInputDeviceId, midiInputDeviceId_, QString)
+DIVISI_GETTER(midiInputDeviceName, midiInputDeviceName_, QString)
+DIVISI_GETTER(midiInputError, midiInputError_, QString)
+DIVISI_GETTER(audioOutputDevices, audioOutputDevices_, QJsonArray)
+DIVISI_GETTER(audioOutputDeviceId, audioOutputDeviceId_, QString)
+DIVISI_GETTER(audioOutputError, audioOutputError_, QString)
+DIVISI_GETTER(armedMidiTrackId, armedMidiTrackId_, QString)
+DIVISI_GETTER(midiMonitorEnabled, midiMonitorEnabled_, bool)
+DIVISI_GETTER(metronomeEnabled, metronomeEnabled_, bool)
+DIVISI_GETTER(delivery, delivery_, QObject*)
 DIVISI_GETTER(viewportStartQuarterNotes, viewportStartQuarterNotes_, double)
 DIVISI_GETTER(viewportQuarterNotesPerPixel, viewportQuarterNotesPerPixel_, double)
 DIVISI_GETTER(viewportVerticalOffset, viewportVerticalOffset_, double)
@@ -2002,6 +4283,18 @@ void StudioController::applyState(State state) {
     const bool historyChanged = canUndo_ != state.canUndo || canRedo_ != state.canRedo ||
         history_ != state.history || branches_ != state.branches;
     const bool capabilitiesChanged = capabilities_ != state.capabilities;
+    const bool midiTakesChanged = midiTakes_ != state.midiTakes;
+    const bool midiDevicesChanged = midiInputDevices_ != state.midiInputDevices ||
+        midiInputDeviceId_ != state.midiInputDeviceId ||
+        midiInputDeviceName_ != state.midiInputDeviceName ||
+        midiInputError_ != state.midiInputError;
+    const bool audioDevicesChanged = audioOutputDevices_ != state.audioOutputDevices ||
+        audioOutputDeviceId_ != state.audioOutputDeviceId ||
+        audioOutputError_ != state.audioOutputError;
+    const bool midiStateChanged = armedMidiTrackId_ != state.armedMidiTrackId ||
+        midiMonitorEnabled_ != state.midiMonitorEnabled ||
+        metronomeEnabled_ != state.metronomeEnabled;
+    const bool assetStatusesChanged = assetStatuses_ != state.assetStatuses;
 
     projectName_ = std::move(state.projectName);
     projectPath_ = std::move(state.projectPath);
@@ -2026,6 +4319,18 @@ void StudioController::applyState(State state) {
     history_ = std::move(state.history);
     branches_ = std::move(state.branches);
     capabilities_ = std::move(state.capabilities);
+    midiTakes_ = std::move(state.midiTakes);
+    assetStatuses_ = std::move(state.assetStatuses);
+    midiInputDevices_ = std::move(state.midiInputDevices);
+    midiInputDeviceId_ = std::move(state.midiInputDeviceId);
+    midiInputDeviceName_ = std::move(state.midiInputDeviceName);
+    midiInputError_ = std::move(state.midiInputError);
+    audioOutputDevices_ = std::move(state.audioOutputDevices);
+    audioOutputDeviceId_ = std::move(state.audioOutputDeviceId);
+    audioOutputError_ = std::move(state.audioOutputError);
+    armedMidiTrackId_ = std::move(state.armedMidiTrackId);
+    midiMonitorEnabled_ = state.midiMonitorEnabled;
+    metronomeEnabled_ = state.metronomeEnabled;
     engineStatsSnapshot_.store(
         std::make_shared<const QJsonObject>(std::move(state.engineStats)),
         std::memory_order_release);
@@ -2042,6 +4347,11 @@ void StudioController::applyState(State state) {
     if (readoutsChanged) emit parameterReadoutsChanged();
     if (historyChanged) emit this->historyChanged();
     if (capabilitiesChanged) emit this->capabilitiesChanged();
+    if (midiTakesChanged) emit this->midiTakesChanged();
+    if (assetStatusesChanged) emit this->assetStatusesChanged();
+    if (midiDevicesChanged) emit this->midiDevicesChanged();
+    if (audioDevicesChanged) emit this->audioDevicesChanged();
+    if (midiStateChanged) emit this->midiStateChanged();
     if (projectChanged) emit this->projectChanged();
 
     bool selectionWasChanged = false;

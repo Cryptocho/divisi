@@ -18,13 +18,16 @@ add_executable(divisi
     app/desktop/main.cpp
     app/desktop/studio_controller.cpp
     app/desktop/studio_controller.hpp
+    app/desktop/delivery_controller.cpp
+    app/desktop/delivery_controller.hpp
 )
 set_target_properties(divisi PROPERTIES AUTOMOC ON)
 target_link_libraries(divisi PRIVATE
     Qt6::Core Qt6::Gui Qt6::Qml Qt6::Quick Qt6::QuickControls2
     Qt6::QuickDialogs2 Qt6::QuickShapes Qt6::Svg divisi_desktop_timeline
-    divisi::commands divisi::demo divisi::effects divisi::gateway
-    divisi::journal divisi::live divisi::observation divisi::session divisi::synth
+    divisi::commands divisi::delivery divisi::demo divisi::effects divisi::gateway
+    divisi::journal divisi::live divisi::media divisi::observation divisi::pipewire
+    divisi::sampler divisi::session divisi::synth divisi::take
 )
 divisi_target_options(divisi)
 

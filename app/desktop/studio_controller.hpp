@@ -7,6 +7,7 @@
 #include <QThread>
 #include <QStringList>
 #include <QTimer>
+#include <QThreadPool>
 
 #include <atomic>
 #include <memory>
@@ -51,11 +52,26 @@ class StudioController final : public QObject {
     Q_PROPERTY(QJsonObject trackPeaks READ trackPeaks NOTIFY metersChanged)
     Q_PROPERTY(QJsonObject parameterReadouts READ parameterReadouts NOTIFY parameterReadoutsChanged)
     Q_PROPERTY(QJsonObject deviceCatalog READ deviceCatalog CONSTANT)
+    Q_PROPERTY(QJsonObject modulationSourceCatalog READ modulationSourceCatalog CONSTANT)
+    Q_PROPERTY(QJsonArray synthModulationSourceCatalog READ synthModulationSourceCatalog CONSTANT)
+    Q_PROPERTY(QObject* delivery READ delivery CONSTANT)
     Q_PROPERTY(bool canUndo READ canUndo NOTIFY historyChanged)
     Q_PROPERTY(bool canRedo READ canRedo NOTIFY historyChanged)
     Q_PROPERTY(QJsonArray history READ history NOTIFY historyChanged)
     Q_PROPERTY(QJsonArray branches READ branches NOTIFY historyChanged)
     Q_PROPERTY(QJsonObject capabilities READ capabilities NOTIFY capabilitiesChanged)
+    Q_PROPERTY(QJsonArray midiTakes READ midiTakes NOTIFY midiTakesChanged)
+    Q_PROPERTY(QJsonArray assetStatuses READ assetStatuses NOTIFY assetStatusesChanged)
+    Q_PROPERTY(QJsonArray midiInputDevices READ midiInputDevices NOTIFY midiDevicesChanged)
+    Q_PROPERTY(QString midiInputDeviceId READ midiInputDeviceId NOTIFY midiDevicesChanged)
+    Q_PROPERTY(QString midiInputDeviceName READ midiInputDeviceName NOTIFY midiDevicesChanged)
+    Q_PROPERTY(QString midiInputError READ midiInputError NOTIFY midiDevicesChanged)
+    Q_PROPERTY(QJsonArray audioOutputDevices READ audioOutputDevices NOTIFY audioDevicesChanged)
+    Q_PROPERTY(QString audioOutputDeviceId READ audioOutputDeviceId NOTIFY audioDevicesChanged)
+    Q_PROPERTY(QString audioOutputError READ audioOutputError NOTIFY audioDevicesChanged)
+    Q_PROPERTY(QString armedMidiTrackId READ armedMidiTrackId NOTIFY midiStateChanged)
+    Q_PROPERTY(bool midiMonitorEnabled READ midiMonitorEnabled NOTIFY midiStateChanged)
+    Q_PROPERTY(bool metronomeEnabled READ metronomeEnabled NOTIFY midiStateChanged)
     Q_PROPERTY(double viewportStartQuarterNotes READ viewportStartQuarterNotes NOTIFY viewportChanged)
     Q_PROPERTY(double viewportQuarterNotesPerPixel READ viewportQuarterNotesPerPixel NOTIFY viewportChanged)
     Q_PROPERTY(double viewportVerticalOffset READ viewportVerticalOffset NOTIFY viewportChanged)
@@ -85,11 +101,26 @@ public:
     [[nodiscard]] QJsonObject trackPeaks() const;
     [[nodiscard]] QJsonObject parameterReadouts() const;
     [[nodiscard]] QJsonObject deviceCatalog() const;
+    [[nodiscard]] QJsonObject modulationSourceCatalog() const;
+    [[nodiscard]] QJsonArray synthModulationSourceCatalog() const;
+    [[nodiscard]] QObject* delivery() const;
     [[nodiscard]] bool canUndo() const;
     [[nodiscard]] bool canRedo() const;
     [[nodiscard]] QJsonArray history() const;
     [[nodiscard]] QJsonArray branches() const;
     [[nodiscard]] QJsonObject capabilities() const;
+    [[nodiscard]] QJsonArray midiTakes() const;
+    [[nodiscard]] QJsonArray assetStatuses() const;
+    [[nodiscard]] QJsonArray midiInputDevices() const;
+    [[nodiscard]] QString midiInputDeviceId() const;
+    [[nodiscard]] QString midiInputDeviceName() const;
+    [[nodiscard]] QString midiInputError() const;
+    [[nodiscard]] QJsonArray audioOutputDevices() const;
+    [[nodiscard]] QString audioOutputDeviceId() const;
+    [[nodiscard]] QString audioOutputError() const;
+    [[nodiscard]] QString armedMidiTrackId() const;
+    [[nodiscard]] bool midiMonitorEnabled() const;
+    [[nodiscard]] bool metronomeEnabled() const;
     [[nodiscard]] QJsonObject engineStats() const;
     [[nodiscard]] double viewportStartQuarterNotes() const;
     [[nodiscard]] double viewportQuarterNotesPerPixel() const;
@@ -99,8 +130,105 @@ public:
     Q_INVOKABLE void openProject(const QString& path);
     Q_INVOKABLE void saveProject();
     Q_INVOKABLE void saveProjectAs(const QString& path);
+    Q_INVOKABLE void saveProjectAs(const QString& path, bool confirmed);
     Q_INVOKABLE void newProject();
     Q_INVOKABLE void loadDemo();
+    Q_INVOKABLE void refreshAssetStatuses();
+    Q_INVOKABLE void importAudioClip(const QString& sourcePath,
+                                     const QString& branch,
+                                     const QString& expectedHead,
+                                     const QString& trackId,
+                                     double startQuarterNotes,
+                                     quint64 sourceStartFrame,
+                                     quint64 sourceEndFrame);
+    Q_INVOKABLE void importAudioClip(const QString& sourcePath,
+                                     const QString& branch,
+                                     const QString& expectedHead,
+                                     const QString& trackId,
+                                     double startQuarterNotes,
+                                     quint64 sourceStartFrame,
+                                     quint64 sourceEndFrame,
+                                     bool referenceTrack);
+    Q_INVOKABLE void importSamplerPad(const QString& sourcePath,
+                                      const QString& branch,
+                                      const QString& expectedHead,
+                                      const QString& deviceId,
+                                      const QString& trackId,
+                                      const QString& deviceKind,
+                                      int key,
+                                      int rootKey,
+                                      quint64 sourceStartFrame,
+                                      quint64 sourceEndFrame,
+                                      double gain,
+                                      const QString& chokeGroup,
+                                      const QString& label);
+    Q_INVOKABLE void importWavetableAsset(const QString& sourcePath,
+                                          const QString& branch,
+                                          const QString& expectedHead,
+                                          const QString& deviceId);
+    Q_INVOKABLE void importWavetableAsset(const QString& sourcePath,
+                                          const QString& branch,
+                                          const QString& expectedHead,
+                                          const QString& deviceId,
+                                          int assetIndex);
+    Q_INVOKABLE void instantiateBuiltInKit(const QString& kitId,
+                                           const QString& branch,
+                                           const QString& expectedHead);
+    Q_INVOKABLE void instantiateBuiltInKit(const QString& kitId,
+                                           const QString& branch,
+                                           const QString& expectedHead,
+                                           const QString& trackId);
+    Q_INVOKABLE void instantiateBuiltInKit(const QString& kitId,
+                                           const QString& branch,
+                                           const QString& expectedHead,
+                                           const QString& trackId,
+                                           quint64 seed);
+    Q_INVOKABLE void relinkAssetSource(const QString& assetId,
+                                       const QString& sourcePath,
+                                       const QString& expectedSha256,
+                                       const QString& branch,
+                                       const QString& expectedHead);
+    Q_INVOKABLE void replaceAsset(const QString& assetId,
+                                  const QString& sourcePath,
+                                  bool confirmed,
+                                  const QString& branch,
+                                  const QString& expectedHead);
+    Q_INVOKABLE QString newEntityId(const QString& prefix) const;
+    Q_INVOKABLE void startMidiTake(const QString& trackId);
+    Q_INVOKABLE void stopMidiTake();
+    Q_INVOKABLE void acceptTake(const QString& takeId);
+    Q_INVOKABLE void retryTake(const QString& takeId);
+    Q_INVOKABLE void discardTake(const QString& takeId);
+    Q_INVOKABLE void refreshMidiInputDevices();
+    Q_INVOKABLE void selectMidiInputDevice(const QString& sourceId, int sourceSlot);
+    Q_INVOKABLE void refreshAudioOutputDevices();
+    Q_INVOKABLE void selectAudioOutputDevice(const QString& deviceId);
+    Q_INVOKABLE void armMidiTake(const QString& trackId);
+    Q_INVOKABLE void beginMidiTake();
+    Q_INVOKABLE void endMidiTake();
+    Q_INVOKABLE void auditionMidiNote(const QString& trackId, int pitch, int velocity, bool pressed);
+    Q_INVOKABLE void keyboardMidiNote(int pitch, int velocity, bool pressed);
+    Q_INVOKABLE void releaseKeyboardMidiNotes();
+    Q_INVOKABLE void setMidiMonitorEnabled(bool enabled);
+    Q_INVOKABLE void setMetronomeEnabled(bool enabled);
+    Q_INVOKABLE void requestWaveformPeaks(const QString& sourceId,
+                                          const QString& requestId);
+    Q_INVOKABLE void requestWaveformPeaks(const QString& sourceId,
+                                          const QString& requestId,
+                                          int bins);
+    Q_INVOKABLE void requestAssetWaveformPeaks(const QString& assetId,
+                                               const QString& requestId,
+                                               quint64 startFrame,
+                                               quint64 endFrame);
+    Q_INVOKABLE void requestAssetWaveformPeaks(const QString& assetId,
+                                               const QString& requestId,
+                                               quint64 startFrame,
+                                               quint64 endFrame,
+                                               int bins);
+    Q_INVOKABLE void dispatchBatch(const QJsonArray& operations,
+                                   const QString& label,
+                                   const QString& expectedHead,
+                                   const QString& branch);
     Q_INVOKABLE void play();
     Q_INVOKABLE void pause();
     Q_INVOKABLE void stop();
@@ -162,6 +290,17 @@ signals:
     void historyChanged();
     void capabilitiesChanged();
     void viewportChanged();
+    void midiTakesChanged();
+    void midiDevicesChanged();
+    void audioDevicesChanged();
+    void midiStateChanged();
+    void assetStatusesChanged();
+    void waveformPeaksReady(const QString& sourceId, const QString& requestId,
+                            const QJsonArray& peaks, qint64 firstFrame,
+                            qint64 frameCount, int sourceSampleRate,
+                            qint64 sourceFrameCount);
+    void waveformPeaksFailed(const QString& sourceId, const QString& requestId,
+                             const QString& error);
     void operationFinished(bool ok, const QString& error);
     void serviceResult(const QString& method, const QJsonObject& result);
     void serviceError(const QString& method, const QString& error);
@@ -169,6 +308,7 @@ signals:
 private:
     struct State;
     struct Worker;
+    struct WaveformCache;
     void setStatus(QString text);
     void setError(QString text);
     void applyState(State state);
@@ -200,16 +340,33 @@ private:
     QJsonObject trackPeaks_;
     QJsonObject parameterReadouts_;
     QJsonObject deviceCatalog_;
+    QJsonObject modulationSourceCatalog_;
+    QJsonArray synthModulationSourceCatalog_;
+    QObject* delivery_{};
     bool canUndo_{false};
     bool canRedo_{false};
     QJsonArray history_;
     QJsonArray branches_;
     QJsonObject capabilities_;
+    QJsonArray midiTakes_;
+    QJsonArray assetStatuses_;
+    QJsonArray midiInputDevices_;
+    QString midiInputDeviceId_;
+    QString midiInputDeviceName_;
+    QString midiInputError_;
+    QJsonArray audioOutputDevices_;
+    QString audioOutputDeviceId_;
+    QString audioOutputError_;
+    QString armedMidiTrackId_;
+    bool midiMonitorEnabled_{false};
+    bool metronomeEnabled_{false};
     std::atomic<std::shared_ptr<const QJsonObject>> engineStatsSnapshot_{
         std::make_shared<const QJsonObject>()};
     double viewportStartQuarterNotes_{0.0};
     double viewportQuarterNotesPerPixel_{0.1};
     double viewportVerticalOffset_{0.0};
+    std::shared_ptr<WaveformCache> waveformCache_;
+    QThreadPool waveformPool_;
 };
 
 } // namespace divisi::desktop

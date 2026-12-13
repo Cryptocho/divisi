@@ -4,6 +4,7 @@ project(Divisi VERSION 0.1.0 LANGUAGES CXX)
 option(DIVISI_BUILD_DESKTOP "Build the Qt Quick Divisi desktop" OFF)
 option(DIVISI_BUILD_AGENT "Enable the Python SDK, gateway CLI and MCP tooling" OFF)
 option(DIVISI_DEV_BRIDGE "Enable the opt-in desktop development test bridge" OFF)
+option(DIVISI_BUILD_PRODUCTION_TESTS "Build and register opt-in production acceptance tests" OFF)
 if(DIVISI_DEV_BRIDGE AND NOT DIVISI_BUILD_DESKTOP)
     message(FATAL_ERROR "DIVISI_DEV_BRIDGE requires DIVISI_BUILD_DESKTOP.")
 endif()
@@ -125,6 +126,13 @@ target_link_libraries(divisi-cli PRIVATE
     divisi_cli_options divisi::demo divisi::delivery divisi::journal divisi::media divisi::pipewire Threads::Threads)
 divisi_target_options(divisi-cli)
 
+# Offline A06/A10 acceptance retains WAV/PNG artifacts for inspection.
+add_executable(divisi-observation-acceptance EXCLUDE_FROM_ALL tests/production/observations.cpp)
+target_link_libraries(divisi-observation-acceptance PRIVATE
+    divisi::analysis divisi::audition divisi::delivery divisi::demo divisi::live
+    divisi::media divisi::observation divisi::session PkgConfig::Cairo Threads::Threads)
+divisi_target_options(divisi-observation-acceptance)
+
 if(DIVISI_BUILD_DESKTOP)
     include(cmake/Desktop.cmake)
 endif()
@@ -193,6 +201,14 @@ if(BUILD_TESTING)
     )
     divisi_target_options(divisi-tests)
     add_test(NAME unit COMMAND divisi-tests "--test-case-exclude=PipeWire*")
+    if(DIVISI_BUILD_PRODUCTION_TESTS)
+        set_property(TARGET divisi-observation-acceptance PROPERTY EXCLUDE_FROM_ALL FALSE)
+        add_test(NAME production.observations COMMAND divisi-observation-acceptance)
+        set_tests_properties(production.observations PROPERTIES
+            LABELS "production;headless;observations"
+            TIMEOUT 240
+            WORKING_DIRECTORY "${PROJECT_BINARY_DIR}")
+    endif()
     add_test(NAME cli.help COMMAND divisi-cli --help)
     add_test(NAME cli.offline COMMAND "${CMAKE_COMMAND}"
         "-DDIVISI_CLI=$<TARGET_FILE:divisi-cli>"

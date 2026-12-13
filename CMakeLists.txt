@@ -126,7 +126,7 @@ set(divisi_production_targets
     divisi_sampler divisi_catalog divisi_pipewire divisi_commands divisi_journal divisi_history divisi_take divisi_analysis divisi_delivery divisi_live
     divisi_session divisi_observation divisi_gateway divisi_cli_options divisi-cli)
 if(DIVISI_BUILD_DESKTOP)
-    list(APPEND divisi_production_targets divisi)
+    list(APPEND divisi_production_targets divisi divisi_desktop_timeline)
 endif()
 if(TARGET divisi_debug_bridge)
     list(APPEND divisi_production_targets divisi_debug_bridge)

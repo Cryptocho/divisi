@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QJsonArray>
 #include <QJsonObject>
 #include <QQuickItem>
 #include <QStringList>
@@ -87,6 +88,7 @@ signals:
     void independentCopyChanged();
     void appearanceChanged();
     void editRequested(const QString& operation, const QJsonObject& arguments);
+    void editBatchRequested(const QJsonArray& operations, const QString& label);
     void gestureBegan(const QString& kind, const QJsonObject& target, const QJsonObject& initial);
     void gestureUpdated(const QJsonObject& values);
     void gestureFinished(bool commit);
@@ -144,6 +146,7 @@ public:
     [[nodiscard]] QVariantList trackColors() const;
     void setTrackColors(const QVariantList& colors);
     Q_INVOKABLE void openSelectedClip();
+    Q_INVOKABLE bool splitSelectedAudioAtPlayhead();
 signals:
     void layoutChanged();
 protected:

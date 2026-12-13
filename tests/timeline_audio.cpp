@@ -1,0 +1,366 @@
+#include "../app/desktop/timeline/timeline_canvas.hpp"
+
+#include <algorithm>
+#include <QGuiApplication>
+#include <QImage>
+#include <QQuickWindow>
+#include <QJsonArray>
+#include <QJsonObject>
+#include <QSGGeometry>
+#include <QSGGeometryNode>
+#include <QSGNode>
+
+#include <cmath>
+#include <cstdint>
+#include <iostream>
+#include <stdexcept>
+
+using namespace divisi::desktop;
+
+namespace {
+void check(bool condition, const char* message) {
+    if (!condition) throw std::runtime_error(message);
+}
+
+QJsonObject timeValue(int numerator, int denominator = 1) {
+    return {{QStringLiteral("numerator"), numerator}, {QStringLiteral("denominator"), denominator}};
+}
+
+QJsonObject audioProject(const QString& timebase = QStringLiteral("musical"),
+                         bool tempoChange = true, const QString& trackKind = QStringLiteral("audio")) {
+    const std::uint64_t frames = tempoChange ? 176'400 : 88'200;
+    QJsonArray tracks{QJsonObject{{QStringLiteral("id"), QStringLiteral("track-a")},
+        {QStringLiteral("name"), QStringLiteral("Audio")}, {QStringLiteral("kind"), trackKind},
+        {QStringLiteral("order"), 0}, {QStringLiteral("color"), QStringLiteral("#55aa88")}}};
+    QJsonArray assets{QJsonObject{{QStringLiteral("id"), QStringLiteral("asset-a")},
+        {QStringLiteral("content_hash"), QStringLiteral("hash-a")}, {QStringLiteral("media_type"), QStringLiteral("audio/wav")},
+        {QStringLiteral("sample_rate"), 44'100}, {QStringLiteral("channels"), 2},
+        {QStringLiteral("frames"), static_cast<double>(frames)}}};
+    QJsonObject clip{{QStringLiteral("id"), QStringLiteral("clip-a")},
+        {QStringLiteral("track_id"), QStringLiteral("track-a")}, {QStringLiteral("asset_id"), QStringLiteral("asset-a")},
+        {QStringLiteral("timebase"), timebase}, {QStringLiteral("start"), timeValue(4)},
+        {QStringLiteral("length"), timeValue(4)}, {QStringLiteral("source_start_frame"), 0},
+        {QStringLiteral("source_end_frame"), static_cast<double>(frames)}, {QStringLiteral("gain"), 1.0},
+        {QStringLiteral("loop"), false}};
+    if (timebase == QStringLiteral("absolute")) {
+        clip.insert(QStringLiteral("absolute_frame_anchor"), 96'000);
+        clip.insert(QStringLiteral("absolute_duration_frames"), 96'000);
+    }
+    QJsonArray clips{clip};
+    QJsonArray tempo{{QJsonObject{{QStringLiteral("at"), timeValue(0)}, {QStringLiteral("bpm"), 120.0}}}};
+    if (tempoChange)
+        tempo.append(QJsonObject{{QStringLiteral("at"), timeValue(4)}, {QStringLiteral("bpm"), 60.0}});
+    return {{QStringLiteral("sample_rate"), 48'000}, {QStringLiteral("tracks"), tracks},
+        {QStringLiteral("assets"), assets}, {QStringLiteral("clips"), clips},
+        {QStringLiteral("patterns"), QJsonArray{}}, {QStringLiteral("tempo_map"), tempo},
+        {QStringLiteral("time_signature_map"), QJsonArray{QJsonObject{{QStringLiteral("at"), timeValue(0)},
+            {QStringLiteral("numerator"), 4}, {QStringLiteral("denominator"), 4}}}}};
+}
+
+class ArrangementProbe final : public ArrangementCanvas {
+public:
+    using ArrangementCanvas::ArrangementCanvas;
+    bool press(const QPointF& point) { return mousePressAt(point, Qt::LeftButton, Qt::NoModifier); }
+    bool move(const QPointF& point) { return mouseMoveAt(point, Qt::LeftButton, Qt::NoModifier); }
+    bool release(const QPointF& point) { return mouseReleaseAt(point, Qt::LeftButton, Qt::NoModifier); }
+    bool doubleClick(const QPointF& point) { return mouseDoubleClickAt(point, Qt::LeftButton, Qt::NoModifier); }
+};
+
+class PianoProbe final : public PianoRollCanvas {
+public:
+    using PianoRollCanvas::PianoRollCanvas;
+    QSGNode* renderOnce() { return updatePaintNode(nullptr, nullptr); }
+    bool press(const QPointF& point) { return mousePressAt(point, Qt::LeftButton, Qt::NoModifier); }
+    bool release(const QPointF& point) { return mouseReleaseAt(point, Qt::LeftButton, Qt::NoModifier); }
+};
+
+void setup(ArrangementProbe& canvas, const QJsonObject& project) {
+    canvas.setWidth(800);
+    canvas.setHeight(100);
+    canvas.setHeaderHeight(30);
+    canvas.setRowHeight(40);
+    canvas.setPixelsPerQuarter(50.0);
+    canvas.setVisibleStartQuarterNotes(0.0);
+    canvas.setSnapQuarterNotes(0.25);
+    canvas.setProject(project);
+}
+
+QJsonObject lastFields(const QJsonObject& arguments) {
+    return arguments.value(QStringLiteral("fields")).toObject();
+}
+
+void testMusicalLeftTrimUsesAssetRateAndTempoMap() {
+    ArrangementProbe canvas;
+    setup(canvas, audioProject());
+    QString operation;
+    QJsonObject arguments;
+    int requests = 0;
+    QObject::connect(&canvas, &TimelineCanvas::editRequested, &canvas,
+        [&](const QString& op, const QJsonObject& args) { operation = op; arguments = args; ++requests; });
+    check(canvas.press({201.0, 50.0}), "left edge did not hit audio clip");
+    check(canvas.move({250.0, 50.0}), "left trim preview did not move");
+    check(canvas.release({250.0, 50.0}), "left trim did not finish");
+    const auto fields = lastFields(arguments);
+    check(requests == 1 && operation == QStringLiteral("clip.update"), "left trim must issue one clip.update");
+    check(arguments.value(QStringLiteral("clip_id")).toString() == QStringLiteral("clip-a"), "left trim clip id changed");
+    check(std::abs(fields.value(QStringLiteral("start")).toObject().value(QStringLiteral("numerator")).toDouble() /
+                   fields.value(QStringLiteral("start")).toObject().value(QStringLiteral("denominator")).toDouble() - 5.0) < 1e-9,
+          "left trim start is not QN 5");
+    check(std::abs(fields.value(QStringLiteral("length")).toObject().value(QStringLiteral("numerator")).toDouble() /
+                   fields.value(QStringLiteral("length")).toObject().value(QStringLiteral("denominator")).toDouble() - 3.0) < 1e-9,
+          "left trim did not preserve the right edge");
+    check(fields.value(QStringLiteral("source_start_frame")).toDouble() == 44'100.0,
+          "left trim did not use source rate and tempo map");
+    check(fields.value(QStringLiteral("source_end_frame")).toDouble() == 176'400.0,
+          "left trim changed the half-open source end");
+}
+
+void testMusicalRightTrimUsesSourceRate() {
+    ArrangementProbe canvas;
+    setup(canvas, audioProject());
+    QJsonObject arguments;
+    int requests = 0;
+    QObject::connect(&canvas, &TimelineCanvas::editRequested, &canvas,
+        [&](const QString&, const QJsonObject& args) { arguments = args; ++requests; });
+    check(canvas.press({399.0, 50.0}), "right edge did not hit audio clip");
+    check(canvas.move({300.0, 50.0}), "right trim preview did not move");
+    check(canvas.release({300.0, 50.0}), "right trim did not finish");
+    const auto fields = lastFields(arguments);
+    const auto length = fields.value(QStringLiteral("length")).toObject();
+    check(requests == 1, "right trim must issue exactly one transaction");
+    check(std::abs(length.value(QStringLiteral("numerator")).toDouble() /
+                   length.value(QStringLiteral("denominator")).toDouble() - 2.0) < 1e-9,
+          "right trim did not preserve the left edge");
+    check(fields.value(QStringLiteral("source_start_frame")).toDouble() == 0.0,
+          "right trim changed the half-open source start");
+    check(fields.value(QStringLiteral("source_end_frame")).toDouble() == 88'200.0,
+          "right trim did not convert QN through the 44.1 kHz asset rate");
+}
+
+void testAbsoluteLeftTrimUpdatesProjectAndSourceFrames() {
+    ArrangementProbe canvas;
+    setup(canvas, audioProject(QStringLiteral("absolute"), false));
+    QJsonObject arguments;
+    QObject::connect(&canvas, &TimelineCanvas::editRequested, &canvas,
+        [&](const QString&, const QJsonObject& args) { arguments = args; });
+    check(canvas.press({201.0, 50.0}), "absolute clip left edge did not hit");
+    check(canvas.move({250.0, 50.0}), "absolute trim preview did not move");
+    check(canvas.release({250.0, 50.0}), "absolute trim did not finish");
+    const auto fields = lastFields(arguments);
+    check(fields.value(QStringLiteral("source_start_frame")).toDouble() == 22'050.0,
+          "absolute trim did not convert project frames to source rate");
+    check(fields.value(QStringLiteral("absolute_frame_anchor")).toDouble() == 120'000.0,
+          "absolute trim did not move its timeline anchor");
+    check(fields.value(QStringLiteral("absolute_duration_frames")).toDouble() == 72'000.0,
+          "absolute trim did not preserve the absolute right edge");
+}
+
+void testSplitIsOneBatchWithAdjacentHalfOpenSourceRanges() {
+    ArrangementProbe canvas;
+    setup(canvas, audioProject());
+    canvas.setSelectedIds({QStringLiteral("clip-a")});
+    canvas.setPlayheadQuarterNotes(6.0);
+    int batches = 0;
+    QJsonArray operations;
+    QString label;
+    QObject::connect(&canvas, &TimelineCanvas::editBatchRequested, &canvas,
+        [&](const QJsonArray& ops, const QString& name) { operations = ops; label = name; ++batches; });
+    check(canvas.splitSelectedAudioAtPlayhead(), "split at playhead was not accepted");
+    check(batches == 1 && operations.size() == 2, "split must be one two-operation batch");
+    check(label == QStringLiteral("在播放头拆分音频片段"), "split transaction intent label changed");
+    const auto left = operations[0].toObject();
+    const auto leftFields = left.value(QStringLiteral("fields")).toObject();
+    const auto right = operations[1].toObject().value(QStringLiteral("clip")).toObject();
+    check(left.value(QStringLiteral("op")).toString() == QStringLiteral("clip.update"), "split first op must trim left clip");
+    check(operations[1].toObject().value(QStringLiteral("op")).toString() == QStringLiteral("clip.create"),
+          "split second op must create right clip");
+    check(leftFields.value(QStringLiteral("source_end_frame")).toDouble() == 88'200.0,
+          "left half must end at the split source frame");
+    check(right.value(QStringLiteral("source_start_frame")).toDouble() == 88'200.0 &&
+          right.value(QStringLiteral("source_end_frame")).toDouble() == 176'400.0,
+          "right half must start at the split frame and retain the original end");
+    check(right.value(QStringLiteral("start")).toObject().value(QStringLiteral("numerator")).toDouble() /
+          right.value(QStringLiteral("start")).toObject().value(QStringLiteral("denominator")).toDouble() == 6.0,
+          "right split clip timeline start is not QN 6");
+}
+
+void testAudioDoubleClickUsesAudioScopeAndEmptyProjectClearsSelection() {
+    ArrangementProbe canvas;
+    setup(canvas, audioProject(QStringLiteral("musical"), false, QStringLiteral("reference")));
+    QString clipId, scope;
+    QObject::connect(&canvas, &TimelineCanvas::openClipRequested, &canvas,
+        [&](const QString& id, const QString& editScope) { clipId = id; scope = editScope; });
+    check(canvas.doubleClick({250.0, 50.0}), "reference waveform clip did not open");
+    check(clipId == QStringLiteral("clip-a") && scope == QStringLiteral("audio"),
+          "audio/reference navigation entered MIDI Pattern scope");
+    canvas.setSelectedIds({QStringLiteral("clip-a")});
+    canvas.setSelectionStartQuarterNotes(2.0);
+    canvas.setSelectionEndQuarterNotes(7.0);
+    canvas.setProject(QJsonObject{{QStringLiteral("tracks"), QJsonArray{}}});
+    check(canvas.selectedIds().isEmpty() && canvas.selectionStartQuarterNotes() == 0.0 &&
+          canvas.selectionEndQuarterNotes() == 0.0, "empty project retained clip focus guides");
+}
+
+QJsonObject pianoBoundaryProject() {
+    QJsonArray notes{
+        QJsonObject{{QStringLiteral("id"), QStringLiteral("bottom-visible")},
+            {QStringLiteral("start"), timeValue(0)}, {QStringLiteral("length"), timeValue(1, 2)},
+            {QStringLiteral("pitch"), 53}, {QStringLiteral("velocity"), 0.8}},
+        QJsonObject{{QStringLiteral("id"), QStringLiteral("below-content")},
+            {QStringLiteral("start"), timeValue(0)}, {QStringLiteral("length"), timeValue(1, 2)},
+            {QStringLiteral("pitch"), 52}, {QStringLiteral("velocity"), 0.8}}};
+    return {{QStringLiteral("tracks"), QJsonArray{QJsonObject{
+                {QStringLiteral("id"), QStringLiteral("track-midi")},
+                {QStringLiteral("kind"), QStringLiteral("instrument")}, {QStringLiteral("order"), 0}}}},
+        {QStringLiteral("patterns"), QJsonArray{QJsonObject{{QStringLiteral("id"), QStringLiteral("pattern-a")},
+                {QStringLiteral("loop_duration"), timeValue(4)}, {QStringLiteral("notes"), notes}}}},
+        {QStringLiteral("clips"), QJsonArray{QJsonObject{{QStringLiteral("id"), QStringLiteral("clip-midi")},
+                {QStringLiteral("track_id"), QStringLiteral("track-midi")},
+                {QStringLiteral("pattern_id"), QStringLiteral("pattern-a")},
+                {QStringLiteral("start"), timeValue(0)}, {QStringLiteral("length"), timeValue(4)},
+                {QStringLiteral("loop"), false}}}}};
+}
+
+void setupPianoBoundary(PianoProbe& canvas, const QJsonObject& project) {
+    canvas.setWidth(300);
+    canvas.setHeight(300);
+    canvas.setKeyboardWidth(68.0);
+    canvas.setPixelsPerQuarter(50.0);
+    canvas.setVisibleStartQuarterNotes(0.0);
+    canvas.setProject(project);
+    canvas.setClipId(QStringLiteral("clip-midi"));
+    canvas.setTopPitch(70);
+}
+
+void testPianoNotesAndHitTestsStayInsideContentBounds() {
+    const auto project = pianoBoundaryProject();
+    PianoProbe render;
+    setupPianoBoundary(render, project);
+    QSGNode* root = render.renderOnce();
+    check(root && root->childCount() >= 4, "piano scene graph layers are missing");
+    auto* content = static_cast<QSGGeometryNode*>(root->childAtIndex(1));
+    const auto* vertices = content->geometry()->vertexDataAsColoredPoint2D();
+    int noteVertices = 0;
+    for (int i = 0; i < content->geometry()->vertexCount(); ++i) {
+        const auto& vertex = vertices[i];
+        if (vertex.r != 201 || vertex.g != 140 || vertex.b != 229 || vertex.a != 255) continue;
+        ++noteVertices;
+        check(vertex.x >= 68.0f && vertex.y >= 26.0f && vertex.y <= 236.0f,
+              "piano note geometry crossed the keyboard/content/velocity boundary");
+    }
+    check(noteVertices >= 6, "bottom visible note did not render");
+    delete root;
+
+    QString hitKind;
+    PianoProbe keyboard;
+    setupPianoBoundary(keyboard, project);
+    QObject::connect(&keyboard, &TimelineCanvas::gestureBegan, &keyboard,
+        [&](const QString& kind, const QJsonObject&, const QJsonObject&) { hitKind = kind; });
+    check(keyboard.press({67.0, 232.0}), "keyboard-area pointer was rejected");
+    check(hitKind.isEmpty(), "keyboard area hit an adjacent piano note");
+
+    PianoProbe note;
+    setupPianoBoundary(note, project);
+    QObject::connect(&note, &TimelineCanvas::gestureBegan, &note,
+        [&](const QString& kind, const QJsonObject&, const QJsonObject&) { hitKind = kind; });
+    hitKind.clear();
+    check(note.press({68.0, 232.0}), "bottom visible note was not hittable");
+    check(hitKind == QStringLiteral("note.move"), "content area hit test did not choose the note");
+    note.release({68.0, 232.0});
+
+    PianoProbe velocity;
+    setupPianoBoundary(velocity, project);
+    QObject::connect(&velocity, &TimelineCanvas::gestureBegan, &velocity,
+        [&](const QString& kind, const QJsonObject&, const QJsonObject&) { hitKind = kind; });
+    hitKind.clear();
+    check(velocity.press({68.0, 236.0}), "velocity lane pointer was rejected");
+    check(hitKind == QStringLiteral("note.velocity"), "velocity lane hit a piano note instead");
+    velocity.release({68.0, 236.0});
+}
+
+void testArrangementRulerLabelsHaveReadableLightInkAtDenseZoom() {
+    QQuickWindow window;
+    window.setColor(QColor("#181b20"));
+    window.resize(420, 72);
+    const QJsonObject project{
+        {QStringLiteral("tracks"), QJsonArray{}},
+        {QStringLiteral("patterns"), QJsonArray{}},
+        {QStringLiteral("clips"), QJsonArray{}},
+        {QStringLiteral("time_signature_map"), QJsonArray{QJsonObject{
+            {QStringLiteral("at"), timeValue(0)}, {QStringLiteral("numerator"), 4},
+            {QStringLiteral("denominator"), 4}}}}};
+    ArrangementProbe canvas(window.contentItem());
+    canvas.setWidth(420);
+    canvas.setHeight(72);
+    canvas.setHeaderHeight(32.0);
+    canvas.setPixelsPerQuarter(4.0);
+    canvas.setVisibleStartQuarterNotes(400'000.0);
+    canvas.setProject(project);
+    window.show();
+    QGuiApplication::processEvents();
+    const QImage image = window.grabWindow();
+    check(!image.isNull(), "ruler label contrast test did not render a QQuickWindow frame");
+    const double ratio = window.effectiveDevicePixelRatio();
+    const int rulerPixels = std::min(image.height(), static_cast<int>(std::ceil(canvas.headerHeight() * ratio)));
+    int readablePixels = 0;
+    for (int y = 0; y < rulerPixels; ++y) {
+        for (int x = 0; x < image.width(); ++x) {
+            const QColor pixel = image.pixelColor(x, y);
+            if (pixel.red() > 175 && pixel.green() > 170 && pixel.blue() > 155)
+                ++readablePixels;
+        }
+    }
+    window.hide();
+    check(readablePixels > 20,
+          "far-zoom high-digit bar labels are missing or lack high-contrast light ink");
+}
+
+void testQsgPathBatchesOneHundredThousandNotes() {
+    QJsonArray notes;
+    constexpr int noteCount = 100'000;
+    for (int i = 0; i < noteCount; ++i) {
+        notes.append(QJsonObject{{QStringLiteral("id"), QStringLiteral("n%1").arg(i)},
+            {QStringLiteral("start"), QJsonObject{{QStringLiteral("numerator"), i},
+                {QStringLiteral("denominator"), noteCount / 8}}},
+            {QStringLiteral("length"), timeValue(1, 16)}, {QStringLiteral("pitch"), 60 + (i % 24)},
+            {QStringLiteral("velocity"), 0.8}});
+    }
+    QJsonObject project{{QStringLiteral("tracks"), QJsonArray{QJsonObject{
+            {QStringLiteral("id"), QStringLiteral("track-midi")}, {QStringLiteral("kind"), QStringLiteral("instrument")},
+            {QStringLiteral("order"), 0}}}},
+        {QStringLiteral("patterns"), QJsonArray{QJsonObject{{QStringLiteral("id"), QStringLiteral("pattern-a")},
+            {QStringLiteral("loop_duration"), timeValue(8)}, {QStringLiteral("notes"), notes}}}},
+        {QStringLiteral("clips"), QJsonArray{QJsonObject{{QStringLiteral("id"), QStringLiteral("clip-midi")},
+            {QStringLiteral("track_id"), QStringLiteral("track-midi")}, {QStringLiteral("pattern_id"), QStringLiteral("pattern-a")},
+            {QStringLiteral("start"), timeValue(0)}, {QStringLiteral("length"), timeValue(8)},
+            {QStringLiteral("loop"), false}}}}};
+    PianoProbe canvas;
+    canvas.setWidth(1200); canvas.setHeight(500); canvas.setPixelsPerQuarter(100.0);
+    canvas.setProject(project); canvas.setClipId(QStringLiteral("clip-midi")); canvas.setTopPitch(87);
+    QSGNode* root = canvas.renderOnce();
+    check(root && root->childCount() >= 4, "QSG scene graph layers were not batched");
+    auto* content = static_cast<QSGGeometryNode*>(root->childAtIndex(1));
+    check(content->geometry() && content->geometry()->vertexCount() >= noteCount * 6,
+          "100k notes did not reach the batched QSG content geometry");
+    delete root;
+}
+}
+
+int main(int argc, char** argv) {
+    QGuiApplication app(argc, argv);
+    try {
+        testMusicalLeftTrimUsesAssetRateAndTempoMap();
+        testMusicalRightTrimUsesSourceRate();
+        testAbsoluteLeftTrimUpdatesProjectAndSourceFrames();
+        testSplitIsOneBatchWithAdjacentHalfOpenSourceRanges();
+        testAudioDoubleClickUsesAudioScopeAndEmptyProjectClearsSelection();
+        testPianoNotesAndHitTestsStayInsideContentBounds();
+        testArrangementRulerLabelsHaveReadableLightInkAtDenseZoom();
+        testQsgPathBatchesOneHundredThousandNotes();
+    } catch (const std::exception& error) {
+        std::cerr << "timeline_audio: " << error.what() << '\n';
+        return 1;
+    }
+    std::cout << "timeline_audio: all checks passed\n";
+    return 0;
+}

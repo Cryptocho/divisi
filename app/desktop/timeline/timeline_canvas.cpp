@@ -22,6 +22,8 @@
 #include <cmath>
 #include <limits>
 #include <utility>
+#include <numeric>
+#include <cstdint>
 #include <vector>
 
 namespace divisi::desktop {
@@ -30,7 +32,9 @@ constexpr quint32 dirtyGrid = 1U << 0U;
 constexpr quint32 dirtyContent = 1U << 1U;
 constexpr quint32 dirtyOverlay = 1U << 2U;
 constexpr quint32 dirtyPlayhead = 1U << 3U;
-constexpr quint32 dirtyLabels = 1U << 4U;
+constexpr quint32 dirtyRulerLabels = 1U << 4U;
+constexpr quint32 dirtyKeyboardLabels = 1U << 5U;
+constexpr quint32 dirtyLabels = dirtyRulerLabels | dirtyKeyboardLabels;
 constexpr quint32 dirtyAll = dirtyGrid | dirtyContent | dirtyOverlay | dirtyPlayhead | dirtyLabels;
 constexpr double minPixelsPerQuarter = 4.0;
 constexpr double maxPixelsPerQuarter = 1024.0;
@@ -59,14 +63,27 @@ struct TrackVisual {
     QString color;
     int order{};
 };
+struct AssetVisual {
+    QString id;
+    QString contentHash;
+    double sampleRate{};
+    std::uint64_t frames{};
+};
 struct ClipVisual {
     QString id;
     QString trackId;
     QString patternId;
     QString assetId;
+    QString timebase{QStringLiteral("musical")};
     double start{};
     double length{4.0};
     double sourceOffset{};
+    double sourceRate{};
+    std::uint64_t sourceFrames{};
+    std::uint64_t sourceStartFrame{};
+    std::uint64_t sourceEndFrame{};
+    std::uint64_t absoluteFrameAnchor{};
+    std::uint64_t absoluteDurationFrames{};
     int transpose{};
     double gain{1.0};
     bool loop{};
@@ -85,7 +102,8 @@ struct SceneRoot final : QSGNode {
     QSGGeometryNode* content{};
     QSGGeometryNode* overlay{};
     QSGGeometryNode* playhead{};
-    QSGImageNode* labels{};
+    QSGImageNode* rulerLabels{};
+    QSGImageNode* keyboardLabels{};
 
     SceneRoot() {
         grid = geometryLayer();
@@ -98,9 +116,10 @@ struct SceneRoot final : QSGNode {
         appendChildNode(playhead);
     }
     ~SceneRoot() override {
-        if (labels && labels->texture()) {
-            delete labels->texture();
-        }
+        if (rulerLabels && rulerLabels->texture())
+            delete rulerLabels->texture();
+        if (keyboardLabels && keyboardLabels->texture())
+            delete keyboardLabels->texture();
     }
     static QSGGeometryNode* geometryLayer() {
         auto* node = new QSGGeometryNode;
@@ -131,6 +150,165 @@ double timeField(const QJsonObject& object, const QString& field, double fallbac
     const double result = timeValue(object.value(field));
     return std::isfinite(result) ? result : fallback;
 }
+struct TempoSegment {
+    double at{};
+    double bpm{120.0};
+};
+
+QVector<TempoSegment> tempoSegments(const QJsonObject& project) {
+    QVector<TempoSegment> segments;
+    for (const auto& value : project.value(QStringLiteral("tempo_map")).toArray()) {
+        const auto point = value.toObject();
+        const double at = timeField(point, QStringLiteral("at"));
+        const double bpm = point.value(QStringLiteral("bpm")).toDouble(120.0);
+        if (std::isfinite(at) && at >= 0.0 && std::isfinite(bpm) && bpm > 0.0)
+            segments.push_back({at, bpm});
+    }
+    std::stable_sort(segments.begin(), segments.end(),
+        [](const auto& left, const auto& right) { return left.at < right.at; });
+    if (segments.isEmpty() || segments.front().at > 0.0) segments.prepend({0.0, 120.0});
+    return segments;
+}
+
+long double secondsAtQuarter(const QJsonObject& project, double quarterNotes) {
+    if (!std::isfinite(quarterNotes)) return 0.0L;
+    const auto segments = tempoSegments(project);
+    long double seconds = 0.0L;
+    double cursor = 0.0;
+    double bpm = segments.front().bpm;
+    if (quarterNotes < 0.0)
+        return static_cast<long double>(quarterNotes) * 60.0L / bpm;
+    for (qsizetype index = 1; index < segments.size(); ++index) {
+        const auto& segment = segments[index];
+        if (segment.at >= quarterNotes) break;
+        if (segment.at > cursor) {
+            seconds += static_cast<long double>(segment.at - cursor) * 60.0L / bpm;
+            cursor = segment.at;
+        }
+        bpm = segment.bpm;
+    }
+    if (quarterNotes > cursor)
+        seconds += static_cast<long double>(quarterNotes - cursor) * 60.0L / bpm;
+    return seconds;
+}
+
+double quarterAtSeconds(const QJsonObject& project, long double seconds) {
+    if (!std::isfinite(static_cast<double>(seconds))) return 0.0;
+    const auto segments = tempoSegments(project);
+    if (seconds < 0.0L)
+        return static_cast<double>(seconds * segments.front().bpm / 60.0L);
+    long double cursorSeconds = 0.0L;
+    double cursorQuarter = 0.0;
+    double bpm = segments.front().bpm;
+    for (qsizetype index = 1; index < segments.size(); ++index) {
+        const auto& segment = segments[index];
+        const long double nextSeconds = cursorSeconds +
+            static_cast<long double>(segment.at - cursorQuarter) * 60.0L / bpm;
+        if (seconds < nextSeconds)
+            return cursorQuarter + static_cast<double>((seconds - cursorSeconds) * bpm / 60.0L);
+        cursorQuarter = segment.at;
+        cursorSeconds = nextSeconds;
+        bpm = segment.bpm;
+    }
+    return cursorQuarter + static_cast<double>((seconds - cursorSeconds) * bpm / 60.0L);
+}
+
+double projectSampleRate(const QJsonObject& project) {
+    const double rate = project.value(QStringLiteral("sample_rate")).toDouble(48000.0);
+    return std::isfinite(rate) && rate > 0.0 ? rate : 48000.0;
+}
+
+std::uint64_t roundedFrame(long double frames) {
+    if (!(frames > 0.0L)) return 0;
+    const long double maxFrame = static_cast<long double>(std::numeric_limits<std::uint64_t>::max());
+    if (frames >= maxFrame) return std::numeric_limits<std::uint64_t>::max();
+    return static_cast<std::uint64_t>(std::llround(frames));
+}
+
+std::uint64_t projectFrameAtQuarter(const QJsonObject& project, double quarterNotes) {
+    return roundedFrame(secondsAtQuarter(project, quarterNotes) * projectSampleRate(project));
+}
+
+double quarterAtProjectFrame(const QJsonObject& project, std::uint64_t frame) {
+    return quarterAtSeconds(project, static_cast<long double>(frame) / projectSampleRate(project));
+}
+
+std::uint64_t sourceFrameDelta(const ClipVisual& clip, const QJsonObject& project,
+                               double fromQuarter, double toQuarter) {
+    if (!std::isfinite(fromQuarter) || !std::isfinite(toQuarter) || clip.sourceRate <= 0.0)
+        return 0;
+    long double frames = 0.0L;
+    if (clip.timebase == QStringLiteral("absolute")) {
+        const auto from = projectFrameAtQuarter(project, fromQuarter);
+        const auto to = projectFrameAtQuarter(project, toQuarter);
+        if (to <= from) return 0;
+        frames = static_cast<long double>(to - from) * clip.sourceRate / projectSampleRate(project);
+    } else {
+        const long double elapsed = secondsAtQuarter(project, toQuarter) -
+                                    secondsAtQuarter(project, fromQuarter);
+        frames = elapsed * clip.sourceRate;
+    }
+    return roundedFrame(frames);
+}
+
+QJsonObject rationalTime(double quarterNotes) {
+    constexpr std::int64_t precision = 1'000'000;
+    if (!std::isfinite(quarterNotes) || quarterNotes <= 0.0)
+        return {{QStringLiteral("numerator"), 0}, {QStringLiteral("denominator"), 1}};
+    const long double scaled = static_cast<long double>(quarterNotes) * precision;
+    const auto numerator = static_cast<std::int64_t>(std::llround(std::min(
+        scaled, static_cast<long double>(std::numeric_limits<std::int64_t>::max()))));
+    const auto divisor = std::gcd(numerator, precision);
+    return {{QStringLiteral("numerator"), static_cast<qint64>(numerator / divisor)},
+            {QStringLiteral("denominator"), static_cast<qint64>(precision / divisor)}};
+}
+
+QJsonValue jsonFrame(std::uint64_t frame) {
+    return QJsonValue(static_cast<double>(frame));
+}
+std::uint64_t unsignedField(const QJsonObject& object, const QString& key, std::uint64_t fallback = 0) {
+    const double value = object.value(key).toDouble(std::numeric_limits<double>::quiet_NaN());
+    if (!std::isfinite(value) || value < 0.0 ||
+        value > static_cast<double>(std::numeric_limits<std::uint64_t>::max())) return fallback;
+    return static_cast<std::uint64_t>(std::llround(value));
+}
+std::uint64_t sourceEndFrame(const ClipVisual& clip) {
+    if (clip.sourceEndFrame == 0) return clip.sourceFrames;
+    return clip.sourceEndFrame;
+}
+
+std::uint64_t absoluteEndFrame(const ClipVisual& clip) {
+    if (clip.absoluteDurationFrames == 0 ||
+        clip.absoluteDurationFrames > std::numeric_limits<std::uint64_t>::max() - clip.absoluteFrameAnchor)
+        return 0;
+    return clip.absoluteFrameAnchor + clip.absoluteDurationFrames;
+}
+
+double clipEndQuarter(const ClipVisual& clip, const QJsonObject& project) {
+    if (clip.timebase == QStringLiteral("absolute")) {
+        const std::uint64_t endFrame = absoluteEndFrame(clip);
+        if (endFrame > clip.absoluteFrameAnchor) return quarterAtProjectFrame(project, endFrame);
+    }
+    return clip.start + clip.length;
+}
+
+std::uint64_t sourceFrameAtQuarter(const ClipVisual& clip, const QJsonObject& project,
+                                   double quarterNotes) {
+    if (clip.sourceRate <= 0.0 || quarterNotes <= clip.start) return clip.sourceStartFrame;
+    std::uint64_t delta = 0;
+    if (clip.timebase == QStringLiteral("absolute")) {
+        const std::uint64_t frame = projectFrameAtQuarter(project, quarterNotes);
+        if (frame <= clip.absoluteFrameAnchor) return clip.sourceStartFrame;
+        delta = roundedFrame(static_cast<long double>(frame - clip.absoluteFrameAnchor) *
+                             clip.sourceRate / projectSampleRate(project));
+    } else {
+        delta = sourceFrameDelta(clip, project, clip.start, quarterNotes);
+    }
+    if (delta > std::numeric_limits<std::uint64_t>::max() - clip.sourceStartFrame)
+        return std::numeric_limits<std::uint64_t>::max();
+    return clip.sourceStartFrame + delta;
+}
+
 
 QVector<NoteVisual> readNotes(const QJsonArray& array) {
     QVector<NoteVisual> result;
@@ -307,27 +485,34 @@ void appendMusicalGrid(QVector<Quad>& quads, double visibleStart, double scale, 
     }
 }
 
-QImage renderLabels(TimelineCanvas* item, bool piano, double xOrigin, double top, int rowHeight,
-                    int headerHeight, const QVector<SignatureVisual>& signatures,
-                    double visibleStart, double scale, double topPitch, double noteHeight,
-                    double velocityHeight, double textScale) {
-    const double ratio = item->window() ? item->window()->effectiveDevicePixelRatio() : 1.0;
-    const int imageWidth = std::max(1, static_cast<int>(std::ceil(item->width() * ratio)));
-    const int imageHeight = std::max(1, static_cast<int>(std::ceil(item->height() * ratio)));
+QImage transparentLabelStrip(double width, double height, double ratio) {
+    const int imageWidth = std::max(1, static_cast<int>(std::ceil(std::max(0.0, width) * ratio)));
+    const int imageHeight = std::max(1, static_cast<int>(std::ceil(std::max(0.0, height) * ratio)));
     QImage image(imageWidth, imageHeight, QImage::Format_ARGB32_Premultiplied);
-    Q_UNUSED(top);
     image.setDevicePixelRatio(ratio);
     image.fill(Qt::transparent);
+    return image;
+}
+
+QImage renderRulerLabels(TimelineCanvas* item, bool piano, double xOrigin, double rulerHeight,
+                         const QVector<SignatureVisual>& signatures, double visibleStart,
+                         double scale, double textScale) {
+    const double ratio = item->window() ? item->window()->effectiveDevicePixelRatio() : 1.0;
+    const double stripWidth = std::max(0.0, item->width() - xOrigin);
+    QImage image = transparentLabelStrip(stripWidth, rulerHeight, ratio);
     QPainter painter(&image);
     painter.setRenderHint(QPainter::TextAntialiasing, true);
     QFont font = painter.font();
     font.setPixelSize(std::max(8, static_cast<int>(std::lround((piano ? 12.0 : 13.0) * textScale))));
     painter.setFont(font);
-    QFontMetricsF metrics(painter.font());
-    const double rulerBaseline = (headerHeight - metrics.height()) * 0.5 + metrics.ascent();
+    const QFontMetricsF metrics(painter.font());
+    const double baseline = (rulerHeight - metrics.height()) * 0.5 + metrics.ascent();
+    const QRectF visibleBounds(0.0, 0.0, stripWidth, rulerHeight);
     painter.setPen(QColor("#eeeae3"));
-    const double end = visibleStart + std::max(0.0, item->width() - xOrigin) / scale;
+    const double safeScale = std::max(1e-6, scale);
+    const double end = visibleStart + stripWidth / safeScale;
     int barNumber = 1;
+    double lastLabelRight = -std::numeric_limits<double>::infinity();
     for (int segment = 0; segment < signatures.size(); ++segment) {
         const auto& sig = signatures[segment];
         if (segment > 0) {
@@ -339,45 +524,72 @@ QImage renderLabels(TimelineCanvas* item, bool piano, double xOrigin, double top
         const double segEnd = segment + 1 < signatures.size() ? signatures[segment + 1].at : end;
         const int offset = std::max(0, static_cast<int>(std::floor((visibleStart - sig.at) / barLength)));
         for (int i = offset; sig.at + i * barLength <= std::min(end, segEnd) + 1e-9; ++i) {
-            const double x = xOrigin + (sig.at + i * barLength - visibleStart) * scale;
-            painter.drawText(QPointF(x + 4.0, rulerBaseline), QString::number(barNumber + i));
+            const double x = (sig.at + i * barLength - visibleStart) * safeScale + 4.0;
+            const QString label = QString::number(barNumber + i);
+            const QRectF glyphBounds = metrics.tightBoundingRect(label).translated(x, baseline)
+                .adjusted(-0.5, -0.5, 0.5, 0.5);
+            if (visibleBounds.contains(glyphBounds) &&
+                glyphBounds.left() >= lastLabelRight + std::max(1.0, textScale)) {
+                painter.drawText(QPointF(x, baseline), label);
+                lastLabelRight = glyphBounds.right();
+            }
         }
     }
-    if (piano) {
-        const int bottomPitch = std::max(0, static_cast<int>(topPitch -
-            std::floor((item->height() - headerHeight - velocityHeight) / noteHeight)));
-        for (int pitch = static_cast<int>(topPitch); pitch >= bottomPitch; --pitch) {
-            if (pitch % 12 != 0) continue;
-            const double y = headerHeight + (topPitch - pitch) * noteHeight;
-            static const char* names[] = {"C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"};
-            painter.setPen(QColor("#d3d1cc"));
-            const double baseline = y + noteHeight * 0.5 + (metrics.ascent() - metrics.descent()) * 0.5;
-            painter.drawText(QRectF(3.0, baseline - metrics.ascent(), xOrigin - 6.0, metrics.height()),
-                             Qt::AlignVCenter | Qt::AlignRight,
-                             QString::fromLatin1(names[pitch % 12]) + QString::number(pitch / 12 - 1));
-        }
-    }
-    Q_UNUSED(rowHeight);
     painter.end();
     return image;
 }
 
-void setLabelImage(SceneRoot* root, QQuickWindow* window, const QImage& image, const QRectF& rect) {
+QImage renderKeyboardLabels(TimelineCanvas* item, double keyboardWidth, double rulerHeight,
+                            double velocityHeight, double topPitch, double noteHeight,
+                            double textScale) {
+    const double ratio = item->window() ? item->window()->effectiveDevicePixelRatio() : 1.0;
+    const double contentHeight = std::max(0.0, item->height() - rulerHeight - velocityHeight);
+    QImage image = transparentLabelStrip(keyboardWidth, contentHeight, ratio);
+    if (noteHeight <= 0.0) return image;
+    QPainter painter(&image);
+    painter.setRenderHint(QPainter::TextAntialiasing, true);
+    QFont font = painter.font();
+    font.setPixelSize(std::max(8, static_cast<int>(std::lround(12.0 * textScale))));
+    painter.setFont(font);
+    const QFontMetricsF metrics(painter.font());
+    const int top = std::clamp(static_cast<int>(std::lround(topPitch)), 0, 127);
+    const int bottom = std::max(0, static_cast<int>(top -
+        std::floor(contentHeight / noteHeight)));
+    static const char* names[] = {"C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"};
+    painter.setPen(QColor("#d3d1cc"));
+    const QRectF visibleBounds(0.0, 0.0, keyboardWidth, contentHeight);
+    for (int pitch = top; pitch >= bottom; --pitch) {
+        if (pitch % 12 != 0) continue;
+        const double y = (top - pitch) * noteHeight;
+        const double baseline = y + noteHeight * 0.5 + (metrics.ascent() - metrics.descent()) * 0.5;
+        const QString label = QString::fromLatin1(names[pitch % 12]) + QString::number(pitch / 12 - 1);
+        const double textX = keyboardWidth - 3.0 - metrics.horizontalAdvance(label);
+        const QRectF glyphBounds = metrics.tightBoundingRect(label).translated(textX, baseline)
+            .adjusted(-0.5, -0.5, 0.5, 0.5);
+        if (visibleBounds.contains(glyphBounds))
+            painter.drawText(QPointF(textX, baseline), label);
+    }
+    painter.end();
+    return image;
+}
+
+void setLabelImage(SceneRoot* root, QSGImageNode*& labelNode, QQuickWindow* window,
+                   const QImage& image, const QRectF& rect) {
     if (!window) return;
     QSGTexture* next = window->createTextureFromImage(image);
     if (!next) return;
-    if (!root->labels) {
-        root->labels = window->createImageNode();
-        if (!root->labels) { delete next; return; }
-        root->labels->setOwnsTexture(false);
-        root->labels->setFlag(QSGNode::OwnedByParent, true);
+    if (!labelNode) {
+        labelNode = window->createImageNode();
+        if (!labelNode) { delete next; return; }
+        labelNode->setOwnsTexture(false);
+        labelNode->setFlag(QSGNode::OwnedByParent, true);
     }
-    QSGTexture* old = root->labels->texture();
-    root->labels->setTexture(next);
+    QSGTexture* old = labelNode->texture();
+    labelNode->setTexture(next);
     if (old) delete old;
-    root->labels->setRect(rect);
-    root->labels->markDirty(QSGNode::DirtyMaterial);
-    if (!root->labels->parent()) root->appendChildNode(root->labels);
+    labelNode->setRect(rect);
+    labelNode->markDirty(QSGNode::DirtyMaterial);
+    if (!labelNode->parent()) root->appendChildNode(labelNode);
 }
 
 bool isWhiteKey(int pitchClass) {
@@ -388,12 +600,13 @@ bool isWhiteKey(int pitchClass) {
 } // namespace
 
 struct TimelineCanvas::Private {
-    enum class Drag { none, pan, scrub, loop, select, clipMove, clipResize, clipCreate,
-                      noteMove, noteResize, noteVelocity, noteCreate };
+    enum class Drag { none, pan, scrub, loop, select, clipMove, clipResize, clipTrimLeft,
+                      clipTrimRight, clipCreate, noteMove, noteResize, noteVelocity, noteCreate };
     QJsonObject project;
     QJsonObject waveforms;
     QVector<TrackVisual> tracks;
     QVector<ClipVisual> clips;
+    QHash<QString, AssetVisual> assets;
     QHash<QString, int> clipIndex;
     QHash<QString, int> trackIndex;
     QHash<QString, PatternVisual> patterns;
@@ -443,6 +656,12 @@ struct TimelineCanvas::Private {
     double endTime{};
     double initialStart{};
     double initialLength{};
+    std::uint64_t initialSourceStartFrame{};
+    std::uint64_t initialSourceEndFrame{};
+    std::uint64_t initialAbsoluteFrameAnchor{};
+    std::uint64_t initialAbsoluteDurationFrames{};
+    std::uint64_t previewSourceStartFrame{};
+    std::uint64_t previewSourceEndFrame{};
     double previewDeltaStart{};
     double previewDeltaLength{};
     int previewPitchDelta{};
@@ -468,6 +687,7 @@ void ensureProjectCache(TimelineCanvas::Private& d) {
     if (d.cacheValid) return;
     d.tracks.clear();
     d.clips.clear();
+    d.assets.clear();
     d.clipIndex.clear();
     d.trackIndex.clear();
     d.patterns.clear();
@@ -485,6 +705,20 @@ void ensureProjectCache(TimelineCanvas::Private& d) {
         return left.order < right.order || (left.order == right.order && left.id < right.id);
     });
     for (int i = 0; i < d.tracks.size(); ++i) d.trackIndex.insert(d.tracks[i].id, i);
+    for (const auto& value : d.project.value(QStringLiteral("assets")).toArray()) {
+        const auto object = value.toObject();
+        AssetVisual asset;
+        asset.id = object.value(QStringLiteral("id")).toString();
+        asset.contentHash = object.value(QStringLiteral("content_hash")).toString();
+        asset.sampleRate = object.value(QStringLiteral("sample_rate")).toDouble();
+        asset.frames = unsignedField(object, QStringLiteral("frames"));
+        const auto peaks = d.waveforms.value(asset.id).toObject();
+        const double peakRate = peaks.value(QStringLiteral("source_sample_rate")).toDouble();
+        const std::uint64_t peakFrames = unsignedField(peaks, QStringLiteral("source_frame_count"));
+        if (peakRate > 0.0 && std::isfinite(peakRate)) asset.sampleRate = peakRate;
+        if (peakFrames > 0) asset.frames = peakFrames;
+        if (!asset.id.isEmpty()) d.assets.insert(asset.id, std::move(asset));
+    }
     const auto patterns = d.project.value(QStringLiteral("patterns")).toArray();
     d.patterns.reserve(patterns.size());
     for (const auto& value : patterns) {
@@ -501,14 +735,44 @@ void ensureProjectCache(TimelineCanvas::Private& d) {
     d.clips.reserve(clips.size());
     for (const auto& value : clips) {
         const auto object = value.toObject();
+        const QString timebase = object.value(QStringLiteral("timebase")).toString(QStringLiteral("musical"));
         const double length = timeField(object, QStringLiteral("length"), 4.0);
         const double start = timeField(object, QStringLiteral("start"));
-        if (length <= 0.0 || !std::isfinite(start) || !std::isfinite(length)) continue;
-        d.clips.push_back({object.value(QStringLiteral("id")).toString(),
-            object.value(QStringLiteral("track_id")).toString(), object.value(QStringLiteral("pattern_id")).toString(),
-            object.value(QStringLiteral("asset_id")).toString(), start, length,
-            timeField(object, QStringLiteral("source_offset")), object.value(QStringLiteral("transpose")).toInt(),
-            object.value(QStringLiteral("gain")).toDouble(1.0), object.value(QStringLiteral("loop")).toBool()});
+        if (timebase != QStringLiteral("absolute") &&
+            (length <= 0.0 || !std::isfinite(start) || !std::isfinite(length))) continue;
+        ClipVisual clip;
+        clip.id = object.value(QStringLiteral("id")).toString();
+        clip.trackId = object.value(QStringLiteral("track_id")).toString();
+        clip.patternId = object.value(QStringLiteral("pattern_id")).toString();
+        clip.assetId = object.value(QStringLiteral("asset_id")).toString();
+        clip.timebase = timebase;
+        clip.start = start;
+        clip.length = length;
+        clip.sourceOffset = timeField(object, QStringLiteral("source_offset"));
+        clip.sourceStartFrame = unsignedField(object, QStringLiteral("source_start_frame"));
+        clip.sourceEndFrame = unsignedField(object, QStringLiteral("source_end_frame"));
+        clip.absoluteFrameAnchor = unsignedField(object, QStringLiteral("absolute_frame_anchor"));
+        clip.absoluteDurationFrames = unsignedField(object, QStringLiteral("absolute_duration_frames"));
+        clip.transpose = object.value(QStringLiteral("transpose")).toInt();
+        clip.gain = object.value(QStringLiteral("gain")).toDouble(1.0);
+        clip.loop = object.value(QStringLiteral("loop")).toBool();
+        const auto asset = d.assets.constFind(clip.assetId);
+        if (asset != d.assets.cend()) {
+            clip.sourceRate = asset->sampleRate;
+            clip.sourceFrames = asset->frames;
+        } else {
+            const auto waveform = d.waveforms.value(clip.assetId).toObject();
+            clip.sourceRate = waveform.value(QStringLiteral("source_sample_rate")).toDouble();
+            clip.sourceFrames = unsignedField(waveform, QStringLiteral("source_frame_count"));
+        }
+        if (clip.timebase == QStringLiteral("absolute")) {
+            const std::uint64_t endFrame = absoluteEndFrame(clip);
+            if (endFrame <= clip.absoluteFrameAnchor) continue;
+            clip.start = quarterAtProjectFrame(d.project, clip.absoluteFrameAnchor);
+            clip.length = quarterAtProjectFrame(d.project, endFrame) - clip.start;
+            if (!std::isfinite(clip.length) || clip.length <= 0.0) continue;
+        }
+        d.clips.push_back(std::move(clip));
     }
     std::stable_sort(d.clips.begin(), d.clips.end(), [](const auto& left, const auto& right) {
         return left.start < right.start || (left.start == right.start && left.id < right.id);
@@ -518,15 +782,15 @@ void ensureProjectCache(TimelineCanvas::Private& d) {
 }
 
 QColor trackColor(const TimelineCanvas::Private& d, int trackIndex, const TrackVisual* track) {
+    if (track) {
+        const QColor color(track->color);
+        if (color.isValid()) return color;
+    }
     if (trackIndex >= 0 && trackIndex < d.trackColors.size()) {
         const QColor color = d.trackColors[trackIndex].value<QColor>();
         if (color.isValid()) return color;
         const QColor parsed(d.trackColors[trackIndex].toString());
         if (parsed.isValid()) return parsed;
-    }
-    if (track) {
-        const QColor color(track->color);
-        if (color.isValid()) return color;
     }
     return paletteColor(std::max(0, trackIndex));
 }
@@ -554,9 +818,8 @@ bool canMoveSelectionToTrack(TimelineCanvas::Private& d, int track) {
     const QString targetKind = d.tracks[track].kind;
     for (const auto& clip : d.clips) {
         if (!d.selected.contains(clip.id)) continue;
-        const QString requiredKind = clip.assetId.isEmpty()
-            ? QStringLiteral("instrument") : QStringLiteral("audio");
-        if (targetKind != requiredKind) return false;
+        const int sourceTrack = d.trackIndex.value(clip.trackId, -1);
+        if (sourceTrack < 0 || d.tracks[sourceTrack].kind != targetKind) return false;
     }
     return true;
 }
@@ -656,28 +919,77 @@ void arrangeContent(QVector<Quad>& quads, TimelineCanvas* item, TimelineCanvas::
         appendRect(quads, clipRect, body, bounds);
         if (clip.id == d.targetId && d.drag == TimelineCanvas::Private::Drag::clipCreate)
             appendRect(quads, clipRect, QColor(0xff, 0xbd, 0x63, 70), bounds);
-        // A waveform appears only when actual peak data was supplied for this asset.
-        if (!clip.assetId.isEmpty()) {
-            const QJsonArray peaks = d.waveforms.value(clip.assetId).toArray();
-            if (!peaks.isEmpty()) {
-                const double center = top + height * 0.5;
-                const double maxAmp = height * 0.43;
-                for (int i = 0; i < peaks.size(); ++i) {
-                    double low = 0.0, high = 0.0;
-                    if (peaks[i].isObject()) {
-                        const auto peak = peaks[i].toObject();
-                        low = peak.value(QStringLiteral("min")).toDouble();
-                        high = peak.value(QStringLiteral("max")).toDouble();
+        if (!clip.assetId.isEmpty() && clip.sourceFrames > 0) {
+            const QJsonValue waveform = d.waveforms.value(clip.assetId);
+            const QJsonObject waveformInfo = waveform.toObject();
+            const QJsonArray peaks = waveform.isArray() ? waveform.toArray()
+                : waveformInfo.value(QStringLiteral("peaks")).toArray();
+            const std::uint64_t firstPeakFrame = unsignedField(waveformInfo, QStringLiteral("first_frame"));
+            const std::uint64_t peakFrameCount = unsignedField(waveformInfo,
+                QStringLiteral("frame_count"), clip.sourceFrames);
+            const std::uint64_t sourceStartFrame =
+                clip.id == d.targetId && (d.drag == TimelineCanvas::Private::Drag::clipTrimLeft ||
+                                          d.drag == TimelineCanvas::Private::Drag::clipTrimRight)
+                    ? d.previewSourceStartFrame : clip.sourceStartFrame;
+            const std::uint64_t storedEnd = clip.id == d.targetId &&
+                (d.drag == TimelineCanvas::Private::Drag::clipTrimLeft ||
+                 d.drag == TimelineCanvas::Private::Drag::clipTrimRight)
+                    ? d.previewSourceEndFrame : clip.sourceEndFrame;
+            const std::uint64_t sourceEndFrame = storedEnd > sourceStartFrame
+                ? storedEnd : clip.sourceFrames;
+            const std::uint64_t sourceSpan = sourceEndFrame > sourceStartFrame
+                ? sourceEndFrame - sourceStartFrame : 0;
+            if (!peaks.isEmpty() && sourceSpan > 0 && peakFrameCount > 0) {
+                const double maxAmp = height * 0.24;
+                const double leftCenter = top + height * 0.30;
+                const double rightCenter = top + height * 0.70;
+                const QColor waveformColor = d.tracks[row].kind == QStringLiteral("reference")
+                    ? QColor(0xc2, 0xa9, 0xe6, 225) : QColor(0xa5, 0xd3, 0xc0, 225);
+                for (qsizetype i = 0; i < peaks.size(); ++i) {
+                    const QJsonValue peakValue = peaks[i];
+                    const QJsonObject peak = peakValue.toObject();
+                    const std::uint64_t defaultBinStart = firstPeakFrame +
+                        peakFrameCount * static_cast<std::uint64_t>(i) / static_cast<std::uint64_t>(peaks.size());
+                    const std::uint64_t defaultBinEnd = firstPeakFrame +
+                        peakFrameCount * static_cast<std::uint64_t>(i + 1) / static_cast<std::uint64_t>(peaks.size());
+                    const std::uint64_t binStart = unsignedField(peak, QStringLiteral("start_frame"), defaultBinStart);
+                    const std::uint64_t binLength = unsignedField(peak, QStringLiteral("frames"),
+                        defaultBinEnd > defaultBinStart ? defaultBinEnd - defaultBinStart : 0);
+                    if (binLength == 0 || binStart > std::numeric_limits<std::uint64_t>::max() - binLength) continue;
+                    const std::uint64_t binEnd = binStart + binLength;
+                    const std::uint64_t visibleSourceStart = std::max(sourceStartFrame, binStart);
+                    const std::uint64_t visibleSourceEnd = std::min(sourceEndFrame, binEnd);
+                    if (visibleSourceEnd <= visibleSourceStart) continue;
+                    const double x0 = x + static_cast<double>(visibleSourceStart - sourceStartFrame) /
+                        static_cast<double>(sourceSpan) * width;
+                    const double x1 = x + static_cast<double>(visibleSourceEnd - sourceStartFrame) /
+                        static_cast<double>(sourceSpan) * width;
+                    double minLeft = 0.0, maxLeft = 0.0, minRight = 0.0, maxRight = 0.0;
+                    if (peakValue.isDouble()) {
+                        const double amplitude = std::abs(peakValue.toDouble());
+                        minLeft = minRight = -amplitude;
+                        maxLeft = maxRight = amplitude;
+                    } else if (peak.contains(QStringLiteral("min_left"))) {
+                        minLeft = peak.value(QStringLiteral("min_left")).toDouble();
+                        maxLeft = peak.value(QStringLiteral("max_left")).toDouble();
+                        minRight = peak.value(QStringLiteral("min_right")).toDouble(minLeft);
+                        maxRight = peak.value(QStringLiteral("max_right")).toDouble(maxLeft);
                     } else {
-                        high = std::abs(peaks[i].toDouble());
-                        low = -high;
+                        minLeft = peak.value(QStringLiteral("min")).toDouble();
+                        maxLeft = peak.value(QStringLiteral("max")).toDouble();
+                        minRight = minLeft;
+                        maxRight = maxLeft;
                     }
-                    if (!std::isfinite(low) || !std::isfinite(high)) continue;
-                    const double px = x + (static_cast<double>(i) + 0.5) * width / peaks.size();
-                    const double ampTop = center - std::clamp(high, -1.0, 1.0) * maxAmp;
-                    const double ampBottom = center - std::clamp(low, -1.0, 1.0) * maxAmp;
-                    appendRect(quads, QRectF(px, ampTop, std::max(1.0, width / peaks.size()), ampBottom - ampTop),
-                               QColor(0xa5, 0xd3, 0xc0, 210), bounds);
+                    if (!std::isfinite(minLeft) || !std::isfinite(maxLeft) ||
+                        !std::isfinite(minRight) || !std::isfinite(maxRight)) continue;
+                    const double leftTop = leftCenter - std::clamp(maxLeft, -1.0, 1.0) * maxAmp;
+                    const double leftBottom = leftCenter - std::clamp(minLeft, -1.0, 1.0) * maxAmp;
+                    const double rightTop = rightCenter - std::clamp(maxRight, -1.0, 1.0) * maxAmp;
+                    const double rightBottom = rightCenter - std::clamp(minRight, -1.0, 1.0) * maxAmp;
+                    appendRect(quads, QRectF(x0, leftTop, std::max(1.0, x1 - x0), leftBottom - leftTop),
+                               waveformColor, bounds);
+                    appendRect(quads, QRectF(x0, rightTop, std::max(1.0, x1 - x0), rightBottom - rightTop),
+                               waveformColor, bounds);
                 }
             }
         }
@@ -715,6 +1027,16 @@ void arrangeContent(QVector<Quad>& quads, TimelineCanvas* item, TimelineCanvas::
         appendLineY(quads, x, top + height - 1.0, width, QColor(0x0e, 0x11, 0x15, 190), bounds, 1.0);
         appendLineX(quads, x, top, height, QColor(color.lighter(145)), bounds, 1.0);
         appendLineX(quads, x + width - 1.0, top, height, QColor(0x0e, 0x11, 0x15, 210), bounds, 1.0);
+        if (!clip.assetId.isEmpty() && clip.sourceRate > 0.0 && clip.sourceFrames > 0 &&
+            sourceEndFrame(clip) > clip.sourceStartFrame) {
+            const double gripWidth = std::min(width * 0.5, std::max(2.0, 2.0 * d.textScale));
+            const double gripHeight = std::min(height * 0.65, std::max(6.0, 14.0 * d.densityScale));
+            const double gripTop = top + (height - gripHeight) * 0.5;
+            const QColor gripColor = d.tracks[row].kind == QStringLiteral("reference")
+                ? QColor("#d2b9f4") : QColor("#d0e6dc");
+            appendRect(quads, QRectF(x, gripTop, gripWidth, gripHeight), gripColor, bounds);
+            appendRect(quads, QRectF(x + width - gripWidth, gripTop, gripWidth, gripHeight), gripColor, bounds);
+        }
         if (isSelected(d, clip.id)) {
             appendLineY(quads, x, top, width, accent, bounds, 2.0);
             appendLineY(quads, x, top + height - 2.0, width, accent, bounds, 2.0);
@@ -737,30 +1059,56 @@ void arrangeContent(QVector<Quad>& quads, TimelineCanvas* item, TimelineCanvas::
         appendLineX(quads, x + width - 1.5, top, height, accent, bounds, 1.5);
     }
 }
+QRectF pianoContentBounds(QQuickItem* item, const TimelineCanvas::Private& d) {
+    const double left = std::clamp(d.keyboardWidth, 0.0, item->width());
+    const double top = std::clamp(d.rulerHeight, 0.0, item->height());
+    const double bottom = std::clamp(item->height() - d.velocityLaneHeight, top, item->height());
+    return QRectF(left, top, std::max(0.0, item->width() - left), std::max(0.0, bottom - top));
+}
+
+QRectF pianoVelocityBounds(QQuickItem* item, const TimelineCanvas::Private& d) {
+    const QRectF content = pianoContentBounds(item, d);
+    const double bottom = content.bottom();
+    return QRectF(content.left(), bottom, content.width(),
+                  std::max(0.0, item->height() - bottom));
+}
+
+QRectF pianoGridContentBounds(QQuickItem* item, const TimelineCanvas::Private& d) {
+    const QRectF content = pianoContentBounds(item, d);
+    return QRectF(0.0, content.top(), item->width(), content.height());
+}
+bool containsHalfOpen(const QRectF& bounds, const QPointF& point) {
+    return point.x() >= bounds.left() && point.x() < bounds.right() &&
+           point.y() >= bounds.top() && point.y() < bounds.bottom();
+}
 
 void pianoGrid(QVector<Quad>& quads, TimelineCanvas* item, TimelineCanvas::Private& d,
                const QRectF& bounds) {
     ensureProjectCache(d);
-    const double bottom = item->height() - d.velocityLaneHeight;
+    const QRectF noteBounds = pianoContentBounds(item, d).intersected(bounds);
+    const QRectF keyboardBounds = QRectF(0.0, noteBounds.top(), d.keyboardWidth,
+                                         noteBounds.height()).intersected(bounds);
+    const QRectF rowBounds = pianoGridContentBounds(item, d).intersected(bounds);
+    const double bottom = noteBounds.bottom();
     appendRect(quads, QRectF(0, 0, item->width(), item->height()), QColor("#181b20"), bounds);
     appendRect(quads, QRectF(0, 0, item->width(), d.rulerHeight), QColor("#20242a"), bounds);
     appendLineY(quads, 0, d.rulerHeight, item->width(), QColor("#3b4048"), bounds, 1.0, d.devicePixelRatio);
     const int minPitch = std::max(0, static_cast<int>(std::ceil(
-        d.topPitch - (bottom - d.rulerHeight) / std::max(1.0, d.noteHeight))));
+        d.topPitch - noteBounds.height() / std::max(1.0, d.noteHeight))));
     for (int pitch = minPitch; pitch <= d.topPitch; ++pitch) {
         const double y = d.rulerHeight + (d.topPitch - pitch) * d.noteHeight;
         const bool white = isWhiteKey(pitch % 12);
         appendRect(quads, QRectF(0, y, d.keyboardWidth, d.noteHeight),
-                   white ? QColor("#292d34") : QColor("#20242a"), bounds);
+                   white ? QColor("#292d34") : QColor("#20242a"), keyboardBounds);
         appendRect(quads, QRectF(d.keyboardWidth, y, item->width() - d.keyboardWidth, d.noteHeight),
-                   white ? QColor(0x22, 0x25, 0x2b, 255) : QColor(0x1c, 0x1f, 0x25, 255), bounds);
+                   white ? QColor(0x22, 0x25, 0x2b, 255) : QColor(0x1c, 0x1f, 0x25, 255), noteBounds);
         appendLineY(quads, 0, y + d.noteHeight - 1.0, item->width(), QColor(0x68, 0x6e, 0x79, 62),
-                    bounds, 1.0, d.devicePixelRatio);
+                    rowBounds, 1.0, d.devicePixelRatio);
     }
     appendMusicalGrid(quads, d.visibleStart, d.pixelsPerQuarter, d.keyboardWidth, item->width(),
                       d.rulerHeight, bottom, d.signatures, bounds, d.devicePixelRatio);
-    appendLineX(quads, d.keyboardWidth, d.rulerHeight, item->height() - d.rulerHeight,
-                QColor("#444a54"), bounds, 1.0, d.devicePixelRatio);
+    appendLineX(quads, d.keyboardWidth, d.rulerHeight, std::max(0.0, bottom - d.rulerHeight),
+                QColor("#444a54"), rowBounds, 1.0, d.devicePixelRatio);
     appendRect(quads, QRectF(0, bottom, item->width(), d.velocityLaneHeight), QColor("#1b1e24"), bounds);
     appendLineY(quads, 0, bottom, item->width(), QColor("#424750"), bounds, 1.0, d.devicePixelRatio);
 }
@@ -800,13 +1148,9 @@ void pianoContent(QVector<Quad>& quads, TimelineCanvas* item, TimelineCanvas::Pr
     const auto* clip = activeClip(d);
     const auto* pattern = activePattern(d);
     if (!clip || !pattern) return;
-    const double bottom = item->height() - d.velocityLaneHeight;
-    const QRectF noteBounds = QRectF(d.keyboardWidth, d.rulerHeight,
-        std::max(0.0, item->width() - d.keyboardWidth),
-        std::max(0.0, bottom - d.rulerHeight)).intersected(bounds);
-    const QRectF velocityBounds = QRectF(d.keyboardWidth, bottom,
-        std::max(0.0, item->width() - d.keyboardWidth),
-        std::max(0.0, item->height() - bottom)).intersected(bounds);
+    const QRectF noteBounds = pianoContentBounds(item, d).intersected(bounds);
+    const QRectF velocityBounds = pianoVelocityBounds(item, d).intersected(bounds);
+    const double bottom = noteBounds.bottom();
     const double visibleEnd = d.visibleStart +
         std::max(0.0, item->width() - d.keyboardWidth) / d.pixelsPerQuarter;
     const double patternOffset = clip->start - clip->sourceOffset;
@@ -875,13 +1219,6 @@ void appendPianoSelection(QVector<Quad>& quads, TimelineCanvas* item, TimelineCa
                        item->height() - d.velocityLaneHeight, bounds);
 }
 
-QImage labelsFor(TimelineCanvas* item, TimelineCanvas::Private& d, bool piano) {
-    ensureProjectCache(d);
-    return renderLabels(item, piano, piano ? d.keyboardWidth : 0.0,
-        0.0, static_cast<int>(d.rowHeight), static_cast<int>(piano ? d.rulerHeight : d.headerHeight),
-        d.signatures, d.visibleStart, d.pixelsPerQuarter, d.topPitch, d.noteHeight, d.velocityLaneHeight,
-        d.textScale);
-}
 
 void refreshScene(TimelineCanvas* item, TimelineCanvas::Private& d, SceneRoot* root) {
     const QRectF bounds(0.0, 0.0, item->width(), item->height());
@@ -912,9 +1249,23 @@ void refreshScene(TimelineCanvas* item, TimelineCanvas::Private& d, SceneRoot* r
         appendLineX(quads, x, y, item->height() - y, accent, bounds, 1.6, d.devicePixelRatio);
         updateGeometry(root->playhead, quads);
     }
-    if ((dirty & dirtyLabels) && item->window()) {
+    if (item->window() && (dirty & dirtyRulerLabels)) {
         const bool piano = qobject_cast<PianoRollCanvas*>(item) != nullptr;
-        setLabelImage(root, item->window(), labelsFor(item, d, piano), bounds);
+        ensureProjectCache(d);
+        const double xOrigin = piano ? d.keyboardWidth : 0.0;
+        const double rulerHeight = piano ? d.rulerHeight : d.headerHeight;
+        const QRectF rulerRect(xOrigin, 0.0, std::max(0.0, item->width() - xOrigin), rulerHeight);
+        const QImage rulerImage = renderRulerLabels(item, piano, xOrigin, rulerHeight,
+            d.signatures, d.visibleStart, d.pixelsPerQuarter, d.textScale);
+        setLabelImage(root, root->rulerLabels, item->window(), rulerImage, rulerRect);
+    }
+    if (item->window() && (dirty & dirtyKeyboardLabels) &&
+        qobject_cast<PianoRollCanvas*>(item)) {
+        const QRectF keyboardRect(0.0, d.rulerHeight, d.keyboardWidth,
+            std::max(0.0, item->height() - d.rulerHeight - d.velocityLaneHeight));
+        const QImage keyboardImage = renderKeyboardLabels(item, d.keyboardWidth, d.rulerHeight,
+            d.velocityLaneHeight, d.topPitch, d.noteHeight, d.textScale);
+        setLabelImage(root, root->keyboardLabels, item->window(), keyboardImage, keyboardRect);
     }
     d.dirty = 0;
 }
@@ -948,7 +1299,31 @@ QJsonObject TimelineCanvas::waveformPeaks() const { return d->waveforms; }
 void TimelineCanvas::setWaveformPeaks(const QJsonObject& value) {
     if (d->waveforms == value) return;
     d->waveforms = value;
-    markDirty(*d, dirtyContent);
+    if (d->cacheValid) {
+        for (auto it = d->assets.begin(); it != d->assets.end(); ++it) {
+            const auto waveform = value.value(it.key()).toObject();
+            const double rate = waveform.value(QStringLiteral("source_sample_rate")).toDouble();
+            const std::uint64_t frames = unsignedField(waveform, QStringLiteral("source_frame_count"));
+            if ((rate > 0.0 && std::isfinite(rate) && !qFuzzyCompare(it->sampleRate, rate)) ||
+                (frames > 0 && it->frames != frames)) {
+                d->cacheValid = false;
+                break;
+            }
+        }
+    }
+    if (d->cacheValid) {
+        for (const auto& clip : d->clips) {
+            const auto waveform = value.value(clip.assetId).toObject();
+            const double rate = waveform.value(QStringLiteral("source_sample_rate")).toDouble();
+            const std::uint64_t frames = unsignedField(waveform, QStringLiteral("source_frame_count"));
+            if ((rate > 0.0 && std::isfinite(rate) && !qFuzzyCompare(clip.sourceRate, rate)) ||
+                (frames > 0 && clip.sourceFrames != frames)) {
+                d->cacheValid = false;
+                break;
+            }
+        }
+    }
+    markDirty(*d, d->cacheValid ? dirtyContent : dirtyAll);
     update();
     emit waveformPeaksChanged();
 }
@@ -958,7 +1333,7 @@ void TimelineCanvas::setPixelsPerQuarter(double value) {
     value = std::clamp(value, minPixelsPerQuarter, maxPixelsPerQuarter);
     if (qFuzzyCompare(d->pixelsPerQuarter, value)) return;
     d->pixelsPerQuarter = value;
-    markDirty(*d, dirtyGrid | dirtyContent | dirtyOverlay | dirtyPlayhead | dirtyLabels);
+    markDirty(*d, dirtyGrid | dirtyContent | dirtyOverlay | dirtyPlayhead | dirtyRulerLabels);
     update();
     emit viewportChanged();
 }
@@ -966,7 +1341,7 @@ double TimelineCanvas::visibleStartQuarterNotes() const noexcept { return d->vis
 void TimelineCanvas::setVisibleStartQuarterNotes(double value) {
     if (!std::isfinite(value) || qFuzzyCompare(d->visibleStart + 1.0, value + 1.0)) return;
     d->visibleStart = value;
-    markDirty(*d, dirtyGrid | dirtyContent | dirtyOverlay | dirtyPlayhead | dirtyLabels);
+    markDirty(*d, dirtyGrid | dirtyContent | dirtyOverlay | dirtyPlayhead | dirtyRulerLabels);
     update();
     emit viewportChanged();
 }
@@ -1102,7 +1477,7 @@ void TimelineCanvas::zoomAt(double factor, double localX) {
     if (qFuzzyCompare(next, d->pixelsPerQuarter)) return;
     d->pixelsPerQuarter = next;
     d->visibleStart = anchor - (localX - origin) / next;
-    markDirty(*d, dirtyAll);
+    markDirty(*d, dirtyGrid | dirtyContent | dirtyOverlay | dirtyPlayhead | dirtyRulerLabels);
     update();
     emit viewportChanged();
     double vertical = 0.0;
@@ -1335,6 +1710,18 @@ bool TimelineCanvas::mouseDoubleClickAt(const QPointF&, Qt::MouseButton, Qt::Key
 bool TimelineCanvas::keyPressForCanvas(QKeyEvent*) { return false; }
 void TimelineCanvas::invalidateProjectCache() {
     d->cacheValid = false;
+    if (d->project.value(QStringLiteral("tracks")).toArray().isEmpty()) {
+        if (!d->gestureId.isEmpty()) finishGesture(false);
+        d->selected.clear();
+        d->selectionStart = d->selectionEnd = 0.0;
+        d->selectionRect = {};
+        d->targetId.clear();
+        d->targetPatternId.clear();
+        d->startTrack = d->currentTrack = -1;
+        d->drag = Private::Drag::none;
+        d->previewDeltaStart = d->previewDeltaLength = 0.0;
+        d->previewSourceStartFrame = d->previewSourceEndFrame = 0;
+    }
     markDirty(*d, dirtyAll);
     update();
 }
@@ -1344,14 +1731,14 @@ double ArrangementCanvas::rowHeight() const noexcept { return d->rowHeight; }
 void ArrangementCanvas::setRowHeight(double value) {
     if (!std::isfinite(value) || value < 10.0 || qFuzzyCompare(d->rowHeight, value)) return;
     d->rowHeight = value;
-    markDirty(*d, dirtyGrid | dirtyContent | dirtyOverlay | dirtyLabels);
+    markDirty(*d, dirtyGrid | dirtyContent | dirtyOverlay);
     update(); emit layoutChanged();
 }
 double ArrangementCanvas::headerHeight() const noexcept { return d->headerHeight; }
 void ArrangementCanvas::setHeaderHeight(double value) {
     if (!std::isfinite(value) || value < 16.0 || qFuzzyCompare(d->headerHeight, value)) return;
     d->headerHeight = value;
-    markDirty(*d, dirtyGrid | dirtyContent | dirtyOverlay | dirtyLabels);
+    markDirty(*d, dirtyGrid | dirtyContent | dirtyOverlay | dirtyRulerLabels);
     update(); emit layoutChanged();
 }
 double ArrangementCanvas::scrollY() const noexcept { return d->scrollY; }
@@ -1369,7 +1756,65 @@ void ArrangementCanvas::setTrackColors(const QVariantList& colors) {
     update(); emit layoutChanged();
 }
 void ArrangementCanvas::openSelectedClip() {
-    if (!d->selected.isEmpty()) openClipRequested(d->selected.last(), d->independentCopy ? QStringLiteral("this_copy") : QStringLiteral("shared"));
+    if (d->selected.isEmpty()) return;
+    ensureProjectCache(*d);
+    const QString clipId = d->selected.last();
+    const int index = d->clipIndex.value(clipId, -1);
+    const bool audio = index >= 0 && !d->clips[index].assetId.isEmpty();
+    const QString scope = audio ? QStringLiteral("audio") :
+        d->independentCopy ? QStringLiteral("this_copy") : QStringLiteral("shared");
+    emit openClipRequested(clipId, scope);
+}
+bool ArrangementCanvas::splitSelectedAudioAtPlayhead() {
+    ensureProjectCache(*d);
+    if (d->selected.isEmpty()) return false;
+    const QJsonArray sourceClips = d->project.value(QStringLiteral("clips")).toArray();
+    QJsonArray operations;
+    for (const QString& clipId : d->selected) {
+        const int index = d->clipIndex.value(clipId, -1);
+        if (index < 0) continue;
+        const auto& clip = d->clips[index];
+        if (clip.assetId.isEmpty() || clip.sourceRate <= 0.0 || clip.sourceFrames == 0) continue;
+        const double endQuarter = clipEndQuarter(clip, d->project);
+        if (d->playhead <= clip.start || d->playhead >= endQuarter) continue;
+        const std::uint64_t sourceEnd = sourceEndFrame(clip);
+        const std::uint64_t sourceSplit = sourceFrameAtQuarter(clip, d->project, d->playhead);
+        if (sourceSplit <= clip.sourceStartFrame || sourceSplit >= sourceEnd) continue;
+        const auto sourceObjectIt = std::find_if(sourceClips.begin(), sourceClips.end(),
+            [&](const QJsonValue& value) {
+                return value.toObject().value(QStringLiteral("id")).toString() == clipId;
+            });
+        if (sourceObjectIt == sourceClips.end()) continue;
+        QJsonObject rightClip = sourceObjectIt->toObject();
+        const QString uniqueSuffix = QUuid::createUuid().toString(QUuid::WithoutBraces).remove(QLatin1Char('-'));
+        rightClip.insert(QStringLiteral("id"), clipId + QStringLiteral(".split.") + uniqueSuffix);
+        rightClip.insert(QStringLiteral("start"), rationalTime(d->playhead));
+        rightClip.insert(QStringLiteral("length"), rationalTime(endQuarter - d->playhead));
+        rightClip.insert(QStringLiteral("source_start_frame"), jsonFrame(sourceSplit));
+        rightClip.insert(QStringLiteral("source_end_frame"), jsonFrame(sourceEnd));
+        QJsonObject leftFields{
+            {QStringLiteral("length"), rationalTime(d->playhead - clip.start)},
+            {QStringLiteral("source_end_frame"), jsonFrame(sourceSplit)}};
+        if (clip.timebase == QStringLiteral("absolute")) {
+            const std::uint64_t endFrame = absoluteEndFrame(clip);
+            const std::uint64_t splitFrame = projectFrameAtQuarter(d->project, d->playhead);
+            if (splitFrame <= clip.absoluteFrameAnchor || splitFrame >= endFrame) continue;
+            const std::uint64_t leftDuration = splitFrame - clip.absoluteFrameAnchor;
+            const std::uint64_t rightDuration = endFrame - splitFrame;
+            const double frameEndQuarter = quarterAtProjectFrame(d->project, endFrame);
+            rightClip.insert(QStringLiteral("length"), rationalTime(frameEndQuarter - d->playhead));
+            rightClip.insert(QStringLiteral("absolute_frame_anchor"), jsonFrame(splitFrame));
+            rightClip.insert(QStringLiteral("absolute_duration_frames"), jsonFrame(rightDuration));
+            leftFields.insert(QStringLiteral("absolute_duration_frames"), jsonFrame(leftDuration));
+        }
+        operations.append(QJsonObject{{QStringLiteral("op"), QStringLiteral("clip.update")},
+            {QStringLiteral("clip_id"), clipId}, {QStringLiteral("fields"), leftFields}});
+        operations.append(QJsonObject{{QStringLiteral("op"), QStringLiteral("clip.create")},
+            {QStringLiteral("clip"), rightClip}});
+    }
+    if (operations.isEmpty()) return false;
+    emit editBatchRequested(operations, QStringLiteral("在播放头拆分音频片段"));
+    return true;
 }
 void ArrangementCanvas::invalidateProjectCache() { TimelineCanvas::invalidateProjectCache(); }
 
@@ -1408,19 +1853,42 @@ bool ArrangementCanvas::mousePressAt(const QPointF& point, Qt::MouseButton butto
         d->targetId = clip.id;
         d->targetPatternId = clip.patternId;
         d->initialStart = clip.start;
-        d->initialLength = clip.length;
+        d->initialLength = std::max(0.0, clipEndQuarter(clip, d->project) - clip.start);
+        d->initialSourceStartFrame = clip.sourceStartFrame;
+        d->initialSourceEndFrame = sourceEndFrame(clip);
+        d->previewSourceStartFrame = d->initialSourceStartFrame;
+        d->previewSourceEndFrame = d->initialSourceEndFrame;
+        d->initialAbsoluteFrameAnchor = clip.absoluteFrameAnchor;
+        d->initialAbsoluteDurationFrames = clip.absoluteDurationFrames;
         d->startTime = time;
         const double x = (clip.start - d->visibleStart) * d->pixelsPerQuarter;
-        const double clipWidth = clip.length * d->pixelsPerQuarter;
-        const bool resize = point.x() >= x + clipWidth - 7.0;
-        d->drag = resize ? Private::Drag::clipResize : Private::Drag::clipMove;
+        const double clipWidth = d->initialLength * d->pixelsPerQuarter;
+        const double trimWidth = std::clamp(7.0 * d->textScale, 6.0, 12.0);
+        const double leftDistance = std::abs(point.x() - x);
+        const double rightDistance = std::abs(point.x() - (x + clipWidth));
+        const bool audio = !clip.assetId.isEmpty();
+        const bool trimReady = audio && clip.sourceRate > 0.0 && clip.sourceFrames > 0 &&
+            d->initialSourceEndFrame > d->initialSourceStartFrame &&
+            (clip.timebase != QStringLiteral("absolute") || clip.absoluteDurationFrames > 0);
+        const bool trimLeft = trimReady && leftDistance <= trimWidth && leftDistance <= rightDistance;
+        const bool trimRight = trimReady && !trimLeft && rightDistance <= trimWidth;
+        if (audio && !trimReady && (leftDistance <= trimWidth || rightDistance <= trimWidth)) {
+            d->drag = Private::Drag::none;
+            return true;
+        }
+        const bool resize = !audio && rightDistance <= trimWidth;
+        d->drag = trimLeft ? Private::Drag::clipTrimLeft :
+            trimRight ? Private::Drag::clipTrimRight :
+            resize ? Private::Drag::clipResize : Private::Drag::clipMove;
         d->startTrack = d->currentTrack = d->trackIndex.value(clip.trackId, -1);
-        const QStringList gestureClips = resize ? QStringList{clip.id} : nextSelection;
+        const QStringList gestureClips = resize || trimLeft || trimRight
+            ? QStringList{clip.id} : nextSelection;
         const QJsonObject target{{QStringLiteral("clip_id"), clip.id},
             {QStringLiteral("clip_ids"), jsonIds(gestureClips)}};
         const QJsonObject initial{{QStringLiteral("startQuarterNotes"), clip.start},
-            {QStringLiteral("lengthQuarterNotes"), clip.length}, {QStringLiteral("trackId"), clip.trackId}};
-        startGesture(resize ? QStringLiteral("clip.resize") : QStringLiteral("clip.move"), target, initial);
+            {QStringLiteral("lengthQuarterNotes"), d->initialLength}, {QStringLiteral("trackId"), clip.trackId}};
+        if (!trimLeft && !trimRight)
+            startGesture(resize ? QStringLiteral("clip.resize") : QStringLiteral("clip.move"), target, initial);
         return true;
     }
     if (d->toolMode == QStringLiteral("draw")) {
@@ -1501,6 +1969,46 @@ bool ArrangementCanvas::mouseMoveAt(const QPointF& point, Qt::MouseButtons butto
         update();
         return true;
     }
+    case Private::Drag::clipTrimLeft: {
+        ensureProjectCache(*d);
+        const int clipIndex = d->clipIndex.value(d->targetId, -1);
+        if (clipIndex < 0) return false;
+        const auto& clip = d->clips[clipIndex];
+        const double clipEnd = clipEndQuarter(clip, d->project);
+        const double minimumLength = std::min(d->initialLength, d->snap > 0.0 ? d->snap : 0.0625);
+        const double newStart = std::clamp(d->initialStart + time - d->startTime,
+                                           d->initialStart, clipEnd - minimumLength);
+        d->previewDeltaStart = newStart - d->initialStart;
+        d->previewDeltaLength = clipEnd - newStart - d->initialLength;
+        const std::uint64_t lastValidSourceStart = d->initialSourceEndFrame > d->initialSourceStartFrame
+            ? d->initialSourceEndFrame - 1 : d->initialSourceStartFrame;
+        d->previewSourceStartFrame = std::clamp(sourceFrameAtQuarter(clip, d->project, newStart),
+            d->initialSourceStartFrame, lastValidSourceStart);
+        d->previewSourceEndFrame = d->initialSourceEndFrame;
+        markDirty(*d, dirtyContent);
+        update();
+        return true;
+    }
+    case Private::Drag::clipTrimRight: {
+        ensureProjectCache(*d);
+        const int clipIndex = d->clipIndex.value(d->targetId, -1);
+        if (clipIndex < 0) return false;
+        const auto& clip = d->clips[clipIndex];
+        const double clipEnd = clipEndQuarter(clip, d->project);
+        const double minimumLength = std::min(d->initialLength, d->snap > 0.0 ? d->snap : 0.0625);
+        const double newEnd = std::clamp(d->initialStart + d->initialLength + time - d->startTime,
+                                         d->initialStart + minimumLength, clipEnd);
+        d->previewDeltaStart = 0.0;
+        d->previewDeltaLength = newEnd - d->initialStart - d->initialLength;
+        const std::uint64_t firstValidSourceEnd = std::min(d->initialSourceEndFrame,
+            d->initialSourceStartFrame + 1);
+        d->previewSourceEndFrame = std::clamp(sourceFrameAtQuarter(clip, d->project, newEnd),
+            firstValidSourceEnd, d->initialSourceEndFrame);
+        d->previewSourceStartFrame = d->initialSourceStartFrame;
+        markDirty(*d, dirtyContent);
+        update();
+        return true;
+    }
     case Private::Drag::clipCreate: {
         const int targetTrack = trackAt(*d, point.y());
         d->currentTrack = targetTrack >= 0 ? targetTrack : d->startTrack;
@@ -1532,6 +2040,49 @@ bool ArrangementCanvas::mouseReleaseAt(const QPointF& point, Qt::MouseButton but
         return true;
     }
     if (d->drag == Private::Drag::scrub) { d->drag = Private::Drag::none; return true; }
+    if (d->drag == Private::Drag::clipTrimLeft || d->drag == Private::Drag::clipTrimRight) {
+        mouseMoveAt(point, Qt::LeftButton, {});
+        ensureProjectCache(*d);
+        const int clipIndex = d->clipIndex.value(d->targetId, -1);
+        if (clipIndex >= 0) {
+            const auto& clip = d->clips[clipIndex];
+            const double start = d->initialStart + d->previewDeltaStart;
+            const double length = d->initialLength + d->previewDeltaLength;
+            const std::uint64_t sourceStart = d->previewSourceStartFrame;
+            const std::uint64_t sourceEnd = d->previewSourceEndFrame;
+            QJsonObject fields{{QStringLiteral("start"), rationalTime(start)},
+                {QStringLiteral("length"), rationalTime(length)},
+                {QStringLiteral("source_start_frame"), jsonFrame(sourceStart)},
+                {QStringLiteral("source_end_frame"), jsonFrame(sourceEnd)}};
+            bool validAbsoluteRange = true;
+            if (clip.timebase == QStringLiteral("absolute")) {
+                const std::uint64_t originalEnd = absoluteEndFrame(clip);
+                std::uint64_t anchor = d->initialAbsoluteFrameAnchor;
+                std::uint64_t duration = 0;
+                if (d->drag == Private::Drag::clipTrimLeft) {
+                    anchor = projectFrameAtQuarter(d->project, start);
+                    validAbsoluteRange = originalEnd > anchor;
+                    duration = validAbsoluteRange ? originalEnd - anchor : 0;
+                } else {
+                    const std::uint64_t newEnd = projectFrameAtQuarter(d->project, start + length);
+                    validAbsoluteRange = newEnd > anchor;
+                    duration = validAbsoluteRange ? newEnd - anchor : 0;
+                }
+                fields.insert(QStringLiteral("absolute_frame_anchor"), jsonFrame(anchor));
+                fields.insert(QStringLiteral("absolute_duration_frames"), jsonFrame(duration));
+            }
+            const bool changed =
+                !qFuzzyCompare(start + 1.0, d->initialStart + 1.0) ||
+                !qFuzzyCompare(length + 1.0, d->initialLength + 1.0) ||
+                sourceStart != d->initialSourceStartFrame || sourceEnd != d->initialSourceEndFrame;
+            if (validAbsoluteRange && changed && length > 0.0 && sourceEnd > sourceStart) {
+                emit editRequested(QStringLiteral("clip.update"),
+                    QJsonObject{{QStringLiteral("clip_id"), clip.id}, {QStringLiteral("fields"), fields}});
+            }
+        }
+        finishGesture(false);
+        return true;
+    }
     if (d->drag == Private::Drag::select) {
         const QRectF rect = d->selectionRect.normalized();
         QStringList selected;
@@ -1574,12 +2125,16 @@ bool ArrangementCanvas::mouseDoubleClickAt(const QPointF& point, Qt::MouseButton
     if (button != Qt::LeftButton) return false;
     const int index = clipAt(*d, point.x(), point.y(), width());
     if (index < 0) return false;
-    emit openClipRequested(d->clips[index].id,
-        d->independentCopy ? QStringLiteral("this_copy") : QStringLiteral("shared"));
+    const auto& clip = d->clips[index];
+    emit openClipRequested(clip.id, clip.assetId.isEmpty()
+        ? (d->independentCopy ? QStringLiteral("this_copy") : QStringLiteral("shared"))
+        : QStringLiteral("audio"));
     return true;
 }
 bool ArrangementCanvas::keyPressForCanvas(QKeyEvent* event) {
     if (event->key() == Qt::Key_Enter || event->key() == Qt::Key_Return) { openSelectedClip(); return true; }
+    if (event->key() == Qt::Key_S && !(event->modifiers() & Qt::ControlModifier))
+        return splitSelectedAudioAtPlayhead();
     return false;
 }
 
@@ -1592,7 +2147,7 @@ void PianoRollCanvas::setClipId(const QString& value) {
     const int fittedPitch = fitPitchToPattern(*d, this);
     const bool pitchChanged = fittedPitch != d->topPitch;
     d->topPitch = fittedPitch;
-    markDirty(*d, dirtyContent | dirtyGrid | dirtyLabels | dirtyOverlay);
+    markDirty(*d, dirtyContent | dirtyGrid | dirtyKeyboardLabels | dirtyOverlay);
     update();
     emit clipIdChanged();
     if (pitchChanged) emit layoutChanged();
@@ -1631,7 +2186,7 @@ void PianoRollCanvas::setTopPitch(int value) {
     value = std::clamp(value, 0, 127);
     d->topPitchManuallySet = true;
     if (d->topPitch == value) return;
-    d->topPitch = value; markDirty(*d, dirtyGrid | dirtyContent | dirtyOverlay | dirtyLabels); update(); emit layoutChanged();
+    d->topPitch = value; markDirty(*d, dirtyGrid | dirtyContent | dirtyOverlay | dirtyKeyboardLabels); update(); emit layoutChanged();
 }
 void PianoRollCanvas::openClip(const QString& scope) {
     if (!d->clipId.isEmpty()) emit openClipRequested(d->clipId, scope == QStringLiteral("this_copy")
@@ -1643,7 +2198,7 @@ void PianoRollCanvas::invalidateProjectCache() {
     const int fittedPitch = fitPitchToPattern(*d, this);
     if (fittedPitch != d->topPitch) {
         d->topPitch = fittedPitch;
-        markDirty(*d, dirtyGrid | dirtyContent | dirtyOverlay | dirtyLabels);
+        markDirty(*d, dirtyGrid | dirtyContent | dirtyOverlay | dirtyKeyboardLabels);
         update();
         emit layoutChanged();
     }
@@ -1673,15 +2228,16 @@ bool PianoRollCanvas::mousePressAt(const QPointF& point, Qt::MouseButton button,
         emit playheadQuarterNotesChanged(); emit playheadSeekRequested(time);
         return true;
     }
-    const double bottom = height() - d->velocityLaneHeight;
+    const QRectF contentBounds = pianoContentBounds(this, *d);
+    const QRectF velocityBounds = pianoVelocityBounds(this, *d);
     const auto* pattern = activePattern(*d);
     const auto* clip = activeClip(*d);
     const double patternOffset = clip ? clip->start - clip->sourceOffset : 0.0;
     const double rawPatternTime = rawTime - patternOffset;
     const double patternTime = snapped(rawPatternTime);
-    if (pattern && point.x() >= d->keyboardWidth) {
+    if (pattern && containsHalfOpen(contentBounds, point)) {
         const int pitch = pianoPitchAt(*d, point.y());
-        const int noteIndex = point.y() < bottom ? noteAt(*pattern, rawPatternTime, pitch) : -1;
+        const int noteIndex = noteAt(*pattern, rawPatternTime, pitch);
         if (noteIndex >= 0) {
             const auto& note = pattern->notes[noteIndex];
             const QStringList selection = toggledSelection(d->selected, note.id, modifiers);
@@ -1707,45 +2263,45 @@ bool PianoRollCanvas::mousePressAt(const QPointF& point, Qt::MouseButton button,
             startGesture(resize ? QStringLiteral("note.resize") : QStringLiteral("note.move"), target, initial);
             return true;
         }
-        if (point.y() >= bottom && pattern) {
-            const int pitchForVelocity = pianoPitchAt(*d, d->rulerHeight + d->noteHeight * 0.5);
-            const int velocityIndex = noteAt(*pattern, rawPatternTime, pitchForVelocity);
-            int chosen = velocityIndex;
-            if (chosen < 0) {
-                double bestDistance = std::numeric_limits<double>::max();
-                for (int index = 0; index < pattern->notes.size(); ++index) {
-                    const auto& candidate = pattern->notes[index];
-                    const double center = d->keyboardWidth + (patternOffset + candidate.start - d->visibleStart) * d->pixelsPerQuarter;
-                    const double distance = std::abs(center - point.x());
-                    if (distance < bestDistance && distance < 8.0) { chosen = index; bestDistance = distance; }
-                }
-            }
-            if (chosen >= 0) {
-                const auto& note = pattern->notes[chosen];
-                updateSelection(QStringList{note.id});
-                d->targetId = note.id;
-                d->initialStart = note.start; d->initialLength = note.length;
-                d->initialPitch = note.pitch;
-                d->drag = Private::Drag::noteVelocity;
-                const QJsonObject target{{QStringLiteral("clip_id"), d->clipId},
-                    {QStringLiteral("pattern_id"), pattern->id}, {QStringLiteral("note_id"), note.id}};
-                const QString scope = d->independentCopy ? QStringLiteral("clip") : QStringLiteral("shared");
-                startGesture(QStringLiteral("note.velocity"), target,
-                    QJsonObject{{QStringLiteral("velocity"), note.velocity}, {QStringLiteral("scope"), scope},
-                                {QStringLiteral("independentCopy"), d->independentCopy}});
-                d->initialVelocity = note.velocity;
-                const double velocity = std::clamp((height() - point.y()) / d->velocityLaneHeight, 0.0, 1.0);
-                d->previewVelocity = velocity;
-                if (!qFuzzyCompare(d->initialVelocity + 1.0, velocity + 1.0))
-                    updateGesture(QJsonObject{{QStringLiteral("velocity"), velocity},
-                        {QStringLiteral("scope"), scope}, {QStringLiteral("independentCopy"), d->independentCopy}});
-                markDirty(*d, dirtyContent); update();
-                return true;
+    }
+    if (pattern && containsHalfOpen(velocityBounds, point)) {
+        const int pitchForVelocity = pianoPitchAt(*d, d->rulerHeight + d->noteHeight * 0.5);
+        const int velocityIndex = noteAt(*pattern, rawPatternTime, pitchForVelocity);
+        int chosen = velocityIndex;
+        if (chosen < 0) {
+            double bestDistance = std::numeric_limits<double>::max();
+            for (int index = 0; index < pattern->notes.size(); ++index) {
+                const auto& candidate = pattern->notes[index];
+                const double center = d->keyboardWidth + (patternOffset + candidate.start - d->visibleStart) * d->pixelsPerQuarter;
+                const double distance = std::abs(center - point.x());
+                if (distance < bestDistance && distance < 8.0) { chosen = index; bestDistance = distance; }
             }
         }
+        if (chosen >= 0) {
+            const auto& note = pattern->notes[chosen];
+            updateSelection(QStringList{note.id});
+            d->targetId = note.id;
+            d->initialStart = note.start; d->initialLength = note.length;
+            d->initialPitch = note.pitch;
+            d->drag = Private::Drag::noteVelocity;
+            const QJsonObject target{{QStringLiteral("clip_id"), d->clipId},
+                {QStringLiteral("pattern_id"), pattern->id}, {QStringLiteral("note_id"), note.id}};
+            const QString scope = d->independentCopy ? QStringLiteral("clip") : QStringLiteral("shared");
+            startGesture(QStringLiteral("note.velocity"), target,
+                QJsonObject{{QStringLiteral("velocity"), note.velocity}, {QStringLiteral("scope"), scope},
+                            {QStringLiteral("independentCopy"), d->independentCopy}});
+            d->initialVelocity = note.velocity;
+            const double velocity = std::clamp((height() - point.y()) / d->velocityLaneHeight, 0.0, 1.0);
+            d->previewVelocity = velocity;
+            if (!qFuzzyCompare(d->initialVelocity + 1.0, velocity + 1.0))
+                updateGesture(QJsonObject{{QStringLiteral("velocity"), velocity},
+                    {QStringLiteral("scope"), scope}, {QStringLiteral("independentCopy"), d->independentCopy}});
+            markDirty(*d, dirtyContent); update();
+            return true;
+        }
     }
-    if (!pattern || point.x() < d->keyboardWidth || point.y() >= bottom) return true;
-    if (d->toolMode == QStringLiteral("draw") && pattern && point.x() >= d->keyboardWidth && point.y() < bottom) {
+    if (!pattern || !containsHalfOpen(contentBounds, point)) return true;
+    if (d->toolMode == QStringLiteral("draw") && containsHalfOpen(contentBounds, point)) {
         const double length = d->snap > 0.0 ? d->snap : 1.0;
         const int pitch = pianoPitchAt(*d, point.y());
         d->drag = Private::Drag::noteCreate;
@@ -1786,9 +2342,7 @@ bool PianoRollCanvas::mouseMoveAt(const QPointF& point, Qt::MouseButtons buttons
         d->endTime = time; d->loopStart = std::min(d->startTime, time); d->loopEnd = std::max(d->startTime, time);
         markDirty(*d, dirtyOverlay); update(); return true;
     case Private::Drag::select: {
-        const QRectF contentRect(d->keyboardWidth, d->rulerHeight,
-            std::max(0.0, width() - d->keyboardWidth),
-            std::max(0.0, height() - d->velocityLaneHeight - d->rulerHeight));
+        const QRectF contentRect = pianoContentBounds(this, *d);
         d->selectionRect = QRectF(d->pressPoint, point).normalized().intersected(contentRect);
         markDirty(*d, dirtyOverlay); update(); return true;
     }
@@ -1857,9 +2411,7 @@ bool PianoRollCanvas::mouseReleaseAt(const QPointF& point, Qt::MouseButton butto
     }
     if (d->drag == Private::Drag::scrub) { d->drag = Private::Drag::none; return true; }
     if (d->drag == Private::Drag::select) {
-        const QRectF contentRect(d->keyboardWidth, d->rulerHeight,
-            std::max(0.0, width() - d->keyboardWidth),
-            std::max(0.0, height() - d->velocityLaneHeight - d->rulerHeight));
+        const QRectF contentRect = pianoContentBounds(this, *d);
         const QRectF rect = d->selectionRect.normalized().intersected(contentRect);
         QStringList selected;
         const auto* pattern = activePattern(*d);
@@ -1867,9 +2419,9 @@ bool PianoRollCanvas::mouseReleaseAt(const QPointF& point, Qt::MouseButton butto
             for (const auto& note : pattern->notes) {
                 const auto* clip = activeClip(*d);
                 const double offset = clip ? clip->start - clip->sourceOffset : 0.0;
-                const QRectF noteRect(d->keyboardWidth + (offset + note.start - d->visibleStart) * d->pixelsPerQuarter,
+                const QRectF noteRect = QRectF(d->keyboardWidth + (offset + note.start - d->visibleStart) * d->pixelsPerQuarter,
                     d->rulerHeight + (d->topPitch - note.pitch) * d->noteHeight,
-                    note.length * d->pixelsPerQuarter, d->noteHeight);
+                    note.length * d->pixelsPerQuarter, d->noteHeight).intersected(contentRect);
                 if (rect.intersects(noteRect)) selected.push_back(note.id);
             }
         }

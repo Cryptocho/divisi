@@ -4,19 +4,25 @@ if(DIVISI_DEV_BRIDGE)
 endif()
 find_package(Qt6 6.6 REQUIRED COMPONENTS ${divisi_qt_components})
 
-add_executable(divisi
-    app/desktop/main.cpp
-    app/desktop/studio_controller.cpp
-    app/desktop/studio_controller.hpp
+add_library(divisi_desktop_timeline STATIC
     app/desktop/timeline/timeline_canvas.cpp
     app/desktop/timeline/timeline_canvas.hpp
     app/desktop/timeline/timeline_qml.cpp
     app/desktop/timeline/timeline_qml.hpp
 )
+set_target_properties(divisi_desktop_timeline PROPERTIES AUTOMOC ON)
+target_link_libraries(divisi_desktop_timeline PUBLIC Qt6::Core Qt6::Gui Qt6::Quick PRIVATE Qt6::Qml)
+divisi_target_options(divisi_desktop_timeline)
+
+add_executable(divisi
+    app/desktop/main.cpp
+    app/desktop/studio_controller.cpp
+    app/desktop/studio_controller.hpp
+)
 set_target_properties(divisi PROPERTIES AUTOMOC ON)
 target_link_libraries(divisi PRIVATE
     Qt6::Core Qt6::Gui Qt6::Qml Qt6::Quick Qt6::QuickControls2
-    Qt6::QuickDialogs2 Qt6::QuickShapes Qt6::Svg
+    Qt6::QuickDialogs2 Qt6::QuickShapes Qt6::Svg divisi_desktop_timeline
     divisi::commands divisi::demo divisi::effects divisi::gateway
     divisi::journal divisi::live divisi::observation divisi::session divisi::synth
 )
@@ -49,6 +55,19 @@ qt_add_resources(divisi studio_surface
         app/desktop/timeline/Arrangement.qml
         app/desktop/timeline/PianoRoll.qml
 )
+
+if(BUILD_TESTING)
+    find_program(DIVISI_XVFB_RUN NAMES xvfb-run REQUIRED)
+    add_executable(divisi-tests-timeline tests/timeline_audio.cpp)
+    target_link_libraries(divisi-tests-timeline PRIVATE divisi_desktop_timeline)
+    divisi_target_options(divisi-tests-timeline)
+    add_test(NAME desktop.timeline_audio COMMAND "${CMAKE_COMMAND}"
+        "-DDIVISI_TIMELINE_TEST=$<TARGET_FILE:divisi-tests-timeline>"
+        "-DDIVISI_TEST_PARENT=${CMAKE_CURRENT_BINARY_DIR}/Testing"
+        "-DDIVISI_XVFB_RUN=${DIVISI_XVFB_RUN}"
+        -P "${PROJECT_SOURCE_DIR}/cmake/RunTimelineSmoke.cmake")
+    set_tests_properties(desktop.timeline_audio PROPERTIES LABELS "desktop;isolated" TIMEOUT 35)
+endif()
 
 if(DIVISI_DEV_BRIDGE)
     add_library(divisi_debug_bridge STATIC

@@ -1,0 +1,60 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": { "major": 3, "minor": 25, "patch": 0 },
+  "configurePresets": [
+    {
+      "name": "release-base",
+      "hidden": true,
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": true,
+        "BUILD_TESTING": true
+      }
+    },
+    {
+      "name": "headless",
+      "displayName": "Headless CLI and tests",
+      "inherits": "release-base",
+      "cacheVariables": {
+        "DIVISI_BUILD_DESKTOP": false,
+        "DIVISI_BUILD_AGENT": false
+      }
+    },
+    {
+      "name": "desktop",
+      "displayName": "Desktop (reserved until desktop integration)",
+      "inherits": "release-base",
+      "cacheVariables": {
+        "DIVISI_BUILD_DESKTOP": true,
+        "DIVISI_BUILD_AGENT": false
+      }
+    },
+    {
+      "name": "full",
+      "displayName": "Desktop and Agent (reserved until full integration)",
+      "inherits": "release-base",
+      "cacheVariables": {
+        "DIVISI_BUILD_DESKTOP": true,
+        "DIVISI_BUILD_AGENT": true
+      }
+    }
+  ],
+  "buildPresets": [
+    { "name": "headless", "configurePreset": "headless", "jobs": 4 },
+    { "name": "desktop", "configurePreset": "desktop", "jobs": 4 },
+    { "name": "full", "configurePreset": "full", "jobs": 4 }
+  ],
+  "testPresets": [
+    {
+      "name": "test-base",
+      "hidden": true,
+      "output": { "outputOnFailure": true },
+      "execution": { "noTestsAction": "error" }
+    },
+    { "name": "headless", "configurePreset": "headless", "inherits": "test-base" },
+    { "name": "desktop", "configurePreset": "desktop", "inherits": "test-base" },
+    { "name": "full", "configurePreset": "full", "inherits": "test-base" }
+  ]
+}

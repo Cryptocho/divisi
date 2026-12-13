@@ -1,0 +1,33 @@
+---
+InheritParentConfig: false
+Checks: >-
+  -*,
+  clang-analyzer-core.*,
+  clang-analyzer-cplusplus.*,
+  clang-analyzer-unix.Malloc,
+  bugprone-assert-side-effect,
+  bugprone-dangling-handle,
+  bugprone-exception-escape,
+  bugprone-inaccurate-erase,
+  bugprone-infinite-loop,
+  bugprone-integer-division,
+  bugprone-move-forwarding-reference,
+  bugprone-optional-value-conversion,
+  bugprone-return-const-ref-from-parameter,
+  bugprone-sizeof-container,
+  bugprone-suspicious-memset-usage,
+  bugprone-suspicious-stringview-data-usage,
+  bugprone-too-small-loop-variable,
+  bugprone-undefined-memory-manipulation,
+  bugprone-use-after-move,
+  cppcoreguidelines-pro-type-member-init,
+  performance-for-range-copy,
+  performance-implicit-conversion-in-loop,
+  performance-move-const-arg,
+  performance-noexcept-move-constructor,
+  performance-unnecessary-copy-initialization,
+  performance-unnecessary-value-param
+HeaderFilterRegex: '(^|/)(include/divisi|src|app)/'
+SystemHeaders: false
+WarningsAsErrors: ''
+...

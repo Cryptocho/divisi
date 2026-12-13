@@ -1,0 +1,775 @@
+#include <divisi/effects.hpp>
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <numbers>
+
+namespace divisi {
+namespace {
+
+constexpr float pi = std::numbers::pi_v<float>;
+constexpr float min_cutoff_hz = 10.0F;
+
+[[nodiscard]] bool finite(float x) noexcept { return std::isfinite(x); }
+[[nodiscard]] float clamp_finite(float x, float lo, float hi, float fallback) noexcept {
+    return finite(x) ? std::clamp(x, lo, hi) : fallback;
+}
+[[nodiscard]] Stereo clean(Stereo x) noexcept {
+    if (!finite(x.l)) x.l = 0.0F;
+    if (!finite(x.r)) x.r = 0.0F;
+    return x;
+}
+[[nodiscard]] float peak(Stereo x) noexcept {
+    x = clean(x);
+    return std::max(std::abs(x.l), std::abs(x.r));
+}
+[[nodiscard]] Stereo finite_or_silence(Stereo x) noexcept {
+    return finite(x.l) && finite(x.r) ? x : Stereo{};
+}
+[[nodiscard]] double safe_rate(double rate) noexcept {
+    return std::isfinite(rate) && rate >= 8000.0 && rate <= 384000.0 ? rate : 48000.0;
+}
+[[nodiscard]] float coeff_for_ms(float ms, double rate) noexcept {
+    const double samples = std::max(1.0, static_cast<double>(ms) * 0.001 * rate);
+    return static_cast<float>(std::exp(-1.0 / samples));
+}
+[[nodiscard]] float db_to_gain(float db) noexcept { return std::pow(10.0F, db * 0.05F); }
+[[nodiscard]] float interpolate(const std::array<float, 257>& table, float env) noexcept {
+    const float p = std::clamp(env, 0.0F, 1.0F) * 256.0F;
+    const auto i = static_cast<std::size_t>(p);
+    if (i >= 256) return table[256];
+    const float f = p - static_cast<float>(i);
+    return table[i] + (table[i + 1] - table[i]) * f;
+}
+
+constexpr std::array<EffectDescriptor, 10> descriptors{{
+    {EffectKind::envelope, "envelope", "Envelope Follower"},
+    {EffectKind::filter, "filter", "State Variable Filter"},
+    {EffectKind::gain, "gain", "Gain / Sidechain Depth"},
+    {EffectKind::saturation, "saturation", "Soft Saturation"},
+    {EffectKind::reverb, "reverb", "Algorithmic Reverb"},
+    {EffectKind::equalizer, "equalizer", "Parametric EQ"},
+    {EffectKind::compressor, "compressor", "Compressor"},
+    {EffectKind::delay, "delay", "Stereo Delay"},
+    {EffectKind::limiter, "limiter", "Peak Limiter"},
+    {EffectKind::stereo_width, "stereo_width", "Stereo Width"},
+}};
+
+const std::array<ParamSpec, 3> envelope_params{{
+    {"attack_ms", "Attack", "ms", 0.1, 500.0, 2.0, true, false, false, ParamMapping::logarithmic, ParamValueType::continuous, 0.0},
+    {"release_ms", "Release", "ms", 1.0, 5000.0, 150.0, true, false, false, ParamMapping::logarithmic, ParamValueType::continuous, 0.0},
+    {"out", "Envelope Output", "linear", 0.0, 1.0, 0.0, false, false, true, ParamMapping::linear, ParamValueType::continuous, 0.0},
+}};
+const std::array<ParamSpec, 6> filter_params{{
+    {"cutoff", "Cutoff", "Hz", 10.0, 20000.0, 12000.0, true, false, false, ParamMapping::logarithmic, ParamValueType::continuous, 10.0},
+    {"resonance", "Resonance", "Q", 0.1, 20.0, 0.70710678, true, false, false, ParamMapping::logarithmic, ParamValueType::continuous, 5.0},
+    {"mode", "Mode", "enum", 0.0, 4.0, 0.0, true, false, false, ParamMapping::linear, ParamValueType::discrete, 0.0},
+    {"depth_octaves", "Envelope Depth", "octave", -8.0, 4.0, 0.0, true, false, false, ParamMapping::linear, ParamValueType::continuous, 0.0},
+    {"attack_ms", "Envelope Attack", "ms", 0.1, 500.0, 2.0, true, false, false, ParamMapping::logarithmic, ParamValueType::continuous, 0.0},
+    {"release_ms", "Envelope Release", "ms", 1.0, 5000.0, 150.0, true, false, false, ParamMapping::logarithmic, ParamValueType::continuous, 0.0},
+}};
+const std::array<ParamSpec, 4> gain_params{{
+    {"gain_db", "Gain", "dB", -60.0, 24.0, 0.0, true, false, false, ParamMapping::linear, ParamValueType::continuous, 5.0},
+    {"depth_db", "Envelope Depth", "dB", -60.0, 0.0, 0.0, true, false, false, ParamMapping::linear, ParamValueType::continuous, 0.0},
+    {"attack_ms", "Envelope Attack", "ms", 0.1, 500.0, 2.0, true, false, false, ParamMapping::logarithmic, ParamValueType::continuous, 0.0},
+    {"release_ms", "Envelope Release", "ms", 1.0, 5000.0, 150.0, true, false, false, ParamMapping::logarithmic, ParamValueType::continuous, 0.0},
+}};
+const std::array<ParamSpec, 3> saturation_params{{
+    {"drive_db", "Drive", "dB", 0.0, 36.0, 0.0, true, false, false, ParamMapping::linear, ParamValueType::continuous, 5.0},
+    {"mix", "Mix", "%", 0.0, 1.0, 1.0, true, false, false, ParamMapping::linear, ParamValueType::continuous, 5.0},
+    {"oversample", "2x Oversampling", "bool", 0.0, 1.0, 0.0, true, false, false, ParamMapping::linear, ParamValueType::toggle, 0.0},
+}};
+const std::array<ParamSpec, 3> reverb_params{{
+    {"room_size", "Room Size", "linear", 0.0, 1.0, 0.72, true, false, false, ParamMapping::linear, ParamValueType::continuous, 10.0},
+    {"damping", "Damping", "linear", 0.0, 1.0, 0.25, true, false, false, ParamMapping::linear, ParamValueType::continuous, 10.0},
+    {"wet", "Wet", "%", 0.0, 1.0, 0.25, true, false, false, ParamMapping::linear, ParamValueType::continuous, 5.0},
+}};
+const std::array<ParamSpec, 3> equalizer_params{{
+    {"frequency", "Frequency", "Hz", 10.0, 20000.0, 1000.0, true, false, false, ParamMapping::logarithmic, ParamValueType::continuous, 10.0},
+    {"gain_db", "Gain", "dB", -24.0, 24.0, 0.0, true, false, false, ParamMapping::linear, ParamValueType::continuous, 5.0},
+    {"q", "Q", "ratio", 0.1, 18.0, 0.70710678, true, false, false, ParamMapping::logarithmic, ParamValueType::continuous, 5.0},
+}};
+const std::array<ParamSpec, 5> compressor_params{{
+    {"threshold_db", "Threshold", "dB", -60.0, 0.0, -18.0, true, false, false, ParamMapping::linear, ParamValueType::continuous, 5.0},
+    {"ratio", "Ratio", "ratio", 1.0, 20.0, 4.0, true, false, false, ParamMapping::logarithmic, ParamValueType::continuous, 0.0},
+    {"attack_ms", "Attack", "ms", 0.1, 200.0, 10.0, true, false, false, ParamMapping::logarithmic, ParamValueType::continuous, 0.0},
+    {"release_ms", "Release", "ms", 1.0, 2000.0, 100.0, true, false, false, ParamMapping::logarithmic, ParamValueType::continuous, 0.0},
+    {"makeup_db", "Makeup", "dB", -24.0, 24.0, 0.0, true, false, false, ParamMapping::linear, ParamValueType::continuous, 5.0},
+}};
+const std::array<ParamSpec, 4> delay_params{{
+    {"time_ms", "Time", "ms", 1.0, 2000.0, 500.0, true, false, false, ParamMapping::logarithmic, ParamValueType::continuous, 0.0},
+    {"feedback", "Feedback", "linear", 0.0, 0.95, 0.35, true, false, false, ParamMapping::linear, ParamValueType::continuous, 5.0},
+    {"wet", "Wet", "%", 0.0, 1.0, 0.25, true, false, false, ParamMapping::linear, ParamValueType::continuous, 5.0},
+    {"ping_pong", "Ping Pong", "bool", 0.0, 1.0, 0.0, true, false, false, ParamMapping::linear, ParamValueType::toggle, 0.0},
+}};
+const std::array<ParamSpec, 1> limiter_params{{
+    {"ceiling_db", "Ceiling", "dB", -24.0, 0.0, -1.0, true, false, false, ParamMapping::linear, ParamValueType::continuous, 1.0},
+}};
+const std::array<ParamSpec, 1> width_params{{
+    {"width", "Width", "ratio", 0.0, 2.0, 1.0, true, false, false, ParamMapping::linear, ParamValueType::continuous, 5.0},
+}};
+
+[[nodiscard]] std::span<const ParamSpec> params_for(EffectKind kind) noexcept {
+    switch (kind) {
+    case EffectKind::envelope: return envelope_params;
+    case EffectKind::filter: return filter_params;
+    case EffectKind::gain: return gain_params;
+    case EffectKind::saturation: return saturation_params;
+    case EffectKind::reverb: return reverb_params;
+    case EffectKind::equalizer: return equalizer_params;
+    case EffectKind::compressor: return compressor_params;
+    case EffectKind::delay: return delay_params;
+    case EffectKind::limiter: return limiter_params;
+    case EffectKind::stereo_width: return width_params;
+    }
+    return {};
+}
+
+[[nodiscard]] bool resolve_key(EffectKind kind, std::string_view key, ParameterId& result) noexcept {
+    switch (kind) {
+    case EffectKind::envelope:
+        if (key == "attack_ms") result = ParameterId::envelope_attack_ms;
+        else if (key == "release_ms") result = ParameterId::envelope_release_ms;
+        else if (key == "out") result = ParameterId::envelope_out;
+        else return false;
+        return true;
+    case EffectKind::filter:
+        if (key == "cutoff") result = ParameterId::filter_cutoff;
+        else if (key == "resonance") result = ParameterId::filter_resonance;
+        else if (key == "mode") result = ParameterId::filter_mode;
+        else if (key == "depth_octaves") result = ParameterId::filter_depth_octaves;
+        else if (key == "attack_ms") result = ParameterId::filter_attack_ms;
+        else if (key == "release_ms") result = ParameterId::filter_release_ms;
+        else return false;
+        return true;
+    case EffectKind::gain:
+        if (key == "gain_db") result = ParameterId::gain_gain_db;
+        else if (key == "depth_db") result = ParameterId::gain_depth_db;
+        else if (key == "attack_ms") result = ParameterId::gain_attack_ms;
+        else if (key == "release_ms") result = ParameterId::gain_release_ms;
+        else return false;
+        return true;
+    case EffectKind::saturation:
+        if (key == "drive_db") result = ParameterId::saturation_drive_db;
+        else if (key == "mix") result = ParameterId::saturation_mix;
+        else if (key == "oversample") result = ParameterId::saturation_oversample;
+        else return false;
+        return true;
+    case EffectKind::reverb:
+        if (key == "room_size") result = ParameterId::reverb_room_size;
+        else if (key == "damping") result = ParameterId::reverb_damping;
+        else if (key == "wet") result = ParameterId::reverb_wet;
+        else return false;
+        return true;
+    case EffectKind::equalizer:
+        if (key == "frequency") result = ParameterId::equalizer_frequency;
+        else if (key == "gain_db") result = ParameterId::equalizer_gain_db;
+        else if (key == "q") result = ParameterId::equalizer_q;
+        else return false;
+        return true;
+    case EffectKind::compressor:
+        if (key == "threshold_db") result = ParameterId::compressor_threshold_db;
+        else if (key == "ratio") result = ParameterId::compressor_ratio;
+        else if (key == "attack_ms") result = ParameterId::compressor_attack_ms;
+        else if (key == "release_ms") result = ParameterId::compressor_release_ms;
+        else if (key == "makeup_db") result = ParameterId::compressor_makeup_db;
+        else return false;
+        return true;
+    case EffectKind::delay:
+        if (key == "time_ms") result = ParameterId::delay_time_ms;
+        else if (key == "feedback") result = ParameterId::delay_feedback;
+        else if (key == "wet") result = ParameterId::delay_wet;
+        else if (key == "ping_pong") result = ParameterId::delay_ping_pong;
+        else return false;
+        return true;
+    case EffectKind::limiter:
+        if (key == "ceiling_db") result = ParameterId::limiter_ceiling_db;
+        else if (key == "width") return false;
+        else return false;
+        return true;
+    case EffectKind::stereo_width:
+        if (key == "width") result = ParameterId::stereo_width;
+        else return false;
+        return true;
+    }
+    return false;
+}
+
+/// Immutable normalized cutoff lookup; tables are warmed during prepare.
+[[nodiscard]] const std::array<float, 2049>& svf_g_table() noexcept {
+    static const std::array<float, 2049> table = [] {
+        std::array<float, 2049> result{};
+        for (std::size_t i = 0; i < result.size(); ++i) {
+            const float ratio = 0.49F * static_cast<float>(i) / static_cast<float>(result.size() - 1);
+            result[i] = std::tan(pi * ratio);
+        }
+        return result;
+    }();
+    return table;
+}
+[[nodiscard]] float lookup_svf_g(float ratio) noexcept {
+    const auto& table = svf_g_table();
+    const float p = std::clamp(ratio, 0.0F, 0.49F) * (2048.0F / 0.49F);
+    const auto i = static_cast<std::size_t>(p);
+    if (i >= 2048) return table[2048];
+    const float f = p - static_cast<float>(i);
+    return table[i] + f * (table[i + 1] - table[i]);
+}
+[[nodiscard]] const std::array<float, 1025>& exp2_mod_table() noexcept {
+    static const std::array<float, 1025> table = [] {
+        std::array<float, 1025> result{};
+        for (std::size_t i = 0; i < result.size(); ++i) {
+            const float x = -8.0F + 12.0F * static_cast<float>(i) / 1024.0F;
+            result[i] = std::exp2(x);
+        }
+        return result;
+    }();
+    return table;
+}
+[[nodiscard]] float lookup_exp2_mod(float x) noexcept {
+    if (x == 0.0F) return 1.0F;
+    const auto& table = exp2_mod_table();
+    const float p = (std::clamp(x, -8.0F, 4.0F) + 8.0F) * (1024.0F / 12.0F);
+    const auto i = std::min<std::size_t>(static_cast<std::size_t>(p), 1023);
+    const float f = p - static_cast<float>(i);
+    const float estimate = table[i] + (table[i + 1] - table[i]) * f;
+    return x < 0.0F ? std::min(estimate, 1.0F) : std::max(estimate, 1.0F);
+}
+
+} // namespace
+
+std::span<const EffectDescriptor> effect_catalog() noexcept { return descriptors; }
+std::span<const ParamSpec> effect_parameters(EffectKind kind) noexcept { return params_for(kind); }
+bool parameter_id(EffectKind kind, std::string_view key, ParameterId& result) noexcept {
+    for (const ParamSpec& spec : params_for(kind)) {
+        if (spec.key == key) return resolve_key(kind, key, result);
+    }
+    return false;
+}
+bool parameter_id(std::string_view key, ParameterId& result) noexcept {
+    bool found = false;
+    ParameterId candidate{};
+    for (const auto& desc : descriptors) {
+        ParameterId current{};
+        if (!parameter_id(desc.kind, key, current)) continue;
+        if (found && current != candidate) return false;
+        found = true;
+        candidate = current;
+    }
+    if (found) result = candidate;
+    return found;
+}
+std::string_view parameter_key(ParameterId id) noexcept {
+    for (const auto& desc : descriptors) {
+        for (const ParamSpec& spec : params_for(desc.kind)) {
+            ParameterId resolved{};
+            if (resolve_key(desc.kind, spec.key, resolved) && resolved == id) return spec.key;
+        }
+    }
+    return {};
+}
+
+void EnvelopeFollower::prepare(double sample_rate) noexcept {
+    sample_rate_ = safe_rate(sample_rate);
+    (void)exp2_mod_table();
+    update_coefficients();
+    reset();
+}
+void EnvelopeFollower::update_coefficients() noexcept {
+    attack_coefficient_ = coeff_for_ms(attack_ms_, sample_rate_);
+    release_coefficient_ = coeff_for_ms(release_ms_, sample_rate_);
+}
+bool EnvelopeFollower::set_parameter(ParameterId id, float value) noexcept {
+    if (!finite(value)) return false;
+    if (id == ParameterId::envelope_attack_ms) set_attack_ms(value);
+    else if (id == ParameterId::envelope_release_ms) set_release_ms(value);
+    else return false;
+    return true;
+}
+void EnvelopeFollower::set_attack_ms(float value) noexcept {
+    if (!finite(value)) return;
+    attack_ms_ = std::clamp(value, 0.1F, 500.0F);
+    update_coefficients();
+}
+void EnvelopeFollower::set_release_ms(float value) noexcept {
+    if (!finite(value)) return;
+    release_ms_ = std::clamp(value, 1.0F, 5000.0F);
+    update_coefficients();
+}
+void EnvelopeFollower::reset() noexcept { envelope_ = 0.0F; }
+void EnvelopeFollower::copy_state_from(const EnvelopeFollower& other) noexcept { *this = other; }
+float EnvelopeFollower::process_detector(float detector) noexcept {
+    if (!finite(detector)) detector = 0.0F;
+    detector = std::clamp(std::abs(detector), 0.0F, 16.0F);
+    const float c = detector > envelope_ ? attack_coefficient_ : release_coefficient_;
+    envelope_ = detector + c * (envelope_ - detector);
+    if (!finite(envelope_) || envelope_ < 0.0F) envelope_ = 0.0F;
+    return envelope_;
+}
+float EnvelopeFollower::process(Stereo input, const Stereo* sidechain) noexcept {
+    return process_detector(peak(sidechain ? *sidechain : input));
+}
+Stereo EnvelopeFollower::process_audio(Stereo input, const Stereo* sidechain) noexcept {
+    input = clean(input);
+    (void)process(input, sidechain);
+    return input;
+}
+
+void Filter::prepare(double sample_rate) noexcept {
+    sample_rate_ = safe_rate(sample_rate);
+    (void)svf_g_table();
+    (void)exp2_mod_table();
+    follower_.prepare(sample_rate_);
+    update_coefficients(cutoff_hz_);
+    reset();
+}
+bool Filter::set_parameter(ParameterId id, float value) noexcept {
+    if (!finite(value)) return false;
+    switch (id) {
+    case ParameterId::filter_cutoff: set_cutoff(value); return true;
+    case ParameterId::filter_resonance: set_resonance(value); return true;
+    case ParameterId::filter_mode: set_mode(static_cast<FilterMode>(std::lround(std::clamp(value, 0.0F, 4.0F)))); return true;
+    case ParameterId::filter_depth_octaves: set_modulation_depth(value); return true;
+    case ParameterId::filter_attack_ms: follower_.set_attack_ms(value); return true;
+    case ParameterId::filter_release_ms: follower_.set_release_ms(value); return true;
+    default: return false;
+    }
+}
+void Filter::set_cutoff(float hz) noexcept {
+    if (!finite(hz)) return;
+    cutoff_hz_ = std::clamp(hz, min_cutoff_hz, 20000.0F);
+    if (effective_cutoff_hz_ != cutoff_hz_) update_coefficients(cutoff_hz_);
+}
+void Filter::set_resonance(float q) noexcept {
+    if (!finite(q)) return;
+    resonance_ = std::clamp(q, 0.1F, 20.0F);
+    update_coefficients(effective_cutoff_hz_);
+}
+void Filter::set_mode(FilterMode mode) noexcept {
+    if (static_cast<unsigned>(mode) <= static_cast<unsigned>(FilterMode::low_pass_24)) mode_ = mode;
+}
+void Filter::set_modulation_depth(float octaves) noexcept {
+    if (finite(octaves)) depth_octaves_ = std::clamp(octaves, -8.0F, 4.0F);
+}
+void Filter::update_coefficients(float cutoff_hz) noexcept {
+    const float max_hz = static_cast<float>(sample_rate_ * 0.49);
+    const float target = std::clamp(cutoff_hz, min_cutoff_hz, std::min(20000.0F, max_hz));
+    if (target == effective_cutoff_hz_ &&
+        coefficient_resonance_ == resonance_ &&
+        coefficient_sample_rate_ == sample_rate_ && g_ != 0.0F) return;
+    effective_cutoff_hz_ = target;
+    g_ = lookup_svf_g(effective_cutoff_hz_ / static_cast<float>(sample_rate_));
+    k_ = 1.0F / resonance_;
+    const float denominator = 1.0F + g_ * (g_ + k_);
+    a1_ = 1.0F / denominator;
+    a2_ = g_ * a1_;
+    a3_ = g_ * a2_;
+    coefficient_resonance_ = resonance_;
+    coefficient_sample_rate_ = sample_rate_;
+}
+float Filter::process_one(float input, float& ic1, float& ic2, float& ic3, float& ic4,
+                          float a1, float a2, float a3, float k) noexcept {
+    const float v3 = input - ic2;
+    const float v1 = a1 * ic1 + a2 * v3;
+    const float v2 = ic2 + a2 * ic1 + a3 * v3;
+    ic1 = 2.0F * v1 - ic1;
+    ic2 = 2.0F * v2 - ic2;
+    if (mode_ == FilterMode::low_pass_24) {
+        const float second_v3 = v2 - ic4;
+        const float second_v1 = a1 * ic3 + a2 * second_v3;
+        const float second_v2 = ic4 + a2 * ic3 + a3 * second_v3;
+        ic3 = 2.0F * second_v1 - ic3;
+        ic4 = 2.0F * second_v2 - ic4;
+        return second_v2;
+    }
+    switch (mode_) {
+    case FilterMode::low_pass: return v2;
+    case FilterMode::high_pass: return input - k * v1 - v2;
+    case FilterMode::band_pass: return v1;
+    case FilterMode::notch: return input - k * v1;
+    case FilterMode::low_pass_24: return v2;
+    }
+    return v2;
+}
+Stereo Filter::process(Stereo input, const Stereo* sidechain) noexcept {
+    input = clean(input);
+    if (sidechain || depth_octaves_ != 0.0F) {
+        const float env = follower_.process_detector(sidechain ? peak(*sidechain) : 0.0F);
+        if (depth_octaves_ != 0.0F) {
+            const float target = cutoff_hz_ * lookup_exp2_mod(depth_octaves_ * std::clamp(env, 0.0F, 1.0F));
+            update_coefficients(target);
+        }
+    } else {
+        (void)follower_.process_detector(0.0F);
+    }
+    Stereo out{
+        process_one(input.l, integrator1_l_, integrator2_l_, integrator3_l_, integrator4_l_, a1_, a2_, a3_, k_),
+        process_one(input.r, integrator1_r_, integrator2_r_, integrator3_r_, integrator4_r_, a1_, a2_, a3_, k_),
+    };
+    if (!finite(out.l) || !finite(out.r)) { reset(); return {}; }
+    return out;
+}
+Stereo Filter::process_modulated(Stereo input, float envelope) noexcept {
+    const float env = clamp_finite(envelope, 0.0F, 1.0F, 0.0F);
+    (void)follower_.process_detector(env);
+    if (depth_octaves_ != 0.0F)
+        update_coefficients(cutoff_hz_ * lookup_exp2_mod(depth_octaves_ * env));
+    input = clean(input);
+    Stereo out{
+        process_one(input.l, integrator1_l_, integrator2_l_, integrator3_l_, integrator4_l_, a1_, a2_, a3_, k_),
+        process_one(input.r, integrator1_r_, integrator2_r_, integrator3_r_, integrator4_r_, a1_, a2_, a3_, k_),
+    };
+    if (!finite(out.l) || !finite(out.r)) { reset(); return {}; }
+    return out;
+}
+void Filter::reset() noexcept {
+    integrator1_l_ = integrator2_l_ = integrator3_l_ = integrator4_l_ = 0.0F;
+    integrator1_r_ = integrator2_r_ = integrator3_r_ = integrator4_r_ = 0.0F;
+    follower_.reset();
+    update_coefficients(cutoff_hz_);
+}
+void Filter::copy_state_from(const Filter& other) noexcept { *this = other; }
+
+void Gain::prepare(double sample_rate) noexcept {
+    follower_.prepare(sample_rate);
+    gain_linear_ = db_to_gain(gain_db_);
+    update_gain_table();
+}
+bool Gain::set_parameter(ParameterId id, float value) noexcept {
+    if (!finite(value)) return false;
+    switch (id) {
+    case ParameterId::gain_gain_db: set_gain_db(value); return true;
+    case ParameterId::gain_depth_db: set_depth_db(value); return true;
+    case ParameterId::gain_attack_ms: follower_.set_attack_ms(value); return true;
+    case ParameterId::gain_release_ms: follower_.set_release_ms(value); return true;
+    default: return false;
+    }
+}
+void Gain::set_gain_db(float db) noexcept {
+    if (!finite(db)) return;
+    gain_db_ = std::clamp(db, -60.0F, 24.0F);
+    gain_linear_ = db_to_gain(gain_db_);
+}
+void Gain::set_depth_db(float db) noexcept {
+    if (!finite(db)) return;
+    depth_db_ = std::clamp(db, -60.0F, 0.0F);
+    update_gain_table();
+}
+void Gain::update_gain_table() noexcept {
+    for (std::size_t i = 0; i < table_size; ++i) {
+        const float env = static_cast<float>(i) / 256.0F;
+        depth_table_[i] = db_to_gain(depth_db_ * env);
+        reduction_table_[i] = -depth_db_ * env;
+    }
+}
+Stereo Gain::apply(Stereo input, float envelope) noexcept {
+    const float env = clamp_finite(envelope, 0.0F, 1.0F, 0.0F);
+    const float depth = interpolate(depth_table_, env);
+    gain_reduction_db_ = interpolate(reduction_table_, env);
+    const float gain = gain_linear_ * depth;
+    input = clean(input);
+    return finite_or_silence({input.l * gain, input.r * gain});
+}
+Stereo Gain::process(Stereo input, const Stereo* sidechain) noexcept {
+    const float env = follower_.process_detector(sidechain ? peak(*sidechain) : 0.0F);
+    return apply(input, env);
+}
+Stereo Gain::process_modulated(Stereo input, float envelope) noexcept {
+    const float env = clamp_finite(envelope, 0.0F, 1.0F, 0.0F);
+    (void)follower_.process_detector(env);
+    return apply(input, env);
+}
+void Gain::reset() noexcept { follower_.reset(); gain_reduction_db_ = 0.0F; }
+void Gain::copy_state_from(const Gain& other) noexcept { *this = other; }
+
+void Saturation::prepare(double sample_rate) noexcept { (void)safe_rate(sample_rate); reset(); }
+bool Saturation::set_parameter(ParameterId id, float value) noexcept {
+    if (!finite(value)) return false;
+    switch (id) {
+    case ParameterId::saturation_drive_db: set_drive_db(value); return true;
+    case ParameterId::saturation_mix: set_mix(value); return true;
+    case ParameterId::saturation_oversample: set_oversample(value >= 0.5F); return true;
+    default: return false;
+    }
+}
+void Saturation::set_drive_db(float db) noexcept {
+    if (!finite(db)) return;
+    drive_db_ = std::clamp(db, 0.0F, 36.0F);
+    drive_ = db_to_gain(drive_db_);
+    drive_normalizer_ = std::tanh(drive_);
+}
+void Saturation::set_mix(float mix) noexcept { if (finite(mix)) mix_ = std::clamp(mix, 0.0F, 1.0F); }
+float Saturation::shape(float sample) const noexcept { return std::tanh(sample * drive_) / drive_normalizer_; }
+Stereo Saturation::process(Stereo input, const Stereo*) noexcept {
+    input = clean(input);
+    float wet_l{}, wet_r{};
+    if (oversample_) {
+        wet_l = 0.5F * (shape(0.5F * (previous_l_ + input.l)) + shape(input.l));
+        wet_r = 0.5F * (shape(0.5F * (previous_r_ + input.r)) + shape(input.r));
+    } else {
+        wet_l = shape(input.l);
+        wet_r = shape(input.r);
+    }
+    previous_l_ = input.l;
+    previous_r_ = input.r;
+    return finite_or_silence({input.l + mix_ * (wet_l - input.l), input.r + mix_ * (wet_r - input.r)});
+}
+void Saturation::reset() noexcept { previous_l_ = previous_r_ = 0.0F; }
+void Saturation::copy_state_from(const Saturation& other) noexcept { *this = other; }
+
+float Reverb::DelayLine::read_write(float input) noexcept {
+    if (data.empty()) return input;
+    const float output = data[index];
+    data[index] = finite(input) ? input : 0.0F;
+    if (++index == data.size()) index = 0;
+    return output;
+}
+void Reverb::DelayLine::clear() noexcept { std::fill(data.begin(), data.end(), 0.0F); index = 0; }
+void Reverb::prepare(double sample_rate) {
+    sample_rate_ = safe_rate(sample_rate);
+    constexpr std::array<float, 4> left_ms{29.7F, 37.1F, 41.1F, 43.7F};
+    constexpr std::array<float, 4> right_ms{31.1F, 38.5F, 42.7F, 45.1F};
+    constexpr std::array<float, 2> allpass_ms{5.0F, 1.7F};
+    for (std::size_t i = 0; i < 4; ++i) {
+        const auto nl = std::max<std::size_t>(2, static_cast<std::size_t>(std::lround(sample_rate_ * left_ms[i] / 1000.0F)));
+        const auto nr = std::max<std::size_t>(2, static_cast<std::size_t>(std::lround(sample_rate_ * right_ms[i] / 1000.0F)));
+        combs_[i].data.assign(nl, 0.0F);
+        combs_[i + 4].data.assign(nr, 0.0F);
+    }
+    for (std::size_t channel = 0; channel < 2; ++channel) {
+        for (std::size_t stage = 0; stage < 2; ++stage) {
+            const float ms = allpass_ms[stage] + (channel == 0 ? 0.0F : 0.37F);
+            const auto n = std::max<std::size_t>(2, static_cast<std::size_t>(std::lround(sample_rate_ * ms / 1000.0F)));
+            allpasses_[channel * 2 + stage].data.assign(n, 0.0F);
+        }
+    }
+    tail_decay_ = static_cast<float>(std::exp(-1.0 / (0.85 * sample_rate_)));
+    update_feedback();
+    reset();
+}
+void Reverb::update_feedback() noexcept { feedback_ = std::clamp(0.70F + 0.27F * room_size_, 0.0F, 0.97F); }
+bool Reverb::set_parameter(ParameterId id, float value) noexcept {
+    if (!finite(value)) return false;
+    switch (id) {
+    case ParameterId::reverb_room_size: set_room_size(value); return true;
+    case ParameterId::reverb_damping: set_damping(value); return true;
+    case ParameterId::reverb_wet: set_wet(value); return true;
+    default: return false;
+    }
+}
+void Reverb::set_room_size(float value) noexcept { if (finite(value)) { room_size_ = std::clamp(value, 0.0F, 1.0F); update_feedback(); } }
+void Reverb::set_damping(float value) noexcept { if (finite(value)) damping_ = std::clamp(value, 0.0F, 1.0F); }
+void Reverb::set_wet(float value) noexcept { if (finite(value)) wet_ = std::clamp(value, 0.0F, 1.0F); }
+Stereo Reverb::process(Stereo input, const Stereo*) noexcept {
+    input = clean(input);
+    const float in_l = 0.70F * input.l + 0.30F * input.r;
+    const float in_r = 0.70F * input.r + 0.30F * input.l;
+    float late_l{}, late_r{}, internal_peak{};
+    for (std::size_t i = 0; i < 4; ++i) {
+        DelayLine& left = combs_[i];
+        DelayLine& right = combs_[i + 4];
+        const float dl = left.data.empty() ? 0.0F : left.data[left.index];
+        const float dr = right.data.empty() ? 0.0F : right.data[right.index];
+        damping_state_[i] = dl * (1.0F - damping_) + damping_state_[i] * damping_;
+        damping_state_[i + 4] = dr * (1.0F - damping_) + damping_state_[i + 4] * damping_;
+        (void)left.read_write(in_l + damping_state_[i] * feedback_);
+        (void)right.read_write(in_r + damping_state_[i + 4] * feedback_);
+        late_l += dl * 0.25F;
+        late_r += dr * 0.25F;
+        internal_peak = std::max(internal_peak, std::max(std::abs(dl), std::abs(dr)));
+    }
+    for (std::size_t ch = 0; ch < 2; ++ch) {
+        float& sample = ch == 0 ? late_l : late_r;
+        for (std::size_t stage = 0; stage < 2; ++stage) {
+            DelayLine& line = allpasses_[ch * 2 + stage];
+            if (line.data.empty()) continue;
+            const float delayed = line.data[line.index];
+            line.data[line.index] = sample + delayed * 0.5F;
+            if (++line.index == line.data.size()) line.index = 0;
+            sample = delayed - sample;
+        }
+    }
+    tail_level_ = std::max(internal_peak, tail_level_ * tail_decay_);
+    const Stereo out{input.l * (1.0F - wet_) + late_l * wet_, input.r * (1.0F - wet_) + late_r * wet_};
+    if (!finite(out.l) || !finite(out.r)) { reset(); return {}; }
+    return out;
+}
+void Reverb::process(const Stereo* input, Stereo* output, std::uint32_t frames, const Stereo* sidechain) noexcept {
+    if (!input || !output) return;
+    for (std::uint32_t i = 0; i < frames; ++i) output[i] = process(input[i], sidechain ? &sidechain[i] : nullptr);
+}
+void Reverb::reset() noexcept {
+    for (auto& line : combs_) line.clear();
+    for (auto& line : allpasses_) line.clear();
+    damping_state_.fill(0.0F);
+    tail_level_ = 0.0F;
+}
+void Reverb::copy_state_from(const Reverb& other) noexcept {
+    if (this == &other || sample_rate_ != other.sample_rate_) return;
+    for (std::size_t i = 0; i < combs_.size(); ++i)
+        if (combs_[i].data.size() != other.combs_[i].data.size()) return;
+    for (std::size_t i = 0; i < allpasses_.size(); ++i)
+        if (allpasses_[i].data.size() != other.allpasses_[i].data.size()) return;
+    room_size_ = other.room_size_; damping_ = other.damping_; wet_ = other.wet_;
+    feedback_ = other.feedback_; tail_level_ = other.tail_level_; damping_state_ = other.damping_state_;
+    for (std::size_t i = 0; i < combs_.size(); ++i) {
+        std::copy(other.combs_[i].data.begin(), other.combs_[i].data.end(), combs_[i].data.begin());
+        combs_[i].index = other.combs_[i].index;
+    }
+    for (std::size_t i = 0; i < allpasses_.size(); ++i) {
+        std::copy(other.allpasses_[i].data.begin(), other.allpasses_[i].data.end(), allpasses_[i].data.begin());
+        allpasses_[i].index = other.allpasses_[i].index;
+    }
+}
+bool Reverb::tail_active(float threshold) const noexcept { return finite(threshold) && tail_level_ > std::max(0.0F, threshold); }
+
+void Equalizer::prepare(double sample_rate) noexcept { sample_rate_ = safe_rate(sample_rate); update_coefficients(); reset(); }
+void Equalizer::update_coefficients() noexcept {
+    frequency_ = std::clamp(frequency_, min_cutoff_hz, std::min(20000.0F, static_cast<float>(sample_rate_ * 0.49)));
+    const float a = db_to_gain(gain_db_ * 0.5F);
+    const float omega = 2.0F * pi * frequency_ / static_cast<float>(sample_rate_);
+    const float sn = std::sin(omega), cs = std::cos(omega), alpha = sn / (2.0F * q_);
+    const float a0 = 1.0F + alpha / a;
+    b0_ = (1.0F + alpha * a) / a0; b1_ = (-2.0F * cs) / a0; b2_ = (1.0F - alpha * a) / a0;
+    a1_ = (-2.0F * cs) / a0; a2_ = (1.0F - alpha / a) / a0;
+}
+bool Equalizer::set_parameter(ParameterId id, float value) noexcept {
+    if (!finite(value)) return false;
+    switch (id) {
+    case ParameterId::equalizer_frequency: frequency_ = std::clamp(value, min_cutoff_hz, 20000.0F); break;
+    case ParameterId::equalizer_gain_db: gain_db_ = std::clamp(value, -24.0F, 24.0F); break;
+    case ParameterId::equalizer_q: q_ = std::clamp(value, 0.1F, 18.0F); break;
+    default: return false;
+    }
+    update_coefficients();
+    return true;
+}
+Stereo Equalizer::process(Stereo input, const Stereo*) noexcept {
+    input = clean(input);
+    const float l = b0_ * input.l + b1_ * x1_l_ + b2_ * x2_l_ - a1_ * y1_l_ - a2_ * y2_l_;
+    const float r = b0_ * input.r + b1_ * x1_r_ + b2_ * x2_r_ - a1_ * y1_r_ - a2_ * y2_r_;
+    x2_l_ = x1_l_; x1_l_ = input.l; y2_l_ = y1_l_; y1_l_ = l;
+    x2_r_ = x1_r_; x1_r_ = input.r; y2_r_ = y1_r_; y1_r_ = r;
+    if (!finite(l) || !finite(r)) { reset(); return {}; }
+    return {l, r};
+}
+void Equalizer::reset() noexcept { x1_l_ = x2_l_ = y1_l_ = y2_l_ = x1_r_ = x2_r_ = y1_r_ = y2_r_ = 0.0F; }
+void Equalizer::copy_state_from(const Equalizer& other) noexcept { *this = other; }
+
+void Compressor::prepare(double sample_rate) noexcept {
+    sample_rate_ = safe_rate(sample_rate);
+    attack_coefficient_ = coeff_for_ms(attack_ms_, sample_rate_);
+    release_coefficient_ = coeff_for_ms(release_ms_, sample_rate_);
+    makeup_ = db_to_gain(makeup_db_);
+    update_curve();
+    reset();
+}
+void Compressor::update_curve() noexcept {
+    for (std::size_t i = 0; i < table_size; ++i) {
+        const float env = static_cast<float>(i) / 256.0F * 4.0F;
+        const float level = env <= 1.0e-8F ? -160.0F : 20.0F * std::log10(env);
+        const float gr = level > threshold_db_ ? (level - threshold_db_) * (1.0F - 1.0F / ratio_) : 0.0F;
+        gain_table_[i] = db_to_gain(makeup_db_ - gr);
+        reduction_table_[i] = gr;
+    }
+}
+bool Compressor::set_parameter(ParameterId id, float value) noexcept {
+    if (!finite(value)) return false;
+    switch (id) {
+    case ParameterId::compressor_threshold_db: threshold_db_ = std::clamp(value, -60.0F, 0.0F); break;
+    case ParameterId::compressor_ratio: ratio_ = std::clamp(value, 1.0F, 20.0F); break;
+    case ParameterId::compressor_attack_ms: attack_ms_ = std::clamp(value, 0.1F, 200.0F); attack_coefficient_ = coeff_for_ms(attack_ms_, sample_rate_); break;
+    case ParameterId::compressor_release_ms: release_ms_ = std::clamp(value, 1.0F, 2000.0F); release_coefficient_ = coeff_for_ms(release_ms_, sample_rate_); break;
+    case ParameterId::compressor_makeup_db: makeup_db_ = std::clamp(value, -24.0F, 24.0F); makeup_ = db_to_gain(makeup_db_); break;
+    default: return false;
+    }
+    update_curve();
+    return true;
+}
+Stereo Compressor::process(Stereo input, const Stereo* sidechain) noexcept {
+    input = clean(input);
+    const float detector = sidechain ? peak(*sidechain) : peak(input);
+    const float c = detector > envelope_ ? attack_coefficient_ : release_coefficient_;
+    envelope_ = detector + c * (envelope_ - detector);
+    const float p = std::clamp(envelope_, 0.0F, 4.0F) * 64.0F;
+    const auto i = std::min<std::size_t>(static_cast<std::size_t>(p), 255);
+    const float f = p - static_cast<float>(i);
+    const float gain = gain_table_[i] + f * (gain_table_[i + 1] - gain_table_[i]);
+    gain_reduction_db_ = reduction_table_[i] + f * (reduction_table_[i + 1] - reduction_table_[i]);
+    return finite_or_silence({input.l * gain, input.r * gain});
+}
+void Compressor::reset() noexcept { envelope_ = 0.0F; gain_reduction_db_ = 0.0F; }
+void Compressor::copy_state_from(const Compressor& other) noexcept { *this = other; }
+
+void Delay::prepare(double sample_rate) {
+    sample_rate_ = safe_rate(sample_rate);
+    const auto max_samples = std::max<std::size_t>(2, static_cast<std::size_t>(sample_rate_ * 2.0));
+    left_.assign(max_samples, 0.0F); right_.assign(max_samples, 0.0F);
+    delay_samples_ = std::clamp<std::size_t>(static_cast<std::size_t>(std::lround(time_ms_ * sample_rate_ / 1000.0)), 1, max_samples - 1);
+    reset();
+}
+bool Delay::set_parameter(ParameterId id, float value) noexcept {
+    if (!finite(value)) return false;
+    switch (id) {
+    case ParameterId::delay_time_ms:
+        time_ms_ = std::clamp(value, 1.0F, 2000.0F);
+        if (!left_.empty()) delay_samples_ = std::clamp<std::size_t>(static_cast<std::size_t>(std::lround(time_ms_ * sample_rate_ / 1000.0)), 1, left_.size() - 1);
+        break;
+    case ParameterId::delay_feedback: feedback_ = std::clamp(value, 0.0F, 0.95F); break;
+    case ParameterId::delay_wet: wet_ = std::clamp(value, 0.0F, 1.0F); break;
+    case ParameterId::delay_ping_pong: ping_pong_ = value >= 0.5F; break;
+    default: return false;
+    }
+    return true;
+}
+Stereo Delay::process(Stereo input, const Stereo*) noexcept {
+    input = clean(input);
+    if (left_.empty() || right_.empty()) return input;
+    const std::size_t read_l = (index_ + left_.size() - delay_samples_) % left_.size();
+    const std::size_t read_r = (index_ + right_.size() - delay_samples_) % right_.size();
+    const float dl = left_[read_l], dr = right_[read_r];
+    const float write_l = input.l + feedback_ * (ping_pong_ ? dr : dl);
+    const float write_r = input.r + feedback_ * (ping_pong_ ? dl : dr);
+    left_[index_] = finite(write_l) ? write_l : 0.0F;
+    right_[index_] = finite(write_r) ? write_r : 0.0F;
+    if (++index_ == left_.size()) index_ = 0;
+    return finite_or_silence({input.l * (1.0F - wet_) + dl * wet_, input.r * (1.0F - wet_) + dr * wet_});
+}
+void Delay::reset() noexcept { std::fill(left_.begin(), left_.end(), 0.0F); std::fill(right_.begin(), right_.end(), 0.0F); index_ = 0; }
+void Delay::copy_state_from(const Delay& other) noexcept {
+    if (this == &other || left_.size() != other.left_.size() || right_.size() != other.right_.size()) return;
+    std::copy(other.left_.begin(), other.left_.end(), left_.begin());
+    std::copy(other.right_.begin(), other.right_.end(), right_.begin());
+    index_ = other.index_; delay_samples_ = other.delay_samples_; time_ms_ = other.time_ms_;
+    feedback_ = other.feedback_; wet_ = other.wet_; ping_pong_ = other.ping_pong_;
+}
+
+void Limiter::prepare(double sample_rate) noexcept { (void)safe_rate(sample_rate); }
+bool Limiter::set_parameter(ParameterId id, float value) noexcept {
+    if (id != ParameterId::limiter_ceiling_db || !finite(value)) return false;
+    ceiling_ = db_to_gain(std::clamp(value, -24.0F, 0.0F));
+    return true;
+}
+Stereo Limiter::process(Stereo input, const Stereo*) noexcept {
+    input = clean(input);
+    return {std::clamp(input.l, -ceiling_, ceiling_), std::clamp(input.r, -ceiling_, ceiling_)};
+}
+void Limiter::reset() noexcept {}
+void Limiter::copy_state_from(const Limiter& other) noexcept { ceiling_ = other.ceiling_; }
+
+void StereoWidth::prepare(double sample_rate) noexcept { (void)safe_rate(sample_rate); }
+bool StereoWidth::set_parameter(ParameterId id, float value) noexcept {
+    if (id != ParameterId::stereo_width || !finite(value)) return false;
+    width_ = std::clamp(value, 0.0F, 2.0F);
+    return true;
+}
+Stereo StereoWidth::process(Stereo input, const Stereo*) noexcept {
+    input = clean(input);
+    const float mid = 0.5F * (input.l + input.r), side = 0.5F * (input.l - input.r) * width_;
+    return finite_or_silence({mid + side, mid - side});
+}
+void StereoWidth::reset() noexcept {}
+void StereoWidth::copy_state_from(const StereoWidth& other) noexcept { width_ = other.width_; }
+
+} // namespace divisi

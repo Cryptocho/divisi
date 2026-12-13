@@ -8,27 +8,12 @@ namespace divisi {
 namespace {
 constexpr float kPi = std::numbers::pi_v<float>;
 constexpr float kTwoPi = 2.0F * kPi;
-constexpr float kCentsToOctaves = 1.0F / 1200.0F;
 constexpr float kSemitonesToOctaves = 1.0F / 12.0F;
 constexpr double kMinSampleRate = 8000.0;
 constexpr double kMaxSampleRate = 384000.0;
 
-[[nodiscard]] std::uint64_t mixBits(std::uint64_t value) noexcept {
-    value += 0x9E3779B97F4A7C15ULL;
-    value = (value ^ (value >> 30U)) * 0xBF58476D1CE4E5B9ULL;
-    value = (value ^ (value >> 27U)) * 0x94D049BB133111EBULL;
-    return value ^ (value >> 31U);
-}
-
-[[nodiscard]] float unitFromBits(std::uint64_t bits) noexcept {
-    constexpr double scale = 1.0 / 9007199254740992.0;
-    return static_cast<float>(static_cast<double>(bits >> 11U) * scale);
-}
-
 [[nodiscard]] float polyBlep(float phase, float increment) noexcept {
-    if (increment <= 0.0F || increment >= 0.5F) {
-        return 0.0F;
-    }
+    if (increment <= 0.0F || increment >= 0.5F) return 0.0F;
     if (phase < increment) {
         const float t = phase / increment;
         return t + t - t * t - 1.0F;
@@ -39,66 +24,71 @@ constexpr double kMaxSampleRate = 384000.0;
     }
     return 0.0F;
 }
-
 [[nodiscard]] float squareSample(float phase, float increment) noexcept {
     const float raw = phase < 0.5F ? 1.0F : -1.0F;
     float shifted = phase + 0.5F;
-    if (shifted >= 1.0F) {
-        shifted -= 1.0F;
-    }
+    if (shifted >= 1.0F) shifted -= 1.0F;
     return raw + polyBlep(phase, increment) - polyBlep(shifted, increment);
 }
+[[nodiscard]] float noiseSample(std::uint64_t& state) noexcept {
+    std::uint64_t x = state;
+    x ^= x << 13U;
+    x ^= x >> 7U;
+    x ^= x << 17U;
+    state = x == 0 ? 0xA341316CULL : x;
+    constexpr double scale = 1.0 / 9007199254740992.0;
+    return static_cast<float>(static_cast<double>(state >> 11U) * scale * 2.0 - 1.0);
+}
+[[nodiscard]] float phaseAdvance(float phase, float increment) noexcept {
+    const float next = phase + increment;
+    return next >= 1.0F ? next - 1.0F : next;
+}
+[[nodiscard]] Stereo panGains(const std::array<Stereo, kSynthPanTableSize>& table,
+                              float position) noexcept {
+    const float index = (std::clamp(position, -1.0F, 1.0F) + 1.0F) *
+                        (static_cast<float>(kSynthPanTableSize - 1U) * 0.5F);
+    const std::size_t i = std::min<std::size_t>(static_cast<std::size_t>(index), kSynthPanTableSize - 2U);
+    const float fraction = index - static_cast<float>(i);
+    return {table[i].l + fraction * (table[i + 1U].l - table[i].l),
+            table[i].r + fraction * (table[i + 1U].r - table[i].r)};
+}
 
-[[nodiscard]] float oscillatorSample(SynthWaveform waveform, float phase, float increment,
-                                     float& triangle, std::uint64_t& noiseState) noexcept {
-    switch (waveform) {
-    case SynthWaveform::sine:
-        return std::sin(kTwoPi * phase);
-    case SynthWaveform::triangle: {
-        const float square = squareSample(phase, increment);
-        triangle -= square * (4.0F * increment);
-        if (triangle > 1.0F) {
-            triangle = 1.0F;
-        } else if (triangle < -1.0F) {
-            triangle = -1.0F;
+void advanceEnvelope(float& value, float& attackStep, float& decayStep, float& releaseStep,
+                     SynthEnvelopeStage& stage, float sustain, float decayMs,
+                     double sampleRate) noexcept {
+    switch (stage) {
+    case SynthEnvelopeStage::attack:
+        value += attackStep;
+        if (value >= 1.0F) {
+            value = 1.0F;
+            const double decayFrames = std::round(sampleRate * decayMs * 0.001);
+            if (decayFrames <= 0.0 || sustain >= 1.0F) {
+                value = sustain;
+                stage = SynthEnvelopeStage::sustain;
+            } else {
+                decayStep = (1.0F - sustain) / static_cast<float>(decayFrames);
+                stage = SynthEnvelopeStage::decay;
+            }
         }
-        return triangle;
+        break;
+    case SynthEnvelopeStage::decay:
+        value -= decayStep;
+        if (value <= sustain) {
+            value = sustain;
+            stage = SynthEnvelopeStage::sustain;
+        }
+        break;
+    case SynthEnvelopeStage::release:
+        value -= releaseStep;
+        if (value <= 0.0F) {
+            value = 0.0F;
+            stage = SynthEnvelopeStage::idle;
+        }
+        break;
+    case SynthEnvelopeStage::idle:
+    case SynthEnvelopeStage::sustain:
+        break;
     }
-    case SynthWaveform::saw:
-        return 2.0F * phase - 1.0F - polyBlep(phase, increment);
-    case SynthWaveform::square:
-        return squareSample(phase, increment);
-    case SynthWaveform::noise: {
-        std::uint64_t x = noiseState;
-        x ^= x << 13U;
-        x ^= x >> 7U;
-        x ^= x << 17U;
-        noiseState = x == 0 ? 0xA341316CULL : x;
-        return unitFromBits(noiseState) * 2.0F - 1.0F;
-    }
-    }
-    return 0.0F;
-}
-
-[[nodiscard]] std::uint64_t noiseSeed(std::uint64_t seed, NoteToken token,
-                                      std::size_t bank, std::size_t lane) noexcept {
-    std::uint64_t state = mixBits(seed ^ mixBits(token));
-    state = mixBits(state ^ (0xD6E8FEB86659FD93ULL * (bank + 1U)));
-    state = mixBits(state ^ (0xA5A3564E27F8862FULL * (lane + 1U)));
-    return state == 0 ? 0x9E3779B9ULL : state;
-}
-
-[[nodiscard]] SynthWaveform validWaveform(SynthWaveform value) noexcept {
-    const auto raw = static_cast<std::uint8_t>(value);
-    return raw <= static_cast<std::uint8_t>(SynthWaveform::noise) ? value : SynthWaveform::saw;
-}
-
-[[nodiscard]] ParamSpec makeSpec(const char* key, const char* name, const char* unit,
-                                 double minimum, double maximum, double defaultValue,
-                                 ParamValueType type = ParamValueType::continuous) {
-    ParamSpec result{key, name, unit, minimum, maximum, defaultValue, true, false, false};
-    result.valueType = type;
-    return result;
 }
 } // namespace
 
@@ -108,18 +98,13 @@ Synthesizer::Synthesizer(const SynthConfig& config) noexcept {
 }
 
 float Synthesizer::sanitize(float value, float low, float high, float fallback) noexcept {
-    if (!std::isfinite(value)) {
-        return fallback;
-    }
-    return std::clamp(value, low, high);
+    return std::isfinite(value) ? std::clamp(value, low, high) : fallback;
 }
 
 bool Synthesizer::prepare(const SynthConfig& config) noexcept {
     if (!std::isfinite(config.sampleRate) || config.sampleRate < kMinSampleRate ||
         config.sampleRate > kMaxSampleRate || config.maxVoices == 0 ||
-        config.maxVoices > kSynthMaxVoices) {
-        return false;
-    }
+        config.maxVoices > kSynthMaxVoices) return false;
     sampleRate_ = config.sampleRate;
     maxVoices_ = config.maxVoices;
     seed_ = config.seed;
@@ -128,367 +113,195 @@ bool Synthesizer::prepare(const SynthConfig& config) noexcept {
     return true;
 }
 
-void Synthesizer::setParameters(const SynthParameters& parameters) noexcept {
-    parameters_.level = sanitize(parameters.level, 0.0F, 2.0F, 0.72F);
-    parameters_.unison = static_cast<std::uint8_t>(std::clamp<unsigned>(parameters.unison, 1U,
-                                                                        static_cast<unsigned>(kSynthMaxUnison)));
-    parameters_.detuneCents = sanitize(parameters.detuneCents, 0.0F, 100.0F, 22.0F);
-    parameters_.stereoWidth = sanitize(parameters.stereoWidth, 0.0F, 1.0F, 0.82F);
-    parameters_.attackMs = sanitize(parameters.attackMs, 0.0F, 10000.0F, 24.0F);
-    parameters_.decayMs = sanitize(parameters.decayMs, 0.0F, 10000.0F, 180.0F);
-    parameters_.sustain = sanitize(parameters.sustain, 0.0F, 1.0F, 0.78F);
-    parameters_.releaseMs = sanitize(parameters.releaseMs, 0.0F, 30000.0F, 420.0F);
-    parameters_.subLevel = sanitize(parameters.subLevel, 0.0F, 1.0F, 0.28F);
-    parameters_.subOctaves = sanitize(parameters.subOctaves, 0.0F, 4.0F, 1.0F);
-    parameters_.pitchEnvSemitones = sanitize(parameters.pitchEnvSemitones, -48.0F, 48.0F, 0.0F);
-    parameters_.pitchEnvDecayMs = sanitize(parameters.pitchEnvDecayMs, 0.0F, 2000.0F, 120.0F);
-    parameters_.oscillator2Level = sanitize(parameters.oscillator2Level, 0.0F, 1.0F, 0.22F);
-    parameters_.waveform = validWaveform(parameters.waveform);
-    parameters_.oscillator2Waveform = validWaveform(parameters.oscillator2Waveform);
-    refreshOscillatorRatios();
-}
-
-SynthParameters Synthesizer::parameters() const noexcept {
-    return parameters_;
-}
-
-void Synthesizer::setParameter(SynthParameter parameterId, double value) noexcept {
-    const float numeric = std::isfinite(value)
-        ? static_cast<float>(std::clamp(value, -1000000.0, 1000000.0))
-        : 0.0F;
-    switch (parameterId) {
-    case SynthParameter::level: parameters_.level = numeric; break;
-    case SynthParameter::unison:
-        parameters_.unison = static_cast<std::uint8_t>(std::clamp(std::lround(numeric), 1L,
-                                                                  static_cast<long>(kSynthMaxUnison)));
-        break;
-    case SynthParameter::detuneCents: parameters_.detuneCents = numeric; break;
-    case SynthParameter::stereoWidth: parameters_.stereoWidth = numeric; break;
-    case SynthParameter::attackMs: parameters_.attackMs = numeric; break;
-    case SynthParameter::decayMs: parameters_.decayMs = numeric; break;
-    case SynthParameter::sustain: parameters_.sustain = numeric; break;
-    case SynthParameter::releaseMs: parameters_.releaseMs = numeric; break;
-    case SynthParameter::subLevel: parameters_.subLevel = numeric; break;
-    case SynthParameter::subOctaves: parameters_.subOctaves = numeric; break;
-    case SynthParameter::oscillator2Level: parameters_.oscillator2Level = numeric; break;
-    case SynthParameter::pitchEnvSemitones: parameters_.pitchEnvSemitones = numeric; break;
-    case SynthParameter::pitchEnvDecayMs: parameters_.pitchEnvDecayMs = numeric; break;
-    case SynthParameter::waveform:
-        parameters_.waveform = static_cast<SynthWaveform>(std::clamp(std::lround(numeric), 0L, 4L));
-        break;
-    case SynthParameter::oscillator2Waveform:
-        parameters_.oscillator2Waveform = static_cast<SynthWaveform>(std::clamp(std::lround(numeric), 0L, 4L));
-        break;
-    }
-    setParameters(parameters_);
-}
-
-double Synthesizer::parameter(SynthParameter parameterId) const noexcept {
-    switch (parameterId) {
-    case SynthParameter::level: return parameters_.level;
-    case SynthParameter::unison: return parameters_.unison;
-    case SynthParameter::detuneCents: return parameters_.detuneCents;
-    case SynthParameter::stereoWidth: return parameters_.stereoWidth;
-    case SynthParameter::attackMs: return parameters_.attackMs;
-    case SynthParameter::decayMs: return parameters_.decayMs;
-    case SynthParameter::sustain: return parameters_.sustain;
-    case SynthParameter::releaseMs: return parameters_.releaseMs;
-    case SynthParameter::subLevel: return parameters_.subLevel;
-    case SynthParameter::subOctaves: return parameters_.subOctaves;
-    case SynthParameter::oscillator2Level: return parameters_.oscillator2Level;
-    case SynthParameter::waveform: return static_cast<double>(parameters_.waveform);
-    case SynthParameter::oscillator2Waveform: return static_cast<double>(parameters_.oscillator2Waveform);
-    case SynthParameter::pitchEnvSemitones: return parameters_.pitchEnvSemitones;
-    case SynthParameter::pitchEnvDecayMs: return parameters_.pitchEnvDecayMs;
-    }
-    return 0.0;
-}
-
-void Synthesizer::refreshOscillatorRatios() noexcept {
-    const std::size_t count = parameters_.unison;
-    unisonGain_ = 1.0F / std::sqrt(static_cast<float>(count));
-    const float detune = parameters_.detuneCents;
-    const float width = parameters_.stereoWidth;
-    for (std::size_t i = 0; i < kSynthMaxUnison; ++i) {
-        if (i >= count) {
-            detuneRatios_[i] = 1.0F;
-            panLeft_[i] = panRight_[i] = 0.70710678F;
-            continue;
-        }
-        const float position = count == 1 ? 0.0F :
-            (2.0F * static_cast<float>(i) / static_cast<float>(count - 1U)) - 1.0F;
-        detuneRatios_[i] = std::exp2(position * detune * kCentsToOctaves);
-        const float pan = position * width;
-        const float angle = (pan + 1.0F) * (kPi * 0.25F);
-        panLeft_[i] = std::cos(angle);
-        panRight_[i] = std::sin(angle);
-    }
-    for (std::size_t v = 0; v < maxVoices_; ++v) {
-        Voice& voice = voices_[v];
-        if (!voice.active) {
-            continue;
-        }
-        const float subRatio = std::exp2(-parameters_.subOctaves);
-        voice.subIncrement = std::clamp(static_cast<float>(voice.frequencyHz / sampleRate_) * subRatio,
-                                        0.0F, 0.45F);
-        for (std::size_t i = 0; i < count; ++i) {
-            const float inc = static_cast<float>(voice.frequencyHz / sampleRate_) * detuneRatios_[i];
-            voice.increment[0][i] = voice.increment[1][i] = std::clamp(inc, 0.0F, 0.45F);
-        }
-    }
-}
-
-void Synthesizer::startVoice(Voice& voice, NoteToken token, std::uint8_t midiNote, float velocity) noexcept {
-    voice = Voice{};
-    voice.token = token;
-    voice.midiNote = std::min<std::uint8_t>(midiNote, 127U);
-    voice.velocity = velocity * velocity;
-    voice.frequencyHz = static_cast<float>(440.0 * std::exp2((static_cast<double>(voice.midiNote) - 69.0) / 12.0));
-    voice.age = ++ageCounter_;
-    voice.active = true;
-    voice.keyDown = true;
-    voice.stage = SynthEnvelopeStage::attack;
-    voice.pitchEnvSemitones = parameters_.pitchEnvSemitones;
-    const double attackSamples = std::round(sampleRate_ * parameters_.attackMs * 0.001);
-    if (attackSamples <= 0.0) {
-        voice.envelope = 1.0F;
-        const double decaySamples = std::round(sampleRate_ * parameters_.decayMs * 0.001);
-        if (decaySamples <= 0.0 || parameters_.sustain >= 1.0F) {
-            voice.envelope = parameters_.sustain >= 1.0F ? 1.0F : parameters_.sustain;
-            voice.stage = SynthEnvelopeStage::sustain;
-        } else {
-            voice.stage = SynthEnvelopeStage::decay;
-            voice.decayStep = (1.0F - parameters_.sustain) / static_cast<float>(decaySamples);
-        }
-    } else {
-        voice.attackStep = 1.0F / static_cast<float>(attackSamples);
-    }
-    const double pitchSamples = std::round(sampleRate_ * parameters_.pitchEnvDecayMs * 0.001);
-    if (voice.pitchEnvSemitones != 0.0F && pitchSamples > 0.0) {
-        voice.pitchEnv = 1.0F;
-        voice.pitchEnvDecayStep = 1.0F / static_cast<float>(pitchSamples);
-    }
-    const float subRatio = std::exp2(-parameters_.subOctaves);
-    voice.subIncrement = std::clamp(static_cast<float>(voice.frequencyHz / sampleRate_) * subRatio,
-                                    0.0F, 0.45F);
-    for (std::size_t bank = 0; bank < 2; ++bank) {
-        for (std::size_t lane = 0; lane < kSynthMaxUnison; ++lane) {
-            const std::uint64_t h = mixBits(seed_ ^ mixBits(token) ^
-                (0xD6E8FEB86659FD93ULL * (bank + 1U)) ^
-                (0xA5A3564E27F8862FULL * (lane + 1U)));
-            voice.phase[bank][lane] = unitFromBits(h);
-            voice.noiseState[bank][lane] = noiseSeed(seed_, token, bank, lane);
-            voice.triangle[bank][lane] = 4.0F * std::abs(voice.phase[bank][lane] - 0.5F) - 1.0F;
-            const float inc = static_cast<float>(voice.frequencyHz / sampleRate_) * detuneRatios_[lane];
-            voice.increment[bank][lane] = std::clamp(inc, 0.0F, 0.45F);
-        }
-    }
-}
-
-void Synthesizer::noteOn(NoteToken token, std::uint8_t midiNote, float velocity) noexcept {
-    if (!std::isfinite(velocity)) {
-        velocity = 0.0F;
-    }
-    velocity = std::clamp(velocity, 0.0F, 1.0F);
-    if (velocity <= 0.0F) {
-        noteOff(token);
-        return;
-    }
-    Voice* target = nullptr;
-    for (std::size_t i = 0; i < maxVoices_; ++i) {
-        if (voices_[i].active && voices_[i].token == token) {
-            target = &voices_[i];
-            break;
-        }
-    }
-    if (target == nullptr) {
-        for (std::size_t i = 0; i < maxVoices_; ++i) {
-            if (!voices_[i].active) {
-                target = &voices_[i];
-                break;
-            }
-        }
-    }
-    if (target == nullptr) {
-        std::size_t candidate = maxVoices_;
-        for (std::size_t i = 0; i < maxVoices_; ++i) {
-            if (voices_[i].stage != SynthEnvelopeStage::release) {
-                continue;
-            }
-            if (candidate == maxVoices_ || voices_[i].envelope < voices_[candidate].envelope ||
-                (voices_[i].envelope == voices_[candidate].envelope && voices_[i].age < voices_[candidate].age)) {
-                candidate = i;
-            }
-        }
-        if (candidate == maxVoices_) {
-            candidate = 0;
-            for (std::size_t i = 1; i < maxVoices_; ++i) {
-                if (voices_[i].age < voices_[candidate].age) {
-                    candidate = i;
-                }
-            }
-        }
-        target = &voices_[candidate];
-        ++stolenVoices_;
-    }
-    startVoice(*target, token, midiNote, velocity);
-}
-
-void Synthesizer::releaseVoice(Voice& voice) noexcept {
-    if (!voice.active) {
-        return;
-    }
-    voice.keyDown = false;
-    voice.sustained = false;
-    const double releaseSamples = std::round(sampleRate_ * parameters_.releaseMs * 0.001);
-    if (releaseSamples <= 0.0 || voice.envelope <= 0.0F) {
-        voice = Voice{};
-        return;
-    }
-    voice.stage = SynthEnvelopeStage::release;
-    voice.releaseStep = voice.envelope / static_cast<float>(releaseSamples);
-}
-
-void Synthesizer::noteOff(NoteToken token) noexcept {
-    for (std::size_t i = 0; i < maxVoices_; ++i) {
-        Voice& voice = voices_[i];
-        if (!voice.active || voice.token != token || !voice.keyDown) {
-            continue;
-        }
-        voice.keyDown = false;
-        if (sustainPedalDown_) {
-            voice.sustained = true;
-        } else {
-            releaseVoice(voice);
-        }
-    }
-}
-
-void Synthesizer::setSustainPedal(bool down) noexcept {
-    if (sustainPedalDown_ == down) {
-        return;
-    }
-    sustainPedalDown_ = down;
-    if (!down) {
-        for (std::size_t i = 0; i < maxVoices_; ++i) {
-            Voice& voice = voices_[i];
-            if (voice.active && voice.sustained && !voice.keyDown) {
-                releaseVoice(voice);
-            }
-        }
-    }
-}
-
-void Synthesizer::allNotesOff(bool immediate) noexcept {
-    sustainPedalDown_ = false;
-    for (std::size_t i = 0; i < maxVoices_; ++i) {
-        Voice& voice = voices_[i];
-        if (!voice.active) {
-            continue;
-        }
-        if (immediate) {
-            voice = Voice{};
-        } else {
-            voice.keyDown = false;
-            releaseVoice(voice);
-        }
-    }
-}
-
 void Synthesizer::reset() noexcept {
     for (Voice& voice : voices_) {
         voice = Voice{};
+        voice.filter.prepare(sampleRate_);
+        voice.filter.set_cutoff(parameters_.filterCutoffHz);
+        voice.filter.set_resonance(parameters_.filterResonance);
+        voice.filter.set_mode(parameters_.filterMode);
+        (void)voice.filter.set_parameter(ParameterId::filter_drive_db, parameters_.filterDriveDb);
+        (void)voice.filter.set_parameter(ParameterId::filter_oversample, parameters_.filterOversample ? 1.0F : 0.0F);
     }
-    ageCounter_ = 0;
-    renderedFrames_ = 0;
-    stolenVoices_ = 0;
-    outputPeak_ = 0.0F;
-    subPeak_ = 0.0F;
+    monoNotes_.fill(MonoNote{});
+    monoNoteCount_ = 0;
+    channelSustain_.fill(false);
+    globalLfoPhase_.fill(0.0F);
+    globalLfoValue_.fill(0.5F);
+    syncBpm_ = 120.0;
+    syncBeatPosition_ = 0.0;
+    ageCounter_ = renderedFrames_ = stolenVoices_ = 0;
+    outputPeak_ = subPeak_ = 0.0F;
     sustainPedalDown_ = false;
-    nonFiniteOutputSeen_ = false;
+    nonFiniteOutputSeen_ = faulted_ = false;
 }
 
 Stereo Synthesizer::renderVoice(Voice& voice) noexcept {
-    Stereo output{};
-    if (!voice.active) {
-        return output;
+    if (!voice.active) return {};
+    if (voice.glideSamples != 0) {
+        voice.frequencyHz += voice.glideStep;
+        if (--voice.glideSamples == 0) voice.frequencyHz = voice.targetFrequencyHz;
+        const std::array<std::uint8_t, 2> count{parameters_.unison, parameters_.oscillator2Unison};
+        for (std::size_t bank = 0; bank < 2; ++bank)
+            for (std::size_t lane = 0; lane < count[bank]; ++lane)
+                voice.increment[bank][lane] = std::clamp(
+                    static_cast<float>(voice.frequencyHz / sampleRate_) * detuneRatios_[bank][lane], 0.0F, 0.45F);
+        voice.subIncrement = std::clamp(static_cast<float>(voice.frequencyHz / sampleRate_) *
+                                        std::exp2(-parameters_.subOctaves), 0.0F, 0.45F);
     }
-    const float pitchRatio = voice.pitchEnv > 0.0F && voice.pitchEnvSemitones != 0.0F
-        ? std::exp2(voice.pitchEnvSemitones * voice.pitchEnv * kSemitonesToOctaves)
-        : 1.0F;
-    const std::size_t unison = parameters_.unison;
-    const float envelopeGain = voice.envelope * voice.velocity * parameters_.level * unisonGain_;
-    const float subGain = voice.envelope * voice.velocity * parameters_.level * parameters_.subLevel;
-    float left = 0.0F;
-    float right = 0.0F;
-    for (std::size_t bank = 0; bank < 2; ++bank) {
-        const SynthWaveform waveform = bank == 0 ? parameters_.waveform : parameters_.oscillator2Waveform;
-        const float bankGain = bank == 0 ? 1.0F : parameters_.oscillator2Level;
-        for (std::size_t lane = 0; lane < unison; ++lane) {
-            float increment = voice.increment[bank][lane] * pitchRatio;
-            increment = std::clamp(increment, 0.0F, 0.45F);
-            const float sample = oscillatorSample(waveform, voice.phase[bank][lane], increment,
-                                                  voice.triangle[bank][lane], voice.noiseState[bank][lane]);
-            const float gain = sample * envelopeGain * bankGain;
-            left += gain * panLeft_[lane];
-            right += gain * panRight_[lane];
-            float next = voice.phase[bank][lane] + increment;
-            if (next >= 1.0F) {
-                next -= 1.0F;
-            }
-            voice.phase[bank][lane] = next;
-        }
-    }
-    const float subIncrement = std::clamp(voice.subIncrement * pitchRatio, 0.0F, 0.45F);
-    const float subSample = std::sin(kTwoPi * voice.subPhase) * subGain;
-    const float nextSub = voice.subPhase + subIncrement;
-    voice.subPhase = nextSub >= 1.0F ? nextSub - 1.0F : nextSub;
-    left += subSample;
-    right += subSample;
-    subPeak_ = std::max(subPeak_, std::abs(subSample));
-    voice.outputPeak = std::max(std::abs(left), std::abs(right));
 
-    switch (voice.stage) {
-    case SynthEnvelopeStage::attack:
-        voice.envelope += voice.attackStep;
-        if (voice.envelope >= 1.0F) {
-            voice.envelope = 1.0F;
-            if (parameters_.decayMs <= 0.0F || parameters_.sustain >= 1.0F) {
-                voice.envelope = parameters_.sustain;
-                voice.stage = SynthEnvelopeStage::sustain;
-            } else {
-                const double decaySamples = std::round(sampleRate_ * parameters_.decayMs * 0.001);
-                if (decaySamples <= 0.0) {
-                    voice.envelope = parameters_.sustain;
-                    voice.stage = SynthEnvelopeStage::sustain;
-                } else {
-                    voice.decayStep = (1.0F - parameters_.sustain) / static_cast<float>(decaySamples);
-                    voice.stage = SynthEnvelopeStage::decay;
-                }
+    auto& sources = voice.modulationSources;
+    sources[0] = voice.envelope;
+    sources[1] = voice.envelope2;
+    sources[2] = globalLfoValue_[0];
+    sources[3] = globalLfoValue_[1];
+    sources[4] = parameters_.lfo[0].voiceSync ? lfo_output(0, lfo_phase_for(voice, 0, true)) : sources[2];
+    sources[5] = parameters_.lfo[1].voiceSync ? lfo_output(1, lfo_phase_for(voice, 1, true)) : sources[3];
+    sources[6] = voice.velocity;
+    sources[7] = static_cast<float>(voice.midiNote) / 127.0F;
+    sources[8] = voice.pressure;
+    sources[9] = voice.timbre;
+    for (std::size_t i = 0; i < parameters_.macros.size(); ++i) sources[10U + i] = parameters_.macros[i];
+
+    auto& contributions = voice.modulationContributions;
+    contributions.fill(0.0F);
+    for (std::size_t source = 0; source < kSynthModSourceCount; ++source) {
+        const float sourceValue = sources[source];
+        const float bipolar = sourceValue * 2.0F - 1.0F;
+        for (std::size_t destination = 0; destination < kSynthModDestinationCount; ++destination) {
+            const float depth = parameters_.modulationDepths[source][destination];
+            if (depth == 0.0F) continue;
+            const float mapped = destination == static_cast<std::size_t>(SynthModDestination::oscillator1Level) ||
+                                 destination == static_cast<std::size_t>(SynthModDestination::oscillator2Level)
+                ? sourceValue : bipolar;
+            contributions[destination] += depth * mapped;
+        }
+    }
+    const float pitchSemitones = voice.expressionPitchCents / 100.0F +
+        voice.pitchEnvSemitones * voice.pitchEnv +
+        contributions[static_cast<std::size_t>(SynthModDestination::pitchSemitones)];
+    const float pitchRatio = std::exp2(pitchSemitones * kSemitonesToOctaves);
+    const float cutoff = std::clamp(parameters_.filterCutoffHz * std::exp2(
+        contributions[static_cast<std::size_t>(SynthModDestination::filterCutoffOctaves)]),
+        10.0F, static_cast<float>(sampleRate_ * 0.49));
+    if (parameters_.filterEnabled) voice.filter.set_cutoff(cutoff);
+
+    const float velocityGain = voice.velocity * voice.velocity;
+    const float envelopeGain = voice.envelope * velocityGain * parameters_.level;
+    Stereo banks[2]{};
+    const std::array<std::uint8_t, 2> unison{parameters_.unison, parameters_.oscillator2Unison};
+    const std::array<SynthWaveform, 2> waveform{parameters_.waveform, parameters_.oscillator2Waveform};
+    const std::array<float, 2> bankLevel{
+        std::clamp(parameters_.oscillator1Level + contributions[static_cast<std::size_t>(SynthModDestination::oscillator1Level)], 0.0F, 2.0F),
+        std::clamp(parameters_.oscillator2Level + contributions[static_cast<std::size_t>(SynthModDestination::oscillator2Level)], 0.0F, 2.0F)};
+    const std::array<float, 2> driftCents{parameters_.oscillator1DriftCents, parameters_.oscillator2DriftCents};
+    const std::array<float, 2> driftHz{parameters_.oscillator1DriftHz, parameters_.oscillator2DriftHz};
+    const std::array<float, 2> pan{parameters_.oscillator1Pan, parameters_.oscillator2Pan};
+    const std::array<float, 2> width{parameters_.stereoWidth, parameters_.oscillator2StereoWidth};
+    const float widthMod = contributions[static_cast<std::size_t>(SynthModDestination::stereoWidth)];
+    const std::array<float, 2> effectiveWidth{
+        std::clamp(width[0] + widthMod, 0.0F, 1.0F),
+        std::clamp(width[1] + widthMod, 0.0F, 1.0F)};
+
+    for (std::size_t bank = 0; bank < 2; ++bank) {
+        const float gain = envelopeGain * bankLevel[bank] * unisonGain_[bank];
+        for (std::size_t lane = 0; lane < unison[bank]; ++lane) {
+            float increment = voice.increment[bank][lane] * pitchRatio;
+            float drift = 1.0F;
+            if (driftCents[bank] > 0.0F && driftHz[bank] > 0.0F) {
+                float& driftPhase = voice.driftPhase[bank][lane];
+                driftPhase = phaseAdvance(driftPhase, driftHz[bank] / static_cast<float>(sampleRate_));
+                const float driftWave = 1.0F - 4.0F * std::abs(driftPhase - 0.5F);
+                // For the bounded <=10-cent range, the linearized ratio error stays below 0.00006.
+                drift = 1.0F + driftCents[bank] * (0.00057762265F * driftWave);
+                increment = voice.increment[bank][lane] * pitchRatio * drift;
             }
+            increment = std::clamp(increment, 0.0F, 0.45F);
+            float sample{};
+            switch (waveform[bank]) {
+            case SynthWaveform::sine:
+                sample = std::sin(kTwoPi * voice.phase[bank][lane]);
+                break;
+            case SynthWaveform::triangle: {
+                const float square = squareSample(voice.phase[bank][lane], increment);
+                voice.triangle[bank][lane] -= square * (4.0F * increment);
+                voice.triangle[bank][lane] = std::clamp(voice.triangle[bank][lane], -1.0F, 1.0F);
+                sample = voice.triangle[bank][lane];
+                break;
+            }
+            case SynthWaveform::saw:
+                sample = 2.0F * voice.phase[bank][lane] - 1.0F - polyBlep(voice.phase[bank][lane], increment);
+                break;
+            case SynthWaveform::square:
+                sample = squareSample(voice.phase[bank][lane], increment);
+                break;
+            case SynthWaveform::noise:
+                sample = noiseSample(voice.noiseState[bank][lane]);
+                break;
+            case SynthWaveform::wavetable: {
+                const auto tableIndex = bank == 0 ? parameters_.wavetableIndex : parameters_.oscillator2WavetableIndex;
+                sample = sampleWavetable(bank, voice.phase[bank][lane], increment);
+                (void)tableIndex;
+                break;
+            }
+            }
+            const float laneAmplitude = sample * gain * laneGain_[bank][lane];
+            float leftPan = panLeft_[bank][lane];
+            float rightPan = panRight_[bank][lane];
+            if (widthMod != 0.0F) {
+                const float location = pan[bank] + lanePosition_[bank][lane] * effectiveWidth[bank];
+                const Stereo gains = panGains(panTable_, location);
+                leftPan = gains.l;
+                rightPan = gains.r;
+            }
+            banks[bank].l += laneAmplitude * leftPan;
+            banks[bank].r += laneAmplitude * rightPan;
+            voice.phase[bank][lane] = phaseAdvance(voice.phase[bank][lane], increment);
         }
-        break;
-    case SynthEnvelopeStage::decay:
-        voice.envelope -= voice.decayStep;
-        if (voice.envelope <= parameters_.sustain) {
-            voice.envelope = parameters_.sustain;
-            voice.stage = SynthEnvelopeStage::sustain;
-        }
-        break;
-    case SynthEnvelopeStage::release:
-        voice.envelope -= voice.releaseStep;
-        if (voice.envelope <= 0.0F) {
-            voice = Voice{};
-        }
-        break;
-    case SynthEnvelopeStage::idle:
-    case SynthEnvelopeStage::sustain:
-        break;
     }
-    if (voice.pitchEnv > 0.0F) {
+
+    const float subIncrement = std::clamp(voice.subIncrement * pitchRatio, 0.0F, 0.45F);
+    const float subGain = envelopeGain * parameters_.subLevel;
+    const float subValue = parameters_.subEnabled ? std::sin(kTwoPi * voice.subPhase) * subGain : 0.0F;
+    const Stereo sub{subValue, subValue};
+    voice.subPhase = phaseAdvance(voice.subPhase, subIncrement);
+    Stereo filterInput{banks[0].l + banks[1].l, banks[0].r + banks[1].r};
+    if (parameters_.subEnabled && !parameters_.subBypassFilter) {
+        filterInput.l += sub.l;
+        filterInput.r += sub.r;
+    }
+    Stereo filtered = filterInput;
+    if (parameters_.filterEnabled) filtered = voice.filter.process(filterInput);
+    Stereo output = filtered;
+    if (parameters_.subEnabled && parameters_.subBypassFilter) {
+        output.l += sub.l;
+        output.r += sub.r;
+    }
+    if (!std::isfinite(output.l) || !std::isfinite(output.r)) {
+        nonFiniteOutputSeen_ = faulted_ = true;
+        output = {};
+        voice.filter.reset();
+    }
+    voice.outputPeak = std::max(std::abs(output.l), std::abs(output.r));
+    if (tapsEnabled_) {
+        voice.oscillator1Tap = banks[0];
+        voice.oscillator2Tap = banks[1];
+        voice.subTap = sub;
+        voice.filterInputTap = filterInput;
+        voice.filterOutputTap = filtered;
+    }
+    if (parameters_.filterEnabled && voice.filter.faulted()) faulted_ = true;
+    subPeak_ = std::max(subPeak_, std::max(std::abs(sub.l), std::abs(sub.r)));
+
+    advanceEnvelope(voice.envelope, voice.attackStep, voice.decayStep, voice.releaseStep,
+                    voice.stage, parameters_.sustain, parameters_.decayMs, sampleRate_);
+    advanceEnvelope(voice.envelope2, voice.attack2Step, voice.decay2Step, voice.release2Step,
+                    voice.stage2, parameters_.envelope2Sustain, parameters_.envelope2DecayMs, sampleRate_);
+    if (voice.pitchEnv > 0.0F)
         voice.pitchEnv = std::max(0.0F, voice.pitchEnv - voice.pitchEnvDecayStep);
-    }
-    return {left, right};
+    if (!voice.keyDown && !voice.sustained && voice.stage == SynthEnvelopeStage::idle &&
+        voice.stage2 == SynthEnvelopeStage::idle) voice = Voice{};
+    return output;
 }
 
 Stereo Synthesizer::renderFrame() noexcept {
@@ -499,47 +312,34 @@ Stereo Synthesizer::renderFrame() noexcept {
         mixed.r += voice.r;
     }
     if (!std::isfinite(mixed.l) || !std::isfinite(mixed.r)) {
-        nonFiniteOutputSeen_ = true;
+        nonFiniteOutputSeen_ = faulted_ = true;
         mixed = {};
     }
     outputPeak_ = std::max(outputPeak_, std::max(std::abs(mixed.l), std::abs(mixed.r)));
     ++renderedFrames_;
+    advanceLfos();
     return mixed;
+}
+void Synthesizer::enable_taps(bool enabled) noexcept {
+    tapsEnabled_ = enabled;
+    if (enabled) return;
+    for (Voice& voice : voices_) {
+        voice.oscillator1Tap = {};
+        voice.oscillator2Tap = {};
+        voice.subTap = {};
+        voice.filterInputTap = {};
+        voice.filterOutputTap = {};
+    }
 }
 
 void Synthesizer::render(Stereo* output, std::uint32_t frames) noexcept {
-    if (output == nullptr) {
-        return;
-    }
-    outputPeak_ = 0.0F;
-    subPeak_ = 0.0F;
-    for (std::uint32_t i = 0; i < frames; ++i) {
-        output[i] = renderFrame();
-    }
+    if (output == nullptr) return;
+    outputPeak_ = subPeak_ = 0.0F;
+    for (std::uint32_t i = 0; i < frames; ++i) output[i] = renderFrame();
 }
 
-void Synthesizer::copy_state_from(const Synthesizer& other) noexcept {
-    if (this == &other || sampleRate_ != other.sampleRate_ || maxVoices_ != other.maxVoices_) {
-        return;
-    }
-    voices_ = other.voices_;
-    detuneRatios_ = other.detuneRatios_;
-    panLeft_ = other.panLeft_;
-    unisonGain_ = other.unisonGain_;
-    panRight_ = other.panRight_;
-    parameters_ = other.parameters_;
-    seed_ = other.seed_;
-    ageCounter_ = other.ageCounter_;
-    renderedFrames_ = other.renderedFrames_;
-    stolenVoices_ = other.stolenVoices_;
-    outputPeak_ = other.outputPeak_;
-    subPeak_ = other.subPeak_;
-    sustainPedalDown_ = other.sustainPedalDown_;
-    nonFiniteOutputSeen_ = other.nonFiniteOutputSeen_;
-}
 Stereo Synthesizer::renderSample() noexcept {
-    outputPeak_ = 0.0F;
-    subPeak_ = 0.0F;
+    outputPeak_ = subPeak_ = 0.0F;
     return renderFrame();
 }
 
@@ -550,50 +350,86 @@ SynthInspection Synthesizer::inspect() const noexcept {
     result.renderedFrames = renderedFrames_;
     result.stolenVoices = stolenVoices_;
     result.nonFiniteOutputSeen = nonFiniteOutputSeen_;
+    result.faulted = faulted_;
+    result.globalLfo = globalLfoValue_;
     for (std::size_t i = 0; i < maxVoices_; ++i) {
         const Voice& voice = voices_[i];
-        if (!voice.active) {
-            continue;
-        }
+        if (!voice.active) continue;
         ++result.activeVoices;
-        if (voice.keyDown || voice.sustained) {
-            ++result.heldVoices;
-        }
-        if (voice.stage == SynthEnvelopeStage::release) {
+        if (voice.keyDown || voice.sustained) ++result.heldVoices;
+        if (voice.stage == SynthEnvelopeStage::release || voice.stage2 == SynthEnvelopeStage::release)
             ++result.releasingVoices;
-        }
     }
     return result;
 }
 
 SynthVoiceInfo Synthesizer::inspectVoice(std::size_t index) const noexcept {
-    if (index >= maxVoices_) {
-        return {};
-    }
+    if (index >= maxVoices_) return {};
     const Voice& voice = voices_[index];
-    return {voice.token, voice.midiNote, voice.frequencyHz, voice.envelope, voice.outputPeak,
-            voice.phase[0][0], voice.stage, voice.active, voice.keyDown, voice.sustained};
+    SynthVoiceInfo result{};
+    result.token = voice.token;
+    result.midiNote = voice.midiNote;
+    result.channel = voice.channel;
+    const float pitchSemitones = voice.expressionPitchCents / 100.0F +
+        voice.pitchEnvSemitones * voice.pitchEnv +
+        voice.modulationContributions[static_cast<std::size_t>(SynthModDestination::pitchSemitones)];
+    result.frequencyHz = voice.frequencyHz * std::exp2(pitchSemitones * kSemitonesToOctaves);
+    result.targetFrequencyHz = voice.targetFrequencyHz;
+    result.envelope = voice.envelope;
+    result.envelope2 = voice.envelope2;
+    result.outputPeak = voice.outputPeak;
+    result.phase = voice.phase[0][0];
+    result.pressure = voice.pressure;
+    result.timbre = voice.timbre;
+    result.effectiveCutoffHz = voice.filter.effective_cutoff();
+    result.filterInputPeak = std::max(std::abs(voice.filterInputTap.l), std::abs(voice.filterInputTap.r));
+    result.filterOutputPeak = std::max(std::abs(voice.filterOutputTap.l), std::abs(voice.filterOutputTap.r));
+    result.oscillator1Tap = voice.oscillator1Tap;
+    result.oscillator2Tap = voice.oscillator2Tap;
+    result.subTap = voice.subTap;
+    result.filterInputTap = voice.filterInputTap;
+    result.filterOutputTap = voice.filterOutputTap;
+    result.modulationSources = voice.modulationSources;
+    result.modulationContributions = voice.modulationContributions;
+    result.stage = voice.stage;
+    result.stage2 = voice.stage2;
+    result.active = voice.active;
+    result.keyDown = voice.keyDown;
+    result.sustained = voice.sustained;
+    return result;
 }
 
-std::span<const ParamSpec> synthParameterSpecs() noexcept {
-    static const std::array<ParamSpec, 15> specs{
-        makeSpec("level", "Level", "linear", 0.0, 2.0, 0.72),
-        makeSpec("unison", "Unison", "voices", 1.0, 16.0, 7.0, ParamValueType::discrete),
-        makeSpec("detune_cents", "Detune", "cents", 0.0, 100.0, 22.0),
-        makeSpec("stereo_width", "Stereo width", "normalized", 0.0, 1.0, 0.82),
-        makeSpec("attack_ms", "Attack", "ms", 0.0, 10000.0, 24.0),
-        makeSpec("decay_ms", "Decay", "ms", 0.0, 10000.0, 180.0),
-        makeSpec("sustain", "Sustain", "normalized", 0.0, 1.0, 0.78),
-        makeSpec("release_ms", "Release", "ms", 0.0, 30000.0, 420.0),
-        makeSpec("sub_level", "Sub level", "linear", 0.0, 1.0, 0.28),
-        makeSpec("sub_octaves", "Sub octave offset", "octaves", 0.0, 4.0, 1.0),
-        makeSpec("oscillator2_level", "Oscillator 2 level", "linear", 0.0, 1.0, 0.22),
-        makeSpec("waveform", "Oscillator 1 waveform", "enum", 0.0, 4.0, 2.0, ParamValueType::discrete),
-        makeSpec("oscillator2_waveform", "Oscillator 2 waveform", "enum", 0.0, 4.0, 2.0, ParamValueType::discrete),
-        makeSpec("pitch_env_semitones", "Pitch envelope", "semitones", -48.0, 48.0, 0.0),
-        makeSpec("pitch_env_decay_ms", "Pitch envelope decay", "ms", 0.0, 2000.0, 120.0),
-    };
-    return specs;
+void Synthesizer::copy_state_from(const Synthesizer& other) noexcept {
+    if (this == &other || sampleRate_ != other.sampleRate_ || maxVoices_ != other.maxVoices_) return;
+    voices_ = other.voices_;
+    detuneRatios_ = other.detuneRatios_;
+    panLeft_ = other.panLeft_;
+    lanePosition_ = other.lanePosition_;
+    panRight_ = other.panRight_;
+    laneGain_ = other.laneGain_;
+    unisonGain_ = other.unisonGain_;
+    panTable_ = other.panTable_;
+    panTableReady_ = other.panTableReady_;
+    wavetableLevels_ = other.wavetableLevels_;
+    wavetableLevelCount_ = other.wavetableLevelCount_;
+    monoNotes_ = other.monoNotes_;
+    monoNoteCount_ = other.monoNoteCount_;
+    channelSustain_ = other.channelSustain_;
+    globalLfoPhase_ = other.globalLfoPhase_;
+    globalLfoValue_ = other.globalLfoValue_;
+    syncBpm_ = other.syncBpm_;
+    syncBeatPosition_ = other.syncBeatPosition_;
+    parameters_ = other.parameters_;
+    seed_ = other.seed_;
+    ageCounter_ = other.ageCounter_;
+    renderedFrames_ = other.renderedFrames_;
+    stolenVoices_ = other.stolenVoices_;
+    outputPeak_ = other.outputPeak_;
+    subPeak_ = other.subPeak_;
+    sustainPedalDown_ = other.sustainPedalDown_;
+    nonFiniteOutputSeen_ = other.nonFiniteOutputSeen_;
+    faulted_ = other.faulted_;
+    tapsEnabled_ = other.tapsEnabled_;
 }
 
 } // namespace divisi

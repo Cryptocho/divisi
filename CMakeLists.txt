@@ -32,8 +32,11 @@ endfunction()
 divisi_library(model src/model/model.cpp src/model/json.cpp)
 target_link_libraries(divisi_model PUBLIC nlohmann_json::nlohmann_json)
 
-divisi_library(synth src/synth/synth.cpp)
+divisi_library(synth
+    src/synth/synth.cpp src/synth/synth_parameters.cpp src/synth/synth_modulation.cpp
+    src/synth/synth_wavetable.cpp src/synth/synth_voice.cpp)
 divisi_library(effects src/effects/effects.cpp)
+target_link_libraries(divisi_synth PRIVATE divisi::effects)
 
 divisi_library(sampler src/sampler/sampler.cpp src/sampler/kit.cpp)
 
@@ -42,8 +45,12 @@ divisi_library(audition src/audition/audition.cpp)
 divisi_library(script src/script/script.cpp)
 target_link_libraries(divisi_script PUBLIC nlohmann_json::nlohmann_json)
 
+divisi_library(catalog src/commands/catalog.cpp)
+target_link_libraries(divisi_catalog PRIVATE divisi::synth divisi::effects divisi::sampler)
+
 divisi_library(engine src/engine/engine.cpp)
-target_link_libraries(divisi_engine PUBLIC divisi::model PRIVATE divisi::synth divisi::effects)
+target_link_libraries(divisi_engine PUBLIC divisi::model PRIVATE
+    divisi::synth divisi::effects divisi::sampler divisi::catalog)
 
 divisi_library(demo src/demo/demo.cpp)
 target_link_libraries(divisi_demo PUBLIC divisi::model)
@@ -105,7 +112,7 @@ endif()
 set(divisi_production_targets
     divisi_model divisi_synth divisi_effects divisi_engine divisi_demo divisi_media
     divisi_audition divisi_script
-    divisi_sampler divisi_pipewire divisi_commands divisi_journal divisi_history divisi_analysis divisi_live
+    divisi_sampler divisi_catalog divisi_pipewire divisi_commands divisi_journal divisi_history divisi_analysis divisi_live
     divisi_session divisi_observation divisi_gateway divisi_cli_options divisi-cli)
 if(DIVISI_BUILD_DESKTOP)
     list(APPEND divisi_production_targets divisi)
@@ -121,6 +128,8 @@ if(BUILD_TESTING)
         tests/main.cpp
         tests/model.cpp
         tests/synth.cpp
+        tests/synth_modulation.cpp
+        tests/synth_production.cpp
         tests/sampler.cpp
         tests/kit.cpp
         tests/effects.cpp

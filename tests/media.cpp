@@ -91,10 +91,10 @@ private:
 }
 
 struct BlockSinkState {
-    WavWriter* trackWriter{};
-    std::string trackTapId;
+    WavWriter* dryWriter{};
+    std::string dryTapId;
     std::vector<Stereo> masterSamples;
-    std::vector<Stereo> trackSamples;
+    std::vector<Stereo> drySamples;
     std::vector<std::string> tapIds;
     std::vector<std::uint64_t> outputFrames;
     std::vector<std::uint64_t> projectFrames;
@@ -113,10 +113,10 @@ MediaResult<void> record_offline_block(void* context, const OfflineBlockView& bl
         if (std::find(state.tapIds.begin(), state.tapIds.end(), tap.id) == state.tapIds.end()) {
             state.tapIds.emplace_back(tap.id);
         }
-        if (tap.id == state.trackTapId) {
-            state.trackSamples.insert(state.trackSamples.end(), tap.samples.begin(), tap.samples.end());
-            if (state.trackWriter != nullptr) {
-                auto written = state.trackWriter->write(tap.samples);
+        if (tap.id == state.dryTapId) {
+            state.drySamples.insert(state.drySamples.end(), tap.samples.begin(), tap.samples.end());
+            if (state.dryWriter != nullptr) {
+                auto written = state.dryWriter->write(tap.samples);
                 if (!written) return std::unexpected(written.error());
             }
         }
@@ -468,36 +468,36 @@ TEST_CASE("offline block sink streams aligned track taps through a shared fixed-
     auto engine = Engine::compile(project, config, {}, &error);
     REQUIRE(engine != nullptr);
 
-    const std::string trackTapId(kDemoMidSawTrackId);
+    const std::string dryTapId = std::string(kDemoMidSawTrackId) + "/dry";
     OfflineRenderOptions options;
     options.startFrame = 96;
     options.endFrame = 256;
     options.blockFrames = 64;
-    options.streamTaps = {"master", trackTapId};
+    options.streamTaps = {"master", dryTapId};
     options.tail.mode = TailMode::fixed;
     options.tail.fixedFrames = 64;
 
     TemporaryDirectory directory;
     const auto masterPath = directory.path() / "master.wav";
-    const auto trackPath = directory.path() / "track.wav";
+    const auto dryPath = directory.path() / "dry.wav";
     auto masterOpened = WavWriter::open(
         masterPath, WavOptions{48'000, WavEncoding::float32, 224});
-    auto trackOpened = WavWriter::open(
-        trackPath, WavOptions{48'000, WavEncoding::float32, 224});
+    auto dryOpened = WavWriter::open(
+        dryPath, WavOptions{48'000, WavEncoding::float32, 224});
     REQUIRE(masterOpened);
-    REQUIRE(trackOpened);
+    REQUIRE(dryOpened);
     WavWriter masterWriter = std::move(*masterOpened);
-    WavWriter trackWriter = std::move(*trackOpened);
+    WavWriter dryWriter = std::move(*dryOpened);
 
     BlockSinkState state;
-    state.trackWriter = &trackWriter;
-    state.trackTapId = trackTapId;
+    state.dryWriter = &dryWriter;
+    state.dryTapId = dryTapId;
     const OfflineRenderCallbacks callbacks{
         &state, &record_offline_block, &record_offline_progress};
     const auto rendered = render_offline(*engine, options, &masterWriter, callbacks);
     REQUIRE(rendered);
     REQUIRE(masterWriter.close());
-    REQUIRE(trackWriter.close());
+    REQUIRE(dryWriter.close());
 
     CHECK_FALSE(rendered->cancelled);
     CHECK(rendered->preRollFrames == 96);
@@ -510,10 +510,10 @@ TEST_CASE("offline block sink streams aligned track taps through a shared fixed-
     CHECK(rendered->taps.empty());
 
     REQUIRE(state.masterSamples.size() == 224);
-    REQUIRE(state.trackSamples.size() == 224);
+    REQUIRE(state.drySamples.size() == 224);
     CHECK(state.tapIds.size() == 2);
     CHECK(state.tapIds[0] == "master");
-    CHECK(state.tapIds[1] == trackTapId);
+    CHECK(state.tapIds[1] == dryTapId);
     const std::vector<std::uint64_t> expectedOutputFrames{0, 64, 128, 160};
     const std::vector<std::uint64_t> expectedProjectFrames{96, 160, 224, 256};
     CHECK(state.outputFrames == expectedOutputFrames);
@@ -530,11 +530,11 @@ TEST_CASE("offline block sink streams aligned track taps through a shared fixed-
     CHECK(state.lastProgress.tail);
 
     const auto masterFile = decode_audio_file(masterPath);
-    const auto trackFile = decode_audio_file(trackPath);
+    const auto dryFile = decode_audio_file(dryPath);
     REQUIRE(masterFile);
-    REQUIRE(trackFile);
+    REQUIRE(dryFile);
     CHECK(masterFile->samples.size() == 224);
-    CHECK(trackFile->samples.size() == 224);
+    CHECK(dryFile->samples.size() == 224);
 
     auto thresholdEngine = Engine::compile(project, config, {}, &error);
     REQUIRE(thresholdEngine != nullptr);

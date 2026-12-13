@@ -27,12 +27,25 @@ namespace {
 
 TEST_CASE("Effects catalogs provide stable device-local physical parameters") {
     using namespace divisi;
-    CHECK(effect_catalog().size() == 10);
+    CHECK(effect_catalog().size() == 12);
     CHECK(effect_parameters(EffectKind::filter).size() >= 6);
+    CHECK(effect_parameters(EffectKind::lfo).size() == 39);
+    CHECK(effect_parameters(EffectKind::macro).size() == 2);
+    CHECK(effect_parameters(EffectKind::delay)[4].valueType == ParamValueType::toggle);
+    ParameterId id{};
+    CHECK(parameter_id(EffectKind::lfo, "curve_31", id));
+    CHECK(id == ParameterId::lfo_curve_31);
+    CHECK(parameter_key(id) == "curve_31");
+    CHECK(effect_parameters(EffectKind::lfo)[38].requiresRebuild);
+    CHECK(effect_parameters(EffectKind::filter)[6].key == "drive_db");
+    CHECK(effect_parameters(EffectKind::filter)[6].defaultValue == 0.0);
+    CHECK(modulation_source_catalog().size() == 3);
+    CHECK(modulation_source_catalog()[1].kind == EffectKind::lfo);
+    CHECK(modulation_source_catalog()[1].key == "out");
+    CHECK(modulation_source_catalog()[1].id == ParameterId::lfo_out);
     CHECK(effect_parameters(EffectKind::filter)[0].mapping == ParamMapping::logarithmic);
     CHECK(effect_parameters(EffectKind::filter)[2].valueType == ParamValueType::discrete);
     CHECK(effect_parameters(EffectKind::saturation)[2].valueType == ParamValueType::toggle);
-    ParameterId id{};
     CHECK(parameter_id(EffectKind::filter, "cutoff", id));
     CHECK(id == ParameterId::filter_cutoff);
     CHECK(parameter_key(id) == "cutoff");
@@ -81,6 +94,20 @@ TEST_CASE("Envelope follower preserves its audio input and routes sidechain only
     CHECK(sanitized.l == 0.0F);
     CHECK(sanitized.r == 0.0F);
 }
+TEST_CASE("Envelope keeps legacy detector headroom and exposes a normalized port") {
+    using namespace divisi;
+    EnvelopeFollower follower;
+    follower.prepare(48000.0);
+    follower.set_attack_ms(0.1F);
+    follower.set_release_ms(150.0F);
+    for (int i = 0; i < 1000; ++i) (void)follower.process_detector(2.5F);
+    CHECK(follower.value() == doctest::Approx(2.5F).epsilon(0.001));
+    CHECK(follower.normalized_output() == 1.0F);
+    for (int i = 0; i < 48000; ++i) (void)follower.process_detector(0.0F);
+    CHECK(follower.value() < 0.01F);
+    CHECK(follower.normalized_output() == doctest::Approx(follower.value()).epsilon(1e-7));
+}
+
 
 
 TEST_CASE("A05 filter modulation uses 12 kHz times two to negative three octaves") {
@@ -289,6 +316,17 @@ TEST_CASE("All M1 nodes isolate nonfinite samples and keep state finite") {
     Delay delay; delay.prepare(48000.0); CHECK(finite(delay.process(bad, &side)));
     Limiter limiter; limiter.prepare(48000.0); CHECK(finite(limiter.process(bad, &side)));
     StereoWidth width; width.prepare(48000.0); CHECK(finite(width.process(bad, &side)));
+    CHECK(env.fault_code() == EffectFaultCode::non_finite_input);
+    CHECK(filter.fault_code() == EffectFaultCode::non_finite_input);
+    CHECK(gain.fault_code() == EffectFaultCode::non_finite_input);
+    CHECK(saturation.fault_code() == EffectFaultCode::non_finite_input);
+    CHECK(reverb.fault_code() == EffectFaultCode::non_finite_input);
+    CHECK(eq.fault_code() == EffectFaultCode::non_finite_input);
+    CHECK(comp.fault_code() == EffectFaultCode::non_finite_input);
+    CHECK(delay.consume_fault_code() == EffectFaultCode::non_finite_input);
+    CHECK_FALSE(delay.faulted());
+    CHECK(limiter.fault_code() == EffectFaultCode::non_finite_input);
+    CHECK(width.fault_code() == EffectFaultCode::non_finite_input);
 }
 
 TEST_CASE("Delay, EQ, compressor and limiter have deterministic fixed-input behavior") {
@@ -322,4 +360,191 @@ TEST_CASE("Delay, EQ, compressor and limiter have deterministic fixed-input beha
     out = limiter.process({2.0F, -2.0F});
     CHECK(out.l == doctest::Approx(std::pow(10.0F, -6.0F / 20.0F)).epsilon(1e-5));
     CHECK(out.r == doctest::Approx(-out.l).epsilon(1e-5));
+}
+TEST_CASE("Tempo delay keeps legacy milliseconds and produces exact beat-synced echoes") {
+    using namespace divisi;
+    Delay delay;
+    delay.prepare(48000.0);
+    CHECK(effect_parameters(EffectKind::delay)[0].defaultValue == 500.0);
+    CHECK(effect_parameters(EffectKind::delay)[4].defaultValue == 0.0);
+    CHECK(delay.effective_time_ms() == doctest::Approx(500.0).epsilon(0.001));
+    CHECK(delay.set_parameter(ParameterId::delay_wet, 1.0F));
+    CHECK(delay.set_parameter(ParameterId::delay_feedback, 0.0F));
+    CHECK(delay.set_parameter(ParameterId::delay_sync, 1.0F));
+    CHECK(delay.set_parameter(ParameterId::delay_division_beats, 0.5F));
+    delay.set_tempo_bpm(120.0);
+    CHECK(delay.effective_time_ms() == doctest::Approx(250.0).epsilon(0.001));
+
+    Delay checkpoint;
+    bool cloned = false;
+    Stereo echoed{};
+    for (int frame = 0; frame <= 12000; ++frame) {
+        const Stereo input = frame == 0 ? Stereo{1.0F, 0.0F} : Stereo{};
+        const Stereo output = delay.process(input, 120.0);
+        if (frame == 6000) {
+            checkpoint.prepare(48000.0);
+            checkpoint.copy_state_from(delay);
+            cloned = true;
+        } else if (frame > 6000) {
+            const Stereo restored = checkpoint.process(input, 120.0);
+            CHECK(restored.l == doctest::Approx(output.l).epsilon(1e-7));
+            CHECK(restored.r == doctest::Approx(output.r).epsilon(1e-7));
+        }
+        if (frame == 12000) echoed = output;
+    }
+    CHECK(cloned);
+    CHECK(echoed.l == doctest::Approx(1.0F).epsilon(1e-6));
+    CHECK(echoed.r == doctest::Approx(0.0F).epsilon(1e-6));
+    delay.set_parameter(ParameterId::delay_division_beats, 1.0F);
+    delay.set_tempo_bpm(60.0);
+    CHECK(delay.effective_time_ms() == doctest::Approx(1000.0).epsilon(0.001));
+}
+
+TEST_CASE("Beat/free LFO curves and macros are normalized, transparent, and cloneable") {
+    using namespace divisi;
+    Lfo lfo;
+    lfo.prepare(48000.0);
+    const Stereo dry{0.3F, -0.2F};
+    const Stereo passthrough = lfo.process_audio(dry, 120.0);
+    CHECK(passthrough.l == dry.l);
+    CHECK(passthrough.r == dry.r);
+    CHECK(lfo.output() == 0.0F);
+    CHECK(lfo.set_parameter(ParameterId::lfo_enabled, 1.0F));
+    CHECK(lfo.set_parameter(ParameterId::lfo_sync, 1.0F));
+    CHECK(lfo.set_parameter(ParameterId::lfo_shape, static_cast<float>(LfoShape::saw_up)));
+    CHECK(lfo.set_parameter(ParameterId::lfo_division_beats, 1.0F));
+    lfo.reset();
+    float output{};
+    for (int i = 0; i < 12000; ++i) output = lfo.process_sample(120.0);
+    CHECK(output == doctest::Approx(0.5F).epsilon(0.001));
+    CHECK(lfo.phase() == doctest::Approx(0.5).epsilon(1e-8));
+
+    Lfo checkpoint;
+    checkpoint.prepare(48000.0);
+    checkpoint.copy_state_from(lfo);
+    CHECK(lfo.process_sample(120.0) == doctest::Approx(checkpoint.process_sample(120.0)).epsilon(1e-7));
+
+    std::array<float, 32> curve{};
+    curve.fill(0.0F);
+    curve[8] = 1.0F;
+    CHECK(lfo.set_curve(curve));
+    CHECK(lfo.set_parameter(ParameterId::lfo_shape, static_cast<float>(LfoShape::user_curve)));
+    CHECK(lfo.set_parameter(ParameterId::lfo_phase_degrees, 90.0F));
+    lfo.reset();
+    CHECK(lfo.process_sample(120.0) == doctest::Approx(1.0F).epsilon(1e-6));
+    ParameterId point{};
+    CHECK(parameter_id(EffectKind::lfo, "curve_31", point));
+    CHECK(lfo.set_parameter(point, 0.75F));
+
+    Lfo free_lfo;
+    free_lfo.prepare(48000.0);
+    free_lfo.set_parameter(ParameterId::lfo_enabled, 1.0F);
+    free_lfo.set_parameter(ParameterId::lfo_shape, static_cast<float>(LfoShape::saw_up));
+    free_lfo.set_parameter(ParameterId::lfo_rate_hz, 2.0F);
+    for (int i = 0; i < 12000; ++i) output = free_lfo.process_sample(90.0);
+    CHECK(output == doctest::Approx(0.5F).epsilon(0.001));
+    CHECK(output >= 0.0F);
+    CHECK(output <= 1.0F);
+
+    Macro macro;
+    CHECK(macro.output() == 0.0F);
+    const Stereo macro_dry = macro.process_audio(dry);
+    CHECK(macro_dry.l == dry.l);
+    CHECK(macro_dry.r == dry.r);
+    macro.set_value(1.5F);
+    CHECK(macro.output() == 1.0F);
+}
+
+TEST_CASE("Filter drive bypass preserves defaults and optional 2x oversampling reduces aliasing") {
+    using namespace divisi;
+    Filter reference, bypass;
+    reference.prepare(48000.0);
+    bypass.prepare(48000.0);
+    bypass.set_drive_db(0.0F);
+    bypass.set_oversample(true);
+    for (int i = 0; i < 128; ++i) {
+        const float input = (i == 0) ? 1.0F : 0.0F;
+        const Stereo a = reference.process({input, -input});
+        const Stereo b = bypass.process({input, -input});
+        CHECK(a.l == doctest::Approx(b.l).epsilon(1e-7));
+        CHECK(a.r == doctest::Approx(b.r).epsilon(1e-7));
+    }
+
+    constexpr int sample_count = 12000;
+    constexpr double rate = 48000.0;
+    constexpr double signal_hz = 10000.0;
+    std::vector<float> plain, oversampled;
+    plain.reserve(sample_count - 1000);
+    oversampled.reserve(sample_count - 1000);
+    Filter base, os;
+    base.prepare(rate);
+    os.prepare(rate);
+    base.set_cutoff(23500.0F);
+    os.set_cutoff(23500.0F);
+    base.set_drive_db(30.0F);
+    os.set_drive_db(30.0F);
+    os.set_oversample(true);
+    for (int i = 0; i < sample_count; ++i) {
+        const float x = 0.8F * std::sin(static_cast<float>(2.0 * std::numbers::pi * signal_hz * i / rate));
+        const float y0 = base.process({x, x}).l;
+        const float y1 = os.process({x, x}).l;
+        if (i >= 1000) {
+            plain.push_back(y0);
+            oversampled.push_back(y1);
+        }
+        CHECK(std::isfinite(y0));
+        CHECK(std::isfinite(y1));
+    }
+    const double alias_plain = sinusoid_bin(plain, rate - 3.0 * signal_hz, rate);
+    const double alias_os = sinusoid_bin(oversampled, rate - 3.0 * signal_hz, rate);
+    CHECK(alias_plain > 1.0e-4);
+    CHECK(alias_os < alias_plain);
+}
+
+TEST_CASE("Effects fault codes distinguish invalid tempo and overflow, then drain once") {
+    using namespace divisi;
+    const float huge = std::numeric_limits<float>::max();
+    Gain gain;
+    gain.prepare(48000.0);
+    gain.set_gain_db(24.0F);
+    const Stereo clipped = gain.process({huge, -huge});
+    CHECK(finite(clipped));
+    CHECK(gain.fault_code() == EffectFaultCode::non_finite_output);
+    CHECK(gain.consume_fault_code() == EffectFaultCode::non_finite_output);
+    CHECK_FALSE(gain.faulted());
+
+    Delay delay;
+    delay.prepare(48000.0);
+    delay.set_parameter(ParameterId::delay_sync, 1.0F);
+    const Stereo delayed = delay.process({}, std::numeric_limits<double>::quiet_NaN());
+    CHECK(finite(delayed));
+    CHECK(delay.fault_code() == EffectFaultCode::invalid_tempo);
+
+    Lfo lfo;
+    lfo.prepare(48000.0);
+    CHECK(std::isfinite(lfo.process_sample(std::numeric_limits<double>::quiet_NaN())));
+    CHECK(lfo.fault_code() == EffectFaultCode::invalid_tempo);
+}
+
+TEST_CASE("Parametric EQ and stereo width are separate, usable M1 processors") {
+    using namespace divisi;
+    Equalizer eq;
+    eq.prepare(48000.0);
+    CHECK(eq.set_parameter(ParameterId::equalizer_frequency, 1000.0F));
+    CHECK(eq.set_parameter(ParameterId::equalizer_gain_db, 12.0F));
+    CHECK(eq.set_parameter(ParameterId::equalizer_q, 0.707F));
+    const Stereo impulse = eq.process({1.0F, 1.0F});
+    CHECK(impulse.l > 1.0F);
+    CHECK(impulse.r == doctest::Approx(impulse.l).epsilon(1e-7));
+
+    StereoWidth width;
+    width.prepare(48000.0);
+    CHECK(width.set_parameter(ParameterId::stereo_width, 0.0F));
+    Stereo output = width.process({1.0F, -1.0F});
+    CHECK(output.l == doctest::Approx(0.0F).epsilon(1e-7));
+    CHECK(output.r == doctest::Approx(0.0F).epsilon(1e-7));
+    CHECK(width.set_parameter(ParameterId::stereo_width, 2.0F));
+    output = width.process({1.0F, 0.0F});
+    CHECK(output.l == doctest::Approx(1.5F).epsilon(1e-7));
+    CHECK(output.r == doctest::Approx(-0.5F).epsilon(1e-7));
 }

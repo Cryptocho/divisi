@@ -83,6 +83,54 @@ using namespace divisi;
     return project;
 }
 
+[[nodiscard]] Project makeLegacySparseSynthProject() {
+    Project project;
+    project.id = "diag.legacy.p1";
+    project.name = "Controlled sparse P1 synth parity fixture";
+    project.sampleRate = 48'000;
+    project.tempoMap = {{MusicalTime{0, 1}, 120.0, {}}};
+    Track master;
+    master.id = "diag.master";
+    master.kind = TrackKind::master;
+    master.order = 100;
+    Track voice;
+    voice.id = "diag.voice";
+    voice.kind = TrackKind::instrument;
+    voice.order = 0;
+    voice.outputId = master.id;
+    voice.deviceIds = {"diag.synth"};
+    project.tracks = {master, voice};
+    Device synth;
+    synth.id = "diag.synth";
+    synth.kind = "synth";
+    synth.seed = 0xD1A1515EEDULL;
+    synth.parameters = {{"level", 0.5}, {"unison", 3.0}, {"detune_cents", 5.0},
+                        {"stereo_width", 0.15}, {"attack_ms", 0.0}, {"decay_ms", 0.0},
+                        {"sustain", 1.0}, {"release_ms", 0.0}, {"sub_level", 0.0},
+                        {"oscillator2_level", 0.5}, {"waveform", 2.0},
+                        {"oscillator2_waveform", 3.0}};
+    project.devices.push_back(synth);
+    Pattern pattern;
+    pattern.id = "diag.pattern";
+    pattern.loopDuration = MusicalTime{16, 1};
+    constexpr std::array<std::uint8_t, 8> pitches{48, 55, 60, 64, 67, 72, 55, 48};
+    for (std::size_t index = 0; index < pitches.size(); ++index) {
+        Note note = makeNote("diag.note." + std::to_string(index), MusicalTime{static_cast<std::int64_t>(index * 2), 1},
+                             MusicalTime{3, 2}, pitches[index]);
+        note.velocity = 0.9;
+        pattern.notes.push_back(std::move(note));
+    }
+    project.patterns.push_back(pattern);
+    Clip clip;
+    clip.id = "diag.clip";
+    clip.trackId = voice.id;
+    clip.start = MusicalTime{0, 1};
+    clip.length = MusicalTime{16, 1};
+    clip.patternId = pattern.id;
+    project.clips.push_back(clip);
+    return project;
+}
+
 [[nodiscard]] std::uint64_t frameAtQuarter(double beat, double bpm, double rate = 48'000.0) {
     return static_cast<std::uint64_t>(std::floor(beat * 60.0 * rate / bpm + 0.5));
 }
@@ -563,6 +611,72 @@ TEST_CASE("reference output is isolated, sends are topological, and cycles are r
     CHECK(std::all_of(referenceOutput.begin(), referenceOutput.end(), [](const Stereo& sample) {
         return sample.l == 0.0F && sample.r == 0.0F;
     }));
+    std::string error;
+    EngineCompileOptions preSendOptions;
+    SidechainFixture excludedReferenceBase = makeSidechainProject(false);
+    findTrack(excludedReferenceBase.project, "test.kick")->kind = TrackKind::reference;
+    findTrack(excludedReferenceBase.project, "test.kick")->outputId.clear();
+    findDevice(excludedReferenceBase.project, "test.envelope")->sidechainTrackId.clear();
+    preSendOptions.assets = std::span<const AudioAssetView>(&excludedReferenceBase.assetView, 1);
+    auto excludedReferenceDry = Engine::compile(excludedReferenceBase.project, config, preSendOptions, &error);
+    REQUIRE_MESSAGE(excludedReferenceDry != nullptr, error);
+    const auto dryReferenceMix = render(*excludedReferenceDry, 2048, 128);
+    SidechainFixture excludedReferenceSend = makeSidechainProject(false);
+    findTrack(excludedReferenceSend.project, "test.kick")->kind = TrackKind::reference;
+    findTrack(excludedReferenceSend.project, "test.kick")->outputId.clear();
+    findDevice(excludedReferenceSend.project, "test.envelope")->sidechainTrackId.clear();
+    Send mutedPreSend;
+    mutedPreSend.id = "test.reference.prefader.send";
+    mutedPreSend.targetTrackId = "test.chord";
+    mutedPreSend.preFader = true;
+    findTrack(excludedReferenceSend.project, "test.kick")->sends.push_back(mutedPreSend);
+    preSendOptions.assets = std::span<const AudioAssetView>(&excludedReferenceSend.assetView, 1);
+    auto excludedReferenceWithSend = Engine::compile(excludedReferenceSend.project, config, preSendOptions);
+    REQUIRE(excludedReferenceWithSend);
+    const auto preSentReferenceMix = render(*excludedReferenceWithSend, 2048, 128);
+    CHECK(residualRms(dryReferenceMix, preSentReferenceMix) == 0.0);
+
+    EngineCompileOptions audioOptions;
+    SidechainFixture refDetector = makeSidechainProject(false);
+    REQUIRE(findTrack(refDetector.project, "test.kick") != nullptr);
+    findTrack(refDetector.project, "test.kick")->kind = TrackKind::reference;
+    findTrack(refDetector.project, "test.kick")->outputId.clear();
+    audioOptions.assets = std::span<const AudioAssetView>(&refDetector.assetView, 1);
+    CHECK(Engine::compile(refDetector.project, config, audioOptions, &error) == nullptr);
+    CHECK(error.find("reference") != std::string::npos);
+
+    SidechainFixture refSend = makeSidechainProject(false);
+    findTrack(refSend.project, "test.kick")->kind = TrackKind::reference;
+    findDevice(refSend.project, "test.envelope")->sidechainTrackId.clear();
+    findTrack(refSend.project, "test.kick")->outputId.clear();
+    Send forbiddenDetector;
+    forbiddenDetector.id = "test.reference.detector.send";
+    forbiddenDetector.targetTrackId = "test.chord";
+    forbiddenDetector.sidechain = true;
+    forbiddenDetector.preFader = true;
+    findTrack(refSend.project, "test.kick")->sends.push_back(forbiddenDetector);
+    audioOptions.assets = std::span<const AudioAssetView>(&refSend.assetView, 1);
+    error.clear();
+    CHECK(Engine::compile(refSend.project, config, audioOptions, &error) == nullptr);
+    CHECK(error.find("reference") != std::string::npos);
+
+    SidechainFixture refModulation = makeSidechainProject(true);
+    Track* chord = findTrack(refModulation.project, "test.chord");
+    REQUIRE(chord != nullptr);
+    chord->deviceIds.erase(std::remove(chord->deviceIds.begin(), chord->deviceIds.end(),
+                                       "test.envelope"), chord->deviceIds.end());
+    findDevice(refModulation.project, "test.envelope")->sidechainTrackId.clear();
+    Track referenceSource;
+    referenceSource.id = "test.reference.source";
+    referenceSource.kind = TrackKind::reference;
+    referenceSource.order = 5;
+    referenceSource.outputId.clear();
+    referenceSource.deviceIds = {"test.envelope"};
+    refModulation.project.tracks.push_back(std::move(referenceSource));
+    audioOptions.assets = std::span<const AudioAssetView>(&refModulation.assetView, 1);
+    error.clear();
+    CHECK(Engine::compile(refModulation.project, config, audioOptions, &error) == nullptr);
+    CHECK_MESSAGE(error.find("reference") != std::string::npos, error);
 
     Project cycle;
     cycle.id = "engine.test.cycle";
@@ -578,7 +692,7 @@ TEST_CASE("reference output is isolated, sends are topological, and cycles are r
     b.kind = TrackKind::bus;
     b.outputId = "cycle.a";
     cycle.tracks = {master, a, b};
-    std::string error;
+    error.clear();
     CHECK(Engine::compile(cycle, config, {}, &error) == nullptr);
     const bool reportsCycle = error.find("cycle") != std::string::npos || error.find("routing") != std::string::npos;
     CHECK(reportsCycle);
@@ -710,6 +824,77 @@ TEST_CASE("live parameter overrides release to automation across call order, loo
     (void)render(*bounded, 1, 256);
     CHECK(std::abs(bounded->parameter_target(boundedCutoff) - automationAt(0)) < 0.1);
     CHECK_FALSE(bounded->enqueue_release_override(boundedCutoff, 0));
+}
+TEST_CASE("cubic automation uses 0-slope smoothstep without changing endpoints or coverage") {
+    Project project = makeSynthProject(120.0, {});
+    Device filter;
+    filter.id = "test.cubic.filter";
+    filter.kind = "filter";
+    filter.parameters = {{"cutoff", 12'000.0}};
+    project.devices.push_back(filter);
+    project.tracks[1].deviceIds.push_back(filter.id);
+    Automation automation;
+    automation.id = "test.cubic.automation";
+    automation.target = {filter.id, "cutoff"};
+    automation.interpolation = "cubic";
+    automation.points = {{MusicalTime{0, 1}, 12'000.0, {}},
+                         {MusicalTime{4, 1}, 6'000.0, {}}};
+    project.automation.push_back(automation);
+    EngineConfig config;
+    config.maxFrames = 256;
+    auto cubic = Engine::compile(project, config);
+    REQUIRE(cubic);
+    const ParameterHandle cubicCutoff = cubic->find_parameter(filter.id, "cutoff");
+    REQUIRE(cubicCutoff);
+    CHECK(cubic->frame_at(MusicalTime{1, 1}) == 24'000);
+    CHECK(cubic->parameter_target(cubicCutoff) == doctest::Approx(12'000.0));
+    REQUIRE(cubic->seek(24'000));
+    CHECK(cubic->parameter_target(cubicCutoff) == doctest::Approx(11'062.5).epsilon(1e-5));
+    CHECK(cubic->parameter_base_value(cubicCutoff) == doctest::Approx(11'062.5).epsilon(1e-5));
+    REQUIRE(cubic->seek(96'000));
+    CHECK(cubic->parameter_target(cubicCutoff) == doctest::Approx(6'000.0).epsilon(1e-4));
+    (void)render(*cubic, 1, 256);
+    CHECK(cubic->parameter_target(cubicCutoff) == doctest::Approx(6'000.0));
+    (void)render(*cubic, 1, 256);
+    CHECK(cubic->parameter_target(cubicCutoff) == doctest::Approx(12'000.0));
+
+    project.automation[0].interpolation = "linear";
+    auto linear = Engine::compile(project, config);
+    REQUIRE(linear);
+    const ParameterHandle linearCutoff = linear->find_parameter(filter.id, "cutoff");
+    REQUIRE(linearCutoff);
+    REQUIRE(linear->seek(24'000));
+    CHECK(linear->parameter_target(linearCutoff) == doctest::Approx(10'500.0).epsilon(1e-5));
+    REQUIRE(linear->seek(96'000));
+    CHECK(linear->parameter_target(linearCutoff) == doctest::Approx(6'000.0).epsilon(1e-4));
+    (void)render(*linear, 2, 256);
+    CHECK(linear->parameter_target(linearCutoff) == doctest::Approx(12'000.0));
+}
+TEST_CASE("catalog controls omitted by a sparse legacy synth remain findable and automatable") {
+    Project project = makeSynthProject(120.0,
+        {makeNote("sparse.note", MusicalTime{0, 1}, MusicalTime{8, 1})});
+    Automation macro;
+    macro.id = "sparse.macro.automation";
+    macro.target = {"test.synth", "macro1"};
+    macro.interpolation = "linear";
+    macro.points = {{MusicalTime{0, 1}, 0.5, {}}, {MusicalTime{4, 1}, 0.9, {}}};
+    project.automation.push_back(macro);
+    EngineConfig config;
+    config.maxFrames = 128;
+    auto engine = Engine::compile(project, config);
+    REQUIRE(engine);
+    const ParameterHandle handle = engine->find_parameter("test.synth", "macro1");
+    REQUIRE(handle);
+    CHECK(engine->parameter_base_value(handle) == doctest::Approx(0.5));
+    REQUIRE(engine->seek(48'000));
+    CHECK(engine->parameter_target(handle) == doctest::Approx(0.7).epsilon(1.0e-5));
+    REQUIRE(engine->enqueue_parameter(handle, 0, 0.8));
+    (void)render(*engine, 1, 128);
+    CHECK(engine->parameter_target(handle) == doctest::Approx(0.8));
+    REQUIRE(engine->enqueue_release_override(handle, 1));
+    (void)render(*engine, 1, 128);
+    CHECK(engine->parameter_target(handle) == doctest::Approx(0.7).epsilon(1.0e-5));
+    CHECK(engine->modulation_source_value("test.synth", "macro1") > 0.0);
 }
 TEST_CASE("base parameter commits persist, release gestures, respect automation and restore through preroll/loops") {
     Project project = makeSynthProject(120.0,
@@ -913,4 +1098,513 @@ TEST_CASE("restart wraps restore notes and preserve committed gain after a late-
             CHECK(engine->frame_position() == loopStart);
         }
     }
+}
+TEST_CASE("Engine exports the canonical expanded note schedule with timing and MIDI channel") {
+    Note note = makeNote("export.note", MusicalTime{0, 1}, MusicalTime{2, 1}, 60);
+    note.channel = 9;
+    note.cents = 12.5;
+    note.velocity = 0.8;
+    Project project = makeSynthProject(120.0, {note});
+    project.tempoMap = {{MusicalTime{0, 1}, 120.0, {}}, {MusicalTime{6, 1}, 60.0, {}}};
+    project.patterns[0].loopDuration = MusicalTime{4, 1};
+    project.clips[0].start = MusicalTime{1, 1};
+    project.clips[0].length = MusicalTime{9, 1};
+    project.clips[0].loop = true;
+    project.clips[0].sourceOffset = MusicalTime{1, 1};
+    project.clips[0].transpose = 12;
+    project.clips[0].gain = 0.5;
+
+    EngineConfig config;
+    auto engine = Engine::compile(project, config);
+    REQUIRE(engine);
+    const EngineScheduleView view = engine->schedule();
+    REQUIRE(view.notes.size() == 3);
+    REQUIRE(view.tempoMap.size() == 2);
+    REQUIRE(view.timeSignatures.size() == 1);
+    const std::array<long double, 3> starts{1.0L, 4.0L, 8.0L};
+    const std::array<long double, 3> ends{2.0L, 6.0L, 10.0L};
+    const std::array<std::uint64_t, 3> startFrames{24'000, 96'000, 240'000};
+    const std::array<std::uint64_t, 3> endFrames{48'000, 144'000, 336'000};
+    for (std::size_t index = 0; index < view.notes.size(); ++index) {
+        const ScheduledNote& expanded = view.notes[index];
+        CHECK(expanded.trackId == "test.voice");
+        CHECK(expanded.clipId == "test.clip");
+        CHECK(expanded.patternId == "test.pattern");
+        CHECK(expanded.noteId == "export.note");
+        CHECK(expanded.repetition == index);
+        CHECK(expanded.startQuarter == doctest::Approx(static_cast<double>(starts[index])));
+        CHECK(expanded.endQuarter == doctest::Approx(static_cast<double>(ends[index])));
+        CHECK(expanded.startFrame == startFrames[index]);
+        CHECK(expanded.endFrame == endFrames[index]);
+        CHECK(expanded.pitch == 72);
+        CHECK(expanded.cents == doctest::Approx(12.5));
+        CHECK(expanded.velocity == doctest::Approx(0.4));
+        CHECK(expanded.channel == 9);
+    }
+    CHECK(view.notes[0].token != view.notes[1].token);
+    CHECK(view.notes[1].token != view.notes[2].token);
+}
+
+TEST_CASE("block PerformanceEvents are bounded, sample-accurate, channel-aware and monitor without timeline advance") {
+    EngineConfig config;
+    config.maxFrames = 128;
+    config.performanceEventCapacity = 8;
+    const Project project = makeSynthProject(120.0, {});
+    auto engine = Engine::compile(project, config);
+    REQUIRE(engine);
+    const TrackHandle voice = engine->find_track("test.voice");
+    REQUIRE(voice);
+    const std::array<PerformanceEvent, 2> events{{
+        {8, voice, 42, 1, PerformanceEventKind::noteOn, 2, 60, 1.0F, 0.0F},
+        {80, voice, 42, 2, PerformanceEventKind::noteOff, 2, 60, 0.0F, 0.0F},
+    }};
+    std::array<float, 128> left{}, right{};
+    REQUIRE(engine->render(left.data(), right.data(), 128, events));
+    CHECK(engine->frame_position() == 128);
+    CHECK(engine->monotonic_frame_position() == 128);
+    for (std::size_t index = 0; index < 8; ++index) CHECK(left[index] == 0.0F);
+    float activePeak = 0.0F;
+    for (std::size_t index = 8; index < 80; ++index) activePeak = std::max(activePeak, std::abs(left[index]));
+    CHECK(activePeak > 0.001F);
+
+    const std::array<PerformanceEvent, 2> monitorEvents{{
+        {1, voice, 43, 3, PerformanceEventKind::noteOn, 5, 67, 1.0F, 0.0F},
+        {64, voice, 43, 4, PerformanceEventKind::noteOff, 5, 67, 0.0F, 0.0F},
+    }};
+    REQUIRE(engine->render_monitor(left.data(), right.data(), 128, monitorEvents));
+    CHECK(engine->frame_position() == 128);
+    CHECK(engine->monotonic_frame_position() == 256);
+    CHECK(std::abs(left[0]) == 0.0F);
+    CHECK(std::any_of(left.begin(), left.end(), [](float value) { return std::abs(value) > 0.001F; }));
+
+    const PerformanceEvent invalid{128, voice, 44, 5, PerformanceEventKind::noteOn, 0, 60, 1.0F, 0.0F};
+    CHECK_FALSE(engine->render(left.data(), right.data(), 128, std::span<const PerformanceEvent>(&invalid, 1)));
+    CHECK(engine->frame_position() == 128);
+    CHECK(engine->monotonic_frame_position() == 256);
+}
+TEST_CASE("live pedal and panic release only live tokens, never same-channel arrangement voices") {
+    EngineConfig config;
+    config.maxFrames = 128;
+    Note shortArrangement = makeNote("pedal.arrangement", MusicalTime{0, 1},
+                                    MusicalTime{1, 4}, 48);
+    shortArrangement.channel = 5;
+    Project pedalProject = makeSynthProject(120.0, {shortArrangement});
+    auto pedalEngine = Engine::compile(pedalProject, config);
+    REQUIRE(pedalEngine);
+    const TrackHandle pedalTrack = pedalEngine->find_track("test.voice");
+    REQUIRE(pedalTrack);
+    const std::array<PerformanceEvent, 3> pedalEvents{{
+        {0, pedalTrack, 101, 1, PerformanceEventKind::noteOn, 5, 72, 0.9F, 0.0F},
+        {16, pedalTrack, 101, 2, PerformanceEventKind::noteOff, 5, 72, 0.0F, 0.0F},
+        {32, pedalTrack, 0, 3, PerformanceEventKind::sustain, 5, 0, 0.0F, 1.0F},
+    }};
+    constexpr std::size_t pedalFrames = 8'192;
+    std::vector<Stereo> pedalOutput(pedalFrames);
+    std::array<float, 128> left{}, right{};
+    REQUIRE(pedalEngine->render(left.data(), right.data(), 128, pedalEvents));
+    for (std::size_t index = 0; index < 128; ++index) pedalOutput[index] = {left[index], right[index]};
+    for (std::size_t offset = 128; offset < pedalFrames; offset += 128) {
+        REQUIRE(pedalEngine->render(left.data(), right.data(), 128));
+        for (std::size_t index = 0; index < 128; ++index)
+            pedalOutput[offset + index] = {left[index], right[index]};
+    }
+    CHECK(std::any_of(pedalOutput.begin(), pedalOutput.begin() + 128, [](Stereo sample) {
+        return std::abs(sample.l) > 0.001F || std::abs(sample.r) > 0.001F;
+    }));
+    CHECK(std::all_of(pedalOutput.begin() + 6'100, pedalOutput.end(), [](Stereo sample) {
+        return std::abs(sample.l) < 1.0e-8F && std::abs(sample.r) < 1.0e-8F;
+    }));
+
+    Note sustainedArrangement = makeNote("panic.arrangement", MusicalTime{0, 1},
+                                         MusicalTime{8, 1}, 48);
+    sustainedArrangement.channel = 5;
+    Project panicProject = makeSynthProject(120.0, {sustainedArrangement});
+    auto actual = Engine::compile(panicProject, config);
+    auto arrangementOnly = Engine::compile(panicProject, config);
+    REQUIRE(actual);
+    REQUIRE(arrangementOnly);
+    const TrackHandle actualTrack = actual->find_track("test.voice");
+    REQUIRE(actualTrack);
+    const std::array<PerformanceEvent, 3> heldLiveNote{{
+        {0, actualTrack, 202, 1, PerformanceEventKind::noteOn, 5, 72, 0.9F, 0.0F},
+        {32, actualTrack, 0, 2, PerformanceEventKind::sustain, 5, 0, 0.0F, 1.0F},
+        {64, actualTrack, 202, 3, PerformanceEventKind::noteOff, 5, 72, 0.0F, 0.0F},
+    }};
+    std::array<float, 128> actualLeft{}, actualRight{}, expectedLeft{}, expectedRight{};
+    REQUIRE(actual->render(actualLeft.data(), actualRight.data(), 128, heldLiveNote));
+    REQUIRE(arrangementOnly->render(expectedLeft.data(), expectedRight.data(), 128));
+    const PerformanceEvent panic{0, actualTrack, 0, 4,
+        PerformanceEventKind::allNotesOff, 5, 0, 0.0F, 0.0F};
+    REQUIRE(actual->render(actualLeft.data(), actualRight.data(), 128,
+                           std::span<const PerformanceEvent>(&panic, 1)));
+    REQUIRE(arrangementOnly->render(expectedLeft.data(), expectedRight.data(), 128));
+    std::array<Stereo, 128> actualMix{}, expectedMix{};
+    for (std::size_t index = 0; index < 128; ++index) {
+        actualMix[index] = {actualLeft[index], actualRight[index]};
+        expectedMix[index] = {expectedLeft[index], expectedRight[index]};
+    }
+    CHECK(residualRms(actualMix, expectedMix) < 1.0e-9);
+    CHECK(std::any_of(expectedLeft.begin(), expectedLeft.end(), [](float value) {
+        return std::abs(value) > 0.001F;
+    }));
+}
+TEST_CASE("live token overflow drops starts diagnostically but honors panic and recovers") {
+    EngineConfig config;
+    config.maxFrames = 128;
+    config.performanceEventCapacity = 512;
+    auto engine = Engine::compile(makeSynthProject(120.0, {}), config);
+    REQUIRE(engine);
+    const TrackHandle track = engine->find_track("test.voice");
+    REQUIRE(track);
+    std::vector<PerformanceEvent> batch;
+    batch.reserve(257);
+    std::uint64_t token = 1;
+    std::uint64_t sequence = 1;
+    std::array<float, 128> left{}, right{};
+    for (std::size_t block = 0; block < 32; ++block) {
+        batch.clear();
+        if (block == 0)
+            batch.push_back({0, track, 0, 0, PerformanceEventKind::sustain, 2, 0, 0.0F, 1.0F});
+        for (std::size_t note = 0; note < 128; ++note) {
+            const auto pitch = static_cast<std::uint8_t>(48U + note % 24U);
+            batch.push_back({0, track, token, sequence++, PerformanceEventKind::noteOn,
+                             2, pitch, 0.8F, 0.0F});
+            batch.push_back({64, track, token, sequence++, PerformanceEventKind::noteOff,
+                             2, pitch, 0.0F, 0.0F});
+            ++token;
+        }
+        REQUIRE(engine->render(left.data(), right.data(), 128, batch));
+    }
+    CHECK(engine->dropped_performance_starts() == 0);
+
+    const std::array<PerformanceEvent, 3> pressureAndPanic{{
+        {0, track, 5'000, sequence++, PerformanceEventKind::noteOn, 2, 72, 0.8F, 0.0F},
+        {64, track, 0, sequence++, PerformanceEventKind::allNotesOff, 2, 0, 0.0F, 0.0F},
+        {64, track, 5'001, sequence++, PerformanceEventKind::noteOn, 2, 73, 0.8F, 0.0F},
+    }};
+    REQUIRE(engine->render(left.data(), right.data(), 128, pressureAndPanic));
+    CHECK(engine->dropped_performance_starts() == 1);
+
+    const std::array<PerformanceEvent, 2> recovered{{
+        {0, track, 5'001, sequence++, PerformanceEventKind::noteOff, 2, 73, 0.0F, 0.0F},
+        {0, track, 5'002, sequence++, PerformanceEventKind::noteOn, 2, 74, 0.8F, 0.0F},
+    }};
+    REQUIRE(engine->render(left.data(), right.data(), 128, recovered));
+    CHECK(engine->dropped_performance_starts() == 1);
+    CHECK(std::any_of(left.begin(), left.end(), [](float value) { return std::abs(value) > 0.001F; }));
+}
+
+TEST_CASE("dry and wet taps are stable and stop(true) continues output tails") {
+    EngineConfig config;
+    config.maxFrames = 256;
+    const Project project = makeSynthProject(120.0,
+        {makeNote("tap.note", MusicalTime{0, 1}, MusicalTime{8, 1}, 48)}, true);
+    auto engine = Engine::compile(project, config);
+    REQUIRE(engine);
+    const TapHandle trackDry = engine->find_tap("test.voice/dry");
+    const TapHandle trackWet = engine->find_tap("test.voice");
+    const TapHandle reverbDry = engine->find_tap("test.reverb/dry");
+    const TapHandle reverbWet = engine->find_tap("test.reverb");
+    REQUIRE(trackDry);
+    REQUIRE(trackWet);
+    REQUIRE(reverbDry);
+    REQUIRE(reverbWet);
+    (void)render(*engine, 4'096, 256);
+    const auto dry = engine->tap_buffer(trackDry);
+    const auto wet = engine->tap_buffer(trackWet);
+    const auto fxInput = engine->tap_buffer(reverbDry);
+    const auto fxOutput = engine->tap_buffer(reverbWet);
+    REQUIRE(dry.size() == 256);
+    CHECK(residualRms(dry, fxInput) == 0.0);
+    CHECK(residualRms(wet, fxOutput) == 0.0);
+    CHECK(std::any_of(wet.begin(), wet.end(), [](Stereo value) {
+        return std::abs(value.l) > 0.001F || std::abs(value.r) > 0.001F;
+    }));
+
+    const std::uint64_t stoppedTimeline = engine->frame_position();
+    const std::uint64_t stoppedMonotonic = engine->monotonic_frame_position();
+    engine->stop(true);
+    const auto tail = render(*engine, 4'096, 256);
+    CHECK(engine->frame_position() == stoppedTimeline);
+    CHECK(engine->monotonic_frame_position() == stoppedMonotonic + 4'096);
+    CHECK(std::any_of(tail.begin(), tail.end(), [](Stereo value) {
+        return std::abs(value.l) > 0.0001F || std::abs(value.r) > 0.0001F;
+    }));
+}
+TEST_CASE("audio clips resample from native rate while preserving nonzero source-frame offsets") {
+    Project project = makeSynthProject(120.0, {});
+    project.sampleRate = 44'100;
+    Asset asset;
+    asset.id = "offset.asset";
+    asset.contentHash = "unit-test";
+    asset.mediaType = "audio/wav";
+    asset.uri = "memory:offset";
+    asset.sampleRate = 24'000;
+    asset.channels = 2;
+    asset.frames = 8;
+    project.assets.push_back(asset);
+    Clip clip;
+    clip.id = "offset.audio.clip";
+    clip.trackId = "test.voice";
+    clip.timebase = ClipTimebase::absolute;
+    clip.assetId = asset.id;
+    clip.sourceStartFrame = 2;
+    clip.sourceEndFrame = 6;
+    clip.absoluteFrameAnchor = 10;
+    clip.absoluteDurationFrames = 8;
+    project.clips.push_back(clip);
+
+    std::array<Stereo, 8> samples{};
+    for (std::size_t index = 0; index < samples.size(); ++index) {
+        samples[index] = {static_cast<float>(index) * 0.1F, static_cast<float>(index) * 0.1F};
+    }
+    const std::array<AudioAssetView, 1> assets{{
+        {asset.id, samples.data(), samples.size(), asset.sampleRate},
+    }};
+    EngineCompileOptions options;
+    options.assets = assets;
+    EngineConfig config;
+    config.sampleRate = 48'000.0;
+    config.maxFrames = 32;
+    auto engine = Engine::compile(project, config, options);
+    REQUIRE(engine);
+    const auto audio = render(*engine, 20, 32);
+    for (std::size_t index = 0; index < 10; ++index) CHECK(audio[index].l == 0.0F);
+    const std::array<float, 8> expected{0.2F, 0.25F, 0.3F, 0.35F, 0.4F, 0.45F, 0.5F, 0.5F};
+    for (std::size_t index = 0; index < expected.size(); ++index) {
+        CHECK(audio[10 + index].l == doctest::Approx(expected[index]).epsilon(1e-6));
+        CHECK(audio[10 + index].r == doctest::Approx(expected[index]).epsilon(1e-6));
+    }
+    CHECK(audio[18].l == 0.0F);
+    CHECK(engine->sample_rate() == 48'000);
+}
+TEST_CASE("scheduled sampler ignores note-expression events and preserves independent pad bus output") {
+    Project project;
+    project.id = "engine.test.sampler.expression";
+    project.name = "scheduled sampler expression routing";
+    project.sampleRate = 48'000;
+    project.tempoMap = {{MusicalTime{0, 1}, 120.0, {}}};
+    Track master;
+    master.id = "sampler.master";
+    master.kind = TrackKind::master;
+    master.order = 100;
+    Track instrument;
+    instrument.id = "sampler.instrument";
+    instrument.kind = TrackKind::instrument;
+    instrument.order = 0;
+    instrument.outputId = master.id;
+    instrument.deviceIds = {"sampler.device"};
+    Track bus;
+    bus.id = "sampler.bus";
+    bus.kind = TrackKind::bus;
+    bus.order = 1;
+    bus.outputId = master.id;
+    project.tracks = {master, instrument, bus};
+
+    Asset asset;
+    asset.id = "sampler.asset";
+    asset.contentHash = "unit-test";
+    asset.mediaType = "audio/wav";
+    asset.uri = "memory:sampler-expression";
+    asset.sampleRate = 48'000;
+    asset.channels = 2;
+    asset.frames = 128;
+    project.assets.push_back(asset);
+
+    Device sampler;
+    sampler.id = "sampler.device";
+    sampler.kind = "sampler";
+    sampler.assetIds = {asset.id};
+    SamplePad pad;
+    pad.id = "sampler.pad";
+    pad.key = 36;
+    pad.assetId = asset.id;
+    pad.startFrame = 0;
+    pad.endFrame = 128;
+    pad.rootKey = 36;
+    pad.loop = true;
+    pad.loopStartFrame = 0;
+    pad.loopEndFrame = 128;
+    pad.outputTrackId = bus.id;
+    sampler.pads.push_back(pad);
+    project.devices.push_back(sampler);
+
+    Pattern pattern;
+    pattern.id = "sampler.pattern";
+    pattern.loopDuration = MusicalTime{4, 1};
+    Note note = makeNote("sampler.note", MusicalTime{0, 1}, MusicalTime{2, 1}, 36);
+    note.pressureExpression.push_back({MusicalTime{1, 6'000}, 0.8, {}});
+    note.timbreExpression.push_back({MusicalTime{2, 6'000}, 0.6, {}});
+    pattern.notes.push_back(note);
+    project.patterns.push_back(pattern);
+    Clip clip;
+    clip.id = "sampler.clip";
+    clip.trackId = instrument.id;
+    clip.start = MusicalTime{0, 1};
+    clip.length = MusicalTime{4, 1};
+    clip.patternId = pattern.id;
+    project.clips.push_back(clip);
+
+    std::array<Stereo, 128> samples{};
+    samples.fill({0.4F, 0.4F});
+    const AudioAssetView assetView{asset.id, samples.data(), samples.size(), asset.sampleRate};
+    EngineCompileOptions options;
+    options.assets = std::span<const AudioAssetView>(&assetView, 1);
+    EngineConfig config;
+    config.maxFrames = 128;
+    std::string error;
+    auto engine = Engine::compile(project, config, options, &error);
+    REQUIRE_MESSAGE(engine != nullptr, error);
+    const TapHandle busTap = engine->find_tap(bus.id);
+    REQUIRE(busTap);
+    std::array<float, 128> left{}, right{};
+    REQUIRE(engine->render(left.data(), right.data(), 128));
+    const auto routed = engine->tap_buffer(busTap);
+    REQUIRE(routed.size() == 128);
+    CHECK(std::abs(routed[0].l) > 0.2F);
+    CHECK(std::abs(routed[16].l) > 0.2F);
+    CHECK(routed[16].l == doctest::Approx(routed[100].l).epsilon(1e-6));
+    CHECK(routed[16].r == doctest::Approx(routed[100].r).epsilon(1e-6));
+    CHECK(engine->frame_position() == 128);
+}
+
+TEST_CASE("sparse P1 synth preset retains P0 phase and bank-2 audio") {
+    EngineConfig config;
+    config.maxFrames = 256;
+    auto engine = Engine::compile(makeLegacySparseSynthProject(), config);
+    REQUIRE(engine);
+    constexpr std::uint64_t frames = 384'000;
+    const auto audio = render(*engine, frames, config.maxFrames);
+    double peak = 0.0;
+    long double energy = 0.0L;
+    for (const Stereo sample : audio) {
+        peak = std::max(peak, static_cast<double>(
+            std::max(std::abs(sample.l), std::abs(sample.r))));
+        energy += static_cast<long double>(sample.l) * sample.l +
+                  static_cast<long double>(sample.r) * sample.r;
+    }
+    const double rms = std::sqrt(static_cast<double>(energy /
+        (2.0L * static_cast<long double>(frames))));
+    CHECK(peak == doctest::Approx(0.681067).epsilon(1.0e-5));
+    CHECK(rms == doctest::Approx(0.214809).epsilon(1.0e-5));
+}
+TEST_CASE("legacy sparse P1 noise voice preserves P0 chained seed PCM") {
+    Project project = makeLegacySparseSynthProject();
+    project.devices.front().parameters["waveform"] = 4.0;
+    project.devices.front().parameters["oscillator2_level"] = 0.0;
+    EngineConfig config;
+    config.maxFrames = 256;
+    auto engine = Engine::compile(project, config);
+    REQUIRE(engine);
+    const auto audio = render(*engine, 384'000, config.maxFrames);
+    constexpr std::array<Stereo, 8> expected{{
+        {0.031221583F, -0.015923321F},
+        {0.25116336F, 0.18958302F},
+        {0.10072907F, 0.10207229F},
+        {-0.23183066F, -0.252477F},
+        {-0.001303859F, 0.0049107894F},
+        {-0.059101842F, -0.020772532F},
+        {0.21665192F, 0.19468237F},
+        {-0.17205317F, -0.1987979F},
+    }};
+    for (std::size_t index = 0; index < expected.size(); ++index) {
+        CHECK(audio[index].l == doctest::Approx(expected[index].l).epsilon(1.0e-6));
+        CHECK(audio[index].r == doctest::Approx(expected[index].r).epsilon(1.0e-6));
+    }
+    double peak = 0.0;
+    long double energy = 0.0L;
+    for (const Stereo sample : audio) {
+        peak = std::max(peak, static_cast<double>(
+            std::max(std::abs(sample.l), std::abs(sample.r))));
+        energy += static_cast<long double>(sample.l) * sample.l +
+                  static_cast<long double>(sample.r) * sample.r;
+    }
+    const double rms = std::sqrt(static_cast<double>(energy /
+        (2.0L * static_cast<long double>(audio.size()))));
+    CHECK(peak == doctest::Approx(0.489351).epsilon(1.0e-5));
+    CHECK(rms == doctest::Approx(0.143166).epsilon(1.0e-5));
+}
+
+
+TEST_CASE("legacy oscillator-2 followers track playback automation, gestures, seek and loop restore") {
+    Project project = makeLegacySparseSynthProject();
+    Automation unisonAutomation;
+    unisonAutomation.id = "diag.unison.automation";
+    unisonAutomation.target = {"diag.synth", "unison"};
+    unisonAutomation.interpolation = "linear";
+    unisonAutomation.points = {{MusicalTime{0, 1}, 3.0, {}},
+                               {MusicalTime{4, 1}, 5.0, {}}};
+    project.automation.push_back(unisonAutomation);
+    EngineConfig config;
+    config.maxFrames = 128;
+    config.controlEventCapacity = 8;
+    auto engine = Engine::compile(project, config);
+    REQUIRE(engine);
+    const ParameterHandle unison = engine->find_parameter("diag.synth", "unison");
+    const ParameterHandle osc2Unison = engine->find_parameter("diag.synth", "osc2_unison");
+    REQUIRE(unison);
+    REQUIRE(osc2Unison);
+    CHECK(engine->parameter_target(unison) == doctest::Approx(3.0));
+    CHECK(engine->parameter_target(osc2Unison) == doctest::Approx(3.0));
+    REQUIRE(engine->seek(48'000));
+    CHECK(engine->parameter_target(unison) == doctest::Approx(4.0).epsilon(1.0e-5));
+    CHECK(engine->parameter_target(osc2Unison) == doctest::Approx(
+        engine->parameter_target(unison)).epsilon(1.0e-7));
+
+    std::array<float, 128> left{}, right{};
+    REQUIRE(engine->enqueue_parameter(unison, 0, 6.0));
+    REQUIRE(engine->render(left.data(), right.data(), 1));
+    CHECK(engine->parameter_target(osc2Unison) == doctest::Approx(6.0));
+    REQUIRE(engine->enqueue_release_override(unison, 1));
+    REQUIRE(engine->render(left.data(), right.data(), 1));
+    CHECK(engine->parameter_target(osc2Unison) == doctest::Approx(
+        engine->parameter_target(unison)).epsilon(1.0e-7));
+
+    REQUIRE(engine->enqueue_parameter(osc2Unison, 2, 9.0));
+    REQUIRE(engine->render(left.data(), right.data(), 1));
+    CHECK(engine->parameter_target(osc2Unison) == doctest::Approx(9.0));
+    CHECK(std::abs(engine->parameter_target(unison) - 9.0) > 0.5);
+    REQUIRE(engine->enqueue_release_override(osc2Unison, 3));
+    REQUIRE(engine->render(left.data(), right.data(), 1));
+    CHECK(engine->parameter_target(osc2Unison) == doctest::Approx(
+        engine->parameter_target(unison)).epsilon(1.0e-7));
+
+    REQUIRE(engine->seek(48'000));
+    CHECK(engine->parameter_target(osc2Unison) == doctest::Approx(
+        engine->parameter_target(unison)).epsilon(1.0e-7));
+    REQUIRE(engine->set_loop({48'000, 48'128, LoopMode::restartFromPreRoll}));
+    (void)render(*engine, 256, 128);
+    CHECK(engine->frame_position() == 48'000);
+    CHECK(engine->parameter_target(osc2Unison) == doctest::Approx(
+        engine->parameter_target(unison)).epsilon(1.0e-7));
+
+    Project explicitBank2 = makeLegacySparseSynthProject();
+    explicitBank2.devices.front().parameters["osc2_unison"] = 11.0;
+    explicitBank2.devices.front().parameters["osc2_detune_cents"] = 27.0;
+    explicitBank2.devices.front().parameters["osc2_stereo_width"] = 0.9;
+    auto explicitEngine = Engine::compile(explicitBank2, config);
+    REQUIRE(explicitEngine);
+    CHECK(explicitEngine->parameter_target(explicitEngine->find_parameter("diag.synth", "unison")) ==
+          doctest::Approx(3.0));
+    CHECK(explicitEngine->parameter_target(explicitEngine->find_parameter("diag.synth", "osc2_unison")) ==
+          doctest::Approx(11.0));
+    CHECK(explicitEngine->parameter_target(explicitEngine->find_parameter("diag.synth", "osc2_detune_cents")) ==
+          doctest::Approx(27.0));
+    CHECK(explicitEngine->parameter_target(explicitEngine->find_parameter("diag.synth", "osc2_stereo_width")) ==
+          doctest::Approx(0.9));
+
+    auto committed = Engine::compile(makeLegacySparseSynthProject(), config);
+    REQUIRE(committed);
+    const ParameterHandle committedParent = committed->find_parameter("diag.synth", "unison");
+    const ParameterHandle committedChild = committed->find_parameter("diag.synth", "osc2_unison");
+    REQUIRE(committedParent);
+    REQUIRE(committedChild);
+    std::array<float, 128> committedLeft{}, committedRight{};
+    REQUIRE(committed->enqueue_base_parameter(committedParent, 0, 9.0));
+    REQUIRE(committed->render(committedLeft.data(), committedRight.data(), 1));
+    CHECK(committed->parameter_target(committedParent) == doctest::Approx(9.0));
+    CHECK(committed->parameter_target(committedChild) == doctest::Approx(9.0));
+    REQUIRE(committed->seek(0));
+    CHECK(committed->parameter_target(committedParent) == doctest::Approx(9.0));
+    CHECK(committed->parameter_target(committedChild) == doctest::Approx(9.0));
 }

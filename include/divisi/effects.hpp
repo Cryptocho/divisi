@@ -5,6 +5,7 @@
 #include <span>
 #include <string_view>
 #include <vector>
+#include <atomic>
 
 #include <divisi/types.hpp>
 
@@ -21,6 +22,8 @@ enum class EffectKind : std::uint8_t {
     delay,
     limiter,
     stereo_width,
+    lfo,
+    macro,
 };
 
 /// Numeric IDs are stable across UI labels and parameter ordering.
@@ -58,14 +61,112 @@ enum class ParameterId : std::uint16_t {
     delay_ping_pong = 0x0804,
     limiter_ceiling_db = 0x0901,
     stereo_width = 0x0a01,
+    delay_sync = 0x0805,
+    delay_division_beats = 0x0806,
+    lfo_enabled = 0x0b01,
+    lfo_sync = 0x0b02,
+    lfo_rate_hz = 0x0b03,
+    lfo_division_beats = 0x0b04,
+    lfo_shape = 0x0b05,
+    lfo_phase_degrees = 0x0b06,
+    lfo_out = 0x0b07,
+    lfo_curve_00 = 0x0b20,
+    lfo_curve_01 = 0x0b21,
+    lfo_curve_02 = 0x0b22,
+    lfo_curve_03 = 0x0b23,
+    lfo_curve_04 = 0x0b24,
+    lfo_curve_05 = 0x0b25,
+    lfo_curve_06 = 0x0b26,
+    lfo_curve_07 = 0x0b27,
+    lfo_curve_08 = 0x0b28,
+    lfo_curve_09 = 0x0b29,
+    lfo_curve_10 = 0x0b2a,
+    lfo_curve_11 = 0x0b2b,
+    lfo_curve_12 = 0x0b2c,
+    lfo_curve_13 = 0x0b2d,
+    lfo_curve_14 = 0x0b2e,
+    lfo_curve_15 = 0x0b2f,
+    lfo_curve_16 = 0x0b30,
+    lfo_curve_17 = 0x0b31,
+    lfo_curve_18 = 0x0b32,
+    lfo_curve_19 = 0x0b33,
+    lfo_curve_20 = 0x0b34,
+    lfo_curve_21 = 0x0b35,
+    lfo_curve_22 = 0x0b36,
+    lfo_curve_23 = 0x0b37,
+    lfo_curve_24 = 0x0b38,
+    lfo_curve_25 = 0x0b39,
+    lfo_curve_26 = 0x0b3a,
+    lfo_curve_27 = 0x0b3b,
+    lfo_curve_28 = 0x0b3c,
+    lfo_curve_29 = 0x0b3d,
+    lfo_curve_30 = 0x0b3e,
+    lfo_curve_31 = 0x0b3f,
+    macro_value = 0x0c01,
+    macro_out = 0x0c02,
+    filter_drive_db = 0x0207,
+    filter_oversample = 0x0208,
 };
 
 enum class FilterMode : std::uint8_t { low_pass, high_pass, band_pass, notch, low_pass_24 };
+
+enum class EffectFaultCode : std::uint8_t {
+    none = 0,
+    non_finite_input = 1,
+    non_finite_output = 2,
+    invalid_tempo = 3,
+};
 
 struct EffectDescriptor {
     EffectKind kind{};
     std::string_view deviceKind;
     std::string_view name;
+};
+
+/// Lock-free latched finite-output diagnostic; Engine drains it by node ID.
+class EffectFaultStatus {
+public:
+    static_assert(std::atomic<std::uint8_t>::is_always_lock_free);
+    EffectFaultStatus() noexcept = default;
+    EffectFaultStatus(const EffectFaultStatus& other) noexcept
+        : fault_code_(other.fault_code_.load(std::memory_order_relaxed)) {}
+    EffectFaultStatus& operator=(const EffectFaultStatus& other) noexcept {
+        if (this != &other)
+            fault_code_.store(other.fault_code_.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        return *this;
+    }
+    [[nodiscard]] bool faulted() const noexcept {
+        return fault_code_.load(std::memory_order_relaxed) != static_cast<std::uint8_t>(EffectFaultCode::none);
+    }
+    [[nodiscard]] EffectFaultCode fault_code() const noexcept {
+        return static_cast<EffectFaultCode>(fault_code_.load(std::memory_order_relaxed));
+    }
+    [[nodiscard]] EffectFaultCode consume_fault_code() noexcept {
+        return static_cast<EffectFaultCode>(fault_code_.exchange(
+            static_cast<std::uint8_t>(EffectFaultCode::none), std::memory_order_relaxed));
+    }
+    [[nodiscard]] bool consume_fault() noexcept { return consume_fault_code() != EffectFaultCode::none; }
+    void clear_fault() noexcept {
+        fault_code_.store(static_cast<std::uint8_t>(EffectFaultCode::none), std::memory_order_relaxed);
+    }
+protected:
+    void flag_fault(EffectFaultCode code = EffectFaultCode::non_finite_output) noexcept {
+        auto expected = static_cast<std::uint8_t>(EffectFaultCode::none);
+        (void)fault_code_.compare_exchange_strong(expected, static_cast<std::uint8_t>(code),
+                                                  std::memory_order_relaxed);
+    }
+private:
+    std::atomic<std::uint8_t> fault_code_{static_cast<std::uint8_t>(EffectFaultCode::none)};
+};
+
+struct ModulationSourceSpec {
+    EffectKind kind{};
+    ParameterId id{ParameterId::envelope_out};
+    std::string_view key;
+    std::string_view name;
+    std::string_view unit;
+    double min{};
+    double max{1.0};
 };
 
 /// The returned catalogs are static and do not allocate on lookup.
@@ -75,8 +176,9 @@ struct EffectDescriptor {
 /// Resolves only globally unambiguous keys; prefer the kind-qualified overload.
 [[nodiscard]] bool parameter_id(std::string_view key, ParameterId& result) noexcept;
 [[nodiscard]] std::string_view parameter_key(ParameterId id) noexcept;
+[[nodiscard]] std::span<const ModulationSourceSpec> modulation_source_catalog() noexcept;
 
-class EnvelopeFollower {
+class EnvelopeFollower : public EffectFaultStatus {
 public:
     void prepare(double sample_rate) noexcept;
     bool set_parameter(ParameterId id, float value) noexcept;
@@ -89,7 +191,10 @@ public:
     [[nodiscard]] float process_detector(float detector) noexcept;
     [[nodiscard]] float process(Stereo input, const Stereo* sidechain = nullptr) noexcept;
     [[nodiscard]] Stereo process_audio(Stereo input, const Stereo* sidechain = nullptr) noexcept;
+    /// Legacy raw detector envelope (preserves P1 headroom up to 16).
     [[nodiscard]] float value() const noexcept { return envelope_; }
+    /// Normalized [0,1] port for new global modulation routes.
+    [[nodiscard]] float normalized_output() const noexcept;
     [[nodiscard]] float attack_ms() const noexcept { return attack_ms_; }
     [[nodiscard]] float release_ms() const noexcept { return release_ms_; }
 
@@ -103,13 +208,15 @@ private:
     float envelope_{};
 };
 
-class Filter {
+class Filter : public EffectFaultStatus {
 public:
     void prepare(double sample_rate) noexcept;
     bool set_parameter(ParameterId id, float value) noexcept;
     void set_cutoff(float hz) noexcept;
     void set_resonance(float q) noexcept;
     void set_mode(FilterMode mode) noexcept;
+    void set_drive_db(float db) noexcept;
+    void set_oversample(bool enabled) noexcept { oversample_ = enabled; }
     void set_modulation_depth(float octaves) noexcept;
     void reset() noexcept;
     void copy_state_from(const Filter& other) noexcept;
@@ -122,9 +229,12 @@ public:
     [[nodiscard]] float resonance() const noexcept { return resonance_; }
     [[nodiscard]] FilterMode mode() const noexcept { return mode_; }
     [[nodiscard]] float depth_octaves() const noexcept { return depth_octaves_; }
+    [[nodiscard]] float drive_db() const noexcept { return drive_db_; }
+    [[nodiscard]] bool oversample() const noexcept { return oversample_; }
 
 private:
     void update_coefficients(float cutoff_hz) noexcept;
+    [[nodiscard]] Stereo drive_input(Stereo input) noexcept;
     [[nodiscard]] float process_one(float input, float& integrator1, float& integrator2,
                                     float& integrator3, float& integrator4,
                                     float a1, float a2, float a3, float k) noexcept;
@@ -133,6 +243,11 @@ private:
     float effective_cutoff_hz_{12000.0F};
     float resonance_{0.70710678F};
     float depth_octaves_{};
+    float drive_db_{};
+    float drive_{1.0F};
+    float drive_normalizer_{0.76159416F};
+    float drive_prev_l_{}, drive_prev_r_{};
+    bool oversample_{};
     float g_{}, a1_{1.0F}, a2_{}, a3_{}, k_{1.41421356F};
     float coefficient_resonance_{};
     double coefficient_sample_rate_{};
@@ -142,7 +257,7 @@ private:
     EnvelopeFollower follower_{};
 };
 
-class Gain {
+class Gain : public EffectFaultStatus {
 public:
     void prepare(double sample_rate) noexcept;
     bool set_parameter(ParameterId id, float value) noexcept;
@@ -171,7 +286,7 @@ private:
     EnvelopeFollower follower_{};
 };
 
-class Saturation {
+class Saturation : public EffectFaultStatus {
 public:
     void prepare(double sample_rate) noexcept;
     bool set_parameter(ParameterId id, float value) noexcept;
@@ -194,7 +309,7 @@ private:
     bool oversample_{};
 };
 
-class Reverb {
+class Reverb : public EffectFaultStatus {
 public:
     void prepare(double sample_rate);
     bool set_parameter(ParameterId id, float value) noexcept;
@@ -232,7 +347,7 @@ private:
     float tail_level_{};
 };
 
-class Equalizer {
+class Equalizer : public EffectFaultStatus {
 public:
     void prepare(double sample_rate) noexcept;
     bool set_parameter(ParameterId id, float value) noexcept;
@@ -248,7 +363,7 @@ private:
     float x1_r_{}, x2_r_{}, y1_r_{}, y2_r_{};
 };
 
-class Compressor {
+class Compressor : public EffectFaultStatus {
 public:
     void prepare(double sample_rate) noexcept;
     bool set_parameter(ParameterId id, float value) noexcept;
@@ -268,22 +383,33 @@ private:
     std::array<float, table_size> reduction_table_{};
 };
 
-class Delay {
+class Delay : public EffectFaultStatus {
 public:
     void prepare(double sample_rate);
     bool set_parameter(ParameterId id, float value) noexcept;
     void reset() noexcept;
     void copy_state_from(const Delay& other) noexcept;
     [[nodiscard]] Stereo process(Stereo input, const Stereo* sidechain = nullptr) noexcept;
+    [[nodiscard]] Stereo process(Stereo input, double bpm, const Stereo* sidechain = nullptr) noexcept;
+    void set_tempo_bpm(double bpm) noexcept;
+    [[nodiscard]] double tempo_bpm() const noexcept { return tempo_bpm_; }
+    [[nodiscard]] double division_beats() const noexcept { return division_beats_; }
+    [[nodiscard]] double effective_time_ms() const noexcept {
+        return sample_rate_ > 0.0 ? 1000.0 * static_cast<double>(delay_samples_) / sample_rate_ : time_ms_;
+    }
 private:
+    void update_delay_samples() noexcept;
     double sample_rate_{48000.0};
     std::vector<float> left_, right_;
     std::size_t index_{}, delay_samples_{24000};
     float time_ms_{500.0F}, feedback_{0.35F}, wet_{0.25F};
     bool ping_pong_{};
+    bool sync_{};
+    double division_beats_{1.0};
+    double tempo_bpm_{120.0};
 };
 
-class Limiter {
+class Limiter : public EffectFaultStatus {
 public:
     void prepare(double sample_rate) noexcept;
     bool set_parameter(ParameterId id, float value) noexcept;
@@ -294,7 +420,7 @@ private:
     float ceiling_{0.89125094F};
 };
 
-class StereoWidth {
+class StereoWidth : public EffectFaultStatus {
 public:
     void prepare(double sample_rate) noexcept;
     bool set_parameter(ParameterId id, float value) noexcept;
@@ -303,6 +429,58 @@ public:
     [[nodiscard]] Stereo process(Stereo input, const Stereo* sidechain = nullptr) noexcept;
 private:
     float width_{1.0F};
+};
+
+enum class LfoShape : std::uint8_t { sine, triangle, square, saw_up, saw_down, user_curve };
+
+class Lfo : public EffectFaultStatus {
+public:
+    void prepare(double sample_rate) noexcept;
+    bool set_parameter(ParameterId id, float value) noexcept;
+    bool set_curve(std::span<const float> values) noexcept;
+    void reset() noexcept;
+    void copy_state_from(const Lfo& other) noexcept;
+    [[nodiscard]] float process_sample(double quarter_note_bpm) noexcept;
+    [[nodiscard]] Stereo process_audio(Stereo input, double quarter_note_bpm) noexcept;
+    [[nodiscard]] float output() const noexcept { return output_; }
+    [[nodiscard]] double phase() const noexcept { return phase_; }
+    [[nodiscard]] bool enabled() const noexcept { return enabled_; }
+    [[nodiscard]] bool synced() const noexcept { return sync_; }
+    [[nodiscard]] LfoShape shape() const noexcept { return shape_; }
+    [[nodiscard]] float rate_hz() const noexcept { return rate_hz_; }
+    [[nodiscard]] float division_beats() const noexcept { return division_beats_; }
+
+private:
+    void update_increment() noexcept;
+    [[nodiscard]] float value_at_phase(double phase) const noexcept;
+    double sample_rate_{48000.0};
+    double phase_{};
+    double phase_increment_{};
+    double tempo_bpm_{120.0};
+    float rate_hz_{1.0F};
+    float division_beats_{1.0F};
+    float phase_degrees_{};
+    float output_{};
+    std::array<float, 32> curve_points_ = [] {
+        std::array<float, 32> points{};
+        points.fill(0.5F);
+        return points;
+    }();
+    LfoShape shape_{LfoShape::sine};
+    bool enabled_{};
+    bool sync_{};
+};
+
+class Macro : public EffectFaultStatus {
+public:
+    bool set_parameter(ParameterId id, float value) noexcept;
+    void set_value(float value) noexcept;
+    void reset() noexcept;
+    void copy_state_from(const Macro& other) noexcept;
+    [[nodiscard]] float output() const noexcept { return value_; }
+    [[nodiscard]] Stereo process_audio(Stereo input) noexcept;
+private:
+    float value_{};
 };
 
 } // namespace divisi

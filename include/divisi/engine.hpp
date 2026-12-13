@@ -16,6 +16,8 @@ struct EngineConfig {
     std::uint32_t maxFrames{1024};
     std::uint64_t seed{0xD1A1515EEDULL};
     std::uint32_t controlEventCapacity{4096};
+    std::uint32_t performanceEventCapacity{256};
+    std::uint32_t faultEventCapacity{64};
 };
 
 /// Immutable decoded PCM supplied by Media. The caller retains `samples` until
@@ -61,6 +63,69 @@ struct TapHandle {
     std::uint32_t value{~std::uint32_t{0}};
     [[nodiscard]] explicit operator bool() const noexcept { return value != ~std::uint32_t{0}; }
 };
+struct TrackHandle {
+    std::uint32_t value{~std::uint32_t{0}};
+    [[nodiscard]] explicit operator bool() const noexcept { return value != ~std::uint32_t{0}; }
+};
+struct DeviceHandle {
+    std::uint32_t value{~std::uint32_t{0}};
+    [[nodiscard]] explicit operator bool() const noexcept { return value != ~std::uint32_t{0}; }
+};
+
+/// Latched DSP fault reported without callback-side string formatting.
+struct EngineFault {
+    DeviceHandle device{};
+    std::uint8_t code{}; // numeric EffectFaultCode, zero is never queued
+};
+
+enum class PerformanceEventKind : std::uint8_t {
+    noteOn,
+    noteOff,
+    sustain,
+    allNotesOff,
+};
+
+/// A sample-offset event for one render block. `token` is a caller-assigned
+/// identity in [1,2^63), paired unchanged across note-on/off; Engine sets the
+/// high bit internally for live voices, while arrangement tokens stay in the low-bit namespace.
+/// Same-offset controls/off precede on; `sequence` preserves ordering within that priority.
+/// Sustain `controlValue` and note-on `velocity` are normalized [0,1].
+struct PerformanceEvent {
+    std::uint32_t frameOffset{};
+    TrackHandle track{};
+    std::uint64_t token{};
+    std::uint64_t sequence{}; // deterministic same-offset ordering; identity is `token`
+    PerformanceEventKind kind{PerformanceEventKind::noteOn};
+    std::uint8_t channel{}; // MIDI 1.0 channel, 0..15
+    std::uint8_t pitch{};   // MIDI key, 0..127
+    float velocity{};
+    float controlValue{};
+};
+
+/// One fully expanded Pattern/Clip note, including clipped repetitions.
+struct ScheduledNote {
+    std::string trackId;
+    std::string clipId;
+    std::string patternId;
+    std::string noteId;
+    std::uint64_t repetition{};
+    std::uint64_t startFrame{};
+    std::uint64_t endFrame{}; // half-open
+    long double startQuarter{};
+    long double endQuarter{};
+    std::uint64_t token{};
+    std::uint8_t channel{};
+    std::uint8_t pitch{};
+    double cents{};
+    double velocity{};
+};
+
+/// Non-owning compiled schedule view; all spans remain valid for Engine lifetime.
+struct EngineScheduleView {
+    std::span<const ScheduledNote> notes{};
+    std::span<const TempoPoint> tempoMap{};
+    std::span<const TimeSignaturePoint> timeSignatures{};
+};
 
 /// Compiled, isolated execution state. Construction/compile, seek and graph
 /// preparation are control-thread operations. render() is bounded, planar and
@@ -79,9 +144,19 @@ public:
     Engine(const Engine&) = delete;
     Engine& operator=(const Engine&) = delete;
 
-    /// Writes the next `frames` planar float samples. Returns false for invalid
-    /// pointers or frames > config.maxFrames; invalid calls do not advance time.
+    /// Writes the next `frames` planar float samples. Invalid calls do not advance time.
     [[nodiscard]] bool render(float* left, float* right, std::uint32_t frames) noexcept;
+    /// Same as render(), with at most performanceEventCapacity block-relative events.
+    /// Events must have frameOffset < frames; invalid/oversized blocks are rejected intact.
+    [[nodiscard]] bool render(float* left, float* right, std::uint32_t frames,
+                              std::span<const PerformanceEvent> events) noexcept;
+    /// Render current voices/effects without dispatching scheduled events or advancing
+    /// arrangement time. This Engine instance renders every active voice it contains:
+    /// use a separately compiled instance, never passed to render(), for live-only
+    /// paused monitoring. After stop(true), call this on the arrangement instance to
+    /// render its intentional released-voice/effect tails.
+    [[nodiscard]] bool render_monitor(float* left, float* right, std::uint32_t frames,
+                                      std::span<const PerformanceEvent> events = {}) noexcept;
     [[nodiscard]] bool reset() noexcept;
     /// Exact state reconstruction from frame zero; may be expensive for distant seeks.
     [[nodiscard]] bool seek(std::uint64_t absoluteFrame) noexcept;
@@ -97,6 +172,19 @@ public:
     [[nodiscard]] std::uint64_t monotonic_frame_position() const noexcept;
     [[nodiscard]] std::uint32_t sample_rate() const noexcept;
     [[nodiscard]] std::uint32_t max_frames() const noexcept;
+    /// Map a rational quarter-note position through the compiled tempo map.
+    [[nodiscard]] std::uint64_t frame_at(const MusicalTime& time) const;
+    /// Resolve stable track ID to an instance-local handle off the audio callback.
+    [[nodiscard]] TrackHandle find_track(std::string_view trackId) const noexcept;
+    [[nodiscard]] DeviceHandle find_device(std::string_view deviceId) const noexcept;
+    [[nodiscard]] std::string_view device_id(DeviceHandle handle) const noexcept;
+    /// Drain one preallocated callback-to-control diagnostic record.
+    [[nodiscard]] bool consume_fault(EngineFault& fault) noexcept;
+    [[nodiscard]] std::uint64_t dropped_faults() const noexcept;
+    /// Count live note-on events dropped at the fixed active-token capacity.
+    [[nodiscard]] std::uint64_t dropped_performance_starts() const noexcept;
+    /// Canonical expanded arrangement schedule and its timing maps, valid for Engine lifetime.
+    [[nodiscard]] EngineScheduleView schedule() const noexcept;
 
     /// Resolve stable device ID + local parameter key outside the callback.
     [[nodiscard]] ParameterHandle find_parameter(std::string_view deviceId,
@@ -120,9 +208,14 @@ public:
     [[nodiscard]] double parameter_target(ParameterHandle handle) const noexcept;
     [[nodiscard]] double parameter_base_value(ParameterHandle handle) const noexcept;
     [[nodiscard]] double modulation_source_value(std::string_view sourceDeviceId) const noexcept;
+    [[nodiscard]] double modulation_source_value(std::string_view sourceDeviceId,
+                                                 std::string_view sourcePort) const noexcept;
 
     /// Resolve track or device ID. Returned latest-block view remains valid until
     /// the next render(), reset() or seek(); invalid handles return an empty span.
+    /// Tap aliases: track ID = post-fader; `<trackId>/dry` = before first FX;
+    /// `<trackId>/pre` = post-chain/pre-fader; device ID = post-device;
+    /// `<deviceId>/dry` = device input; `master` = master post-fader.
     [[nodiscard]] TapHandle find_tap(std::string_view nodeId) const noexcept;
     [[nodiscard]] std::span<const Stereo> tap_buffer(TapHandle handle) const noexcept;
 

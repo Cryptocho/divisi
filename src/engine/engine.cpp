@@ -2,6 +2,8 @@
 
 #include <divisi/effects.hpp>
 #include <divisi/synth.hpp>
+#include <divisi/catalog.hpp>
+#include <divisi/sampler.hpp>
 
 #include <algorithm>
 #include <array>
@@ -28,6 +30,19 @@ namespace {
 constexpr std::uint32_t kInvalid = std::numeric_limits<std::uint32_t>::max();
 constexpr double kMinSampleRate = 8000.0;
 constexpr double kMaxSampleRate = 384000.0;
+constexpr std::uint64_t kPerformanceTokenBit = 1ULL << 63U;
+constexpr std::size_t kMaxLivePerformanceVoices = 4096;
+constexpr std::uint64_t kArrangementTokenMask = ~kPerformanceTokenBit;
+
+[[nodiscard]] constexpr std::uint8_t performancePriority(PerformanceEventKind kind) noexcept {
+    switch (kind) {
+    case PerformanceEventKind::allNotesOff: return 0;
+    case PerformanceEventKind::sustain: return 1;
+    case PerformanceEventKind::noteOff: return 2;
+    case PerformanceEventKind::noteOn: return 3;
+    }
+    return 4;
+}
 
 [[nodiscard]] std::uint64_t hashString(std::string_view value, std::uint64_t seed = 14695981039346656037ULL) noexcept {
     for (const unsigned char byte : value) {
@@ -50,6 +65,27 @@ constexpr double kMaxSampleRate = 384000.0;
         return 0.0L;
     }
     return static_cast<long double>(time.numerator) / static_cast<long double>(time.denominator);
+}
+[[nodiscard]] double expressionValueAt(const std::vector<ExpressionPoint>& points,
+                                       long double offset) noexcept {
+    const ExpressionPoint* left = nullptr;
+    const ExpressionPoint* right = nullptr;
+    long double leftAt = -std::numeric_limits<long double>::infinity();
+    long double rightAt = std::numeric_limits<long double>::infinity();
+    for (const ExpressionPoint& point : points) {
+        const long double at = beatValueLong(point.offset);
+        if (at <= offset && at >= leftAt) {
+            left = &point;
+            leftAt = at;
+        } else if (at > offset && at < rightAt) {
+            right = &point;
+            rightAt = at;
+        }
+    }
+    if (left == nullptr) return 0.0;
+    if (right == nullptr || rightAt <= leftAt) return left->value;
+    const long double amount = (offset - leftAt) / (rightAt - leftAt);
+    return left->value + (right->value - left->value) * static_cast<double>(amount);
 }
 
 struct TempoSegment {
@@ -112,6 +148,19 @@ public:
         return static_cast<std::uint64_t>(std::floor(exactFrame + 0.5L));
     }
 
+    [[nodiscard]] std::pair<long double, double> atFrame(std::uint64_t frame) const noexcept {
+        const long double seconds = static_cast<long double>(frame) / static_cast<long double>(sampleRate_);
+        const auto it = std::upper_bound(segments_.begin(), segments_.end(), seconds,
+            [](long double value, const TempoSegment& segment) { return value < segment.second; });
+        const TempoSegment& segment = it == segments_.begin() ? segments_.front() : *(it - 1);
+        return {segment.beat + (seconds - segment.second) *
+                (static_cast<long double>(segment.bpm) / 60.0L), segment.bpm};
+    }
+
+    [[nodiscard]] long double beatAtFrame(std::uint64_t frame) const noexcept {
+        return atFrame(frame).first;
+    }
+
     [[nodiscard]] double bpmAt(const MusicalTime& time) const noexcept {
         const long double beat = beatValueLong(time);
         const auto it = std::upper_bound(segments_.begin(), segments_.end(), beat,
@@ -125,8 +174,9 @@ private:
     std::vector<TempoSegment> segments_;
 };
 
-using FxState = std::variant<std::monostate, Synthesizer, EnvelopeFollower, Filter, Gain,
-                             Saturation, Reverb, Equalizer, Compressor, Delay, Limiter, StereoWidth>;
+using FxState = std::variant<std::monostate, Synthesizer, DrumRack, EnvelopeFollower, Filter, Gain,
+                             Saturation, Reverb, Equalizer, Compressor, Delay, Limiter, StereoWidth,
+                             Lfo, Macro>;
 template <class Node>
 void resetNodeIfPresent(FxState& state) noexcept {
     if (auto* node = std::get_if<Node>(&state)) node->reset();
@@ -140,11 +190,11 @@ void copyNodeStateIfPresent(FxState& destination, const FxState& source) noexcep
 }
 
 enum class RuntimeKind : std::uint8_t {
-    synth, envelope, filter, gain, saturation, reverb,
-    equalizer, compressor, delay, limiter, stereoWidth
+    synth, sampler, drums, envelope, filter, gain, saturation, reverb,
+    equalizer, compressor, delay, limiter, stereoWidth, lfo, macro
 };
 
-enum class ParamKind : std::uint8_t { synth, effect };
+enum class ParamKind : std::uint8_t { synth, effect, sampler };
 
 enum class ModulationMap : std::uint8_t { linear, octave, bipolarLinear };
 
@@ -153,9 +203,20 @@ struct RuntimeDevice {
     std::string kindName;
     RuntimeKind kind{};
     std::size_t track{};
+    std::uint64_t seed{};
     FxState state;
     std::vector<std::uint32_t> parameters;
+    std::vector<std::uint32_t> sampleParameters;
+    std::vector<std::uint32_t> activeSmoothParameters;
+    std::vector<std::size_t> laneTargetTracks; // lane 0 is device chain; lanes 1+ route to buses
+    std::vector<Stereo> laneOutput;
+    std::vector<std::uint32_t> globalSourceIds;
+    std::vector<float> globalSourceValues;
+    std::vector<std::vector<float>> wavetableSamples;
+    std::vector<SynthWavetableLevel> wavetableLevels;
+    std::size_t publishedSourceOffset{};
     std::size_t tapIndex{};
+    std::size_t dryTapIndex{};
     std::size_t chainPosition{};
     std::string sidechainTrackId;
     std::size_t sidechainTrack{kInvalid};
@@ -174,12 +235,20 @@ struct RuntimeParameter {
     std::string key;
     ParamKind kind{};
     std::uint32_t synthParameter{};
+    std::uint32_t samplerParameter{};
     ParameterId effectParameter{};
     double defaultValue{};
     double initialValue{};
     double minimum{};
     double maximum{1.0};
+    double smoothingMs{};
+    double smoothingCoefficient{};
+    double smoothedValue{std::numeric_limits<double>::quiet_NaN()};
     bool readOnly{};
+    bool sampleDriven{};
+    bool smoothingActive{};
+    std::size_t legacyParentIndex{kInvalid};
+    std::vector<std::uint32_t> legacyChildren;
     bool liveOverride{};
     double liveValue{};
     std::uint64_t lastReleaseOrder{};
@@ -193,6 +262,7 @@ struct RuntimeParameter {
 
 struct ModulationRuntime {
     std::size_t sourceDevice{};
+    std::size_t sourcePortIndex{};
     std::size_t targetParameter{};
     double amount{};
     bool bipolar{};
@@ -219,6 +289,9 @@ struct RuntimeTrack {
     bool soloPath{true};
     bool mutedByOption{};
     std::size_t tapIndex{};
+    std::size_t dryTapIndex{};
+    std::size_t preTapIndex{};
+    std::array<bool, 16> performanceSustain{};
 };
 
 struct RuntimeClip {
@@ -235,7 +308,7 @@ struct RuntimeClip {
     std::string id;
 };
 
-enum class ScheduledKind : std::uint8_t { noteOff, noteOn };
+enum class ScheduledKind : std::uint8_t { noteOff, noteOn, noteExpression };
 
 struct ScheduledEvent {
     std::uint64_t frame{};
@@ -247,7 +320,12 @@ struct ScheduledEvent {
     std::string trackId;
     std::string clipId;
     std::string noteId;
+    std::uint8_t channel{};
     std::uint64_t stableOrder{};
+    double pitchCents{};
+    float pressure{};
+    float timbre{};
+    std::uint64_t deterministicSeed{};
 };
 
 struct TapStorage {
@@ -264,28 +342,22 @@ struct LiveEvent {
     bool releaseOverride{};
     bool setBaseValue{};
 };
+struct QueuedPerformanceEvent {
+    PerformanceEvent event{};
+    std::uint32_t inputOrder{};
+};
+struct LivePerformanceVoice {
+    std::size_t track{};
+    std::uint64_t token{};
+    std::uint8_t channel{};
+    std::uint8_t pitch{};
+    float velocity{};
+    bool releasePending{};
+    bool active{true};
+};
 
 [[nodiscard]] bool isFinite(double value) noexcept { return std::isfinite(value); }
 
-[[nodiscard]] bool synthParamFromKey(std::string_view key, SynthParameter& output) noexcept {
-    if (key == "level") output = SynthParameter::level;
-    else if (key == "unison") output = SynthParameter::unison;
-    else if (key == "detune_cents") output = SynthParameter::detuneCents;
-    else if (key == "stereo_width") output = SynthParameter::stereoWidth;
-    else if (key == "attack_ms") output = SynthParameter::attackMs;
-    else if (key == "decay_ms") output = SynthParameter::decayMs;
-    else if (key == "sustain") output = SynthParameter::sustain;
-    else if (key == "release_ms") output = SynthParameter::releaseMs;
-    else if (key == "sub_level") output = SynthParameter::subLevel;
-    else if (key == "sub_octaves") output = SynthParameter::subOctaves;
-    else if (key == "oscillator2_level") output = SynthParameter::oscillator2Level;
-    else if (key == "waveform") output = SynthParameter::waveform;
-    else if (key == "oscillator2_waveform") output = SynthParameter::oscillator2Waveform;
-    else if (key == "pitch_env_semitones") output = SynthParameter::pitchEnvSemitones;
-    else if (key == "pitch_env_decay_ms") output = SynthParameter::pitchEnvDecayMs;
-    else return false;
-    return true;
-}
 
 [[nodiscard]] std::uint64_t makeToken(std::string_view clipId, std::string_view noteId,
                                       std::uint64_t iteration) noexcept {
@@ -316,6 +388,7 @@ struct Engine::Impl {
     std::vector<ModulationRuntime> modulations;
     std::vector<RuntimeClip> clips;
     std::vector<ScheduledEvent> events;
+    std::vector<ScheduledNote> scheduledNotes;
     std::vector<std::size_t> eventOrder;
     std::vector<std::size_t> topoOrder;
     std::vector<TapStorage> taps;
@@ -329,12 +402,23 @@ struct Engine::Impl {
     std::vector<std::atomic<float>> publishedTargets;
     std::vector<std::atomic<float>> publishedBases;
     std::vector<std::atomic<float>> publishedModulation;
+    std::vector<std::atomic<float>> publishedModulationSources;
+    std::size_t modulationSourceCount{};
     std::vector<float> seekLeft;
     std::vector<float> seekRight;
     std::size_t masterTapIndex{kInvalid};
     std::vector<LiveEvent> controlQueue;
     std::vector<LiveEvent> pendingControls;
+    std::vector<QueuedPerformanceEvent> performanceEvents;
+    std::vector<LivePerformanceVoice> livePerformanceVoices;
+    std::atomic<std::uint64_t> droppedPerformanceStarts{};
+    std::size_t performanceEventCount{};
+    std::size_t performanceEventCursor{};
     std::size_t pendingControlCount{};
+    std::vector<EngineFault> faultQueue;
+    std::atomic<std::uint64_t> faultWrite{};
+    std::atomic<std::uint64_t> faultRead{};
+    std::atomic<std::uint64_t> droppedFaults{};
     std::atomic<std::uint64_t> controlWrite{};
     std::atomic<std::uint64_t> controlRead{};
     std::atomic<std::uint64_t> liveGeneration{1};
@@ -342,6 +426,10 @@ struct Engine::Impl {
     std::atomic<std::uint64_t> publishedMonotonic{};
     std::uint64_t timelineFrame{};
     std::uint64_t monotonicFrame{};
+    double currentBpm{120.0};
+    long double currentQuarterPosition{};
+    long double monitorQuarterPosition{};
+    bool monitorClockActive{};
     std::uint64_t stableEventOrder{};
     std::size_t eventCursor{};
     std::uint32_t lastTapFrames{};
@@ -361,21 +449,39 @@ struct Engine::Impl {
                                                       bool checkpointBuild = false);
     [[nodiscard]] bool build(std::string& error);
     [[nodiscard]] bool buildDevices(std::string& error);
+    [[nodiscard]] bool buildSamplerDevice(
+        RuntimeDevice& runtime, const Device& model,
+        const std::map<std::string, std::size_t, std::less<>>& trackIndex,
+        std::string& error);
+    [[nodiscard]] bool buildWavetables(RuntimeDevice& runtime, const Device& model,
+                                       std::string& error);
+    void rebindWavetables(RuntimeDevice& runtime) noexcept;
     [[nodiscard]] bool buildParameters(std::string& error);
     [[nodiscard]] bool buildRoutes(std::string& error);
     [[nodiscard]] bool buildEventsAndClips(std::string& error);
     [[nodiscard]] bool buildAutomationAndModulation(std::string& error);
     [[nodiscard]] bool sortGraph(std::string& error);
     [[nodiscard]] bool buildTaps(std::string& error);
-    void processSample(Stereo& output) noexcept;
+    void processSample(Stereo& output, std::uint32_t blockOffset, bool monitorOnly) noexcept;
     void stop(bool preserveEffectTails) noexcept;
     void processRange(float* left, float* right, std::uint32_t frames,
-                      bool loopEnabled, bool advanceOutputFrame) noexcept;
+                      bool loopEnabled, bool advanceOutputFrame, bool monitorOnly = false) noexcept;
     void renderDiscard(std::uint64_t frames) noexcept;
     void dispatchEvents() noexcept;
     void drainControlQueue() noexcept;
     void applyPendingControls() noexcept;
+    [[nodiscard]] bool preparePerformanceEvents(std::span<const PerformanceEvent> events,
+                                                std::uint32_t frames) noexcept;
+    void applyPerformanceEventsAt(std::uint32_t blockOffset) noexcept;
+    void handlePerformanceEvent(const PerformanceEvent& event) noexcept;
+    void releasePerformanceVoice(std::size_t index) noexcept;
+    void releasePerformanceToken(std::size_t track, std::uint64_t token,
+                                std::uint8_t channel) noexcept;
+    void replayLivePerformanceVoices() noexcept;
+    bool performanceCompactionPending{};
+    void compactPerformanceVoices() noexcept;
     void updateParameter(std::size_t parameterIndex, std::uint64_t atFrame) noexcept;
+    void activateSmoothing(std::size_t parameterIndex) noexcept;
     [[nodiscard]] double automationValue(const RuntimeParameter& parameter, std::uint64_t atFrame) const noexcept;
     [[nodiscard]] double clampParameter(const RuntimeParameter& parameter, double value) const noexcept;
     [[nodiscard]] bool applyParameter(std::size_t parameterIndex, double value) noexcept;
@@ -391,6 +497,9 @@ struct Engine::Impl {
     void restoreCheckpoint() noexcept;
     void copyRuntimeStateFrom(const Impl& source) noexcept;
     void publishParameter(std::size_t index) noexcept;
+    void publishModulationSources(std::size_t deviceIndex) noexcept;
+    void pollDeviceFault(std::size_t deviceIndex) noexcept;
+    void pushFault(std::size_t deviceIndex, std::uint8_t code) noexcept;
 };
 
 std::unique_ptr<Engine::Impl> Engine::Impl::create(const Project& source, EngineConfig requested,
@@ -405,8 +514,19 @@ std::unique_ptr<Engine::Impl> Engine::Impl::create(const Project& source, Engine
         if (requested.controlEventCapacity == 0) {
             requested.controlEventCapacity = 1;
         }
+        if (requested.performanceEventCapacity > 65'536) {
+            error = "performance event capacity exceeds realtime bound";
+            return {};
+        }
+        if (requested.faultEventCapacity > 65'536) {
+            error = "fault event capacity exceeds realtime bound";
+            return {};
+        }
         auto impl = std::make_unique<Impl>();
         impl->config = requested;
+        impl->performanceEvents.resize(requested.performanceEventCapacity);
+        impl->livePerformanceVoices.reserve(kMaxLivePerformanceVoices);
+        impl->faultQueue.resize(requested.faultEventCapacity);
         impl->project = source;
         impl->options.includeReferenceTracks = requestedOptions.includeReferenceTracks;
         impl->soloIds.reserve(requestedOptions.soloTrackIds.size());
@@ -457,6 +577,16 @@ bool Engine::Impl::build(std::string& error) {
         !sortGraph(error) || !buildTaps(error)) {
         return false;
     }
+    for (std::size_t index = 0; index < parameters.size(); ++index) {
+        RuntimeParameter& parameter = parameters[index];
+        parameter.sampleDriven = !parameter.automation.empty() || !parameter.modulations.empty() ||
+                                 parameter.legacyParentIndex != kInvalid;
+        if (parameter.sampleDriven) devices[parameter.device].sampleParameters.push_back(
+            static_cast<std::uint32_t>(index));
+    }
+    for (RuntimeDevice& device : devices) {
+        device.activeSmoothParameters.reserve(device.parameters.size());
+    }
     accum.resize(tracks.size());
     sidechainAccum.resize(tracks.size());
     preFader.resize(tracks.size());
@@ -464,12 +594,167 @@ bool Engine::Impl::build(std::string& error) {
     publishedTargets = std::vector<std::atomic<float>>(parameters.size());
     publishedBases = std::vector<std::atomic<float>>(parameters.size());
     publishedModulation = std::vector<std::atomic<float>>(devices.size());
+    publishedModulationSources = std::vector<std::atomic<float>>(modulationSourceCount);
     for (std::size_t index = 0; index < parameters.size(); ++index) publishParameter(index);
     controlQueue.resize(config.controlEventCapacity);
     pendingControls.resize(static_cast<std::size_t>(config.controlEventCapacity) * 2U);
     seekLeft.resize(config.maxFrames);
     seekRight.resize(config.maxFrames);
     for (auto& tap : taps) tap.samples.resize(config.maxFrames);
+    return true;
+}
+
+bool Engine::Impl::buildWavetables(RuntimeDevice& runtime, const Device& model,
+                                   std::string& error) {
+    if (model.assetIds.size() > kSynthMaxWavetables) {
+        error = "synth device exceeds fixed wavetable-slot capacity: " + model.id;
+        return false;
+    }
+    if (model.assetIds.empty()) return true;
+    auto* synth = std::get_if<Synthesizer>(&runtime.state);
+    if (synth == nullptr) {
+        error = "wavetable bindings require a synth device: " + model.id;
+        return false;
+    }
+    constexpr std::uint64_t kMinimumCycleFrames = 8;
+    constexpr std::uint64_t kMaximumCycleFrames = 262'144;
+    runtime.wavetableSamples.resize(model.assetIds.size());
+    runtime.wavetableLevels.resize(model.assetIds.size());
+    for (std::size_t slot = 0; slot < model.assetIds.size(); ++slot) {
+        const std::string& assetId = model.assetIds[slot];
+        const auto found = assets.find(assetId);
+        if (found == assets.end()) {
+            error = "synth wavetable has no decoded asset view: " + model.id + "/" + assetId;
+            return false;
+        }
+        const AudioAssetView& view = found->second;
+        if (view.samples == nullptr || view.frames < kMinimumCycleFrames ||
+            view.frames > kMaximumCycleFrames) {
+            error = "synth wavetable cycle must contain 8..262144 decoded frames: " + model.id + "/" + assetId;
+            return false;
+        }
+        std::vector<float>& mono = runtime.wavetableSamples[slot];
+        mono.resize(static_cast<std::size_t>(view.frames));
+        for (std::size_t frame = 0; frame < mono.size(); ++frame) {
+            const double value = (static_cast<double>(view.samples[frame].l) +
+                                  static_cast<double>(view.samples[frame].r)) * 0.5;
+            if (!std::isfinite(value)) {
+                error = "synth wavetable contains a non-finite sample: " + model.id + "/" + assetId;
+                return false;
+            }
+            mono[frame] = static_cast<float>(value);
+        }
+        runtime.wavetableLevels[slot] = {
+            std::span<const float>(mono.data(), mono.size()),
+            static_cast<std::uint32_t>(view.frames / 2U)};
+    }
+    rebindWavetables(runtime);
+    return true;
+}
+
+void Engine::Impl::rebindWavetables(RuntimeDevice& runtime) noexcept {
+    if (runtime.kind != RuntimeKind::synth || runtime.wavetableLevels.empty()) return;
+    auto* synth = std::get_if<Synthesizer>(&runtime.state);
+    if (synth == nullptr) return;
+    for (std::size_t slot = 0; slot < runtime.wavetableLevels.size(); ++slot) {
+        const SynthWavetableView view{
+            std::span<const SynthWavetableLevel>(&runtime.wavetableLevels[slot], 1)};
+        (void)synth->bind_wavetable(static_cast<std::uint8_t>(slot), view);
+    }
+}
+
+bool Engine::Impl::buildSamplerDevice(
+    RuntimeDevice& runtime, const Device& model,
+    const std::map<std::string, std::size_t, std::less<>>& trackIndex,
+    std::string& error) {
+    if (model.pads.size() > kDrumRackKeys) {
+        error = "sampler device exceeds the fixed pad/key capacity: " + model.id;
+        return false;
+    }
+    std::vector<const SamplePad*> orderedPads;
+    orderedPads.reserve(model.pads.size());
+    std::set<std::string> chokeNames;
+    std::set<std::string> laneNames;
+    for (const SamplePad& pad : model.pads) {
+        orderedPads.push_back(&pad);
+        if (!pad.chokeGroup.empty()) chokeNames.insert(pad.chokeGroup);
+        if (!pad.outputTrackId.empty()) {
+            const auto target = trackIndex.find(pad.outputTrackId);
+            if (target == trackIndex.end() || tracks[target->second].model.kind != TrackKind::bus) {
+                error = "pad outputTrackId must reference a bus: " + model.id + "/" + pad.id;
+                return false;
+            }
+            laneNames.insert(pad.outputTrackId);
+        }
+    }
+    if (chokeNames.size() > 255 || laneNames.size() > 255) {
+        error = "sampler device exceeds fixed choke-group or output-lane capacity: " + model.id;
+        return false;
+    }
+    std::sort(orderedPads.begin(), orderedPads.end(), [](const SamplePad* a, const SamplePad* b) {
+        return a->id < b->id;
+    });
+    std::map<std::string, std::uint8_t, std::less<>> chokeId;
+    std::uint16_t nextChoke = 1;
+    for (const std::string& name : chokeNames) chokeId.emplace(name, static_cast<std::uint8_t>(nextChoke++));
+    std::map<std::string, std::uint8_t, std::less<>> laneIndex;
+    runtime.laneTargetTracks.clear();
+    runtime.laneTargetTracks.push_back(kInvalid);
+    std::uint16_t nextLane = 1;
+    for (const std::string& lane : laneNames) {
+        laneIndex.emplace(lane, static_cast<std::uint8_t>(nextLane++));
+        runtime.laneTargetTracks.push_back(trackIndex.at(lane));
+    }
+    runtime.laneOutput.assign(runtime.laneTargetTracks.size(), Stereo{});
+
+    DrumRack rack{SamplerConfig{config.sampleRate, 16}};
+    if (!rack.prepare(SamplerConfig{config.sampleRate, 16})) {
+        error = "failed to prepare sampler device: " + model.id;
+        return false;
+    }
+    for (std::size_t index = 0; index < orderedPads.size(); ++index) {
+        const SamplePad& pad = *orderedPads[index];
+        const auto asset = assets.find(pad.assetId);
+        if (asset == assets.end()) {
+            error = "sampler pad has no decoded asset view: " + model.id + "/" + pad.id;
+            return false;
+        }
+        const AudioAssetView& view = asset->second;
+        const std::uint64_t endFrame = pad.endFrame == 0 ? view.frames : pad.endFrame;
+        if (pad.startFrame >= endFrame || endFrame > view.frames) {
+            error = "sampler pad source-frame range is invalid: " + model.id + "/" + pad.id;
+            return false;
+        }
+        SamplerSlice slice;
+        slice.startFrame = pad.startFrame;
+        slice.endFrame = endFrame;
+        slice.loopStartFrame = pad.loopStartFrame == 0 ? pad.startFrame : pad.loopStartFrame;
+        slice.loopEndFrame = pad.loopEndFrame == 0 ? endFrame : pad.loopEndFrame;
+        slice.rootKey = pad.rootKey;
+        slice.fadeInFrames = pad.fadeInFrames;
+        slice.fadeOutFrames = pad.fadeOutFrames;
+        slice.tuningCents = static_cast<float>(pad.tuningCents);
+        slice.loop = pad.loop;
+        slice.gain = static_cast<float>(pad.gain);
+        slice.attackMs = static_cast<float>(pad.attackMs);
+        slice.decayMs = static_cast<float>(pad.decayMs);
+        slice.sustain = static_cast<float>(pad.sustain);
+        slice.releaseMs = static_cast<float>(pad.releaseMs);
+        slice.pitchEnvSemitones = static_cast<float>(pad.pitchEnvSemitones);
+        slice.pitchEnvDecayMs = static_cast<float>(pad.pitchEnvDecayMs);
+
+        DrumPad drumPad;
+        drumPad.midiKey = pad.key;
+        drumPad.chokeGroup = pad.chokeGroup.empty() ? 0 : chokeId.at(pad.chokeGroup);
+        drumPad.outputIndex = pad.outputTrackId.empty() ? kDrumChainOutput : laneIndex.at(pad.outputTrackId);
+        drumPad.sliceIndex = static_cast<std::uint16_t>(index);
+        drumPad.oneShot = !pad.loop;
+        if (!rack.setPad(drumPad, SampleData{view.samples, view.frames, view.sampleRate}, slice)) {
+            error = "failed to bind sampler pad: " + model.id + "/" + pad.id;
+            return false;
+        }
+    }
+    runtime.state.emplace<DrumRack>(rack);
     return true;
 }
 
@@ -530,7 +815,13 @@ bool Engine::Impl::buildDevices(std::string& error) {
             if (model.kind == "synth") {
                 runtime.kind = RuntimeKind::synth;
                 const std::uint64_t seed = model.seed != 0 ? model.seed : mix64(config.seed ^ hashString(model.id));
+                runtime.seed = seed;
                 runtime.state.emplace<Synthesizer>(SynthConfig{config.sampleRate, 16, seed});
+                if (!buildWavetables(runtime, model, error)) return false;
+                known = true;
+            } else if (model.kind == "sampler" || model.kind == "drums") {
+                runtime.kind = model.kind == "sampler" ? RuntimeKind::sampler : RuntimeKind::drums;
+                if (!buildSamplerDevice(runtime, model, trackIndex, error)) return false;
                 known = true;
             } else {
                 for (const EffectDescriptor& descriptor : effect_catalog()) {
@@ -607,6 +898,19 @@ bool Engine::Impl::buildDevices(std::string& error) {
                             runtime.state.emplace<StereoWidth>(node);
                             break;
                         }
+                        case EffectKind::lfo: {
+                            runtime.kind = RuntimeKind::lfo;
+                            Lfo node;
+                            node.prepare(config.sampleRate);
+                            runtime.state.emplace<Lfo>(node);
+                            break;
+                        }
+                        case EffectKind::macro: {
+                            runtime.kind = RuntimeKind::macro;
+                            Macro node;
+                            runtime.state.emplace<Macro>(node);
+                            break;
+                        }
                         }
                         break;
                     }
@@ -616,6 +920,19 @@ bool Engine::Impl::buildDevices(std::string& error) {
                 error = "unsupported device kind '" + model.kind + "' on device " + model.id;
                 return false;
             }
+            runtime.publishedSourceOffset = modulationSourceCount;
+            for (const CatalogModulationSource& sourcePort : catalog_modulation_sources(model.kind)) {
+                std::uint32_t sourceId{};
+                if (!catalog_modulation_source_id(model.kind, sourcePort.key, sourceId) ||
+                    sourceId != sourcePort.runtimeId) {
+                    error = "modulation source catalog ID mismatch for " + model.id + "/" +
+                            std::string(sourcePort.key);
+                    return false;
+                }
+                runtime.globalSourceIds.push_back(sourceId);
+            }
+            runtime.globalSourceValues.resize(runtime.globalSourceIds.size());
+            modulationSourceCount += runtime.globalSourceIds.size();
             const std::size_t deviceIndex = devices.size();
             runtimeById.emplace(id, deviceIndex);
             track.devices.push_back(deviceIndex);
@@ -635,34 +952,72 @@ bool Engine::Impl::buildDevices(std::string& error) {
 bool Engine::Impl::buildParameters(std::string& error) {
     std::map<std::string, const Device*, std::less<>> modelDevices;
     for (const Device& device : project.devices) modelDevices.emplace(device.id, &device);
+    auto configureSmoothing = [&](RuntimeParameter& parameter, const ParamSpec& spec) {
+        if (!isFinite(spec.smoothingMs) || spec.smoothingMs < 0.0) return false;
+        if (spec.valueType == ParamValueType::continuous && spec.smoothingMs > 0.0) {
+            parameter.smoothingMs = spec.smoothingMs;
+            parameter.smoothingCoefficient =
+                std::exp(-1.0 / (config.sampleRate * spec.smoothingMs * 0.001));
+        }
+        parameter.smoothedValue = parameter.initialValue;
+        return true;
+    };
     for (std::size_t deviceIndex = 0; deviceIndex < devices.size(); ++deviceIndex) {
         RuntimeDevice& runtime = devices[deviceIndex];
         const Device& model = *modelDevices.at(runtime.id);
         std::map<std::string, std::uint32_t, std::less<>> keyToIndex;
         if (runtime.kind == RuntimeKind::synth) {
-            for (const ParamSpec& spec : synthParameterSpecs()) {
+            for (const ParamSpec& spec : catalog_parameters(model.kind)) {
                 SynthParameter synthParameter{};
-                if (!synthParamFromKey(spec.key, synthParameter)) continue;
+                std::uint32_t catalogId{};
+                if (!synth_parameter_id(spec.key, synthParameter) ||
+                    !catalog_parameter_id(model.kind, spec.key, catalogId)) {
+                    error = "catalog/Tone parameter is not resolvable: " + model.id + "/" + spec.key;
+                    return false;
+                }
+                if (catalogId != static_cast<std::uint32_t>(synthParameter)) {
+                    error = "catalog/Tone synth parameter ID mismatch for " + model.id + "/" + spec.key;
+                    return false;
+                }
                 RuntimeParameter parameter;
                 parameter.device = deviceIndex;
                 parameter.key = spec.key;
                 parameter.kind = ParamKind::synth;
-                parameter.synthParameter = static_cast<std::uint32_t>(synthParameter);
+                parameter.synthParameter = catalogId;
                 parameter.defaultValue = spec.defaultValue;
-                parameter.initialValue = model.parameters.contains(spec.key) ? model.parameters.at(spec.key) : spec.defaultValue;
+                const auto value = model.parameters.find(spec.key);
+                const std::string_view parentKey = legacy_synth_parent_key(spec.key);
+                std::size_t legacyParentIndex = kInvalid;
+                double initial = value == model.parameters.end() ? spec.defaultValue : value->second;
+                if (value == model.parameters.end() && !parentKey.empty()) {
+                    const auto parent = keyToIndex.find(parentKey);
+                    if (parent == keyToIndex.end()) {
+                        error = "legacy synth parent parameter is missing from catalog order: " +
+                                model.id + "/" + std::string(parentKey);
+                        return false;
+                    }
+                    legacyParentIndex = parent->second;
+                    initial = parameters[legacyParentIndex].initialValue;
+                }
+                parameter.legacyParentIndex = legacyParentIndex;
+                parameter.initialValue = initial;
                 parameter.minimum = spec.min;
                 parameter.maximum = spec.max;
                 parameter.readOnly = spec.readOnly;
-                const auto value = model.parameters.find(spec.key);
-                const double initial = value == model.parameters.end() ? spec.defaultValue : value->second;
                 if (!isFinite(initial) || initial < spec.min || initial > spec.max) {
                     error = "parameter out of range: " + model.id + "/" + spec.key;
+                    return false;
+                }
+                if (!configureSmoothing(parameter, spec)) {
+                    error = "invalid smoothing metadata for " + model.id + "/" + spec.key;
                     return false;
                 }
                 const std::uint32_t parameterIndex = static_cast<std::uint32_t>(parameters.size());
                 keyToIndex.emplace(spec.key, parameterIndex);
                 runtime.parameters.push_back(parameterIndex);
                 parameters.push_back(std::move(parameter));
+                if (legacyParentIndex != kInvalid)
+                    parameters[legacyParentIndex].legacyChildren.push_back(parameterIndex);
                 if (!applyParameter(parameterIndex, initial)) {
                     error = "invalid synth parameter: " + model.id + "/" + spec.key;
                     return false;
@@ -670,12 +1025,49 @@ bool Engine::Impl::buildParameters(std::string& error) {
                 parameters[parameterIndex].baseNow = initial;
                 parameters[parameterIndex].targetNow = initial;
             }
-            for (const auto& [key, value] : model.parameters) {
-                (void)value;
-                if (!keyToIndex.contains(key)) {
-                    error = "unknown synth parameter: " + model.id + "/" + key;
+        } else if (runtime.kind == RuntimeKind::sampler || runtime.kind == RuntimeKind::drums) {
+            for (const ParamSpec& spec : catalog_parameters(model.kind)) {
+                SamplerParameter samplerParameter{};
+                std::uint32_t catalogId{};
+                if (!sampler_parameter_id(spec.key, samplerParameter) ||
+                    !catalog_parameter_id(model.kind, spec.key, catalogId)) {
+                    error = "catalog/Sampler parameter is not resolvable: " + model.id + "/" + spec.key;
                     return false;
                 }
+                if (catalogId != static_cast<std::uint32_t>(samplerParameter)) {
+                    error = "catalog/Sampler parameter ID mismatch for " + model.id + "/" + spec.key;
+                    return false;
+                }
+                RuntimeParameter parameter;
+                parameter.device = deviceIndex;
+                parameter.key = spec.key;
+                parameter.kind = ParamKind::sampler;
+                parameter.samplerParameter = catalogId;
+                parameter.defaultValue = spec.defaultValue;
+                const auto value = model.parameters.find(spec.key);
+                const double initial = value == model.parameters.end() ? spec.defaultValue : value->second;
+                parameter.initialValue = initial;
+                parameter.minimum = spec.min;
+                parameter.maximum = spec.max;
+                parameter.readOnly = spec.readOnly;
+                if (!isFinite(initial) || initial < spec.min || initial > spec.max) {
+                    error = "parameter out of range: " + model.id + "/" + spec.key;
+                    return false;
+                }
+                if (!configureSmoothing(parameter, spec)) {
+                    error = "invalid smoothing metadata for " + model.id + "/" + spec.key;
+                    return false;
+                }
+                const std::uint32_t parameterIndex = static_cast<std::uint32_t>(parameters.size());
+                keyToIndex.emplace(spec.key, parameterIndex);
+                runtime.parameters.push_back(parameterIndex);
+                parameters.push_back(std::move(parameter));
+                if (!applyParameter(parameterIndex, initial)) {
+                    error = "invalid sampler parameter: " + model.id + "/" + spec.key;
+                    return false;
+                }
+                parameters[parameterIndex].baseNow = initial;
+                parameters[parameterIndex].targetNow = initial;
             }
         } else {
             EffectKind effectKind{};
@@ -691,23 +1083,36 @@ bool Engine::Impl::buildParameters(std::string& error) {
                 error = "missing effect descriptor for " + model.kind;
                 return false;
             }
-            for (const ParamSpec& spec : effect_parameters(effectKind)) {
+            for (const ParamSpec& spec : catalog_parameters(model.kind)) {
                 ParameterId effectParameter{};
-                if (!parameter_id(effectKind, spec.key, effectParameter)) continue;
+                std::uint32_t catalogId{};
+                if (!parameter_id(effectKind, spec.key, effectParameter) ||
+                    !catalog_parameter_id(model.kind, spec.key, catalogId)) {
+                    error = "catalog/Effects parameter is not resolvable: " + model.id + "/" + spec.key;
+                    return false;
+                }
+                if (catalogId != static_cast<std::uint32_t>(effectParameter)) {
+                    error = "catalog/Effects parameter ID mismatch for " + model.id + "/" + spec.key;
+                    return false;
+                }
                 RuntimeParameter parameter;
                 parameter.device = deviceIndex;
                 parameter.key = spec.key;
                 parameter.kind = ParamKind::effect;
-                parameter.effectParameter = effectParameter;
+                parameter.effectParameter = static_cast<ParameterId>(catalogId);
                 parameter.defaultValue = spec.defaultValue;
-                parameter.initialValue = model.parameters.contains(spec.key) ? model.parameters.at(spec.key) : spec.defaultValue;
+                const auto value = model.parameters.find(spec.key);
+                const double initial = value == model.parameters.end() ? spec.defaultValue : value->second;
+                parameter.initialValue = initial;
                 parameter.minimum = spec.min;
                 parameter.maximum = spec.max;
                 parameter.readOnly = spec.readOnly;
-                const auto value = model.parameters.find(spec.key);
-                const double initial = value == model.parameters.end() ? spec.defaultValue : value->second;
                 if (!isFinite(initial) || initial < spec.min || initial > spec.max) {
                     error = "parameter out of range: " + model.id + "/" + spec.key;
+                    return false;
+                }
+                if (!configureSmoothing(parameter, spec)) {
+                    error = "invalid smoothing metadata for " + model.id + "/" + spec.key;
                     return false;
                 }
                 const std::uint32_t parameterIndex = static_cast<std::uint32_t>(parameters.size());
@@ -721,12 +1126,12 @@ bool Engine::Impl::buildParameters(std::string& error) {
                 parameters[parameterIndex].baseNow = initial;
                 parameters[parameterIndex].targetNow = initial;
             }
-            for (const auto& [key, value] : model.parameters) {
-                (void)value;
-                if (!keyToIndex.contains(key)) {
-                    error = "unknown effect parameter: " + model.id + "/" + key;
-                    return false;
-                }
+        }
+        for (const auto& [key, value] : model.parameters) {
+            (void)value;
+            if (!keyToIndex.contains(key)) {
+                error = "unknown " + model.kind + " parameter: " + model.id + "/" + key;
+                return false;
             }
         }
         auto& lookup = parameterLookup[runtime.id];
@@ -771,6 +1176,11 @@ bool Engine::Impl::buildRoutes(std::string& error) {
                 error = "invalid send route from track " + source.model.id;
                 return false;
             }
+            if (send.sidechain && source.model.kind == TrackKind::reference &&
+                !options.includeReferenceTracks) {
+                error = "excluded reference track cannot feed a sidechain: " + source.model.id;
+                return false;
+            }
             source.sends.push_back({sourceIndex, target->second, send.gain, send.preFader, send.sidechain, send.id});
         }
         std::sort(source.sends.begin(), source.sends.end(),
@@ -783,6 +1193,11 @@ bool Engine::Impl::buildRoutes(std::string& error) {
             const auto source = trackById.find(device.sidechainTrackId);
             if (source == trackById.end()) {
                 error = "device " + device.id + " references unknown sidechain track " + device.sidechainTrackId;
+                return false;
+            }
+            if (tracks[source->second].model.kind == TrackKind::reference &&
+                !options.includeReferenceTracks) {
+                error = "excluded reference track cannot be a sidechain source: " + device.sidechainTrackId;
                 return false;
             }
             device.sidechainTrack = source->second;
@@ -827,6 +1242,12 @@ bool Engine::Impl::buildRoutes(std::string& error) {
             };
             if (track.outputTrack != kInvalid) mark(track.outputTrack);
             for (const Route& route : track.sends) if (!route.sidechain) mark(route.target);
+            for (const std::size_t deviceIndex : track.devices) {
+                const RuntimeDevice& device = devices[deviceIndex];
+                for (std::size_t lane = 1; lane < device.laneTargetTracks.size(); ++lane) {
+                    mark(device.laneTargetTracks[lane]);
+                }
+            }
         }
     }
     return true;
@@ -923,6 +1344,18 @@ bool Engine::Impl::buildEventsAndClips(std::string& error) {
             const long double notePosition = beatValueLong(note.start);
             const long double noteLength = beatValueLong(note.length);
             const long double noteEnd = notePosition + noteLength;
+            std::vector<long double> expressionOffsets;
+            expressionOffsets.reserve(note.pitchExpression.size() + note.pressureExpression.size() +
+                                      note.timbreExpression.size());
+            for (const ExpressionPoint& point : note.pitchExpression)
+                expressionOffsets.push_back(beatValueLong(point.offset));
+            for (const ExpressionPoint& point : note.pressureExpression)
+                expressionOffsets.push_back(beatValueLong(point.offset));
+            for (const ExpressionPoint& point : note.timbreExpression)
+                expressionOffsets.push_back(beatValueLong(point.offset));
+            std::sort(expressionOffsets.begin(), expressionOffsets.end());
+            expressionOffsets.erase(std::unique(expressionOffsets.begin(), expressionOffsets.end()),
+                                    expressionOffsets.end());
             std::uint64_t firstIteration = 0;
             if (clip.loop && noteEnd <= sourceOffset) {
                 const long double first = std::floor((sourceOffset - noteEnd) / period) + 1.0L;
@@ -954,18 +1387,65 @@ bool Engine::Impl::buildEventsAndClips(std::string& error) {
                         noteStartFrame = std::max(noteStartFrame, startFrame);
                         noteEndFrame = std::min(noteEndFrame, endFrame);
                         if (noteEndFrame > noteStartFrame) {
-                            NoteToken token = makeToken(clip.id, note.id, repetition);
+                            const std::uint64_t deterministicSeed = makeToken(clip.id, note.id, repetition);
+                            NoteToken token = deterministicSeed & kArrangementTokenMask;
+                            if (token == 0) token = 1;
                             std::uint64_t collision = 0;
                             while (!usedTokens.insert(token).second) {
-                                token = mix64(token ^ (++collision * 0x9e3779b97f4a7c15ULL));
+                                token = mix64(token ^ (++collision * 0x9e3779b97f4a7c15ULL)) &
+                                    kArrangementTokenMask;
                                 if (token == 0) token = collision + 1U;
                             }
+                            const auto pitch = static_cast<std::uint8_t>(
+                                std::clamp<int>(static_cast<int>(note.pitch) + clip.transpose, 0, 127));
+                            const double noteVelocity = std::clamp(note.velocity * clip.gain, 0.0, 1.0);
+                            const long double startQuarter = clip.timebase == ClipTimebase::absolute
+                                ? tempo->beatAtFrame(noteStartFrame) : clipStart + localStart;
+                            const long double endQuarter = clip.timebase == ClipTimebase::absolute
+                                ? tempo->beatAtFrame(noteEndFrame) : clipStart + localEnd;
+                            const std::string& trackId = tracks[trackIndex].model.id;
+                            scheduledNotes.push_back({trackId, clip.id, pattern.id, note.id, repetition,
+                                noteStartFrame, noteEndFrame, startQuarter, endQuarter, token, note.channel,
+                                pitch, note.cents, noteVelocity});
                             events.push_back({noteStartFrame, ScheduledKind::noteOn, trackIndex, token,
-                                static_cast<std::uint8_t>(std::clamp<int>(static_cast<int>(note.pitch) + clip.transpose, 0, 127)),
-                                static_cast<float>(std::clamp(note.velocity * clip.gain, 0.0, 1.0)),
-                                tracks[trackIndex].model.id, clip.id, note.id, order++});
-                            events.push_back({noteEndFrame, ScheduledKind::noteOff, trackIndex, token, 0, 0.0F,
-                                tracks[trackIndex].model.id, clip.id, note.id, order++});
+                                pitch, static_cast<float>(noteVelocity), trackId, clip.id, note.id,
+                                note.channel, order++, 0.0, 0.0F, 0.0F, deterministicSeed});
+                            events.push_back({noteEndFrame, ScheduledKind::noteOff, trackIndex, token, 0,
+                                0.0F, trackId, clip.id, note.id, note.channel, order++});
+                            const long double elapsedAtStart = std::max(0.0L, localStart - rawStart);
+                            const double startPitchCents = note.cents +
+                                expressionValueAt(note.pitchExpression, elapsedAtStart);
+                            const float startPressure = static_cast<float>(std::clamp(
+                                expressionValueAt(note.pressureExpression, elapsedAtStart), 0.0, 1.0));
+                            const float startTimbre = static_cast<float>(std::clamp(
+                                expressionValueAt(note.timbreExpression, elapsedAtStart), 0.0, 1.0));
+                            events.push_back({noteStartFrame, ScheduledKind::noteExpression, trackIndex, token,
+                                pitch, 0.0F, trackId, clip.id, note.id, note.channel, order++,
+                                startPitchCents, startPressure, startTimbre});
+                            for (const long double offset : expressionOffsets) {
+                                const long double localAt = rawStart + offset;
+                                if (offset <= elapsedAtStart || offset >= noteLength ||
+                                    localAt <= localStart || localAt >= localEnd) continue;
+                                std::uint64_t expressionFrame{};
+                                if (clip.timebase == ClipTimebase::absolute) {
+                                    const long double frameOffset = localAt * secondsPerBeat *
+                                        static_cast<long double>(config.sampleRate);
+                                    expressionFrame = startFrame +
+                                        static_cast<std::uint64_t>(std::floor(frameOffset + 0.5L));
+                                } else {
+                                    expressionFrame = tempo->frameAtBeat(clipStart + localAt);
+                                }
+                                expressionFrame = std::max(expressionFrame, noteStartFrame);
+                                if (expressionFrame >= noteEndFrame) continue;
+                                const double pitchCents = note.cents + expressionValueAt(note.pitchExpression, offset);
+                                const float pressure = static_cast<float>(std::clamp(
+                                    expressionValueAt(note.pressureExpression, offset), 0.0, 1.0));
+                                const float timbre = static_cast<float>(std::clamp(
+                                    expressionValueAt(note.timbreExpression, offset), 0.0, 1.0));
+                                events.push_back({expressionFrame, ScheduledKind::noteExpression, trackIndex, token,
+                                    pitch, 0.0F, trackId, clip.id, note.id, note.channel, order++,
+                                    pitchCents, pressure, timbre});
+                            }
                         }
                     }
                 }
@@ -980,9 +1460,22 @@ bool Engine::Impl::buildEventsAndClips(std::string& error) {
     }
     std::stable_sort(events.begin(), events.end(), [](const ScheduledEvent& a, const ScheduledEvent& b) {
         if (a.frame != b.frame) return a.frame < b.frame;
-        if (a.kind != b.kind) return a.kind == ScheduledKind::noteOff;
+        const auto priority = [](ScheduledKind kind) {
+            switch (kind) {
+            case ScheduledKind::noteOff: return 0;
+            case ScheduledKind::noteOn: return 1;
+            case ScheduledKind::noteExpression: return 2;
+            }
+            return 3;
+        };
+        if (a.kind != b.kind) return priority(a.kind) < priority(b.kind);
         return std::tie(a.trackId, a.clipId, a.noteId, a.stableOrder) <
                std::tie(b.trackId, b.clipId, b.noteId, b.stableOrder);
+    });
+    std::stable_sort(scheduledNotes.begin(), scheduledNotes.end(), [](const ScheduledNote& a, const ScheduledNote& b) {
+        if (a.startFrame != b.startFrame) return a.startFrame < b.startFrame;
+        return std::tie(a.trackId, a.clipId, a.noteId, a.repetition) <
+               std::tie(b.trackId, b.clipId, b.noteId, b.repetition);
     });
     return true;
 }
@@ -1005,8 +1498,9 @@ bool Engine::Impl::buildAutomationAndModulation(std::string& error) {
             error = "automation targets read-only parameter " + automation.target.deviceId + "/" + automation.target.key;
             return false;
         }
-        if (automation.interpolation != "linear" && automation.interpolation != "step" &&
-            automation.interpolation != "hold") {
+        target.legacyParentIndex = kInvalid;
+        if (automation.interpolation != "linear" && automation.interpolation != "cubic" &&
+            automation.interpolation != "step" && automation.interpolation != "hold") {
             error = "unsupported automation interpolation: " + automation.interpolation;
             return false;
         }
@@ -1035,14 +1529,34 @@ bool Engine::Impl::buildAutomationAndModulation(std::string& error) {
             error = "modulation references an unknown source device or target parameter";
             return false;
         }
-        if (devices[source->second].kind != RuntimeKind::envelope) {
-            error = "P0 modulation sources must be envelope devices: " + modulation.sourceDeviceId;
+        const RuntimeDevice& sourceDevice = devices[source->second];
+        if (!options.includeReferenceTracks &&
+            tracks[sourceDevice.track].model.kind == TrackKind::reference) {
+            error = "excluded reference track cannot be a modulation source: " + sourceDevice.id;
             return false;
         }
+        const CatalogModulationSource* sourcePort =
+            catalog_modulation_source(sourceDevice.kindName, modulation.sourcePort);
+        if (sourcePort == nullptr) {
+            error = "modulation references an unknown/global-ineligible source port: " +
+                    modulation.sourceDeviceId + "/" + modulation.sourcePort;
+            return false;
+        }
+        const auto sourcePortPosition = std::find(sourceDevice.globalSourceIds.begin(),
+                                                  sourceDevice.globalSourceIds.end(),
+                                                  sourcePort->runtimeId);
+        if (sourcePortPosition == sourceDevice.globalSourceIds.end()) {
+            error = "modulation source port has no runtime binding: " +
+                    modulation.sourceDeviceId + "/" + modulation.sourcePort;
+            return false;
+        }
+        const std::size_t sourcePortIndex = static_cast<std::size_t>(
+            sourcePortPosition - sourceDevice.globalSourceIds.begin());
         if (parameters[target].readOnly) {
             error = "modulation targets a read-only parameter";
             return false;
         }
+        parameters[target].legacyParentIndex = kInvalid;
         ModulationMap mapping{};
         if (modulation.mapping == "linear" || modulation.mapping == "unipolar") mapping = ModulationMap::linear;
         else if (modulation.mapping == "octave" || modulation.mapping == "octaves" ||
@@ -1053,7 +1567,8 @@ bool Engine::Impl::buildAutomationAndModulation(std::string& error) {
             return false;
         }
         const std::size_t modIndex = modulations.size();
-        modulations.push_back({source->second, target, modulation.amount, modulation.bipolar, mapping, modulation.id});
+        modulations.push_back({source->second, sourcePortIndex, target, modulation.amount,
+                              modulation.bipolar, mapping, modulation.id});
         parameters[target].modulations.push_back(modIndex);
     }
     for (RuntimeParameter& parameter : parameters) {
@@ -1081,6 +1596,14 @@ bool Engine::Impl::sortGraph(std::string& error) {
         for (const Route& route : track.sends) addEdge(route.source, route.target);
         for (const std::size_t deviceIndex : track.devices) {
             const RuntimeDevice& device = devices[deviceIndex];
+            for (std::size_t lane = 1; lane < device.laneTargetTracks.size(); ++lane) {
+                const std::size_t target = device.laneTargetTracks[lane];
+                if (target >= count || target == source) {
+                    error = "sampler output lane routes to an invalid/self bus: " + device.id;
+                    return false;
+                }
+                addEdge(source, target);
+            }
             if (!device.sidechainTrackId.empty()) {
                 const auto sourceTrack = std::find_if(tracks.begin(), tracks.end(), [&](const RuntimeTrack& candidate) {
                     return candidate.model.id == device.sidechainTrackId;
@@ -1147,14 +1670,18 @@ bool Engine::Impl::buildTaps(std::string& error) {
         return index;
     };
     for (std::size_t trackIndex = 0; trackIndex < tracks.size(); ++trackIndex) {
-        tracks[trackIndex].tapIndex = addTap(tracks[trackIndex].model.id);
-        if (tracks[trackIndex].master) {
+        RuntimeTrack& track = tracks[trackIndex];
+        track.tapIndex = addTap(track.model.id);
+        track.dryTapIndex = addTap(track.model.id + "/dry");
+        track.preTapIndex = addTap(track.model.id + "/pre");
+        if (track.master) {
             const std::size_t masterAlias = addTap("master");
             (void)masterAlias;
             masterTapIndex = masterAlias;
         }
-        for (const std::size_t deviceIndex : tracks[trackIndex].devices) {
+        for (const std::size_t deviceIndex : track.devices) {
             devices[deviceIndex].tapIndex = addTap(devices[deviceIndex].id);
+            devices[deviceIndex].dryTapIndex = addTap(devices[deviceIndex].id + "/dry");
         }
     }
     return true;
@@ -1164,6 +1691,119 @@ void Engine::Impl::publishParameter(std::size_t index) noexcept {
     if (index >= parameters.size()) return;
     publishedTargets[index].store(static_cast<float>(parameters[index].targetNow), std::memory_order_relaxed);
     publishedBases[index].store(static_cast<float>(parameters[index].baseNow), std::memory_order_relaxed);
+}
+void Engine::Impl::publishModulationSources(std::size_t deviceIndex) noexcept {
+    if (deviceIndex >= devices.size()) return;
+    RuntimeDevice& device = devices[deviceIndex];
+    for (std::size_t port = 0; port < device.globalSourceIds.size(); ++port) {
+        float value = 0.0F;
+        switch (device.kind) {
+        case RuntimeKind::synth:
+            if (auto* node = std::get_if<Synthesizer>(&device.state)) {
+                value = node->modulation_source_value(
+                    static_cast<SynthModSource>(device.globalSourceIds[port]), 0);
+            }
+            break;
+        case RuntimeKind::envelope:
+            if (auto* node = std::get_if<EnvelopeFollower>(&device.state)) value = node->normalized_output();
+            break;
+        case RuntimeKind::lfo:
+            if (auto* node = std::get_if<Lfo>(&device.state)) value = node->output();
+            break;
+        case RuntimeKind::macro:
+            if (auto* node = std::get_if<Macro>(&device.state)) value = node->output();
+            break;
+        case RuntimeKind::sampler:
+        case RuntimeKind::drums:
+        case RuntimeKind::filter:
+        case RuntimeKind::gain:
+        case RuntimeKind::saturation:
+        case RuntimeKind::reverb:
+        case RuntimeKind::equalizer:
+        case RuntimeKind::compressor:
+        case RuntimeKind::delay:
+        case RuntimeKind::limiter:
+        case RuntimeKind::stereoWidth:
+            break;
+        }
+        if (!std::isfinite(value)) value = 0.0F;
+        value = std::clamp(value, 0.0F, 1.0F);
+        device.globalSourceValues[port] = value;
+        publishedModulationSources[device.publishedSourceOffset + port].store(value, std::memory_order_relaxed);
+    }
+}
+void Engine::Impl::pushFault(std::size_t deviceIndex, std::uint8_t code) noexcept {
+    if (code == static_cast<std::uint8_t>(EffectFaultCode::none)) return;
+    const std::uint64_t write = faultWrite.load(std::memory_order_relaxed);
+    const std::uint64_t read = faultRead.load(std::memory_order_acquire);
+    if (faultQueue.empty() || write - read >= faultQueue.size()) {
+        droppedFaults.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    faultQueue[static_cast<std::size_t>(write % faultQueue.size())] = {
+        DeviceHandle{static_cast<std::uint32_t>(deviceIndex)}, code};
+    faultWrite.store(write + 1U, std::memory_order_release);
+}
+
+void Engine::Impl::pollDeviceFault(std::size_t deviceIndex) noexcept {
+    if (deviceIndex >= devices.size()) return;
+    RuntimeDevice& device = devices[deviceIndex];
+    std::uint8_t code = static_cast<std::uint8_t>(EffectFaultCode::none);
+    switch (device.kind) {
+    case RuntimeKind::envelope:
+        if (auto* node = std::get_if<EnvelopeFollower>(&device.state))
+            code = static_cast<std::uint8_t>(node->consume_fault_code());
+        break;
+    case RuntimeKind::filter:
+        if (auto* node = std::get_if<Filter>(&device.state))
+            code = static_cast<std::uint8_t>(node->consume_fault_code());
+        break;
+    case RuntimeKind::gain:
+        if (auto* node = std::get_if<Gain>(&device.state))
+            code = static_cast<std::uint8_t>(node->consume_fault_code());
+        break;
+    case RuntimeKind::saturation:
+        if (auto* node = std::get_if<Saturation>(&device.state))
+            code = static_cast<std::uint8_t>(node->consume_fault_code());
+        break;
+    case RuntimeKind::reverb:
+        if (auto* node = std::get_if<Reverb>(&device.state))
+            code = static_cast<std::uint8_t>(node->consume_fault_code());
+        break;
+    case RuntimeKind::equalizer:
+        if (auto* node = std::get_if<Equalizer>(&device.state))
+            code = static_cast<std::uint8_t>(node->consume_fault_code());
+        break;
+    case RuntimeKind::compressor:
+        if (auto* node = std::get_if<Compressor>(&device.state))
+            code = static_cast<std::uint8_t>(node->consume_fault_code());
+        break;
+    case RuntimeKind::delay:
+        if (auto* node = std::get_if<Delay>(&device.state))
+            code = static_cast<std::uint8_t>(node->consume_fault_code());
+        break;
+    case RuntimeKind::limiter:
+        if (auto* node = std::get_if<Limiter>(&device.state))
+            code = static_cast<std::uint8_t>(node->consume_fault_code());
+        break;
+    case RuntimeKind::stereoWidth:
+        if (auto* node = std::get_if<StereoWidth>(&device.state))
+            code = static_cast<std::uint8_t>(node->consume_fault_code());
+        break;
+    case RuntimeKind::lfo:
+        if (auto* node = std::get_if<Lfo>(&device.state))
+            code = static_cast<std::uint8_t>(node->consume_fault_code());
+        break;
+    case RuntimeKind::macro:
+        if (auto* node = std::get_if<Macro>(&device.state))
+            code = static_cast<std::uint8_t>(node->consume_fault_code());
+        break;
+    case RuntimeKind::synth:
+    case RuntimeKind::sampler:
+    case RuntimeKind::drums:
+        break;
+    }
+    pushFault(deviceIndex, code);
 }
 
 double Engine::Impl::automationValue(const RuntimeParameter& parameter, std::uint64_t atFrame) const noexcept {
@@ -1177,8 +1817,10 @@ double Engine::Impl::automationValue(const RuntimeParameter& parameter, std::uin
     }
     const AutomationValue& right = *upper;
     const AutomationValue& left = *(upper - 1);
-    if (parameter.interpolation != "linear" || right.frame == left.frame) return left.value;
-    const double fraction = static_cast<double>(atFrame - left.frame) / static_cast<double>(right.frame - left.frame);
+    if ((parameter.interpolation != "linear" && parameter.interpolation != "cubic") ||
+        right.frame == left.frame) return left.value;
+    double fraction = static_cast<double>(atFrame - left.frame) / static_cast<double>(right.frame - left.frame);
+    if (parameter.interpolation == "cubic") fraction = fraction * fraction * (3.0 - 2.0 * fraction);
     return left.value + (right.value - left.value) * fraction;
 }
 
@@ -1199,6 +1841,11 @@ bool Engine::Impl::applyParameter(std::size_t parameterIndex, double value) noex
     if (parameter.kind == ParamKind::synth) {
         if (auto* node = std::get_if<Synthesizer>(&device.state)) {
             node->setParameter(static_cast<SynthParameter>(parameter.synthParameter), value);
+            accepted = true;
+        }
+    } else if (parameter.kind == ParamKind::sampler) {
+        if (auto* node = std::get_if<DrumRack>(&device.state)) {
+            node->setParameter(static_cast<SamplerParameter>(parameter.samplerParameter), value);
             accepted = true;
         }
     } else {
@@ -1244,6 +1891,17 @@ bool Engine::Impl::applyParameter(std::size_t parameterIndex, double value) noex
             if (auto* node = std::get_if<StereoWidth>(&device.state))
                 accepted = node->set_parameter(parameter.effectParameter, argument);
             break;
+        case RuntimeKind::sampler:
+        case RuntimeKind::drums:
+            break;
+        case RuntimeKind::lfo:
+            if (auto* node = std::get_if<Lfo>(&device.state))
+                accepted = node->set_parameter(parameter.effectParameter, argument);
+            break;
+        case RuntimeKind::macro:
+            if (auto* node = std::get_if<Macro>(&device.state))
+                accepted = node->set_parameter(parameter.effectParameter, argument);
+            break;
         case RuntimeKind::synth:
             break;
         }
@@ -1252,18 +1910,35 @@ bool Engine::Impl::applyParameter(std::size_t parameterIndex, double value) noex
     return accepted;
 }
 
+void Engine::Impl::activateSmoothing(std::size_t parameterIndex) noexcept {
+    if (parameterIndex >= parameters.size()) return;
+    RuntimeParameter& parameter = parameters[parameterIndex];
+    if (parameter.sampleDriven || parameter.smoothingCoefficient <= 0.0 ||
+        parameter.smoothingActive) return;
+    auto& active = devices[parameter.device].activeSmoothParameters;
+    if (active.size() >= active.capacity()) return;
+    active.push_back(static_cast<std::uint32_t>(parameterIndex));
+    parameter.smoothingActive = true;
+}
 void Engine::Impl::updateParameter(std::size_t parameterIndex, std::uint64_t atFrame) noexcept {
     RuntimeParameter& parameter = parameters[parameterIndex];
-    if (parameter.automation.empty() && parameter.modulations.empty()) {
+    const bool legacyFollow = parameter.legacyParentIndex != kInvalid && !parameter.liveOverride;
+    const bool stableParameter = parameter.automation.empty() && parameter.modulations.empty() &&
+                                 !legacyFollow;
+    if (stableParameter) {
         const double stableValue = parameter.liveOverride ? parameter.liveValue : parameter.initialValue;
-        if (parameter.lastApplied == stableValue && parameter.targetNow == stableValue) return;
+        if (parameter.lastApplied == stableValue && parameter.targetNow == stableValue &&
+            (parameter.smoothingCoefficient == 0.0 || !parameter.smoothingActive)) return;
     }
-    double base = parameter.liveOverride ? parameter.liveValue : automationValue(parameter, atFrame);
+    double base = legacyFollow ? parameters[parameter.legacyParentIndex].targetNow
+        : (parameter.liveOverride ? parameter.liveValue : automationValue(parameter, atFrame));
     parameter.baseNow = clampParameter(parameter, base);
     double target = parameter.baseNow;
     for (const std::size_t modulationIndex : parameter.modulations) {
         const ModulationRuntime& modulation = modulations[modulationIndex];
-        double source = devices[modulation.sourceDevice].latestOutput;
+        const RuntimeDevice& sourceDevice = devices[modulation.sourceDevice];
+        double source = modulation.sourcePortIndex < sourceDevice.globalSourceValues.size()
+            ? sourceDevice.globalSourceValues[modulation.sourcePortIndex] : 0.0;
         if (modulation.bipolar) source = source * 2.0 - 1.0;
         if (modulation.mapping == ModulationMap::octave) {
             target *= std::exp2(modulation.amount * source);
@@ -1272,7 +1947,27 @@ void Engine::Impl::updateParameter(std::size_t parameterIndex, std::uint64_t atF
         }
     }
     parameter.targetNow = clampParameter(parameter, target);
-    (void)applyParameter(parameterIndex, parameter.targetNow);
+    double appliedValue = parameter.targetNow;
+    // Automation/modulation already carry sample-accurate trajectories; applying
+    // catalog smoothing again changes legacy P0 playback curves.
+    if (parameter.smoothingCoefficient > 0.0 && !parameter.sampleDriven) {
+        if (!std::isfinite(parameter.smoothedValue)) parameter.smoothedValue = parameter.targetNow;
+        else parameter.smoothedValue = parameter.targetNow +
+            (parameter.smoothedValue - parameter.targetNow) * parameter.smoothingCoefficient;
+        appliedValue = parameter.smoothedValue;
+        const double threshold = std::max(1.0e-12, std::abs(parameter.targetNow) * 1.0e-9);
+        if (std::abs(parameter.smoothedValue - parameter.targetNow) <= threshold) {
+            parameter.smoothedValue = parameter.targetNow;
+            appliedValue = parameter.targetNow;
+            parameter.smoothingActive = false;
+        } else if (!parameter.sampleDriven) {
+            activateSmoothing(parameterIndex);
+        }
+    } else {
+        parameter.smoothedValue = parameter.targetNow;
+        parameter.smoothingActive = false;
+    }
+    if (parameter.lastApplied != appliedValue) (void)applyParameter(parameterIndex, appliedValue);
     publishParameter(parameterIndex);
 }
 
@@ -1292,12 +1987,14 @@ Stereo Engine::Impl::processEffect(std::size_t deviceIndex, Stereo input, const 
     RuntimeDevice& runtime = devices[deviceIndex];
     switch (runtime.kind) {
     case RuntimeKind::synth:
+    case RuntimeKind::sampler:
+    case RuntimeKind::drums:
         return input;
     case RuntimeKind::envelope: {
         auto* node = std::get_if<EnvelopeFollower>(&runtime.state);
         if (node == nullptr) return input;
         (void)node->process(input, sidechain);
-        runtime.latestOutput = node->value();
+        runtime.latestOutput = node->normalized_output();
         publishedModulation[deviceIndex].store(runtime.latestOutput, std::memory_order_relaxed);
         // The detector is a control source only; never replace the audio path with its envelope.
         return input;
@@ -1321,13 +2018,29 @@ Stereo Engine::Impl::processEffect(std::size_t deviceIndex, Stereo input, const 
         if (auto* node = std::get_if<Compressor>(&runtime.state)) return node->process(input, sidechain);
         break;
     case RuntimeKind::delay:
-        if (auto* node = std::get_if<Delay>(&runtime.state)) return node->process(input, sidechain);
+        if (auto* node = std::get_if<Delay>(&runtime.state)) return node->process(input, currentBpm, sidechain);
         break;
     case RuntimeKind::limiter:
         if (auto* node = std::get_if<Limiter>(&runtime.state)) return node->process(input, sidechain);
         break;
     case RuntimeKind::stereoWidth:
         if (auto* node = std::get_if<StereoWidth>(&runtime.state)) return node->process(input, sidechain);
+        break;
+    case RuntimeKind::lfo:
+        if (auto* node = std::get_if<Lfo>(&runtime.state)) {
+            const Stereo output = node->process_audio(input, currentBpm);
+            runtime.latestOutput = node->output();
+            publishedModulation[deviceIndex].store(runtime.latestOutput, std::memory_order_relaxed);
+            return output;
+        }
+        break;
+    case RuntimeKind::macro:
+        if (auto* node = std::get_if<Macro>(&runtime.state)) {
+            const Stereo output = node->process_audio(input);
+            runtime.latestOutput = node->output();
+            publishedModulation[deviceIndex].store(runtime.latestOutput, std::memory_order_relaxed);
+            return output;
+        }
         break;
     }
     return input;
@@ -1369,11 +2082,29 @@ void Engine::Impl::dispatchEvents() noexcept {
         const ScheduledEvent& event = events[eventCursor++];
         if (event.track >= tracks.size()) continue;
         for (const std::size_t deviceIndex : tracks[event.track].devices) {
-            if (deviceIndex >= devices.size() || devices[deviceIndex].kind != RuntimeKind::synth) continue;
-            auto* synth = std::get_if<Synthesizer>(&devices[deviceIndex].state);
-            if (synth == nullptr) continue;
-            if (event.kind == ScheduledKind::noteOff) synth->noteOff(event.token);
-            else synth->noteOn(event.token, event.pitch, event.velocity);
+            if (deviceIndex >= devices.size()) continue;
+            RuntimeDevice& device = devices[deviceIndex];
+            if (device.kind == RuntimeKind::synth) {
+                if (auto* synth = std::get_if<Synthesizer>(&device.state)) {
+                    switch (event.kind) {
+                    case ScheduledKind::noteOff: synth->noteOff(event.token, event.channel); break;
+                    case ScheduledKind::noteOn:
+                        synth->noteOnWithSeed(event.channel, event.token, event.pitch, event.velocity,
+                                              device.seed ^ mix64(event.deterministicSeed));
+                        break;
+                    case ScheduledKind::noteExpression:
+                        synth->set_note_expression(event.token, static_cast<float>(event.pitchCents),
+                                                   event.pressure, event.timbre);
+                        break;
+                    }
+                }
+            } else if (device.kind == RuntimeKind::sampler || device.kind == RuntimeKind::drums) {
+                if (auto* rack = std::get_if<DrumRack>(&device.state)) {
+                    if (event.kind == ScheduledKind::noteOff) rack->noteOff(event.token, event.channel);
+                    else if (event.kind == ScheduledKind::noteOn)
+                        rack->noteOn(event.channel, event.token, event.pitch, event.velocity);
+                }
+            }
         }
     }
 }
@@ -1415,69 +2146,329 @@ void Engine::Impl::applyPendingControls() noexcept {
         RuntimeParameter& parameter = parameters[event.parameter];
         if (event.setBaseValue) {
             parameter.initialValue = clampParameter(parameter, event.value);
+            if (parameter.legacyParentIndex != kInvalid) {
+                parameter.legacyParentIndex = kInvalid;
+                parameter.sampleDriven = !parameter.automation.empty() || !parameter.modulations.empty();
+            }
+            for (const std::uint32_t childIndex : parameter.legacyChildren) {
+                RuntimeParameter& child = parameters[childIndex];
+                if (child.legacyParentIndex == event.parameter)
+                    child.initialValue = parameter.initialValue;
+            }
             ++baseRevision;
             if (baseRevision == 0) ++baseRevision;
             parameter.liveOverride = false;
             parameter.liveValue = 0.0;
             parameter.lastReleaseOrder = event.order;
+            if (!parameter.sampleDriven) {
+                parameter.baseNow = parameter.initialValue;
+                parameter.targetNow = parameter.initialValue;
+                parameter.smoothedValue = parameter.initialValue;
+                parameter.smoothingActive = false;
+                (void)applyParameter(event.parameter, parameter.initialValue);
+                publishParameter(event.parameter);
+            }
             continue;
         }
         if (event.releaseOverride) {
             parameter.liveOverride = false;
             parameter.liveValue = 0.0;
             parameter.lastReleaseOrder = event.order;
+            if (!parameter.sampleDriven) {
+                if (parameter.smoothingCoefficient > 0.0) activateSmoothing(event.parameter);
+                else updateParameter(event.parameter, timelineFrame);
+            }
             continue;
         }
         // A cancel invalidates older gesture samples already queued for later frames.
         if (event.order <= parameter.lastReleaseOrder) continue;
         parameter.liveOverride = true;
         parameter.liveValue = clampParameter(parameter, event.value);
+        if (!parameter.sampleDriven) {
+            if (parameter.smoothingCoefficient > 0.0) activateSmoothing(event.parameter);
+            else updateParameter(event.parameter, timelineFrame);
+        }
+    }
+}
+bool Engine::Impl::preparePerformanceEvents(std::span<const PerformanceEvent> input,
+                                           std::uint32_t frames) noexcept {
+    performanceEventCount = 0;
+    performanceEventCursor = 0;
+    if (input.size() > performanceEvents.size()) return false;
+    for (std::size_t index = 0; index < input.size(); ++index) {
+        const PerformanceEvent& event = input[index];
+        if (event.frameOffset >= frames || !event.track || event.track.value >= tracks.size() ||
+            static_cast<std::uint8_t>(event.kind) > static_cast<std::uint8_t>(PerformanceEventKind::allNotesOff) ||
+            event.channel > 15U) {
+            return false;
+        }
+        if (event.kind == PerformanceEventKind::noteOn || event.kind == PerformanceEventKind::noteOff) {
+            if (event.token == 0 || (event.token & kPerformanceTokenBit) != 0 || event.pitch > 127U) return false;
+            if (event.kind == PerformanceEventKind::noteOn &&
+                (!std::isfinite(event.velocity) || event.velocity < 0.0F || event.velocity > 1.0F)) return false;
+        }
+        if (event.kind == PerformanceEventKind::sustain &&
+            (!std::isfinite(event.controlValue) || event.controlValue < 0.0F || event.controlValue > 1.0F)) {
+            return false;
+        }
+        performanceEvents[index] = {event, static_cast<std::uint32_t>(index)};
+    }
+    performanceEventCount = input.size();
+    performanceEventCursor = 0;
+    std::sort(performanceEvents.begin(), performanceEvents.begin() +
+              static_cast<std::ptrdiff_t>(performanceEventCount),
+        [](const QueuedPerformanceEvent& a, const QueuedPerformanceEvent& b) {
+            if (a.event.frameOffset != b.event.frameOffset) return a.event.frameOffset < b.event.frameOffset;
+            const std::uint8_t priorityA = performancePriority(a.event.kind);
+            const std::uint8_t priorityB = performancePriority(b.event.kind);
+            if (priorityA != priorityB) return priorityA < priorityB;
+            if (a.event.sequence != b.event.sequence) return a.event.sequence < b.event.sequence;
+            return a.inputOrder < b.inputOrder;
+        });
+    return true;
+}
+void Engine::Impl::compactPerformanceVoices() noexcept {
+    if (!performanceCompactionPending) return;
+    std::size_t retained = 0;
+    for (std::size_t index = 0; index < livePerformanceVoices.size(); ++index) {
+        if (!livePerformanceVoices[index].active) continue;
+        if (retained != index) livePerformanceVoices[retained] = livePerformanceVoices[index];
+        ++retained;
+    }
+    livePerformanceVoices.resize(retained);
+    performanceCompactionPending = false;
+}
+
+void Engine::Impl::releasePerformanceVoice(std::size_t index) noexcept {
+    if (index >= livePerformanceVoices.size() || !livePerformanceVoices[index].active) return;
+    const LivePerformanceVoice voice = livePerformanceVoices[index];
+    const NoteToken token = voice.token | kPerformanceTokenBit;
+    if (voice.track < tracks.size()) {
+        for (const std::size_t deviceIndex : tracks[voice.track].devices) {
+            if (deviceIndex >= devices.size()) continue;
+            RuntimeDevice& device = devices[deviceIndex];
+            if (device.kind == RuntimeKind::synth) {
+                if (auto* synth = std::get_if<Synthesizer>(&device.state))
+                    synth->noteOff(token, voice.channel);
+            } else if (device.kind == RuntimeKind::sampler || device.kind == RuntimeKind::drums) {
+                if (auto* rack = std::get_if<DrumRack>(&device.state))
+                    rack->noteOff(token, voice.channel);
+            }
+        }
+    }
+    livePerformanceVoices[index].releasePending = false;
+    livePerformanceVoices[index].active = false;
+    performanceCompactionPending = true;
+}
+
+
+void Engine::Impl::releasePerformanceToken(std::size_t track, std::uint64_t token,
+                                           std::uint8_t channel) noexcept {
+    for (std::size_t index = 0; index < livePerformanceVoices.size(); ++index) {
+        const LivePerformanceVoice& voice = livePerformanceVoices[index];
+        if (voice.active && voice.track == track && voice.token == token && voice.channel == channel) {
+            if (tracks[track].performanceSustain[channel]) {
+                livePerformanceVoices[index].releasePending = true;
+            } else {
+                releasePerformanceVoice(index);
+            }
+            return;
+        }
     }
 }
 
-void Engine::Impl::processSample(Stereo& output) noexcept {
+void Engine::Impl::handlePerformanceEvent(const PerformanceEvent& event) noexcept {
+    if (!event.track || event.track.value >= tracks.size()) return;
+    const std::size_t trackIndex = event.track.value;
+    RuntimeTrack& track = tracks[trackIndex];
+    switch (event.kind) {
+    case PerformanceEventKind::noteOn: {
+        if (event.velocity <= 0.0F) {
+            releasePerformanceToken(trackIndex, event.token, event.channel);
+            return;
+        }
+        for (std::size_t index = 0; index < livePerformanceVoices.size(); ++index) {
+            if (livePerformanceVoices[index].active &&
+                livePerformanceVoices[index].track == trackIndex &&
+                livePerformanceVoices[index].token == event.token) {
+                releasePerformanceVoice(index);
+                break;
+            }
+        }
+        if (livePerformanceVoices.size() >= livePerformanceVoices.capacity() &&
+            performanceCompactionPending) compactPerformanceVoices();
+        if (livePerformanceVoices.size() >= livePerformanceVoices.capacity()) {
+            droppedPerformanceStarts.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        livePerformanceVoices.push_back({trackIndex, event.token, event.channel, event.pitch,
+                                         event.velocity, false});
+        {
+            const NoteToken token = event.token | kPerformanceTokenBit;
+            for (const std::size_t deviceIndex : track.devices) {
+                if (deviceIndex >= devices.size()) continue;
+                RuntimeDevice& device = devices[deviceIndex];
+                if (device.kind == RuntimeKind::synth) {
+                    if (auto* synth = std::get_if<Synthesizer>(&device.state))
+                        synth->noteOn(event.channel, token, event.pitch, event.velocity);
+                } else if (device.kind == RuntimeKind::sampler || device.kind == RuntimeKind::drums) {
+                    if (auto* rack = std::get_if<DrumRack>(&device.state))
+                        rack->noteOn(event.channel, token, event.pitch, event.velocity);
+                }
+            }
+        }
+        return;
+    }
+    case PerformanceEventKind::noteOff:
+        releasePerformanceToken(trackIndex, event.token, event.channel);
+        return;
+    case PerformanceEventKind::sustain: {
+        const bool down = event.controlValue >= 0.5F;
+        if (track.performanceSustain[event.channel] == down) return;
+        track.performanceSustain[event.channel] = down;
+        if (!down) {
+            for (std::size_t index = 0; index < livePerformanceVoices.size(); ++index) {
+                const LivePerformanceVoice& voice = livePerformanceVoices[index];
+                if (voice.active && voice.track == trackIndex && voice.channel == event.channel &&
+                    voice.releasePending) {
+                    releasePerformanceVoice(index);
+                }
+            }
+        }
+        return;
+    }
+    case PerformanceEventKind::allNotesOff:
+        track.performanceSustain[event.channel] = false;
+        for (std::size_t index = 0; index < livePerformanceVoices.size(); ++index) {
+            const LivePerformanceVoice& voice = livePerformanceVoices[index];
+            if (voice.active && voice.track == trackIndex && voice.channel == event.channel) {
+                releasePerformanceVoice(index);
+            }
+        }
+        return;
+    }
+}
+
+void Engine::Impl::replayLivePerformanceVoices() noexcept {
+    for (const LivePerformanceVoice& voice : livePerformanceVoices) {
+        if (!voice.active) continue;
+        if (voice.track >= tracks.size()) continue;
+        const NoteToken token = voice.token | kPerformanceTokenBit;
+        for (const std::size_t deviceIndex : tracks[voice.track].devices) {
+            if (deviceIndex >= devices.size()) continue;
+            RuntimeDevice& device = devices[deviceIndex];
+            if (device.kind == RuntimeKind::synth) {
+                if (auto* synth = std::get_if<Synthesizer>(&device.state))
+                    synth->noteOn(voice.channel, token, voice.pitch, voice.velocity);
+            } else if (device.kind == RuntimeKind::sampler || device.kind == RuntimeKind::drums) {
+                if (auto* rack = std::get_if<DrumRack>(&device.state))
+                    rack->noteOn(voice.channel, token, voice.pitch, voice.velocity);
+            }
+        }
+    }
+}
+
+void Engine::Impl::applyPerformanceEventsAt(std::uint32_t blockOffset) noexcept {
+    while (performanceEventCursor < performanceEventCount &&
+           performanceEvents[performanceEventCursor].event.frameOffset <= blockOffset) {
+        const PerformanceEvent& event = performanceEvents[performanceEventCursor++].event;
+        handlePerformanceEvent(event);
+    }
+}
+
+void Engine::Impl::processSample(Stereo& output, std::uint32_t blockOffset, bool monitorOnly) noexcept {
     std::fill(accum.begin(), accum.end(), Stereo{});
     std::fill(sidechainAccum.begin(), sidechainAccum.end(), Stereo{});
     std::fill(preFader.begin(), preFader.end(), Stereo{});
     std::fill(postFader.begin(), postFader.end(), Stereo{});
-    if (!stopped) dispatchEvents();
+    if (!stopped && !monitorOnly) dispatchEvents();
+    applyPerformanceEventsAt(blockOffset);
+    const auto tempoContext = tempo->atFrame(timelineFrame);
+    currentBpm = tempoContext.second;
+    if (monitorOnly) {
+        if (!monitorClockActive) monitorQuarterPosition = tempoContext.first;
+        monitorClockActive = true;
+        currentQuarterPosition = monitorQuarterPosition;
+    } else {
+        monitorClockActive = false;
+        currentQuarterPosition = tempoContext.first;
+    }
     for (const std::size_t trackIndex : topoOrder) {
         RuntimeTrack& track = tracks[trackIndex];
+        const bool referenceExcluded = track.model.kind == TrackKind::reference && !options.includeReferenceTracks;
+        const bool allowedBySolo = track.soloPath && !referenceExcluded;
         Stereo signal = accum[trackIndex];
         if (!track.model.enabled) signal = {};
-        if (!stopped) {
+        if (!stopped && !monitorOnly) {
             for (const std::size_t clipIndex : track.clips) {
                 const Stereo sample = readClip(clips[clipIndex], timelineFrame);
                 signal.l += sample.l;
                 signal.r += sample.r;
             }
         }
-        if (!track.model.enabled) signal = {};
+        bool trackDryCaptured = false;
         for (const std::size_t deviceIndex : track.devices) {
             RuntimeDevice& device = devices[deviceIndex];
-            for (const std::size_t parameterIndex : device.parameters) updateParameter(parameterIndex, timelineFrame);
+            for (const std::uint32_t parameterIndex : device.sampleParameters) updateParameter(parameterIndex, timelineFrame);
+            for (std::size_t activeIndex = 0; activeIndex < device.activeSmoothParameters.size();) {
+                const std::uint32_t parameterIndex = device.activeSmoothParameters[activeIndex];
+                updateParameter(parameterIndex, timelineFrame);
+                if (!parameters[parameterIndex].smoothingActive) {
+                    device.activeSmoothParameters[activeIndex] = device.activeSmoothParameters.back();
+                    device.activeSmoothParameters.pop_back();
+                } else {
+                    ++activeIndex;
+                }
+            }
+            taps[device.dryTapIndex].samples[static_cast<std::size_t>(lastTapFrames)] = signal;
             Stereo deviceOutput{};
             if (device.kind == RuntimeKind::synth) {
                 if (auto* synth = std::get_if<Synthesizer>(&device.state)) {
+                    synth->set_sync_context(currentBpm, static_cast<double>(currentQuarterPosition));
                     deviceOutput = synth->renderSample();
                     signal.l += deviceOutput.l;
                     signal.r += deviceOutput.r;
                 }
+            } else if (device.kind == RuntimeKind::sampler || device.kind == RuntimeKind::drums) {
+                std::fill(device.laneOutput.begin(), device.laneOutput.end(), Stereo{});
+                if (auto* rack = std::get_if<DrumRack>(&device.state)) {
+                    rack->renderSample(device.laneOutput);
+                    if (!device.laneOutput.empty()) {
+                        deviceOutput = device.laneOutput[0];
+                        signal.l += deviceOutput.l;
+                        signal.r += deviceOutput.r;
+                    }
+                    if (track.model.enabled && !track.model.muted && !track.mutedByOption && allowedBySolo) {
+                        for (std::size_t lane = 1; lane < device.laneOutput.size(); ++lane) {
+                            const std::size_t targetTrack = device.laneTargetTracks[lane];
+                            accum[targetTrack].l += device.laneOutput[lane].l;
+                            accum[targetTrack].r += device.laneOutput[lane].r;
+                        }
+                    }
+                }
             } else {
+                if (!trackDryCaptured) {
+                    taps[track.dryTapIndex].samples[static_cast<std::size_t>(lastTapFrames)] = signal;
+                    trackDryCaptured = true;
+                }
                 const Stereo detector = sidechainFor(deviceIndex);
                 const Stereo* detectorPtr = device.hasSidechain ? &detector : nullptr;
                 signal = processEffect(deviceIndex, signal, detectorPtr);
                 deviceOutput = signal;
+                pollDeviceFault(deviceIndex);
             }
+            if (!device.globalSourceIds.empty()) publishModulationSources(deviceIndex);
             taps[device.tapIndex].samples[static_cast<std::size_t>(lastTapFrames)] = deviceOutput;
         }
+        if (!trackDryCaptured) {
+            taps[track.dryTapIndex].samples[static_cast<std::size_t>(lastTapFrames)] = signal;
+        }
         preFader[trackIndex] = signal;
+        taps[track.preTapIndex].samples[static_cast<std::size_t>(lastTapFrames)] = signal;
         Stereo post = track.model.enabled ? faderPan(track, signal) : Stereo{};
         if (track.model.muted || track.mutedByOption) post = {};
         postFader[trackIndex] = post;
         taps[track.tapIndex].samples[static_cast<std::size_t>(lastTapFrames)] = post;
-        const bool referenceExcluded = track.model.kind == TrackKind::reference && !options.includeReferenceTracks;
-        const bool allowedBySolo = track.soloPath && !referenceExcluded;
         for (const Route& route : track.sends) {
             const Stereo source = route.preFader ? preFader[trackIndex] : postFader[trackIndex];
             const Stereo scaled{static_cast<float>(source.l * route.gain), static_cast<float>(source.r * route.gain)};
@@ -1499,7 +2490,7 @@ void Engine::Impl::processSample(Stereo& output) noexcept {
 }
 
 void Engine::Impl::processRange(float* left, float* right, std::uint32_t frames,
-                                bool loopEnabled, bool advanceOutputFrame) noexcept {
+                                bool loopEnabled, bool advanceOutputFrame, bool monitorOnly) noexcept {
     lastTapFrames = 0;
     for (std::uint32_t offset = 0; offset < frames; ++offset) {
         if (advanceOutputFrame) {
@@ -1507,33 +2498,41 @@ void Engine::Impl::processRange(float* left, float* right, std::uint32_t frames,
             applyPendingControls();
         }
         Stereo sample{};
-        processSample(sample);
+        processSample(sample, offset, monitorOnly);
         left[offset] = sample.l;
         right[offset] = sample.r;
+        if (monitorOnly) {
+            monitorQuarterPosition += static_cast<long double>(currentBpm) /
+                                      (60.0L * static_cast<long double>(config.sampleRate));
+        }
         ++lastTapFrames;
-        if (!stopped) ++timelineFrame;
+        if (!stopped && !monitorOnly) ++timelineFrame;
         if (advanceOutputFrame) ++monotonicFrame;
         publishedTimeline.store(timelineFrame, std::memory_order_release);
         if (advanceOutputFrame) publishedMonotonic.store(monotonicFrame, std::memory_order_release);
-        if (loopEnabled && loopActive && timelineFrame >= loop.endFrame) {
+        if (!monitorOnly && loopEnabled && loopActive && timelineFrame >= loop.endFrame) {
             if (loop.mode == LoopMode::restartFromPreRoll) {
                 restoreCheckpoint();
             } else {
                 for (RuntimeDevice& device : devices) {
                     if (device.kind == RuntimeKind::synth) {
                         if (auto* synth = std::get_if<Synthesizer>(&device.state)) synth->allNotesOff(false);
+                    } else if (device.kind == RuntimeKind::sampler || device.kind == RuntimeKind::drums) {
+                        if (auto* rack = std::get_if<DrumRack>(&device.state)) rack->allNotesOff(false);
                     }
                 }
                 timelineFrame = loop.startFrame;
                 eventCursor = static_cast<std::size_t>(std::lower_bound(events.begin(), events.end(), timelineFrame,
                     [](const ScheduledEvent& event, std::uint64_t frame) { return event.frame < frame; }) - events.begin());
+                replayLivePerformanceVoices();
                 publishedTimeline.store(timelineFrame, std::memory_order_release);
             }
         }
     }
 }
-
 void Engine::Impl::renderDiscard(std::uint64_t frames) noexcept {
+    performanceEventCount = 0;
+    performanceEventCursor = 0;
     while (frames != 0) {
         const std::uint32_t amount = static_cast<std::uint32_t>(std::min<std::uint64_t>(frames, config.maxFrames));
         processRange(seekLeft.data(), seekRight.data(), amount, false, false);
@@ -1542,9 +2541,14 @@ void Engine::Impl::renderDiscard(std::uint64_t frames) noexcept {
 }
 
 bool Engine::Impl::resetState() noexcept {
+    livePerformanceVoices.clear();
+    performanceCompactionPending = false;
+    for (RuntimeTrack& track : tracks) track.performanceSustain.fill(false);
     for (RuntimeDevice& device : devices) {
         switch (device.kind) {
         case RuntimeKind::synth: resetNodeIfPresent<Synthesizer>(device.state); break;
+        case RuntimeKind::sampler:
+        case RuntimeKind::drums: resetNodeIfPresent<DrumRack>(device.state); break;
         case RuntimeKind::envelope: resetNodeIfPresent<EnvelopeFollower>(device.state); break;
         case RuntimeKind::filter: resetNodeIfPresent<Filter>(device.state); break;
         case RuntimeKind::gain: resetNodeIfPresent<Gain>(device.state); break;
@@ -1555,19 +2559,34 @@ bool Engine::Impl::resetState() noexcept {
         case RuntimeKind::delay: resetNodeIfPresent<Delay>(device.state); break;
         case RuntimeKind::limiter: resetNodeIfPresent<Limiter>(device.state); break;
         case RuntimeKind::stereoWidth: resetNodeIfPresent<StereoWidth>(device.state); break;
+        case RuntimeKind::lfo: resetNodeIfPresent<Lfo>(device.state); break;
+        case RuntimeKind::macro: resetNodeIfPresent<Macro>(device.state); break;
         }
         device.latestOutput = 0.0F;
+        device.activeSmoothParameters.clear();
+        std::fill(device.globalSourceValues.begin(), device.globalSourceValues.end(), 0.0F);
+        for (std::size_t port = 0; port < device.globalSourceValues.size(); ++port) {
+            publishedModulationSources[device.publishedSourceOffset + port].store(0.0F, std::memory_order_relaxed);
+        }
+    }
+    for (RuntimeParameter& parameter : parameters) {
+        if (parameter.legacyParentIndex != kInvalid)
+            parameter.initialValue = parameters[parameter.legacyParentIndex].initialValue;
     }
     for (RuntimeParameter& parameter : parameters) {
         parameter.liveOverride = false;
         parameter.liveValue = 0.0;
         parameter.lastReleaseOrder = 0;
         parameter.lastApplied = std::numeric_limits<double>::quiet_NaN();
+        parameter.smoothedValue = parameter.initialValue;
+        parameter.smoothingActive = false;
         parameter.baseNow = parameter.initialValue;
         parameter.targetNow = parameter.initialValue;
     }
     stopped = false;
     timelineFrame = 0;
+    monitorQuarterPosition = 0.0L;
+    monitorClockActive = false;
     eventCursor = 0;
     lastTapFrames = 0;
     for (TapStorage& tap : taps) std::fill(tap.samples.begin(), tap.samples.end(), Stereo{});
@@ -1579,6 +2598,8 @@ bool Engine::Impl::resetState() noexcept {
         publishedModulation[deviceIndex].store(0.0F, std::memory_order_relaxed);
     }
     pendingControlCount = 0;
+    performanceEventCount = 0;
+    performanceEventCursor = 0;
     const std::uint64_t write = controlWrite.load(std::memory_order_acquire);
     controlRead.store(write, std::memory_order_release);
     liveGeneration.fetch_add(1, std::memory_order_acq_rel);
@@ -1588,15 +2609,25 @@ bool Engine::Impl::resetState() noexcept {
 void Engine::Impl::stop(bool preserveEffectTails) noexcept {
     stopped = true;
     loopActive = false;
+    livePerformanceVoices.clear();
+    performanceCompactionPending = false;
+    for (RuntimeTrack& track : tracks) track.performanceSustain.fill(false);
     for (RuntimeDevice& device : devices) {
         if (device.kind == RuntimeKind::synth) {
             if (auto* synth = std::get_if<Synthesizer>(&device.state))
                 synth->allNotesOff(!preserveEffectTails);
             continue;
         }
+        if (device.kind == RuntimeKind::sampler || device.kind == RuntimeKind::drums) {
+            if (auto* rack = std::get_if<DrumRack>(&device.state))
+                rack->allNotesOff(!preserveEffectTails);
+            continue;
+        }
         if (preserveEffectTails) continue;
         switch (device.kind) {
-        case RuntimeKind::synth: break;
+        case RuntimeKind::synth:
+        case RuntimeKind::sampler:
+        case RuntimeKind::drums: break;
         case RuntimeKind::envelope: resetNodeIfPresent<EnvelopeFollower>(device.state); break;
         case RuntimeKind::filter: resetNodeIfPresent<Filter>(device.state); break;
         case RuntimeKind::gain: resetNodeIfPresent<Gain>(device.state); break;
@@ -1607,6 +2638,8 @@ void Engine::Impl::stop(bool preserveEffectTails) noexcept {
         case RuntimeKind::delay: resetNodeIfPresent<Delay>(device.state); break;
         case RuntimeKind::limiter: resetNodeIfPresent<Limiter>(device.state); break;
         case RuntimeKind::stereoWidth: resetNodeIfPresent<StereoWidth>(device.state); break;
+        case RuntimeKind::lfo: resetNodeIfPresent<Lfo>(device.state); break;
+        case RuntimeKind::macro: resetNodeIfPresent<Macro>(device.state); break;
         }
     }
 }
@@ -1671,7 +2704,12 @@ void Engine::Impl::copyRuntimeStateFrom(const Impl& source) noexcept {
         RuntimeDevice& destination = devices[index];
         const RuntimeDevice& from = source.devices[index];
         switch (destination.kind) {
-        case RuntimeKind::synth: copyNodeStateIfPresent<Synthesizer>(destination.state, from.state); break;
+        case RuntimeKind::synth:
+            copyNodeStateIfPresent<Synthesizer>(destination.state, from.state);
+            rebindWavetables(destination);
+            break;
+        case RuntimeKind::sampler:
+        case RuntimeKind::drums: copyNodeStateIfPresent<DrumRack>(destination.state, from.state); break;
         case RuntimeKind::envelope: copyNodeStateIfPresent<EnvelopeFollower>(destination.state, from.state); break;
         case RuntimeKind::filter: copyNodeStateIfPresent<Filter>(destination.state, from.state); break;
         case RuntimeKind::gain: copyNodeStateIfPresent<Gain>(destination.state, from.state); break;
@@ -1682,9 +2720,19 @@ void Engine::Impl::copyRuntimeStateFrom(const Impl& source) noexcept {
         case RuntimeKind::delay: copyNodeStateIfPresent<Delay>(destination.state, from.state); break;
         case RuntimeKind::limiter: copyNodeStateIfPresent<Limiter>(destination.state, from.state); break;
         case RuntimeKind::stereoWidth: copyNodeStateIfPresent<StereoWidth>(destination.state, from.state); break;
+        case RuntimeKind::lfo: copyNodeStateIfPresent<Lfo>(destination.state, from.state); break;
+        case RuntimeKind::macro: copyNodeStateIfPresent<Macro>(destination.state, from.state); break;
         }
+        destination.activeSmoothParameters.clear();
         destination.latestOutput = from.latestOutput;
         publishedModulation[index].store(destination.latestOutput, std::memory_order_relaxed);
+        const std::size_t sourceCount = std::min(destination.globalSourceValues.size(),
+                                                 from.globalSourceValues.size());
+        std::copy_n(from.globalSourceValues.begin(), sourceCount, destination.globalSourceValues.begin());
+        for (std::size_t port = 0; port < sourceCount; ++port) {
+            publishedModulationSources[destination.publishedSourceOffset + port].store(
+                destination.globalSourceValues[port], std::memory_order_relaxed);
+        }
     }
     for (std::size_t index = 0; index < parameters.size(); ++index) {
         RuntimeParameter& destination = parameters[index];
@@ -1692,6 +2740,8 @@ void Engine::Impl::copyRuntimeStateFrom(const Impl& source) noexcept {
         destination.baseNow = from.baseNow;
         destination.targetNow = from.targetNow;
         destination.lastApplied = from.lastApplied;
+        destination.smoothedValue = from.smoothedValue;
+        destination.smoothingActive = false;
         publishParameter(index);
     }
     timelineFrame = loop.startFrame;
@@ -1709,10 +2759,22 @@ void Engine::Impl::restoreCheckpoint() noexcept {
         eventCursor = static_cast<std::size_t>(std::lower_bound(events.begin(), events.end(), timelineFrame,
             [](const ScheduledEvent& event, std::uint64_t frame) { return event.frame < frame; }) - events.begin());
     }
+    replayLivePerformanceVoices();
     // The snapshot may predate a durable base commit; restore historical DSP/voice
     // continuity, then apply the current base and any active live overrides.
     for (std::size_t index = 0; index < parameters.size(); ++index) {
-        updateParameter(index, timelineFrame);
+        RuntimeParameter& parameter = parameters[index];
+        if (parameter.sampleDriven) {
+            updateParameter(index, timelineFrame);
+        } else {
+            const double value = parameter.liveOverride ? parameter.liveValue : parameter.initialValue;
+            parameter.baseNow = value;
+            parameter.targetNow = value;
+            parameter.smoothedValue = value;
+            parameter.smoothingActive = false;
+            (void)applyParameter(index, value);
+            publishParameter(index);
+        }
     }
     publishedTimeline.store(timelineFrame, std::memory_order_release);
 }
@@ -1735,12 +2797,38 @@ std::unique_ptr<Engine> Engine::compile(const Project& project, EngineConfig con
 }
 
 bool Engine::render(float* left, float* right, std::uint32_t frames) noexcept {
+    return render(left, right, frames, {});
+}
+
+bool Engine::render(float* left, float* right, std::uint32_t frames,
+                    std::span<const PerformanceEvent> events) noexcept {
     if (!impl_ || left == nullptr || right == nullptr || frames > impl_->config.maxFrames) return false;
     if (frames == 0) {
+        if (!events.empty()) return false;
         impl_->lastTapFrames = 0;
         return true;
     }
+    if (!impl_->preparePerformanceEvents(events, frames)) return false;
     impl_->processRange(left, right, frames, true, true);
+    impl_->compactPerformanceVoices();
+    impl_->performanceEventCount = 0;
+    impl_->performanceEventCursor = 0;
+    return true;
+}
+
+bool Engine::render_monitor(float* left, float* right, std::uint32_t frames,
+                            std::span<const PerformanceEvent> events) noexcept {
+    if (!impl_ || left == nullptr || right == nullptr || frames > impl_->config.maxFrames) return false;
+    if (frames == 0) {
+        if (!events.empty()) return false;
+        impl_->lastTapFrames = 0;
+        return true;
+    }
+    if (!impl_->preparePerformanceEvents(events, frames)) return false;
+    impl_->processRange(left, right, frames, false, true, true);
+    impl_->compactPerformanceVoices();
+    impl_->performanceEventCount = 0;
+    impl_->performanceEventCursor = 0;
     return true;
 }
 
@@ -1798,6 +2886,52 @@ std::uint32_t Engine::sample_rate() const noexcept {
     return impl_ ? static_cast<std::uint32_t>(std::llround(impl_->config.sampleRate)) : 0;
 }
 std::uint32_t Engine::max_frames() const noexcept { return impl_ ? impl_->config.maxFrames : 0; }
+std::uint64_t Engine::frame_at(const MusicalTime& time) const {
+    return impl_ ? impl_->tempo->frameAt(time) : 0;
+}
+TrackHandle Engine::find_track(std::string_view trackId) const noexcept {
+    if (!impl_) return {};
+    for (std::size_t index = 0; index < impl_->tracks.size(); ++index) {
+        if (impl_->tracks[index].model.id == trackId) return {static_cast<std::uint32_t>(index)};
+    }
+    return {};
+}
+
+EngineScheduleView Engine::schedule() const noexcept {
+    if (!impl_) return {};
+    return {std::span<const ScheduledNote>(impl_->scheduledNotes),
+            std::span<const TempoPoint>(impl_->project.tempoMap),
+            std::span<const TimeSignaturePoint>(impl_->project.timeSignatureMap)};
+}
+DeviceHandle Engine::find_device(std::string_view deviceId) const noexcept {
+    if (!impl_) return {};
+    for (std::size_t index = 0; index < impl_->devices.size(); ++index) {
+        if (impl_->devices[index].id == deviceId) return {static_cast<std::uint32_t>(index)};
+    }
+    return {};
+}
+
+std::string_view Engine::device_id(DeviceHandle handle) const noexcept {
+    if (!impl_ || !handle || handle.value >= impl_->devices.size()) return {};
+    return impl_->devices[handle.value].id;
+}
+
+bool Engine::consume_fault(EngineFault& fault) noexcept {
+    if (!impl_ || impl_->faultQueue.empty()) return false;
+    const std::uint64_t read = impl_->faultRead.load(std::memory_order_relaxed);
+    const std::uint64_t write = impl_->faultWrite.load(std::memory_order_acquire);
+    if (read == write) return false;
+    fault = impl_->faultQueue[static_cast<std::size_t>(read % impl_->faultQueue.size())];
+    impl_->faultRead.store(read + 1U, std::memory_order_release);
+    return true;
+}
+
+std::uint64_t Engine::dropped_faults() const noexcept {
+    return impl_ ? impl_->droppedFaults.load(std::memory_order_relaxed) : 0;
+}
+std::uint64_t Engine::dropped_performance_starts() const noexcept {
+    return impl_ ? impl_->droppedPerformanceStarts.load(std::memory_order_relaxed) : 0;
+}
 
 ParameterHandle Engine::find_parameter(std::string_view deviceId, std::string_view key) const noexcept {
     if (!impl_) return {};
@@ -1862,11 +2996,21 @@ double Engine::parameter_base_value(ParameterHandle handle) const noexcept {
 }
 
 double Engine::modulation_source_value(std::string_view sourceDeviceId) const noexcept {
+    return modulation_source_value(sourceDeviceId, "out");
+}
+
+double Engine::modulation_source_value(std::string_view sourceDeviceId,
+                                       std::string_view sourcePort) const noexcept {
     if (!impl_) return 0.0;
-    for (std::size_t index = 0; index < impl_->devices.size(); ++index) {
-        if (impl_->devices[index].id == sourceDeviceId) {
-            return impl_->publishedModulation[index].load(std::memory_order_relaxed);
-        }
+    for (const RuntimeDevice& device : impl_->devices) {
+        if (device.id != sourceDeviceId) continue;
+        std::uint32_t sourceId{};
+        if (!catalog_modulation_source_id(device.kindName, sourcePort, sourceId)) return 0.0;
+        const auto source = std::find(device.globalSourceIds.begin(), device.globalSourceIds.end(), sourceId);
+        if (source == device.globalSourceIds.end()) return 0.0;
+        const std::size_t index = static_cast<std::size_t>(source - device.globalSourceIds.begin());
+        return impl_->publishedModulationSources[device.publishedSourceOffset + index].load(
+            std::memory_order_relaxed);
     }
     return 0.0;
 }

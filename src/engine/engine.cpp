@@ -201,6 +201,64 @@ private:
     double sampleRate_{};
     std::vector<TempoSegment> segments_;
 };
+using UWide = __uint128_t;
+
+[[nodiscard]] bool roundRationalNearest(UWide numerator, UWide denominator,
+                                        std::uint64_t& result) noexcept {
+    if (denominator == 0) return false;
+    UWide rounded = numerator / denominator;
+    const UWide remainder = numerator % denominator;
+    if (remainder >= denominator - remainder) ++rounded;
+    if (rounded > static_cast<UWide>(std::numeric_limits<std::uint64_t>::max())) return false;
+    result = static_cast<std::uint64_t>(rounded);
+    return true;
+}
+
+[[nodiscard]] bool scaleProjectFrame(std::uint64_t projectFrame, std::uint32_t projectRate,
+                                     std::uint32_t renderRate, std::uint64_t& renderFrame) noexcept {
+    if (projectRate == 0 || renderRate == 0) return false;
+    return roundRationalNearest(static_cast<UWide>(projectFrame) * renderRate, projectRate, renderFrame);
+}
+
+
+[[nodiscard]] bool isBuiltinDeviceKind(std::string_view kind) noexcept {
+    if (kind == "synth" || kind == "sampler" || kind == "drums") return true;
+    for (const EffectDescriptor& descriptor : effect_catalog())
+        if (descriptor.deviceKind == kind) return true;
+    return false;
+}
+[[nodiscard]] std::string boundedUtf8(std::string_view value, std::size_t maxBytes) {
+    if (value.size() <= maxBytes) return std::string(value);
+    std::size_t end = maxBytes;
+    while (end > 0 && (static_cast<unsigned char>(value[end]) & 0xc0U) == 0x80U) --end;
+    return std::string(value.substr(0, end));
+}
+
+[[nodiscard]] bool validateBuiltinAlgorithmVersions(const Project& project, std::string& error) {
+    constexpr std::uint32_t kSupportedVersion = 1;
+    constexpr std::size_t kMaxReportedDevices = 8;
+    constexpr std::size_t kMaxIdentityLength = 96;
+    std::size_t affected = 0;
+    std::size_t reported = 0;
+    std::string details;
+    for (const Device& device : project.devices) {
+        if (!isBuiltinDeviceKind(device.kind) || device.algorithmVersion == kSupportedVersion) continue;
+        ++affected;
+        if (reported == kMaxReportedDevices) continue;
+        if (reported != 0) details += "; ";
+        details += "device '" + boundedUtf8(device.id, kMaxIdentityLength) + "' (kind '" +
+                   boundedUtf8(device.kind, kMaxIdentityLength) + "') requested=" +
+                   std::to_string(device.algorithmVersion) + " supported=" +
+                   std::to_string(kSupportedVersion);
+        ++reported;
+    }
+    if (affected == 0) return true;
+    if (affected > reported) details += "; and " + std::to_string(affected - reported) + " more affected device(s)";
+    error = "unsupported_device_algorithm_version: " + details +
+            ". Built-in support is version 1 only; upgrade/supply a supported algorithm version or replace the device(s).";
+    return false;
+}
+
 
 using FxState = std::variant<std::monostate, Synthesizer, DrumRack, EnvelopeFollower, Filter, Gain,
                              Saturation, Reverb, Equalizer, Compressor, Delay, Limiter, StereoWidth,
@@ -660,6 +718,7 @@ std::unique_ptr<Engine::Impl> Engine::Impl::create(const Project& source, Engine
             error = issue.path + ": " + issue.message;
             return {};
         }
+        if (!validateBuiltinAlgorithmVersions(source, error)) return {};
         impl->tempo = std::make_unique<TempoConverter>(source, requested.sampleRate);
         if (!impl->build(error)) return {};
         if (checkpointBuild) impl->preparingCheckpoint = true;
@@ -1361,6 +1420,7 @@ bool Engine::Impl::buildEventsAndClips(std::string& error) {
     std::map<std::string, const Pattern*, std::less<>> patternById;
     for (const Pattern& pattern : project.patterns) patternById.emplace(pattern.id, &pattern);
     std::map<std::string, AudioAssetView, std::less<>> assetById = assets;
+    const std::uint32_t renderRate = static_cast<std::uint32_t>(std::llround(config.sampleRate));
     std::vector<const Clip*> orderedClips;
     orderedClips.reserve(project.clips.size());
     for (const Clip& clip : project.clips) orderedClips.push_back(&clip);
@@ -1376,18 +1436,42 @@ bool Engine::Impl::buildEventsAndClips(std::string& error) {
             return false;
         }
         const std::size_t trackIndex = trackIt->second;
+        const AudioAssetView* audioAsset = nullptr;
+        std::uint64_t sourceEnd{};
+        if (!clip.assetId.empty()) {
+            const auto assetIt = assetById.find(clip.assetId);
+            if (assetIt == assetById.end()) {
+                error = "audio clip has no decoded asset view: " + clip.assetId;
+                return false;
+            }
+            audioAsset = &assetIt->second;
+            sourceEnd = clip.sourceEndFrame == 0 ? audioAsset->frames : clip.sourceEndFrame;
+            if (clip.sourceStartFrame >= sourceEnd || sourceEnd > audioAsset->frames) {
+                error = "audio clip source range is invalid: " + clip.id;
+                return false;
+            }
+        }
         std::uint64_t startFrame{};
         std::uint64_t endFrame{};
         if (clip.timebase == ClipTimebase::absolute) {
-            startFrame = clip.absoluteFrameAnchor;
-            const std::uint64_t duration = clip.absoluteDurationFrames != 0
-                ? clip.absoluteDurationFrames
-                : (clip.sourceEndFrame > clip.sourceStartFrame ? clip.sourceEndFrame - clip.sourceStartFrame : 0);
-            if (duration == 0) {
+            if (clip.absoluteDurationFrames == 0) {
                 error = "absolute clip has no duration: " + clip.id;
                 return false;
             }
-            endFrame = startFrame + duration;
+            if (clip.absoluteDurationFrames >
+                std::numeric_limits<std::uint64_t>::max() - clip.absoluteFrameAnchor) {
+                error = "absolute clip project-frame interval overflows uint64: " + clip.id;
+                return false;
+            }
+            const std::uint64_t projectEnd = clip.absoluteFrameAnchor + clip.absoluteDurationFrames;
+            if (!scaleProjectFrame(clip.absoluteFrameAnchor, project.sampleRate, renderRate, startFrame)) {
+                error = "absolute clip start frame cannot be represented at engine sample rate: " + clip.id;
+                return false;
+            }
+            if (!scaleProjectFrame(projectEnd, project.sampleRate, renderRate, endFrame)) {
+                error = "absolute clip end frame cannot be represented at engine sample rate: " + clip.id;
+                return false;
+            }
         } else {
             startFrame = tempo->frameAt(clip.start);
             endFrame = tempo->frameAt(clip.start + clip.length);
@@ -1396,20 +1480,9 @@ bool Engine::Impl::buildEventsAndClips(std::string& error) {
             error = "clip has empty or reversed interval: " + clip.id;
             return false;
         }
-        if (!clip.assetId.empty()) {
-            const auto assetIt = assetById.find(clip.assetId);
-            if (assetIt == assetById.end()) {
-                error = "audio clip has no decoded asset view: " + clip.assetId;
-                return false;
-            }
-            const AudioAssetView& asset = assetIt->second;
-            const std::uint64_t sourceEnd = clip.sourceEndFrame == 0 ? asset.frames : clip.sourceEndFrame;
-            if (clip.sourceStartFrame >= sourceEnd || sourceEnd > asset.frames) {
-                error = "audio clip source range is invalid: " + clip.id;
-                return false;
-            }
+        if (audioAsset != nullptr) {
             const std::size_t clipIndex = clips.size();
-            clips.push_back({trackIndex, asset.samples, asset.frames, asset.sampleRate,
+            clips.push_back({trackIndex, audioAsset->samples, audioAsset->frames, audioAsset->sampleRate,
                              clip.sourceStartFrame, sourceEnd, startFrame, endFrame,
                              clip.gain, clip.loop, clip.id});
             tracks[trackIndex].clips.push_back(clipIndex);

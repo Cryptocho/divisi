@@ -1,6 +1,7 @@
 #include <divisi/engine.hpp>
 
 #include <doctest/doctest.h>
+#include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <array>
@@ -1370,16 +1371,213 @@ TEST_CASE("audio clips resample from native rate while preserving nonzero source
     config.maxFrames = 32;
     auto engine = Engine::compile(project, config, options);
     REQUIRE(engine);
-    const auto audio = render(*engine, 20, 32);
-    for (std::size_t index = 0; index < 10; ++index) CHECK(audio[index].l == 0.0F);
+    const auto audio = render(*engine, 21, 32);
+    for (std::size_t index = 0; index < 11; ++index) CHECK(audio[index].l == 0.0F);
     const std::array<float, 8> expected{0.2F, 0.25F, 0.3F, 0.35F, 0.4F, 0.45F, 0.5F, 0.5F};
     for (std::size_t index = 0; index < expected.size(); ++index) {
-        CHECK(audio[10 + index].l == doctest::Approx(expected[index]).epsilon(1e-6));
-        CHECK(audio[10 + index].r == doctest::Approx(expected[index]).epsilon(1e-6));
+        CHECK(audio[11 + index].l == doctest::Approx(expected[index]).epsilon(1e-6));
+        CHECK(audio[11 + index].r == doctest::Approx(expected[index]).epsilon(1e-6));
     }
-    CHECK(audio[18].l == 0.0F);
+    CHECK(audio[19].l == 0.0F);
+    CHECK(audio[20].l == 0.0F);
     CHECK(engine->sample_rate() == 48'000);
 }
+TEST_CASE("absolute audio clip project endpoints scale to output rate while source cuts stay native") {
+    Project project = makeSynthProject(120.0, {});
+    Asset asset;
+    asset.id = "absolute.rate.asset";
+    asset.contentHash = "unit-test";
+    asset.mediaType = "audio/wav";
+    asset.uri = "memory:absolute-rate";
+    asset.sampleRate = 48'000;
+    asset.channels = 2;
+    asset.frames = 96'000;
+    project.assets.push_back(asset);
+
+    Clip clip;
+    clip.id = "absolute.rate.clip";
+    clip.trackId = "test.voice";
+    clip.timebase = ClipTimebase::absolute;
+    clip.assetId = asset.id;
+    clip.sourceStartFrame = 48'000; // Native source frames; do not scale at render rate.
+    clip.sourceEndFrame = 96'000;
+    clip.absoluteFrameAnchor = 48'000; // One second in the 48 kHz project.
+    clip.absoluteDurationFrames = 48'000;
+    project.clips.push_back(clip);
+
+    std::vector<Stereo> samples(static_cast<std::size_t>(asset.frames));
+    for (std::size_t index = 0; index < samples.size(); ++index) {
+        const float value = static_cast<float>(index) / static_cast<float>(asset.frames);
+        samples[index] = {value, value};
+    }
+    const AudioAssetView assetView{asset.id, samples.data(), asset.frames, asset.sampleRate};
+    EngineCompileOptions options;
+    options.assets = std::span<const AudioAssetView>(&assetView, 1);
+    struct RateCase { double rate; std::uint64_t start; std::uint64_t end; };
+    const std::array<RateCase, 3> cases{{
+        {44'100.0, 44'100, 88'200},
+        {96'000.0, 96'000, 192'000},
+        {48'000.0, 48'000, 96'000},
+    }};
+    for (const RateCase& rateCase : cases) {
+        EngineConfig config;
+        config.sampleRate = rateCase.rate;
+        config.maxFrames = 512;
+        std::string error;
+        auto engine = Engine::compile(project, config, options, &error);
+        INFO(error);
+        REQUIRE(engine);
+        const auto audio = render(*engine, rateCase.end + 1, config.maxFrames);
+        CHECK(audio[rateCase.start - 1].l == 0.0F);
+        CHECK(audio[rateCase.start - 1].r == 0.0F);
+        CHECK(audio[rateCase.start].l == doctest::Approx(0.5F).epsilon(1e-6));
+        CHECK(audio[rateCase.start].r == doctest::Approx(0.5F).epsilon(1e-6));
+        CHECK(audio[rateCase.end - 1].l > 0.99F);
+        CHECK(audio[rateCase.end - 1].r > 0.99F);
+        CHECK(audio[rateCase.end].l == 0.0F);
+        CHECK(audio[rateCase.end].r == 0.0F);
+    }
+}
+
+TEST_CASE("absolute audio clip endpoint conversion preserves native source offset and loop boundary") {
+    Project project = makeSynthProject(120.0, {});
+    Asset asset;
+    asset.id = "absolute.loop.asset";
+    asset.contentHash = "unit-test";
+    asset.mediaType = "audio/wav";
+    asset.uri = "memory:absolute-loop";
+    asset.sampleRate = 24'000;
+    asset.channels = 2;
+    asset.frames = 8;
+    project.assets.push_back(asset);
+    Clip clip;
+    clip.id = "absolute.loop.clip";
+    clip.trackId = "test.voice";
+    clip.timebase = ClipTimebase::absolute;
+    clip.assetId = asset.id;
+    clip.sourceStartFrame = 2;
+    clip.sourceEndFrame = 6;
+    clip.absoluteFrameAnchor = 48'000;
+    clip.absoluteDurationFrames = 16;
+    clip.loop = true;
+    project.clips.push_back(clip);
+    const std::array<Stereo, 8> samples{{
+        {}, {}, {0.2F, 0.2F}, {0.4F, 0.4F}, {0.6F, 0.6F},
+        {0.8F, 0.8F}, {1.0F, 1.0F}, {1.0F, 1.0F},
+    }};
+    const AudioAssetView assetView{asset.id, samples.data(), samples.size(), asset.sampleRate};
+    EngineCompileOptions options;
+    options.assets = std::span<const AudioAssetView>(&assetView, 1);
+    EngineConfig config;
+    config.sampleRate = 96'000.0;
+    config.maxFrames = 64;
+    std::string error;
+    auto engine = Engine::compile(project, config, options, &error);
+    INFO(error);
+    REQUIRE(engine);
+    const std::uint64_t start = 96'000;
+    const std::uint64_t end = 96'032;
+    const auto audio = render(*engine, end + 1, config.maxFrames);
+    CHECK(audio[start].l == doctest::Approx(0.2F).epsilon(1e-6));
+    CHECK(audio[start + 1].l == doctest::Approx(0.25F).epsilon(1e-6));
+    CHECK(audio[start + 16].l == doctest::Approx(0.2F).epsilon(1e-6));
+    CHECK(audio[start + 31].l == doctest::Approx(0.35F).epsilon(1e-6));
+    CHECK(audio[end].l == 0.0F);
+    CHECK(audio[end].r == 0.0F);
+}
+
+TEST_CASE("absolute clip endpoint scaling rejects an unrepresentable render frame") {
+    Project project = makeSynthProject(120.0, {});
+    project.sampleRate = 8'000;
+    Asset asset;
+    asset.id = "absolute.overflow.asset";
+    asset.contentHash = "unit-test";
+    asset.mediaType = "audio/wav";
+    asset.uri = "memory:absolute-overflow";
+    asset.sampleRate = 8'000;
+    asset.channels = 2;
+    asset.frames = 8;
+    project.assets.push_back(asset);
+    Clip clip;
+    clip.id = "absolute.overflow.clip";
+    clip.trackId = "test.voice";
+    clip.timebase = ClipTimebase::absolute;
+    clip.assetId = asset.id;
+    clip.sourceEndFrame = asset.frames;
+    clip.absoluteFrameAnchor = std::numeric_limits<std::uint64_t>::max() / 2;
+    clip.absoluteDurationFrames = 1;
+    project.clips.push_back(clip);
+    const std::array<Stereo, 8> samples{};
+    const AudioAssetView assetView{asset.id, samples.data(), samples.size(), asset.sampleRate};
+    EngineCompileOptions options;
+    options.assets = std::span<const AudioAssetView>(&assetView, 1);
+    EngineConfig config;
+    config.sampleRate = 384'000.0;
+    std::string error;
+    const auto engine = Engine::compile(project, config, options, &error);
+    CHECK_FALSE(engine);
+    CHECK(error.find("absolute clip start frame cannot be represented") != std::string::npos);
+    CHECK(error.find(clip.id) != std::string::npos);
+}
+
+TEST_CASE("Engine renders built-in v1 devices and refuses unavailable known algorithms before render") {
+    Project project = makeSynthProject(120.0,
+        {makeNote("version.note", MusicalTime{0, 1}, MusicalTime{4, 1}, 60)}, true);
+    EngineConfig config;
+    config.maxFrames = 128;
+    std::string error;
+    auto known = Engine::compile(project, config, {}, &error);
+    INFO(error);
+    REQUIRE(known);
+    const auto pcm = render(*known, 512, config.maxFrames);
+    CHECK(std::any_of(pcm.begin(), pcm.end(), [](Stereo sample) {
+        return std::abs(sample.l) > 0.001F || std::abs(sample.r) > 0.001F;
+    }));
+
+    for (Device& device : project.devices) {
+        if (device.id == "test.synth") device.algorithmVersion = 2;
+        if (device.id == "test.reverb") device.algorithmVersion = 999;
+    }
+    const auto unsupported = Engine::compile(project, config, {}, &error);
+    CHECK_FALSE(unsupported);
+    CHECK(error.starts_with("unsupported_device_algorithm_version:"));
+    CHECK(error.find("test.synth") != std::string::npos);
+    CHECK(error.find("test.reverb") != std::string::npos);
+    CHECK(error.find("requested=2") != std::string::npos);
+    CHECK(error.find("requested=999") != std::string::npos);
+    CHECK(error.find("supported=1") != std::string::npos);
+    CHECK(error.find("upgrade/supply") != std::string::npos);
+    CHECK(error.find("replace") != std::string::npos);
+    CHECK(error.size() < 2'048);
+
+    Project unknown = makeSynthProject(120.0, {});
+    Device unknownDevice;
+    unknownDevice.id = "test.unknown";
+    unknownDevice.kind = "mystery_kind";
+    unknownDevice.algorithmVersion = 999;
+    unknown.tracks[1].deviceIds.push_back(unknownDevice.id);
+    unknown.devices.push_back(unknownDevice);
+    const auto unknownEngine = Engine::compile(unknown, config, {}, &error);
+    CHECK_FALSE(unknownEngine);
+    CHECK(error == "unsupported device kind 'mystery_kind' on device test.unknown");
+}
+
+TEST_CASE("unsupported algorithm diagnostics remain bounded valid UTF-8 for long device IDs") {
+    Project project = makeSynthProject(120.0, {});
+    std::string longId = "x";
+    for (int index = 0; index < 40; ++index) longId += "音";
+    project.devices[0].id = longId;
+    project.devices[0].algorithmVersion = 2;
+    project.tracks[1].deviceIds[0] = longId;
+    std::string error;
+    const auto engine = Engine::compile(project, {}, {}, &error);
+    CHECK_FALSE(engine);
+    CHECK(error.starts_with("unsupported_device_algorithm_version:"));
+    CHECK(error.find("requested=2 supported=1") != std::string::npos);
+    CHECK(error.size() < 2'048);
+    CHECK_NOTHROW(nlohmann::json(error).dump());
+}
+
 TEST_CASE("scheduled sampler ignores note-expression events and preserves independent pad bus output") {
     Project project;
     project.id = "engine.test.sampler.expression";

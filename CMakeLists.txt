@@ -35,6 +35,8 @@ target_link_libraries(divisi_model PUBLIC nlohmann_json::nlohmann_json)
 divisi_library(synth src/synth/synth.cpp)
 divisi_library(effects src/effects/effects.cpp)
 
+divisi_library(sampler src/sampler/sampler.cpp src/sampler/kit.cpp)
+
 divisi_library(engine src/engine/engine.cpp)
 target_link_libraries(divisi_engine PUBLIC divisi::model PRIVATE divisi::synth divisi::effects)
 
@@ -97,7 +99,7 @@ endif()
 
 set(divisi_production_targets
     divisi_model divisi_synth divisi_effects divisi_engine divisi_demo divisi_media
-    divisi_pipewire divisi_commands divisi_journal divisi_history divisi_analysis divisi_live
+    divisi_sampler divisi_pipewire divisi_commands divisi_journal divisi_history divisi_analysis divisi_live
     divisi_session divisi_observation divisi_gateway divisi_cli_options divisi-cli)
 if(DIVISI_BUILD_DESKTOP)
     list(APPEND divisi_production_targets divisi)
@@ -113,6 +115,8 @@ if(BUILD_TESTING)
         tests/main.cpp
         tests/model.cpp
         tests/synth.cpp
+        tests/sampler.cpp
+        tests/kit.cpp
         tests/effects.cpp
         tests/engine.cpp
         tests/demo.cpp
@@ -136,7 +140,7 @@ if(BUILD_TESTING)
         divisi::demo divisi::media divisi::pipewire divisi_cli_options Threads::Threads
         divisi::commands divisi::journal divisi::history divisi::live
         divisi::session divisi::observation divisi::gateway
-        divisi::analysis
+        divisi::analysis divisi::sampler
         LibArchive::LibArchive ${divisi_sqlite_target}
     )
     divisi_target_options(divisi-tests)

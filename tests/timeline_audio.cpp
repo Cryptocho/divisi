@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstdint>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 
 using namespace divisi::desktop;
@@ -278,6 +279,129 @@ void testPianoNotesAndHitTestsStayInsideContentBounds() {
     velocity.release({68.0, 236.0});
 }
 
+void testGhostNotesAreOptionalDimAndReadOnly() {
+    const QJsonArray tracks{
+        QJsonObject{{QStringLiteral("id"), QStringLiteral("track-active")},
+            {QStringLiteral("kind"), QStringLiteral("instrument")}, {QStringLiteral("order"), 0}},
+        QJsonObject{{QStringLiteral("id"), QStringLiteral("track-ghost")},
+            {QStringLiteral("kind"), QStringLiteral("instrument")}, {QStringLiteral("order"), 1}}};
+    const QJsonObject activeNote{{QStringLiteral("id"), QStringLiteral("active-note")},
+        {QStringLiteral("start"), timeValue(0)}, {QStringLiteral("length"), timeValue(1, 2)},
+        {QStringLiteral("pitch"), 60}, {QStringLiteral("velocity"), 0.8}};
+    const QJsonObject ghostNote{{QStringLiteral("id"), QStringLiteral("ghost-note")},
+        {QStringLiteral("start"), timeValue(3, 2)}, {QStringLiteral("length"), timeValue(1, 2)},
+        {QStringLiteral("pitch"), 62}, {QStringLiteral("velocity"), 0.3}};
+    const QJsonObject activePattern{{QStringLiteral("id"), QStringLiteral("pattern-active")},
+        {QStringLiteral("loop_duration"), timeValue(4)}, {QStringLiteral("notes"), QJsonArray{activeNote}}};
+    const QJsonObject ghostPattern{{QStringLiteral("id"), QStringLiteral("pattern-ghost")},
+        {QStringLiteral("loop_duration"), timeValue(2)}, {QStringLiteral("notes"), QJsonArray{ghostNote}}};
+    const QJsonObject activeClip{{QStringLiteral("id"), QStringLiteral("clip-active")},
+        {QStringLiteral("track_id"), QStringLiteral("track-active")},
+        {QStringLiteral("pattern_id"), QStringLiteral("pattern-active")},
+        {QStringLiteral("start"), timeValue(8)}, {QStringLiteral("length"), timeValue(4)},
+        {QStringLiteral("source_offset"), timeValue(0)}, {QStringLiteral("loop"), false}};
+    const QJsonObject ghostClip{{QStringLiteral("id"), QStringLiteral("clip-ghost")},
+        {QStringLiteral("track_id"), QStringLiteral("track-ghost")},
+        {QStringLiteral("pattern_id"), QStringLiteral("pattern-ghost")},
+        {QStringLiteral("start"), timeValue(8)}, {QStringLiteral("length"), timeValue(4)},
+        {QStringLiteral("source_offset"), timeValue(1, 2)}, {QStringLiteral("transpose"), 2},
+        {QStringLiteral("loop"), true}};
+    const QJsonObject project{{QStringLiteral("tracks"), tracks},
+        {QStringLiteral("patterns"), QJsonArray{activePattern, ghostPattern}},
+        {QStringLiteral("clips"), QJsonArray{activeClip, ghostClip}}};
+    const auto setupGhostProject = [&](PianoProbe& canvas, bool enableGhost) {
+        canvas.setWidth(300);
+        canvas.setHeight(300);
+        canvas.setKeyboardWidth(68.0);
+        canvas.setPixelsPerQuarter(50.0);
+        canvas.setVisibleStartQuarterNotes(8.0);
+        canvas.setProject(project);
+        canvas.setClipId(QStringLiteral("clip-active"));
+        canvas.setTopPitch(70);
+        if (enableGhost) canvas.setGhostTrackId(QStringLiteral("track-ghost"));
+    };
+
+    PianoProbe disabled;
+    setupGhostProject(disabled, false);
+    QSGNode* disabledRoot = disabled.renderOnce();
+    auto* disabledContent = static_cast<QSGGeometryNode*>(disabledRoot->childAtIndex(1));
+    const int ordinaryVertices = disabledContent->geometry()->vertexCount();
+    delete disabledRoot;
+
+    PianoProbe rendered;
+    setupGhostProject(rendered, true);
+    rendered.setRootPitchClass(4);
+    QSGNode* root = rendered.renderOnce();
+    check(root && root->childCount() >= 4, "ghost-enabled piano scene graph is incomplete");
+    auto* content = static_cast<QSGGeometryNode*>(root->childAtIndex(1));
+    const auto* contentVertices = content->geometry()->vertexDataAsColoredPoint2D();
+    int ghostVertices = 0;
+    double minGhostX = std::numeric_limits<double>::max();
+    double maxGhostX = std::numeric_limits<double>::lowest();
+    double minGhostY = std::numeric_limits<double>::max();
+    double maxGhostY = std::numeric_limits<double>::lowest();
+    for (int i = 0; i < content->geometry()->vertexCount(); ++i) {
+        const auto& vertex = contentVertices[i];
+        if (vertex.r == 40 && vertex.g == 59 && vertex.b == 68 && vertex.a == 92) {
+            ++ghostVertices;
+            minGhostX = std::min(minGhostX, static_cast<double>(vertex.x));
+            maxGhostX = std::max(maxGhostX, static_cast<double>(vertex.x));
+            minGhostY = std::min(minGhostY, static_cast<double>(vertex.y));
+            maxGhostY = std::max(maxGhostY, static_cast<double>(vertex.y));
+        }
+    }
+    check(ghostVertices == 12 && content->geometry()->vertexCount() == ordinaryVertices + 12,
+          "looped/offset ghost notes did not add exactly two dim batched quads");
+    check(std::abs(minGhostX - 118.0) < 0.01 && std::abs(maxGhostX - 243.0) < 0.01 &&
+          std::abs(minGhostY - 99.0) < 0.01 && std::abs(maxGhostY - 109.0) < 0.01,
+          "ghost note offsets, loop repeats or transpose were not projected in arrangement time");
+    auto* grid = static_cast<QSGGeometryNode*>(root->childAtIndex(0));
+    const auto* gridVertices = grid->geometry()->vertexDataAsColoredPoint2D();
+    int rootMarkers = 0;
+    for (int i = 0; i < grid->geometry()->vertexCount(); ++i) {
+        const auto& vertex = gridVertices[i];
+        if (vertex.r == 180 && vertex.g == 133 && vertex.b == 70 && vertex.a == 180) {
+            ++rootMarkers;
+            check(vertex.x < 68.0f, "root pitch highlight escaped the piano keyboard gutter");
+        }
+    }
+    check(rootMarkers >= 6, "root pitch class was not highlighted in the keyboard gutter");
+    delete root;
+
+    const QString screenshotPath = qEnvironmentVariable("DIVISI_TIMELINE_GHOST_SCREENSHOT");
+    if (!screenshotPath.isEmpty()) {
+        QQuickWindow window;
+        window.setColor(QColor("#181b20"));
+        window.resize(2048, 1152);
+        PianoProbe visual(window.contentItem());
+        visual.setWidth(2048);
+        visual.setHeight(1152);
+        visual.setKeyboardWidth(68.0);
+        visual.setPixelsPerQuarter(60.0);
+        visual.setVisibleStartQuarterNotes(8.0);
+        visual.setProject(project);
+        visual.setClipId(QStringLiteral("clip-active"));
+        visual.setTopPitch(70);
+        visual.setGhostTrackId(QStringLiteral("track-ghost"));
+        visual.setRootPitchClass(4);
+        window.show();
+        QGuiApplication::processEvents();
+        const QImage image = window.grabWindow();
+        check(!image.isNull() && image.save(screenshotPath),
+              "failed to save isolated ghost-note/root-key visual evidence");
+        window.hide();
+    }
+    QString gestureKind;
+    PianoProbe hitTest;
+    setupGhostProject(hitTest, true);
+    QObject::connect(&hitTest, &TimelineCanvas::gestureBegan, &hitTest,
+        [&](const QString& kind, const QJsonObject&, const QJsonObject&) { gestureKind = kind; });
+    check(hitTest.press({118.0, 100.0}), "ghost coordinate was rejected by the canvas");
+    check(gestureKind.isEmpty() && hitTest.selectedIds().isEmpty(),
+          "read-only ghost note participated in hit testing or selection");
+    hitTest.release({118.0, 100.0});
+}
+
 void testArrangementRulerLabelsHaveReadableLightInkAtDenseZoom() {
     QQuickWindow window;
     window.setColor(QColor("#181b20"));
@@ -355,6 +479,7 @@ int main(int argc, char** argv) {
         testSplitIsOneBatchWithAdjacentHalfOpenSourceRanges();
         testAudioDoubleClickUsesAudioScopeAndEmptyProjectClearsSelection();
         testPianoNotesAndHitTestsStayInsideContentBounds();
+        testGhostNotesAreOptionalDimAndReadOnly();
         testArrangementRulerLabelsHaveReadableLightInkAtDenseZoom();
         testQsgPathBatchesOneHundredThousandNotes();
     } catch (const std::exception& error) {

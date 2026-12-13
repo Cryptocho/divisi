@@ -632,6 +632,8 @@ struct TimelineCanvas::Private {
     double scrollY{};
     QVariantList trackColors;
     QString clipId;
+    QString ghostTrackId;
+    int rootPitchClass{-1};
     double keyboardWidth{68.0};
     double rulerHeight{26.0};
     double baseRulerHeight{26.0};
@@ -1100,6 +1102,12 @@ void pianoGrid(QVector<Quad>& quads, TimelineCanvas* item, TimelineCanvas::Priva
         const bool white = isWhiteKey(pitch % 12);
         appendRect(quads, QRectF(0, y, d.keyboardWidth, d.noteHeight),
                    white ? QColor("#292d34") : QColor("#20242a"), keyboardBounds);
+        if (d.rootPitchClass >= 0 && pitch % 12 == d.rootPitchClass) {
+            appendRect(quads, QRectF(0.0, y, d.keyboardWidth, d.noteHeight),
+                       QColor(0xff, 0xbd, 0x63, 36), keyboardBounds);
+            appendRect(quads, QRectF(0.0, y, std::max(2.0, 2.0 * d.textScale), d.noteHeight),
+                       QColor(0xff, 0xbd, 0x63, 180), keyboardBounds);
+        }
         appendRect(quads, QRectF(d.keyboardWidth, y, item->width() - d.keyboardWidth, d.noteHeight),
                    white ? QColor(0x22, 0x25, 0x2b, 255) : QColor(0x1c, 0x1f, 0x25, 255), noteBounds);
         appendLineY(quads, 0, y + d.noteHeight - 1.0, item->width(), QColor(0x68, 0x6e, 0x79, 62),
@@ -1125,6 +1133,66 @@ const PatternVisual* activePattern(TimelineCanvas::Private& d) {
     const auto pattern = d.patterns.constFind(clip->patternId);
     return pattern == d.patterns.cend() ? nullptr : &pattern.value();
 }
+void appendGhostNotes(QVector<Quad>& quads, QQuickItem* item, TimelineCanvas::Private& d,
+                      const ClipVisual& active, double visibleStart, double visibleEnd,
+                      int minPitch, const QRectF& bounds) {
+    if (d.ghostTrackId.isEmpty() || d.ghostTrackId == active.trackId) return;
+    const int trackIndex = d.trackIndex.value(d.ghostTrackId, -1);
+    if (trackIndex < 0 || d.tracks[trackIndex].kind != QStringLiteral("instrument")) return;
+    const QColor ghostColor(0x70, 0xa4, 0xbc, 92);
+    const double noteHeight = std::max(2.0, d.noteHeight - 2.0);
+    for (const auto& clip : d.clips) {
+        if (clip.trackId != d.ghostTrackId || !clip.assetId.isEmpty()) continue;
+        const auto patternIt = d.patterns.constFind(clip.patternId);
+        if (patternIt == d.patterns.cend() || patternIt->notes.isEmpty()) continue;
+        const auto& pattern = patternIt.value();
+        const double clipEnd = clipEndQuarter(clip, d.project);
+        if (clipEnd <= clip.start || clip.start >= visibleEnd || clipEnd <= visibleStart) continue;
+        const double clipDuration = clipEnd - clip.start;
+        const double loopLength = pattern.loopDuration > 0.0 ? pattern.loopDuration : clipDuration;
+        const int repeatCount = clip.loop && loopLength > 0.0
+            ? static_cast<int>(std::clamp(std::ceil(clipDuration / loopLength), 1.0, 1024.0)) : 1;
+        const double patternOffset = clip.start - clip.sourceOffset;
+        int firstRepeat = 0;
+        int lastRepeat = repeatCount - 1;
+        if (clip.loop && loopLength > 0.0) {
+            const double maxNoteEnd = pattern.prefixEnd.isEmpty() ? 0.0 : pattern.prefixEnd.last();
+            const double firstVisibleRepeat = std::floor(
+                (visibleStart - patternOffset - maxNoteEnd) / loopLength);
+            const double lastVisibleRepeat = std::floor(
+                (visibleEnd - patternOffset) / loopLength);
+            if (lastVisibleRepeat < 0.0 || firstVisibleRepeat >= repeatCount) continue;
+            firstRepeat = static_cast<int>(std::max(0.0, firstVisibleRepeat));
+            lastRepeat = static_cast<int>(std::min(static_cast<double>(repeatCount - 1), lastVisibleRepeat));
+        }
+        for (int repeat = firstRepeat; repeat <= lastRepeat; ++repeat) {
+            const double repeatOffset = clip.loop ? repeat * loopLength : 0.0;
+            const double localStart = visibleStart - patternOffset - repeatOffset;
+            const double localEnd = visibleEnd - patternOffset - repeatOffset;
+            const auto first = std::upper_bound(pattern.prefixEnd.cbegin(), pattern.prefixEnd.cend(), localStart);
+            const auto last = std::upper_bound(pattern.sorted.cbegin(), pattern.sorted.cend(), localEnd,
+                [&](double time, int index) { return time < pattern.notes[index].start; });
+            const int beginIndex = static_cast<int>(std::distance(pattern.prefixEnd.cbegin(), first));
+            const int endIndex = static_cast<int>(std::distance(pattern.sorted.cbegin(), last));
+            for (int position = beginIndex; position < endIndex; ++position) {
+                const auto& note = pattern.notes[pattern.sorted[position]];
+                const int pitch = std::clamp(note.pitch + clip.transpose, 0, 127);
+                if (pitch < minPitch || pitch > d.topPitch) continue;
+                const double eventStart = patternOffset + note.start + repeatOffset;
+                const double eventEnd = eventStart + note.length;
+                const double drawStart = std::max({eventStart, clip.start, visibleStart});
+                const double drawEnd = std::min({eventEnd, clipEnd, visibleEnd});
+                if (drawEnd <= drawStart) continue;
+                const double x = d.keyboardWidth + (drawStart - d.visibleStart) * d.pixelsPerQuarter;
+                const double width = std::max(1.0, (drawEnd - drawStart) * d.pixelsPerQuarter);
+                const double y = d.rulerHeight + (d.topPitch - pitch) * d.noteHeight + 1.0;
+                appendRect(quads, QRectF(x, y, width, noteHeight), ghostColor, bounds);
+            }
+        }
+    }
+    Q_UNUSED(item);
+}
+
 
 int fitPitchToPattern(TimelineCanvas::Private& d, QQuickItem* item) {
     const auto* pattern = activePattern(d);
@@ -1158,6 +1226,8 @@ void pianoContent(QVector<Quad>& quads, TimelineCanvas* item, TimelineCanvas::Pr
     const double localEnd = visibleEnd - patternOffset;
     const int minPitch = std::max(0, static_cast<int>(std::ceil(
         d.topPitch - (bottom - d.rulerHeight) / std::max(1.0, d.noteHeight))));
+    if (!d.ghostTrackId.isEmpty())
+        appendGhostNotes(quads, item, d, *clip, d.visibleStart, visibleEnd, minPitch, noteBounds);
     const auto first = std::upper_bound(pattern->prefixEnd.cbegin(), pattern->prefixEnd.cend(), localStart);
     const auto last = std::upper_bound(pattern->sorted.cbegin(), pattern->sorted.cend(), localEnd,
         [&](double time, int index) { return time < pattern->notes[index].start; });
@@ -2187,6 +2257,24 @@ void PianoRollCanvas::setTopPitch(int value) {
     d->topPitchManuallySet = true;
     if (d->topPitch == value) return;
     d->topPitch = value; markDirty(*d, dirtyGrid | dirtyContent | dirtyOverlay | dirtyKeyboardLabels); update(); emit layoutChanged();
+}
+QString PianoRollCanvas::ghostTrackId() const { return d->ghostTrackId; }
+void PianoRollCanvas::setGhostTrackId(const QString& value) {
+    const QString trackId = value.trimmed();
+    if (d->ghostTrackId == trackId) return;
+    d->ghostTrackId = trackId;
+    markDirty(*d, dirtyContent);
+    update();
+    emit ghostTrackIdChanged();
+}
+int PianoRollCanvas::rootPitchClass() const noexcept { return d->rootPitchClass; }
+void PianoRollCanvas::setRootPitchClass(int value) {
+    value = std::clamp(value, -1, 11);
+    if (d->rootPitchClass == value) return;
+    d->rootPitchClass = value;
+    markDirty(*d, dirtyGrid);
+    update();
+    emit rootPitchClassChanged();
 }
 void PianoRollCanvas::openClip(const QString& scope) {
     if (!d->clipId.isEmpty()) emit openClipRequested(d->clipId, scope == QStringLiteral("this_copy")

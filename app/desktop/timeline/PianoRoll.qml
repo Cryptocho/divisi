@@ -12,6 +12,8 @@ Item {
     property bool independentCopy: true
     property var selectedIds: []
     property var waveformPeaks: ({})
+    property string ghostTrackId: ""
+    property int rootPitchClass: -1
     property real visibleStartQuarterNotes: 0
     property real pixelsPerQuarter: 56
     property real textScale: 1.0
@@ -130,6 +132,8 @@ Item {
         densityScale: root.densityScale
         keyboardWidth: root.keyboardWidth
         clipId: root.clipId
+        ghostTrackId: root.ghostTrackId
+        rootPitchClass: root.rootPitchClass
         toolMode: root.toolMode
         snapQuarterNotes: root.snapQuarterNotes
         independentCopy: root.independentCopy

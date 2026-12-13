@@ -170,6 +170,8 @@ class PianoRollCanvas : public TimelineCanvas {
     Q_PROPERTY(double velocityLaneHeight READ velocityLaneHeight WRITE setVelocityLaneHeight NOTIFY layoutChanged)
     Q_PROPERTY(double noteHeight READ noteHeight WRITE setNoteHeight NOTIFY layoutChanged)
     Q_PROPERTY(int topPitch READ topPitch WRITE setTopPitch NOTIFY layoutChanged)
+    Q_PROPERTY(QString ghostTrackId READ ghostTrackId WRITE setGhostTrackId NOTIFY ghostTrackIdChanged)
+    Q_PROPERTY(int rootPitchClass READ rootPitchClass WRITE setRootPitchClass NOTIFY rootPitchClassChanged)
 public:
     explicit PianoRollCanvas(QQuickItem* parent = nullptr);
     [[nodiscard]] QString clipId() const;
@@ -184,10 +186,16 @@ public:
     void setNoteHeight(double value);
     [[nodiscard]] int topPitch() const noexcept;
     void setTopPitch(int pitch);
+    [[nodiscard]] QString ghostTrackId() const;
+    void setGhostTrackId(const QString& trackId);
+    [[nodiscard]] int rootPitchClass() const noexcept;
+    void setRootPitchClass(int pitchClass);
     Q_INVOKABLE void openClip(const QString& scope);
 signals:
     void clipIdChanged();
     void layoutChanged();
+    void ghostTrackIdChanged();
+    void rootPitchClassChanged();
 protected:
     bool mousePressAt(const QPointF& point, Qt::MouseButton button,
                       Qt::KeyboardModifiers modifiers) override;

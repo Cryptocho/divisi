@@ -221,10 +221,29 @@ TEST_CASE("History pack and Save As clone preserve branches, revision IDs, paren
     const auto undo = source.commit("candidate", candidateEdit.id, undoProject,
         divisi::CommitInfo{"Agent", "Undo candidate", {}, "undo", candidateEdit.id});
     CHECK(undo.historyAction == "undo");
+    const auto mainAlias = source.createBranch("main-alias", mainEdit.id, "User");
+    CHECK(mainAlias.headRevision == mainEdit.id);
 
     divisi::PackOptions options;
     options.completeHistory = true;
     const auto packed = divisi::createPack(workspace.source, workspace.pack, options);
+    REQUIRE(packed.sourceRevisions.size() == 2);
+    CHECK(packed.sourceRevisions[0] != packed.sourceRevisions[1]);
+    CHECK(std::find(packed.sourceRevisions.begin(), packed.sourceRevisions.end(), mainEdit.id) !=
+          packed.sourceRevisions.end());
+    CHECK(std::find(packed.sourceRevisions.begin(), packed.sourceRevisions.end(), undo.id) !=
+          packed.sourceRevisions.end());
+    REQUIRE(packed.includedRevisions.size() == 5);
+    CHECK(std::find(packed.includedRevisions.begin(), packed.includedRevisions.end(), initial.headRevision) !=
+          packed.includedRevisions.end());
+    CHECK(std::find(packed.includedRevisions.begin(), packed.includedRevisions.end(), assetRevision.id) !=
+          packed.includedRevisions.end());
+    CHECK(std::find(packed.includedRevisions.begin(), packed.includedRevisions.end(), mainEdit.id) !=
+          packed.includedRevisions.end());
+    CHECK(std::find(packed.includedRevisions.begin(), packed.includedRevisions.end(), candidateEdit.id) !=
+          packed.includedRevisions.end());
+    CHECK(std::find(packed.includedRevisions.begin(), packed.includedRevisions.end(), undo.id) !=
+          packed.includedRevisions.end());
     CHECK(packed.includesHistory);
     CHECK(packed.portable);
     const std::string historyAssetHash = source.loadRevision(mainEdit.id).assets.front().contentHash;
@@ -232,15 +251,42 @@ TEST_CASE("History pack and Save As clone preserve branches, revision IDs, paren
           packed.includedAssets.end());
     const auto unpacked = divisi::unpackPack(workspace.pack, workspace.unpacked);
     CHECK(unpacked.portable);
+    CHECK(unpacked.sourceRevisions == packed.sourceRevisions);
+    CHECK(unpacked.includedRevisions == packed.includedRevisions);
 
     auto restored = divisi::Repository::open(workspace.unpacked);
     CHECK(restored.branches().size() == source.branches().size());
     CHECK(restored.head("main").headRevision == source.head().headRevision);
     CHECK(restored.head("candidate").headRevision == source.head("candidate").headRevision);
+    CHECK(restored.head("main-alias").headRevision == mainEdit.id);
     CHECK(restored.revision(undo.id).historyAction == "undo");
     CHECK(restored.revision(undo.id).historyTarget == candidateEdit.id);
     CHECK(restored.loadRevision(mainEdit.id).name == "Main edit");
     CHECK(restored.verifyAsset(historyAssetHash));
+    divisi::PackOptions excludedHistory = options;
+    excludedHistory.allowMissingAssets = true;
+    excludedHistory.excludedAssetHashes = {historyAssetHash};
+    const auto excludedHistoryPath = workspace.base / "complete-history-reference-only.divisipack";
+    const auto excludedHistoryPack = divisi::createPack(workspace.source, excludedHistoryPath, excludedHistory);
+    CHECK(excludedHistoryPack.sourceRevisions == packed.sourceRevisions);
+    CHECK(excludedHistoryPack.includedRevisions == packed.includedRevisions);
+    CHECK(excludedHistoryPack.includedAssets.empty());
+    CHECK(excludedHistoryPack.excludedAssetHashes == std::vector<std::string>{historyAssetHash});
+    REQUIRE(excludedHistoryPack.unbundledAssets.size() == 1);
+    CHECK(excludedHistoryPack.unbundledAssets.front().reason == "excluded-reference-only");
+    divisi::UnpackOptions allowMissingHistory;
+    allowMissingHistory.allowMissingAssets = true;
+    const auto excludedHistoryDestination = workspace.base / "complete-history-reference-only.divisi";
+    const auto excludedHistoryReport = divisi::unpackPack(
+        excludedHistoryPath, excludedHistoryDestination, allowMissingHistory);
+    CHECK(excludedHistoryReport.sourceRevisions == excludedHistoryPack.sourceRevisions);
+    CHECK(excludedHistoryReport.includedRevisions == excludedHistoryPack.includedRevisions);
+    CHECK(excludedHistoryReport.excludedAssetHashes == excludedHistoryPack.excludedAssetHashes);
+    auto excludedHistoryRepository = divisi::Repository::open(excludedHistoryDestination);
+    CHECK(excludedHistoryRepository.branches().size() == source.branches().size());
+    CHECK(excludedHistoryRepository.history("main").size() == source.history("main").size());
+    CHECK_FALSE(excludedHistoryRepository.verifyAsset(historyAssetHash));
+    CHECK(source.verifyAsset(historyAssetHash));
 
     divisi::PackOptions selectedHistory;
     selectedHistory.branches = {"candidate"};
@@ -261,6 +307,7 @@ TEST_CASE("History pack and Save As clone preserve branches, revision IDs, paren
     auto cloned = divisi::Repository::open(workspace.clone);
     CHECK(cloned.head("main").headRevision == source.head().headRevision);
     CHECK(cloned.head("candidate").headRevision == source.head("candidate").headRevision);
+    CHECK(cloned.head("main-alias").headRevision == mainEdit.id);
     CHECK(cloned.history("candidate").size() == source.history("candidate").size());
     CHECK(cloned.revision(undo.id).historyTarget == candidateEdit.id);
     CHECK(cloned.verifyAsset(historyAssetHash));
@@ -272,6 +319,7 @@ TEST_CASE("History pack and Save As clone preserve branches, revision IDs, paren
     CHECK_FALSE(std::filesystem::exists(workspace.clone / "history.sqlite-wal"));
     auto reopened = divisi::Repository::open(workspace.clone);
     CHECK(reopened.head("main").headRevision == mainEdit.id);
+    CHECK(reopened.head("main-alias").headRevision == mainEdit.id);
     CHECK(reopened.verifyAsset(historyAssetHash));
 }
 TEST_CASE("Selected branch pack closes over cross-branch undo targets and excludes every ID by hash") {

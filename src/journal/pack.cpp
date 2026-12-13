@@ -1467,7 +1467,6 @@ PackReport unpackPack(const std::filesystem::path& packFile,
             if (writable.branches().size() != manifest.branches.size()) fail("restored writer branch index differs");
             writable.close();
         }
-        report.includedRevisions = manifest.sourceRevisions;
     }
     Fd destinationParent = openDirectory(output.parent_path());
     if (publishDirectoryNoReplace(repoRoot, output) != 0) {

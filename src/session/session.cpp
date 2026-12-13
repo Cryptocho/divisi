@@ -1,6 +1,7 @@
 #include "session_internal.hpp"
 
 #include <divisi/commands.hpp>
+#include <divisi/catalog.hpp>
 #include <divisi/demo.hpp>
 #include <divisi/engine.hpp>
 #include <divisi/live.hpp>
@@ -22,6 +23,7 @@ struct GestureParameterSpec {
     double minimum{};
     double maximum{};
     std::string valueType;
+    double defaultValue{};
 };
 
 [[nodiscard]] std::optional<GestureParameterSpec> parameterSpec(
@@ -37,11 +39,28 @@ struct GestureParameterSpec {
                     parameter.value("min", 0.0),
                     parameter.value("max", 0.0),
                     parameter.value("value_type", std::string{"continuous"}),
+                    parameter.value("default", 0.0),
                 };
             }
         }
     }
     return std::nullopt;
+}
+
+[[nodiscard]] std::optional<double> resolvedParameterValue(
+    const Project& project, const ParameterAddress& target) {
+    if (const auto* stored = findParameter(project, target)) return *stored;
+    if (const auto* device = findDevice(project, target.deviceId);
+        device && device->kind == "synth") {
+        const auto parentKey = legacy_synth_parent_key(target.key);
+        if (!parentKey.empty()) {
+            const ParameterAddress parent{target.deviceId, std::string(parentKey)};
+            if (const auto* value = findParameter(project, parent)) return *value;
+        }
+    }
+    const auto spec = parameterSpec(project, target);
+    if (!spec) return std::nullopt;
+    return spec->defaultValue;
 }
 
 [[nodiscard]] bool validValue(std::string_view valueType, double minimum,
@@ -211,6 +230,8 @@ std::shared_ptr<const DecodedAssets> Session::Impl::loadAssets(
         key.append(part);
         key += '|';
     };
+    append(repository->root().generic_string());
+    bool cacheable = true;
     for (const auto& asset : project.assets) {
         append(asset.id);
         append(asset.contentHash);
@@ -218,9 +239,20 @@ std::shared_ptr<const DecodedAssets> Session::Impl::loadAssets(
         append(std::to_string(asset.sampleRate));
         append(std::to_string(asset.channels));
         append(std::to_string(asset.frames));
+        if (asset.contentHash.empty() || asset.uri != "assets/" + asset.contentHash) {
+            cacheable = false;
+        } else {
+            try {
+                if (!repository->verifyAsset(asset.contentHash)) cacheable = false;
+            } catch (...) {
+                cacheable = false;
+            }
+        }
     }
-    if (const auto found = decodedAssetCache.find(key); found != decodedAssetCache.end()) {
-        if (auto cached = found->second.lock()) return cached;
+    if (cacheable) {
+        if (const auto found = decodedAssetCache.find(key); found != decodedAssetCache.end()) {
+            if (auto cached = found->second.lock()) return cached;
+        }
     }
     auto decoded = load_project_assets(project, repository->root());
     if (!decoded) {
@@ -228,7 +260,7 @@ std::shared_ptr<const DecodedAssets> Session::Impl::loadAssets(
         return {};
     }
     auto owned = std::make_shared<const DecodedAssets>(std::move(*decoded));
-    decodedAssetCache[key] = owned;
+    if (cacheable) decodedAssetCache[key] = owned;
     return owned;
 }
 
@@ -341,7 +373,7 @@ SessionResult Session::Impl::commitCandidate(const ClientContext& client,
                                              std::string_view branch,
                                              std::string_view expectedHead,
                                              Project candidate,
-                                             Project before,
+                                             const Project& before,
                                              std::string label,
                                              std::vector<std::string> additionalParents,
                                              bool recordUndo,
@@ -376,8 +408,8 @@ SessionResult Session::Impl::commitCandidate(const ClientContext& client,
     std::vector<std::string> conflictingGestures;
     for (const auto& [token, gesture] : gestures) {
         if (gesture.branch != branch || token == completingGesture) continue;
-        const auto* previousValue = findParameter(before, gesture.target);
-        const auto* candidateValue = findParameter(candidate, gesture.target);
+        const auto previousValue = resolvedParameterValue(before, gesture.target);
+        const auto candidateValue = resolvedParameterValue(candidate, gesture.target);
         if (!previousValue || *previousValue != gesture.startValue ||
             !candidateValue || *candidateValue != gesture.startValue) {
             conflictingGestures.push_back(token);
@@ -399,8 +431,8 @@ SessionResult Session::Impl::commitCandidate(const ClientContext& client,
         const auto active = gestures.find(token);
         if (active == gestures.end()) continue;
         const auto gesture = active->second;
-        const auto* previousValue = findParameter(before, gesture.target);
-        const double restoreValue = previousValue ? *previousValue : gesture.startValue;
+        const auto previousValue = resolvedParameterValue(before, gesture.target);
+        const double restoreValue = previousValue.value_or(gesture.startValue);
         if (options.live && !options.live->parameter_gesture_cancel(
                 LiveParameterGesture{{gesture.branch, gesture.target}, gesture.generation,
                                      restoreValue, liveFrameNow})) {
@@ -643,16 +675,6 @@ SessionResult Session::save(const ClientContext& client) {
     }
 }
 
-SessionResult Session::saveAs(const std::filesystem::path& destination,
-                              const ClientContext& client) {
-    (void)destination;
-    impl_->requireOwnerThread();
-    if (!client.trustedUser && !impl_->permitted(client, Permission::writeMain)) {
-        return failure("PERMISSION_DENIED", "Save As requires trusted-user permission");
-    }
-    return failure("UNSUPPORTED", "Save As requires Journal history-and-asset-preserving copy support");
-}
-
 SubscriptionId Session::subscribe(SessionObserver observer) {
     impl_->requireOwnerThread();
     std::lock_guard lock(impl_->mutex);
@@ -679,9 +701,9 @@ SessionResult Session::releaseClient(std::string_view clientId) {
         }
         const auto head = impl_->repository->head(gesture.branch);
         const auto latest = impl_->repository->loadRevision(head.headRevision);
-        const auto* currentValue = findParameter(latest, gesture.target);
+        const auto currentValue = resolvedParameterValue(latest, gesture.target);
         const bool changed = !currentValue || *currentValue != gesture.startValue;
-        const double restoreValue = currentValue ? *currentValue : gesture.startValue;
+        const double restoreValue = currentValue.value_or(gesture.startValue);
         const bool liveCancelled = !impl_->options.live || impl_->options.live->parameter_gesture_cancel(
             LiveParameterGesture{{gesture.branch, gesture.target}, gesture.generation,
                                  restoreValue, liveFrameNow});
@@ -714,7 +736,7 @@ std::pair<GestureToken, SessionResult> Session::beginGesture(
         if (!std::isfinite(initialValue)) return {{}, failure("INVALID_EDIT", "gesture value must be finite")};
         const auto address = formatParameterAddress(target);
         auto project = impl_->loadAuthorized(client, branch);
-        const auto* parameter = findParameter(project, target);
+        const auto parameter = resolvedParameterValue(project, target);
         if (!parameter) return {{}, failure("INVALID_EDIT", "gesture target does not exist")};
         const auto spec = parameterSpec(project, target);
         if (!spec) return {{}, failure("CAPABILITY_MISSING", "gesture target has no declared physical unit")};
@@ -804,9 +826,9 @@ SessionResult Session::cancelGesture(const ClientContext& client, std::string_vi
     }
     const auto head = impl_->repository->head(gesture.branch);
     const auto latest = impl_->repository->loadRevision(head.headRevision);
-    const auto* currentValue = findParameter(latest, gesture.target);
+    const auto currentValue = resolvedParameterValue(latest, gesture.target);
     const bool changedSinceBegin = !currentValue || *currentValue != gesture.startValue;
-    const double restoreValue = currentValue ? *currentValue : gesture.startValue;
+    const double restoreValue = currentValue.value_or(gesture.startValue);
     const bool liveCancelled = !impl_->options.live || impl_->options.live->parameter_gesture_cancel(
         LiveParameterGesture{{gesture.branch, gesture.target}, gesture.generation,
                              restoreValue, liveFrameNow});
@@ -848,9 +870,9 @@ SessionResult Session::endGesture(const ClientContext& client, std::string_view 
     if (!impl_->canWrite(client, gesture.branch)) return failure("PERMISSION_DENIED", "client cannot write this branch");
     const auto headRevision = gesture.baseRevision;
     auto before = impl_->repository->loadRevision(headRevision);
-    const auto* currentValue = findParameter(before, gesture.target);
+    const auto currentValue = resolvedParameterValue(before, gesture.target);
     if (!currentValue || *currentValue != gesture.startValue) {
-        const double restoreValue = currentValue ? *currentValue : gesture.startValue;
+        const double restoreValue = currentValue.value_or(gesture.startValue);
         const bool liveCancelled = !impl_->options.live || impl_->options.live->parameter_gesture_cancel(
             LiveParameterGesture{{gesture.branch, gesture.target}, gesture.generation,
                                  restoreValue, liveFrameNow});
@@ -986,7 +1008,7 @@ SessionResult Session::Impl::undoOrRedo(const ClientContext& client,
         return failure("UNDO_CONFLICT", data.dump());
     }
     auto commit = commitCandidate(client, branch, head.headRevision, std::move(merged.project),
-                                  std::move(current),
+                                  current,
                                   std::string(isRedo ? "Redo " : "Undo ") + editRevision.label,
                                   {}, false, false, {},
                                   isRedo ? "redo" : "undo", editRevisionId);

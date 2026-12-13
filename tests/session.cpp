@@ -1,15 +1,23 @@
 #include <divisi/demo.hpp>
 #include <divisi/engine.hpp>
+#include <divisi/commands.hpp>
+#include <divisi/kit.hpp>
 #include <divisi/live.hpp>
 #include <divisi/session.hpp>
+#include <divisi/media.hpp>
 
 #include <doctest/doctest.h>
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <fstream>
+#include <iterator>
 #include <atomic>
 #include <filesystem>
 #include <string>
+#include <stdexcept>
+#include <utility>
+#include <vector>
 
 namespace {
 using Json = nlohmann::json;
@@ -78,6 +86,54 @@ struct ScratchRepository {
     }
     ~ScratchRepository() { std::filesystem::remove_all(root); }
 };
+
+struct ScratchPath {
+    std::filesystem::path path;
+    bool directory{false};
+    ScratchPath(std::filesystem::path value, bool isDirectory = false)
+        : path(std::move(value)), directory(isDirectory) {}
+    ScratchPath(const ScratchPath&) = delete;
+    ScratchPath& operator=(const ScratchPath&) = delete;
+    ScratchPath(ScratchPath&& other) noexcept
+        : path(std::move(other.path)), directory(other.directory) {
+        other.directory = false;
+        other.path.clear();
+    }
+    ScratchPath& operator=(ScratchPath&&) = delete;
+    ~ScratchPath() {
+        std::error_code ignored;
+        if (directory) std::filesystem::remove_all(path, ignored);
+        else std::filesystem::remove(path, ignored);
+    }
+};
+
+[[nodiscard]] ScratchPath writeTestWav(const std::filesystem::path& parent,
+                                       std::string_view name,
+                                       std::size_t frames,
+                                       std::uint32_t sampleRate,
+                                       std::uint32_t variant = 0) {
+    const auto path = parent / (std::string(name) + ".wav");
+    std::vector<divisi::Stereo> samples(frames);
+    for (std::size_t i = 0; i < samples.size(); ++i) {
+        const auto value = static_cast<float>((i * 37U + variant * 19U) % 997U) / 997.0F - 0.5F;
+        samples[i] = {value * 0.4F, -value * 0.25F};
+    }
+    const auto written = divisi::write_wav(path, samples, sampleRate,
+                                            divisi::WavEncoding::float32);
+    if (!written) throw std::runtime_error(written.error().message);
+    return ScratchPath(path);
+}
+
+void mutateSameSize(const std::filesystem::path& path) {
+    std::ifstream input(path, std::ios::binary);
+    if (!input) throw std::runtime_error("could not read test asset for mutation");
+    std::vector<char> bytes{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+    if (bytes.size() < 64) throw std::runtime_error("test WAV is unexpectedly short");
+    bytes[bytes.size() / 2U] ^= 0x01;
+    std::ofstream output(path, std::ios::binary | std::ios::trunc);
+    output.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    if (!output) throw std::runtime_error("could not mutate test asset");
+}
 
 [[nodiscard]] divisi::SessionOptions testOptions() {
     divisi::SessionOptions options;
@@ -675,4 +731,493 @@ TEST_CASE("observation job controls require the job owner, not a repeated branch
                              other, "observation-foreign");
     REQUIRE(foreign.contains("result"));
     CHECK(foreign.at("result").at("code") == "NOT_FOUND");
+}
+
+TEST_CASE("P2 audio clip import preserves source frames, clones history/assets, and undoes once") {
+    ScratchRepository scratch("p2-audio-clip");
+    const auto sourceParent = scratch.root.parent_path();
+    auto source = writeTestWav(sourceParent, scratch.root.filename().string() + "-source",
+                               44'100, 44'100);
+    const auto clonePath = sourceParent / (scratch.root.filename().string() + "-save-as.divisi");
+    ScratchPath clone(clonePath, true);
+    const auto wrongClonePath = sourceParent / (scratch.root.filename().string() + "-wrong-save-as");
+    ScratchPath wrongClone(wrongClonePath, true);
+    std::filesystem::remove_all(wrongClonePath);
+    std::filesystem::remove_all(clonePath);
+
+    auto session = divisi::Session::createNew(scratch.root, divisi::Project{}, testOptions());
+    const auto user = divisi::ClientContext::trustedStudio();
+    const auto initial = session->state(user).headRevision;
+    divisi::AudioClipImportRequest request;
+    request.sourcePath = source.path;
+    request.branch = "main";
+    request.expectedHead = initial;
+    request.start = divisi::MusicalTime{1, 1};
+    request.sourceStartFrame = 4'410;
+    request.sourceEndFrame = 22'050;
+    const auto imported = session->importAudioClip(user, request);
+    REQUIRE(imported.ok);
+    CHECK(imported.trackId.size() > 0);
+    CHECK(imported.clipId.size() > 0);
+    CHECK(imported.assetId.size() > 0);
+    CHECK(imported.contentHash.size() == 64);
+
+    const auto project = session->snapshot(user);
+    REQUIRE(project.assets.size() == 1);
+    REQUIRE(project.clips.size() == 1);
+    const auto& asset = project.assets.front();
+    CHECK(asset.id == imported.assetId);
+    CHECK(asset.contentHash == imported.contentHash);
+    CHECK(asset.uri == "assets/" + imported.contentHash);
+    CHECK(asset.mediaType == "audio/wav");
+    CHECK(asset.sampleRate == 44'100);
+    CHECK(asset.channels == 2);
+    CHECK(asset.frames == 44'100);
+    const auto& clip = project.clips.front();
+    CHECK(clip.id == imported.clipId);
+    CHECK(clip.trackId == imported.trackId);
+    CHECK(clip.assetId == imported.assetId);
+    CHECK(clip.timebase == divisi::ClipTimebase::absolute);
+    CHECK(clip.sourceStartFrame == 4'410);
+    CHECK(clip.sourceEndFrame == 22'050);
+    CHECK(clip.absoluteFrameAnchor == 24'000);
+    CHECK(clip.absoluteDurationFrames == 19'200); // 0.4 s at the 48 kHz project rate
+    const auto importedTrack = std::find_if(project.tracks.begin(), project.tracks.end(), [&](const auto& track) {
+        return track.id == imported.trackId;
+    });
+    REQUIRE(importedTrack != project.tracks.end());
+    CHECK(importedTrack->kind == divisi::TrackKind::audio);
+
+    const auto statuses = session->assetStatuses(user, "main");
+    REQUIRE(statuses.size() == 1);
+    CHECK(statuses.front().status == "available");
+    CHECK(statuses.front().sampleRate == 44'100);
+    CHECK(statuses.front().mediaType == "audio/wav");
+    CHECK(statuses.front().frames == 44'100);
+    divisi::DecodeOptions decodeOptions;
+    decodeOptions.sourceStartFrame = 4'410;
+    decodeOptions.sourceEndFrame = 22'050;
+    decodeOptions.targetSampleRate = 48'000;
+    const auto resampled = divisi::decode_audio_file(
+        session->assetRoot() / imported.contentHash, decodeOptions);
+    REQUIRE(resampled);
+    CHECK(resampled->sourceSampleRate == 44'100);
+    CHECK(resampled->sampleRate == 48'000);
+    CHECK(resampled->sourceFrames == 44'100);
+    CHECK(resampled->sourceStartFrame == 4'410);
+    CHECK(resampled->sourceEndFrame == 22'050);
+    CHECK(resampled->samples.size() == 19'200);
+
+    const auto untrusted = candidateClient("untrusted-importer");
+    CHECK(session->importAudioClip(untrusted, request).code == "PERMISSION_DENIED");
+    CHECK(rpc(*session, "asset.import", {{"source_path", source.path.string()}},
+              user, "asset-path-rpc-is-not-exposed").contains("error"));
+
+    const auto wrongSave = session->saveAs(wrongClonePath, user, true);
+    INFO("wrong-suffix Save As code: " << wrongSave.code << ", message: " << wrongSave.message);
+    CHECK_FALSE(wrongSave.ok);
+    CHECK(wrongSave.code == "SAVE_AS_FAILED");
+    CHECK_FALSE(std::filesystem::exists(wrongClonePath));
+    CHECK(session->projectRoot().lexically_normal() == scratch.root.lexically_normal());
+    CHECK(session->saveAs(clonePath, user).code == "CONFIRMATION_REQUIRED");
+    CHECK(session->projectRoot().lexically_normal() == scratch.root.lexically_normal());
+    const auto saved = session->saveAs(clonePath, user, true);
+    INFO("confirmed Save As code: " << saved.code << ", message: " << saved.message);
+    REQUIRE(saved.ok);
+    CHECK(session->projectRoot().lexically_normal() == clonePath.lexically_normal());
+    session.reset();
+
+    auto reopened = divisi::Session::open(clonePath, testOptions());
+    CHECK(reopened->state(user).projectId == project.id);
+    CHECK(reopened->assetRoot() == clonePath / "assets");
+    CHECK(reopened->snapshot(user).clips.size() == 1);
+    REQUIRE(reopened->assetStatuses(user).size() == 1);
+    CHECK(reopened->assetStatuses(user).front().status == "available");
+    REQUIRE(reopened->canUndo(user, "main"));
+    REQUIRE(reopened->undo(user, "main").ok);
+    const auto undone = reopened->snapshot(user);
+    CHECK(undone.clips.empty());
+    CHECK(undone.assets.empty());
+    CHECK(undone.tracks.size() == 1); // the Master is retained; imported audio track is one undo
+}
+
+TEST_CASE("P2 asset status survives reopen; missing same-hash relink and confirmed replacement are safe") {
+    ScratchRepository scratch("p2-asset-repair");
+    const auto sourceParent = scratch.root.parent_path();
+    auto source = writeTestWav(sourceParent, scratch.root.filename().string() + "-original",
+                               44'100, 44'100, 1);
+    auto replacement = writeTestWav(sourceParent, scratch.root.filename().string() + "-replacement",
+                                    44'100, 44'100, 2);
+    auto session = divisi::Session::createNew(scratch.root, divisi::Project{}, testOptions());
+    const auto user = divisi::ClientContext::trustedStudio();
+    divisi::AudioClipImportRequest import;
+    import.sourcePath = source.path;
+    import.branch = "main";
+    import.expectedHead = session->state(user).headRevision;
+    import.sourceStartFrame = 100;
+    import.sourceEndFrame = 12'000;
+    const auto first = session->importAudioClip(user, import);
+    REQUIRE(first.ok);
+    const auto assetPath = session->assetRoot() / first.contentHash;
+    const auto importedHead = first.revisionId;
+    REQUIRE(std::filesystem::exists(assetPath));
+
+    std::filesystem::remove(assetPath);
+    session.reset();
+    auto reopened = divisi::Session::open(scratch.root, testOptions());
+    auto statuses = reopened->assetStatuses(user, "main");
+    REQUIRE(statuses.size() == 1);
+    CHECK(statuses.front().status == "missing");
+
+    divisi::AssetRelinkRequest relink;
+    relink.assetId = first.assetId;
+    relink.sourcePath = source.path;
+    relink.expectedSha256 = first.contentHash;
+    relink.branch = "main";
+    relink.expectedHead = importedHead;
+    const auto restored = reopened->relinkAssetSource(user, relink);
+    REQUIRE(restored.ok);
+    CHECK(restored.revisionId == importedHead); // restoring identical bytes does not create a fake edit
+    CHECK(reopened->assetStatuses(user, "main").front().status == "available");
+
+    reopened.reset();
+    mutateSameSize(assetPath);
+    reopened = divisi::Session::open(scratch.root, testOptions());
+    statuses = reopened->assetStatuses(user, "main");
+    REQUIRE(statuses.size() == 1);
+    CHECK(statuses.front().status == "mismatch");
+    CHECK(statuses.front().frames == 44'100);
+    relink.expectedHead = reopened->state(user).headRevision;
+    const auto unsafeRelink = reopened->relinkAssetSource(user, relink);
+    CHECK_FALSE(unsafeRelink.ok); // immutable corrupt hash objects are never overwritten
+    CHECK(reopened->assetStatuses(user, "main").front().status == "mismatch");
+
+    divisi::AssetReplacementRequest replace;
+    replace.assetId = first.assetId;
+    replace.sourcePath = replacement.path;
+    replace.branch = "main";
+    replace.expectedHead = reopened->state(user).headRevision;
+    CHECK(reopened->replaceAsset(user, replace).code == "CONFIRMATION_REQUIRED");
+    CHECK(reopened->state(user).headRevision == replace.expectedHead);
+    replace.confirmed = true;
+    const auto replaced = reopened->replaceAsset(user, replace);
+    REQUIRE(replaced.ok);
+    CHECK(replaced.assetId == first.assetId);
+    CHECK(replaced.contentHash != first.contentHash);
+    statuses = reopened->assetStatuses(user, "main");
+    REQUIRE(statuses.size() == 1);
+    CHECK(statuses.front().status == "available");
+    CHECK(statuses.front().sampleRate == 44'100);
+    CHECK(statuses.front().frames == 44'100);
+    const auto current = reopened->snapshot(user);
+    REQUIRE(current.clips.size() == 1);
+    CHECK(current.clips.front().sourceStartFrame == 100);
+    CHECK(current.clips.front().sourceEndFrame == 12'000);
+    CHECK(current.clips.front().assetId == first.assetId);
+}
+
+TEST_CASE("P2 arbitrary sampler import binds a named pad and original source-frame trim in one undo") {
+    ScratchRepository scratch("p2-sampler-import");
+    auto source = writeTestWav(scratch.root.parent_path(),
+        scratch.root.filename().string() + "-kick-source", 8'000, 44'100, 3);
+    auto session = divisi::Session::createNew(scratch.root, divisi::Project{}, testOptions());
+    const auto user = divisi::ClientContext::trustedStudio();
+    divisi::SamplerPadImportRequest request;
+    request.sourcePath = source.path;
+    request.branch = "main";
+    request.expectedHead = session->state(user).headRevision;
+    request.deviceKind = "sampler";
+    request.key = 36;
+    request.rootKey = 36;
+    request.sourceStartFrame = 100;
+    request.sourceEndFrame = 4'000;
+    request.gain = 0.5;
+    request.chokeGroup = "closed-hat";
+    const auto imported = session->importSamplerPad(user, request);
+    REQUIRE(imported.ok);
+    CHECK(imported.padIds.size() == 1);
+    CHECK(imported.trackId.size() > 0);
+    CHECK(imported.deviceId.size() > 0);
+    const auto project = session->snapshot(user);
+    CHECK(project.clips.empty()); // sample binding does not add an audible timeline clip
+    REQUIRE(project.assets.size() == 1);
+    CHECK(project.assets.front().sampleRate == 44'100);
+    CHECK(project.assets.front().frames == 8'000);
+    const auto device = std::find_if(project.devices.begin(), project.devices.end(), [&](const auto& item) {
+        return item.id == imported.deviceId;
+    });
+    REQUIRE(device != project.devices.end());
+    CHECK(device->kind == "sampler");
+    REQUIRE(device->pads.size() == 1);
+    CHECK(device->pads.front().id == imported.padIds.front());
+    CHECK(device->pads.front().assetId == imported.assetId);
+    CHECK(device->pads.front().startFrame == 100);
+    CHECK(device->pads.front().endFrame == 4'000);
+    CHECK(device->pads.front().key == 36);
+    CHECK(device->pads.front().extensions.rawValues.contains("name"));
+    CHECK(std::find(device->assetIds.begin(), device->assetIds.end(), imported.assetId) != device->assetIds.end());
+    REQUIRE(session->assetStatuses(user).size() == 1);
+    CHECK(session->assetStatuses(user).front().status == "available");
+    REQUIRE(session->undo(user, "main").ok);
+    const auto undone = session->snapshot(user);
+    CHECK(undone.assets.empty());
+    CHECK(undone.devices.empty());
+    CHECK(undone.tracks.size() == 1);
+}
+
+TEST_CASE("P2 wavetable import uses stable synth asset order without adding a clip") {
+    ScratchRepository scratch("p2-wavetable-import");
+    auto source = writeTestWav(scratch.root.parent_path(),
+        scratch.root.filename().string() + "-cycle", 2'048, 44'100, 4);
+    auto session = divisi::Session::createDemo(scratch.root, testOptions());
+    const auto user = divisi::ClientContext::trustedStudio();
+    const auto before = session->snapshot(user);
+    const auto synth = std::find_if(before.devices.begin(), before.devices.end(), [](const auto& device) {
+        return device.kind == "synth";
+    });
+    REQUIRE(synth != before.devices.end());
+    const auto clipsBefore = before.clips.size();
+    divisi::WavetableImportRequest request;
+    request.sourcePath = source.path;
+    request.branch = "main";
+    request.expectedHead = before.revisionId;
+    request.deviceId = synth->id;
+    request.assetIndex = synth->assetIds.size();
+    const auto imported = session->importWavetableAsset(user, request);
+    REQUIRE(imported.ok);
+    REQUIRE(imported.assetIndex);
+    CHECK(*imported.assetIndex == synth->assetIds.size());
+    const auto after = session->snapshot(user);
+    CHECK(after.clips.size() == clipsBefore);
+    const auto updatedSynth = std::find_if(after.devices.begin(), after.devices.end(), [&](const auto& device) {
+        return device.id == synth->id;
+    });
+    REQUIRE(updatedSynth != after.devices.end());
+    CHECK(updatedSynth->assetIds.at(*imported.assetIndex) == imported.assetId);
+    const auto asset = std::find_if(after.assets.begin(), after.assets.end(), [&](const auto& item) {
+        return item.id == imported.assetId;
+    });
+    REQUIRE(asset != after.assets.end());
+    CHECK(asset->sampleRate == 44'100);
+    CHECK(asset->channels == 2);
+    CHECK(asset->frames == 2'048);
+    const auto wavetableStatuses = session->assetStatuses(user);
+    REQUIRE(wavetableStatuses.size() == before.assets.size() + 1);
+    CHECK(wavetableStatuses.back().status == "available");
+    REQUIRE(session->undo(user, "main").ok);
+    const auto undone = session->snapshot(user);
+    CHECK(undone.assets.size() == before.assets.size());
+    const auto undoneSynth = std::find_if(undone.devices.begin(), undone.devices.end(), [&](const auto& device) {
+        return device.id == synth->id;
+    });
+    REQUIRE(undoneSynth != undone.devices.end());
+    CHECK(undoneSynth->assetIds == synth->assetIds);
+}
+
+TEST_CASE("P2 reference import creates a non-audible reference track unless explicitly included") {
+    ScratchRepository scratch("p2-reference-import");
+    auto source = writeTestWav(scratch.root.parent_path(),
+        scratch.root.filename().string() + "-reference", 2'048, 48'000, 5);
+    auto session = divisi::Session::createNew(scratch.root, divisi::Project{}, testOptions());
+    const auto user = divisi::ClientContext::trustedStudio();
+    divisi::AudioClipImportRequest request;
+    request.sourcePath = source.path;
+    request.branch = "main";
+    request.expectedHead = session->state(user).headRevision;
+    request.sourceEndFrame = 2'048;
+    request.referenceTrack = true;
+    const auto imported = session->importAudioClip(user, request);
+    REQUIRE(imported.ok);
+    const auto project = session->snapshot(user);
+    const auto track = std::find_if(project.tracks.begin(), project.tracks.end(), [&](const auto& item) {
+        return item.id == imported.trackId;
+    });
+    REQUIRE(track != project.tracks.end());
+    CHECK(track->kind == divisi::TrackKind::reference);
+    REQUIRE(project.clips.size() == 1);
+
+    const auto decoded = divisi::load_project_assets(project, session->projectRoot());
+    REQUIRE(decoded);
+    const auto views = divisi::make_audio_asset_views(*decoded);
+    divisi::EngineCompileOptions options;
+    options.assets = views;
+    std::string error;
+    auto excluded = divisi::Engine::compile(project, {}, options, &error);
+    REQUIRE_MESSAGE(excluded, error);
+    std::vector<float> left(512), right(512);
+    REQUIRE(excluded->render(left.data(), right.data(), 512));
+    CHECK(std::all_of(left.begin(), left.end(), [](float sample) { return sample == 0.0F; }));
+
+    options.includeReferenceTracks = true;
+    auto included = divisi::Engine::compile(project, {}, options, &error);
+    REQUIRE_MESSAGE(included, error);
+    REQUIRE(included->render(left.data(), right.data(), 512));
+    CHECK(std::any_of(left.begin(), left.end(), [](float sample) { return sample != 0.0F; }));
+}
+
+TEST_CASE("Session gestures resolve new catalog defaults on sparse legacy synths without bulk materialization") {
+    ScratchRepository scratch("session-sparse-synth-parameter");
+    auto session = divisi::Session::createDemo(scratch.root, testOptions());
+    const auto user = divisi::ClientContext::trustedStudio();
+    const auto initial = session->snapshot(user);
+    const auto synth = std::find_if(initial.devices.begin(), initial.devices.end(), [](const auto& device) {
+        return device.kind == "synth";
+    });
+    REQUIRE(synth != initial.devices.end());
+    CHECK_FALSE(synth->parameters.contains("macro1"));
+
+    const auto catalog = divisi::deviceCatalog();
+    const auto synthSpec = std::find_if(catalog.begin(), catalog.end(), [](const Json& item) {
+        return item.value("kind", std::string{}) == "synth";
+    });
+    REQUIRE(synthSpec != catalog.end());
+    const auto parameters = synthSpec->value("parameters", Json::array());
+    const auto macro = std::find_if(parameters.begin(), parameters.end(), [](const Json& item) {
+        return item.value("key", std::string{}) == "macro1";
+    });
+    REQUIRE(macro != parameters.end());
+    const double defaultValue = macro->at("default").get<double>();
+    const double changedValue = macro->at("max").get<double>() != defaultValue
+        ? macro->at("max").get<double>() : macro->at("min").get<double>();
+
+    auto [gesture, begun] = session->beginGesture(user, "main",
+        {synth->id, "macro1"}, defaultValue);
+    REQUIRE(begun.ok);
+    const auto preview = session->snapshot(user);
+    const auto previewSynth = std::find_if(preview.devices.begin(), preview.devices.end(), [&](const auto& device) {
+        return device.id == synth->id;
+    });
+    REQUIRE(previewSynth != preview.devices.end());
+    CHECK_FALSE(previewSynth->parameters.contains("macro1")); // no bulk materialization on begin/preview
+    REQUIRE(session->changeGesture(user, gesture.value, changedValue).ok);
+    REQUIRE(session->endGesture(user, gesture.value).ok);
+    auto edited = session->snapshot(user);
+    const auto editedSynth = std::find_if(edited.devices.begin(), edited.devices.end(), [&](const auto& device) {
+        return device.id == synth->id;
+    });
+    REQUIRE(editedSynth != edited.devices.end());
+    REQUIRE(editedSynth->parameters.contains("macro1"));
+    CHECK(editedSynth->parameters.at("macro1") == doctest::Approx(changedValue));
+    REQUIRE(session->undo(user, "main").ok);
+    const auto undone = session->snapshot(user);
+    const auto undoneSynth = std::find_if(undone.devices.begin(), undone.devices.end(), [&](const auto& device) {
+        return device.id == synth->id;
+    });
+    REQUIRE(undoneSynth != undone.devices.end());
+    CHECK_FALSE(undoneSynth->parameters.contains("macro1"));
+}
+
+TEST_CASE("P2 built-in Drop Kit imports generated WAV assets and stable named pads in one undo") {
+    ScratchRepository scratch("p2-built-in-kit");
+    auto session = divisi::Session::createNew(scratch.root, divisi::Project{}, testOptions());
+    const auto user = divisi::ClientContext::trustedStudio();
+    divisi::BuiltInKitRequest request;
+    request.branch = "main";
+    request.expectedHead = session->state(user).headRevision;
+    const auto instantiated = session->instantiateBuiltInKit(user, request);
+    REQUIRE(instantiated.ok);
+    CHECK(instantiated.deviceId.size() > 0);
+    CHECK(instantiated.trackId.size() > 0);
+    CHECK(instantiated.assetIds.size() == divisi::kBuiltInDrumSoundCount);
+    CHECK(instantiated.padIds.size() == divisi::kBuiltInDrumSoundCount);
+    const auto project = session->snapshot(user);
+    CHECK(project.clips.empty());
+    CHECK(project.assets.size() == divisi::kBuiltInDrumSoundCount);
+    CHECK(project.devices.size() == 1);
+    CHECK(project.tracks.size() == 2);
+    const auto rack = std::find_if(project.devices.begin(), project.devices.end(), [&](const auto& device) {
+        return device.id == instantiated.deviceId;
+    });
+    REQUIRE(rack != project.devices.end());
+    CHECK(rack->kind == "drums");
+    REQUIRE(rack->pads.size() == divisi::kBuiltInDrumSoundCount);
+    for (const auto& pad : rack->pads) {
+        CHECK(std::find(instantiated.padIds.begin(), instantiated.padIds.end(), pad.id) !=
+              instantiated.padIds.end());
+        CHECK(pad.endFrame > pad.startFrame);
+        CHECK(pad.extensions.rawValues.contains("name"));
+    }
+    const auto statuses = session->assetStatuses(user);
+    REQUIRE(statuses.size() == divisi::kBuiltInDrumSoundCount);
+    CHECK(std::all_of(statuses.begin(), statuses.end(), [](const auto& status) {
+        return status.status == "available" && status.sampleRate == 48'000 && status.channels == 2;
+    }));
+    const auto untrusted = candidateClient("untrusted-kit-instantiator");
+    request.expectedHead = session->state(user).headRevision;
+    CHECK(session->instantiateBuiltInKit(untrusted, request).code == "PERMISSION_DENIED");
+    REQUIRE(session->undo(user, "main").ok);
+    const auto undone = session->snapshot(user);
+    CHECK(undone.assets.empty());
+    CHECK(undone.devices.empty());
+    CHECK(undone.tracks.size() == 1);
+}
+
+TEST_CASE("Session resolves missing legacy synth B controls from explicit A values for every gesture phase") {
+    ScratchRepository scratch("session-legacy-synth-child-gesture");
+    auto project = divisi::make_demo_project(divisi::DemoVariant::dry);
+    const auto synth = std::find_if(project.devices.begin(), project.devices.end(), [](const auto& device) {
+        return device.kind == "synth";
+    });
+    REQUIRE(synth != project.devices.end());
+    const std::string synthId = synth->id;
+    synth->parameters["unison"] = 1.0;
+    synth->parameters.erase("osc2_unison");
+    auto session = divisi::Session::createNew(scratch.root, std::move(project), testOptions());
+    const auto user = divisi::ClientContext::trustedStudio();
+    const auto base = session->state(user).headRevision;
+    const divisi::ParameterAddress child{synthId, "osc2_unison"};
+
+    auto [cancelToken, cancelBegin] = session->beginGesture(user, "main", child, 1.0);
+    REQUIRE(cancelBegin.ok);
+    const auto afterBegin = session->snapshot(user);
+    const auto begunSynth = std::find_if(afterBegin.devices.begin(), afterBegin.devices.end(),
+        [&](const auto& device) { return device.id == synthId; });
+    REQUIRE(begunSynth != afterBegin.devices.end());
+    CHECK_FALSE(begunSynth->parameters.contains("osc2_unison"));
+    REQUIRE(session->cancelGesture(user, cancelToken.value).ok);
+    auto afterCancel = session->snapshot(user);
+    const auto cancelledSynth = std::find_if(afterCancel.devices.begin(), afterCancel.devices.end(),
+        [&](const auto& device) { return device.id == synthId; });
+    REQUIRE(cancelledSynth != afterCancel.devices.end());
+    CHECK(cancelledSynth->parameters.at("unison") == doctest::Approx(1.0));
+    CHECK_FALSE(cancelledSynth->parameters.contains("osc2_unison"));
+
+    auto [gesture, begun] = session->beginGesture(user, "main", child, 1.0);
+    REQUIRE(begun.ok);
+    divisi::ClientContext agent;
+    agent.clientId = "legacy-child-conflict";
+    agent.permissions = {divisi::Permission::readProject, divisi::Permission::writeMain};
+    agent.readableBranches = {"main"};
+    agent.writableBranches = {"main"};
+    const auto staged = rpc(*session, "edit", {
+        {"branch", "main"}, {"base_revision", base},
+        {"idempotency_key", "legacy-parent-write-edit"},
+        {"ops", Json::array({{{"op", "parameter.set"},
+            {"target", synthId + "/unison"}, {"value", 2.0}, {"unit", "voices"}}})},
+    }, agent, "legacy-parent-write-edit-request");
+    REQUIRE(staged.contains("result"));
+    const auto transactionId = staged.at("result").at("transaction_id").get<std::string>();
+    const auto blocked = rpc(*session, "commit", {
+        {"branch", "main"}, {"transaction_id", transactionId}, {"expected_head", base},
+        {"idempotency_key", "legacy-parent-write-commit"},
+    }, agent, "legacy-parent-write-commit-request");
+    CHECK(errorCode(blocked) == "HUMAN_OVERRIDE");
+    CHECK(session->state(user).headRevision == base);
+    CHECK(session->state(user).dirty);
+
+    REQUIRE(session->changeGesture(user, gesture.value, 3.0).ok);
+    REQUIRE(session->endGesture(user, gesture.value).ok);
+    auto authored = session->snapshot(user);
+    const auto authoredSynth = std::find_if(authored.devices.begin(), authored.devices.end(),
+        [&](const auto& device) { return device.id == synthId; });
+    REQUIRE(authoredSynth != authored.devices.end());
+    CHECK(authoredSynth->parameters.at("unison") == doctest::Approx(1.0));
+    CHECK(authoredSynth->parameters.at("osc2_unison") == doctest::Approx(3.0));
+    REQUIRE(session->undo(user, "main").ok);
+    const auto undone = session->snapshot(user);
+    const auto undoneSynth = std::find_if(undone.devices.begin(), undone.devices.end(),
+        [&](const auto& device) { return device.id == synthId; });
+    REQUIRE(undoneSynth != undone.devices.end());
+    CHECK(undoneSynth->parameters.at("unison") == doctest::Approx(1.0));
+    CHECK_FALSE(undoneSynth->parameters.contains("osc2_unison"));
 }

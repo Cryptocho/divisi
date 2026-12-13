@@ -93,7 +93,7 @@ struct Session::Impl {
                                                 std::string_view branch,
                                                 std::string_view expectedHead,
                                                 Project candidate,
-                                                Project before,
+                                                const Project& before,
                                                 std::string label,
                                                 std::vector<std::string> additionalParents = {},
                                                 bool recordUndo = true,

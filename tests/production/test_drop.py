@@ -393,9 +393,17 @@ class DropCliAuthTests(unittest.TestCase):
             self.assertTrue(all(SYNTHETIC_GRANT not in repr(call) for call in client.calls))
 
             branches = [call for call in client.calls if call[0] == "branch"]
-            self.assertEqual([call[1] for call in branches],
-                             ["drop-harbor-base", "drop-harbor-A", "drop-harbor-B"])
+            self.assertEqual(
+                [(call[1], call[2]) for call in branches],
+                [("drop-harbor-base", "revision-fresh"),
+                 ("drop-harbor-A", "revision-drop-harbor-base"),
+                 ("drop-harbor-B", "revision-drop-harbor-base")])
             self.assertTrue(all(call[3] is True for call in branches))
+            output = stdout.getvalue()
+            self.assertIn("已创建私有基线分支", output)
+            self.assertIn("私有候选 A：drop-harbor-A", output)
+            self.assertIn("（from revision-drop-harbor-base）", output)
+            self.assertIn("私有候选 B：drop-harbor-B", output)
             inspections = [call for call in client.calls if call[0] == "inspect"]
             self.assertTrue(inspections)
             self.assertTrue(all(call[1]["branch"] == "main" for call in inspections))
@@ -415,7 +423,20 @@ class DropCliAuthTests(unittest.TestCase):
         self.assertEqual(client.options["grant"], "")
         self.assertRegex(client.options["client_identity"], r"^production-drop-[0-9a-f]{12}$")
         self.assertNotEqual(client.options["client_identity"], "production-drop-harbor")
-        self.assertIn("drop-harbor-base", stdout.getvalue())
+        output = stdout.getvalue()
+        self.assertIn("drop-harbor-base", output)
+        self.assertIn("本次只创建了基线，不能事后给它追加 A/B。", output)
+        self.assertIn("需要一组对照时，请在首次运行时加 --with-ab。", output)
+        self.assertIn(
+            "也可以从仍只含内置鼓组的 main 另建一组：保留连接和授权参数，使用 "
+            "--with-ab --prefix <未用过的新前缀>。新组不会改动本次基线。",
+            output)
+        branches = [call for call in client.calls if call[0] == "branch"]
+        self.assertEqual([(call[1], call[2], call[3]) for call in branches],
+                         [("drop-harbor-base", "revision-fresh", True)])
+        writes = [call for call in client.calls if call[0] in {"edit", "commit"}]
+        self.assertTrue(writes)
+        self.assertTrue(all(call[1] != "main" for call in writes))
 
     def test_auth_fails_closed_and_gateway_errors_cannot_echo_grants(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

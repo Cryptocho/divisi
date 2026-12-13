@@ -806,7 +806,8 @@ def run(*, socket_path: str | None, with_ab: bool, prefix: str | None = None,
                     f"候选 {label}：{description}（共享基线 MIDI）")
                 print(f"私有候选 {label}：{name} · revision {revision}（from {base_revision}）")
         else:
-            print("可选 A/B 尚未创建；如需对照，请用 --with-ab 从上述基线创建私有子分支。")
+            print("本次只创建了基线，不能事后给它追加 A/B。需要一组对照时，请在首次运行时加 --with-ab。")
+            print("也可以从仍只含内置鼓组的 main 另建一组：保留连接和授权参数，使用 --with-ab --prefix <未用过的新前缀>。新组不会改动本次基线。")
         print("完成：所有写入都位于私有候选分支。请在 Studio 人工检查并决定是否接管/合并。")
     return 0
 

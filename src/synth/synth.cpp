@@ -289,6 +289,7 @@ Stereo Synthesizer::renderVoice(Voice& voice) noexcept {
         voice.subTap = sub;
         voice.filterInputTap = filterInput;
         voice.filterOutputTap = filtered;
+        voice.voiceOutputTap = output;
     }
     if (parameters_.filterEnabled && voice.filter.faulted()) faulted_ = true;
     subPeak_ = std::max(subPeak_, std::max(std::abs(sub.l), std::abs(sub.r)));
@@ -329,6 +330,7 @@ void Synthesizer::enable_taps(bool enabled) noexcept {
         voice.subTap = {};
         voice.filterInputTap = {};
         voice.filterOutputTap = {};
+        voice.voiceOutputTap = {};
     }
 }
 
@@ -396,6 +398,10 @@ SynthVoiceInfo Synthesizer::inspectVoice(std::size_t index) const noexcept {
     result.active = voice.active;
     result.keyDown = voice.keyDown;
     result.sustained = voice.sustained;
+    result.oscillatorPhases = voice.phase;
+    result.subPhase = voice.subPhase;
+    result.voiceLfoPhases = voice.voiceLfoPhase;
+    result.voiceOutputTap = voice.voiceOutputTap;
     return result;
 }
 

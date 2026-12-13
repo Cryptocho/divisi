@@ -2,7 +2,7 @@
 
 #include <doctest/doctest.h>
 
-#include <array>
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -69,6 +69,83 @@ TEST_CASE("two oscillator banks have independent unison, stereo, detune, levels 
     CHECK(std::abs(voice.oscillator1Tap.l - voice.oscillator1Tap.r) != doctest::Approx(
           std::abs(voice.oscillator2Tap.l - voice.oscillator2Tap.r)));
 }
+TEST_CASE("subscribed final voice tap matches the one-voice mix without changing PCM") {
+    constexpr SynthConfig config{48000.0, 1, 0xACED1234ULL};
+    Synthesizer reference(config);
+    Synthesizer tapped(config);
+    SynthParameters parameters{};
+    parameters.attackMs = 0.0F;
+    parameters.decayMs = 0.0F;
+    parameters.sustain = 1.0F;
+    parameters.unison = 3;
+    parameters.oscillator2Unison = 2;
+    parameters.oscillator1DriftCents = 1.5F;
+    parameters.oscillator1DriftHz = 0.7F;
+    parameters.filterEnabled = true;
+    parameters.filterCutoffHz = 1300.0F;
+    parameters.filterResonance = 1.4F;
+    parameters.subEnabled = true;
+    parameters.subBypassFilter = false;
+    parameters.modulationDepths[6][2] = 0.5F; // velocity -> oscillator1_level
+    parameters.modulationDepths[6][0] = 2.0F; // velocity -> pitch_semitones
+    reference.setParameters(parameters);
+    tapped.setParameters(parameters);
+    tapped.enable_taps(true);
+    reference.noteOn(42, 60, 0.8F);
+    tapped.noteOn(42, 60, 0.8F);
+    reference.set_note_expression(42, 50.0F, 0.0F, 0.0F);
+    tapped.set_note_expression(42, 50.0F, 0.0F, 0.0F);
+
+    Stereo last{};
+    for (int frame = 0; frame < 32; ++frame) {
+        const Stereo expected = reference.renderSample();
+        last = tapped.renderSample();
+        CHECK(last.l == expected.l);
+        CHECK(last.r == expected.r);
+        const SynthVoiceInfo voice = tapped.inspectVoice(0);
+        CHECK(voice.voiceOutputTap.l == last.l);
+        CHECK(voice.voiceOutputTap.r == last.r);
+        CHECK(voice.outputPeak == doctest::Approx(std::max(std::abs(last.l), std::abs(last.r))));
+        CHECK(voice.frequencyHz > 0.0F);
+        CHECK(voice.targetFrequencyHz == doctest::Approx(261.6255653F).epsilon(1e-6));
+        const float expectedFrequencyHz = static_cast<float>(
+            440.0 * std::exp2((60.0 - 69.0 + 1.7) / 12.0));
+        CHECK(voice.frequencyHz == doctest::Approx(expectedFrequencyHz).epsilon(1e-5));
+        CHECK(voice.envelope >= 0.0F);
+        CHECK(voice.envelope <= 1.0F);
+        CHECK(voice.envelope2 >= 0.0F);
+        CHECK(voice.envelope2 <= 1.0F);
+        CHECK(voice.phase == voice.oscillatorPhases[0][0]);
+        CHECK(voice.modulationContributions[0] == doctest::Approx(1.2F).epsilon(1e-6));
+        CHECK(voice.modulationContributions[2] == doctest::Approx(0.4F).epsilon(1e-6));
+        CHECK(voice.subPhase >= 0.0F);
+        CHECK(voice.subPhase < 1.0F);
+        for (const auto& bank : voice.oscillatorPhases) {
+            for (const float phase : bank) {
+                CHECK(phase >= 0.0F);
+                CHECK(phase < 1.0F);
+            }
+        }
+        for (const float phase : voice.voiceLfoPhases) {
+            CHECK(phase >= 0.0F);
+            CHECK(phase < 1.0F);
+        }
+    }
+
+    tapped.enable_taps(false);
+    const SynthVoiceInfo cleared = tapped.inspectVoice(0);
+    CHECK(cleared.voiceOutputTap.l == 0.0F);
+    CHECK(cleared.voiceOutputTap.r == 0.0F);
+    CHECK(cleared.filterInputTap.l == 0.0F);
+    CHECK(cleared.filterOutputTap.r == 0.0F);
+    for (int frame = 0; frame < 32; ++frame) {
+        const Stereo expected = reference.renderSample();
+        const Stereo actual = tapped.renderSample();
+        CHECK(actual.l == expected.l);
+        CHECK(actual.r == expected.r);
+    }
+}
+
 
 TEST_CASE("Sub remains centered and bypasses filter independently of both oscillator banks") {
     Synthesizer dry({48000.0, 1, 91});

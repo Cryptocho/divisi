@@ -189,6 +189,12 @@ struct SynthVoiceInfo {
     bool active{};
     bool keyDown{};
     bool sustained{};
+    // Oscillator phases are indexed [bank][unison lane]; phase remains the bank-0/lane-0 alias.
+    std::array<std::array<float, kSynthMaxUnison>, 2> oscillatorPhases{};
+    float subPhase{};
+    std::array<float, 2> voiceLfoPhases{};
+    // Latest post-voice-processing stereo sample, before polyphonic summing; valid only with taps enabled.
+    Stereo voiceOutputTap{};
 };
 
 struct SynthInspection {
@@ -290,6 +296,7 @@ private:
         Stereo subTap{};
         Stereo filterInputTap{};
         Stereo filterOutputTap{};
+        Stereo voiceOutputTap{};
         std::array<float, kSynthModSourceCount> modulationSources{};
         std::array<float, kSynthModDestinationCount> modulationContributions{};
         SynthEnvelopeStage stage{SynthEnvelopeStage::idle};

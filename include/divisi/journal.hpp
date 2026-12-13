@@ -96,6 +96,12 @@ struct AssetInfo {
     std::uint64_t sizeBytes{};
     std::filesystem::path path;
 };
+struct FrozenRepositoryIndex {
+    ProjectMetadata project;
+    std::vector<BranchInfo> branches;
+    std::vector<RevisionInfo> revisions;
+};
+
 /// Read-only view of a committed repository snapshot. It never acquires the
 /// writer lease and opens SQLite in READONLY mode, so it can be used while a
 /// Repository is actively committing. Instances are control-thread-affine.
@@ -113,7 +119,12 @@ public:
     [[nodiscard]] const std::filesystem::path& root() const noexcept;
     [[nodiscard]] ProjectMetadata projectMetadata() const;
     [[nodiscard]] BranchInfo head(std::string_view branch = "main") const;
+    [[nodiscard]] RevisionInfo revision(std::string_view revisionId) const;
+    [[nodiscard]] std::vector<BranchInfo> branches() const;
     [[nodiscard]] Project loadRevision(std::string_view revisionId) const;
+    /// Copy branch/revision metadata under one short SQLite read snapshot. The
+    /// returned value is detached and safe to hand to background work.
+    [[nodiscard]] FrozenRepositoryIndex freezeIndex(std::size_t maxRevisions = 1'000'000) const;
     /// Empty selectors resolve the default `main` head. Exactly one nonempty
     /// selector is accepted; passing both is rejected.
     [[nodiscard]] Project resolveSnapshot(std::string_view branch = {},

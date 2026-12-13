@@ -11,6 +11,7 @@
 #include <system_error>
 #include <thread>
 #include <unistd.h>
+#include <sys/wait.h>
 
 namespace {
 
@@ -36,6 +37,53 @@ divisi::RepositoryOptions failAt(divisi::FailurePoint target) {
         if (point == target) throw std::runtime_error("injected repository interruption");
     }};
 }
+void changeName(divisi::Project& project, std::string name);
+int abruptCommitExit(const std::filesystem::path& root, divisi::FailurePoint point,
+                     std::string projectName) {
+    const pid_t child = ::fork();
+    if (child < 0) return -1;
+    if (child == 0) {
+        try {
+            divisi::RepositoryOptions options{[point](divisi::FailurePoint reached) {
+                if (point == reached) ::_exit(73);
+            }};
+            auto repository = divisi::Repository::open(root, std::move(options));
+            const auto head = repository.head();
+            auto project = repository.loadRevision(head.headRevision);
+            changeName(project, std::move(projectName));
+            (void)repository.commit("main", head.headRevision, std::move(project),
+                divisi::CommitInfo{"CrashTest", "abrupt process termination", {}});
+        } catch (...) {
+            ::_exit(74);
+        }
+        ::_exit(75);
+    }
+    int status = 0;
+    if (::waitpid(child, &status, 0) != child) return -1;
+    return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+}
+
+int abruptAssetExit(const std::filesystem::path& root, const std::filesystem::path& source,
+                    divisi::FailurePoint point) {
+    const pid_t child = ::fork();
+    if (child < 0) return -1;
+    if (child == 0) {
+        try {
+            divisi::RepositoryOptions options{[point](divisi::FailurePoint reached) {
+                if (point == reached) ::_exit(73);
+            }};
+            auto repository = divisi::Repository::open(root, std::move(options));
+            (void)repository.importAsset(source);
+        } catch (...) {
+            ::_exit(74);
+        }
+        ::_exit(75);
+    }
+    int status = 0;
+    if (::waitpid(child, &status, 0) != child) return -1;
+    return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+}
+
 
 void changeName(divisi::Project& project, std::string name) {
     project.name = std::move(name);
@@ -310,6 +358,47 @@ TEST_CASE("Journal A13 recovery preserves the last committed head at each failur
         CHECK(recovered.loadRevision(committed.headRevision).name == "Committed before interruption");
     }
 }
+TEST_CASE("Journal A13 recovery survives abrupt process exit at asset, precommit, and postcommit boundaries") {
+    TemporaryProject temporary;
+    std::string originalHead;
+    {
+        auto repository = divisi::Repository::create(
+            temporary.root, divisi::make_demo_project(), "User", "Initial");
+        originalHead = repository.head().headRevision;
+    }
+    const auto source = temporary.base / "crashed-asset.bin";
+    {
+        std::ofstream file(source, std::ios::binary);
+        file << "durable asset before writer transaction";
+    }
+
+    CHECK(abruptAssetExit(temporary.root, source, divisi::FailurePoint::afterAssetPublished) == 73);
+    {
+        auto recovered = divisi::Repository::open(temporary.root);
+        CHECK(recovered.head().headRevision == originalHead);
+        const auto asset = recovered.importAsset(source);
+        CHECK(recovered.verifyAsset(asset.sha256));
+    }
+
+    CHECK(abruptCommitExit(temporary.root, divisi::FailurePoint::beforeSqliteCommit,
+                           "rolled back after process death") == 73);
+    {
+        auto recovered = divisi::Repository::open(temporary.root);
+        CHECK(recovered.head().headRevision == originalHead);
+        CHECK(recovered.history().size() == 1);
+    }
+
+    CHECK(abruptCommitExit(temporary.root, divisi::FailurePoint::afterSqliteCommit,
+                           "durable after process death") == 73);
+    {
+        auto recovered = divisi::Repository::open(temporary.root);
+        const auto head = recovered.head();
+        CHECK(head.headRevision != originalHead);
+        CHECK(recovered.revision(head.headRevision).parents == std::vector<std::string>{originalHead});
+        CHECK(recovered.loadRevision(head.headRevision).name == "durable after process death");
+    }
+}
+
 
 TEST_CASE("Journal refuses unknown and missing schemas without repairing them") {
     TemporaryProject temporary;

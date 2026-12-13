@@ -1,4 +1,5 @@
 #include <divisi/journal.hpp>
+#include "journal_schema.hpp"
 
 #include <nlohmann/json.hpp>
 #include <openssl/evp.h>
@@ -18,6 +19,7 @@
 #include <limits>
 #include <thread>
 #include <utility>
+#include <unordered_map>
 
 namespace divisi {
 namespace {
@@ -327,6 +329,20 @@ private:
     sqlite3* db_{};
     bool active_{true};
 };
+class ReadTransaction {
+public:
+    explicit ReadTransaction(sqlite3* db) : db_(db) { sqliteExec(db_, "BEGIN"); }
+    ~ReadTransaction() { if (active_) (void)sqlite3_exec(db_, "ROLLBACK", nullptr, nullptr, nullptr); }
+    ReadTransaction(const ReadTransaction&) = delete;
+    ReadTransaction& operator=(const ReadTransaction&) = delete;
+    void commit() {
+        sqliteExec(db_, "COMMIT");
+        active_ = false;
+    }
+private:
+    sqlite3* db_{};
+    bool active_{true};
+};
 
 void appendField(std::string& output, std::string_view field) {
     output += std::to_string(field.size());
@@ -558,28 +574,7 @@ struct Repository::Impl {
         sqliteExec(db, "PRAGMA synchronous=FULL");
         sqliteExec(db, "PRAGMA trusted_schema=OFF");
         if (create) {
-            sqliteExec(db,
-                "BEGIN EXCLUSIVE;"
-                "CREATE TABLE repository_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);"
-                "CREATE TABLE objects(hash TEXT PRIMARY KEY CHECK(length(hash)=64), size_bytes INTEGER NOT NULL CHECK(size_bytes>=0));"
-                "CREATE TABLE assets(hash TEXT PRIMARY KEY CHECK(length(hash)=64), size_bytes INTEGER NOT NULL CHECK(size_bytes>=0));"
-                "CREATE TABLE revisions(revision_id TEXT PRIMARY KEY CHECK(length(revision_id)=64),"
-                " branch TEXT NOT NULL, author TEXT NOT NULL, label TEXT NOT NULL,"
-                " snapshot_hash TEXT NOT NULL REFERENCES objects(hash), created_ms INTEGER NOT NULL);"
-                "CREATE TABLE revision_parents(revision_id TEXT NOT NULL REFERENCES revisions(revision_id),"
-                " parent_revision_id TEXT NOT NULL REFERENCES revisions(revision_id), ordinal INTEGER NOT NULL CHECK(ordinal>=0),"
-                " PRIMARY KEY(revision_id,ordinal), UNIQUE(revision_id,parent_revision_id));"
-                "CREATE TABLE branches(name TEXT PRIMARY KEY, head_revision TEXT REFERENCES revisions(revision_id),"
-                " author TEXT NOT NULL, created_ms INTEGER NOT NULL);"
-                "CREATE TABLE revision_history_metadata("
-                " revision_id TEXT PRIMARY KEY REFERENCES revisions(revision_id),"
-                " history_action TEXT NOT NULL CHECK(history_action IN ('undo','redo')),"
-                " history_target TEXT NOT NULL REFERENCES revisions(revision_id),"
-                " CHECK(length(history_target)=64), CHECK(history_target<>revision_id));"
-                "CREATE INDEX revisions_branch_time ON revisions(branch, created_ms DESC);"
-                "PRAGMA application_id=1145656905;"
-                "PRAGMA user_version=1;"
-                "COMMIT;");
+            sqliteExec(db, journal_detail::kCreateSchemaSql);
             syncDirectory(rootFd.get());
         } else {
             const int appId = readPragmaInt(db, "application_id");
@@ -842,6 +837,95 @@ struct SnapshotReader::Impl {
         }
         (void)normalizedHash(mainHead.string(0));
     }
+    [[nodiscard]] FrozenRepositoryIndex freezeIndex(std::size_t maxRevisions) const {
+        if (maxRevisions == 0 || maxRevisions > 1'000'000) {
+            throw JournalError("frozen repository index limit is out of range");
+        }
+        ReadTransaction transaction(db);
+        FrozenRepositoryIndex index;
+        index.project = metadata;
+        {
+            Statement query(db, "SELECT name,head_revision,author,created_ms FROM branches ORDER BY name");
+            while (query.step() == SQLITE_ROW) {
+                if (query.isNull(1)) continue;
+                if (index.branches.size() >= maxRevisions) throw JournalError("too many branches to freeze");
+                const std::string name = query.string(0);
+                validateBranchName(name);
+                index.branches.push_back(
+                    BranchInfo{name, normalizedHash(query.string(1)), query.string(2), query.int64(3)});
+            }
+        }
+        std::unordered_map<std::string, std::size_t> revisionIndex;
+        {
+            Statement query(db,
+                "SELECT revision_id,branch,author,label,snapshot_hash,created_ms FROM revisions ORDER BY revision_id");
+            while (query.step() == SQLITE_ROW) {
+                if (index.revisions.size() >= maxRevisions) throw JournalError("too many revisions to freeze");
+                RevisionInfo info;
+                info.id = normalizedHash(query.string(0));
+                info.branch = query.string(1);
+                validateBranchName(info.branch);
+                info.author = query.string(2);
+                info.label = query.string(3);
+                info.snapshotHash = normalizedHash(query.string(4));
+                info.createdAtUnixMs = query.int64(5);
+                const auto [action, target] = readHistoryMetadata(db, info.id);
+                info.historyAction = action;
+                info.historyTarget = target;
+                revisionIndex.emplace(info.id, index.revisions.size());
+                index.revisions.push_back(std::move(info));
+            }
+        }
+        {
+            Statement query(db,
+                "SELECT revision_id,parent_revision_id FROM revision_parents ORDER BY revision_id,ordinal");
+            while (query.step() == SQLITE_ROW) {
+                const std::string child = normalizedHash(query.string(0));
+                const std::string parent = normalizedHash(query.string(1));
+                const auto found = revisionIndex.find(child);
+                if (found == revisionIndex.end() || !revisionIndex.contains(parent)) {
+                    throw JournalError("revision graph contains a missing parent or child");
+                }
+                index.revisions[found->second].parents.push_back(parent);
+            }
+        }
+        transaction.commit();
+        return index;
+    }
+
+    [[nodiscard]] RevisionInfo revision(std::string_view revisionId) const {
+        const std::string id = normalizedHash(revisionId);
+        Statement query(db, "SELECT branch,author,label,snapshot_hash,created_ms FROM revisions WHERE revision_id=?1");
+        query.text(1, id);
+        if (query.step() != SQLITE_ROW) throw JournalError("revision does not exist: " + id);
+        RevisionInfo info;
+        info.id = id;
+        info.branch = query.string(0);
+        validateBranchName(info.branch);
+        info.author = query.string(1);
+        info.label = query.string(2);
+        info.snapshotHash = normalizedHash(query.string(3));
+        info.createdAtUnixMs = query.int64(4);
+        const auto [action, target] = readHistoryMetadata(db, id);
+        info.historyAction = action;
+        info.historyTarget = target;
+        Statement parents(db, "SELECT parent_revision_id FROM revision_parents WHERE revision_id=?1 ORDER BY ordinal");
+        parents.text(1, id);
+        while (parents.step() == SQLITE_ROW) info.parents.push_back(normalizedHash(parents.string(0)));
+        return info;
+    }
+
+    [[nodiscard]] std::vector<BranchInfo> branches() const {
+        Statement query(db, "SELECT name,head_revision,author,created_ms FROM branches ORDER BY name");
+        std::vector<BranchInfo> result;
+        while (query.step() == SQLITE_ROW) {
+            if (query.isNull(1)) continue;
+            const std::string name = query.string(0);
+            validateBranchName(name);
+            result.push_back(BranchInfo{name, normalizedHash(query.string(1)), query.string(2), query.int64(3)});
+        }
+        return result;
+    }
 
     [[nodiscard]] BranchInfo head(std::string_view branchName) const {
         validateBranchName(branchName);
@@ -922,6 +1006,21 @@ BranchInfo SnapshotReader::head(std::string_view branchName) const {
     if (!impl_) throw JournalError("snapshot reader is moved from");
     impl_->checkOpen();
     return impl_->head(branchName);
+}
+RevisionInfo SnapshotReader::revision(std::string_view revisionId) const {
+    if (!impl_) throw JournalError("snapshot reader is moved from");
+    impl_->checkOpen();
+    return impl_->revision(revisionId);
+}
+std::vector<BranchInfo> SnapshotReader::branches() const {
+    if (!impl_) throw JournalError("snapshot reader is moved from");
+    impl_->checkOpen();
+    return impl_->branches();
+}
+FrozenRepositoryIndex SnapshotReader::freezeIndex(std::size_t maxRevisions) const {
+    if (!impl_) throw JournalError("snapshot reader is moved from");
+    impl_->checkOpen();
+    return impl_->freezeIndex(maxRevisions);
 }
 Project SnapshotReader::loadRevision(std::string_view revisionId) const {
     if (!impl_) throw JournalError("snapshot reader is moved from");

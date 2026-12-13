@@ -10,6 +10,7 @@ else()
     set(divisi_sqlite_target SQLite::SQLite3)
 endif()
 find_package(OpenSSL 3.0 REQUIRED COMPONENTS Crypto)
+find_package(LibArchive REQUIRED)
 pkg_check_modules(PipeWire REQUIRED IMPORTED_TARGET libpipewire-0.3>=0.3.65)
 
 # The native MIDI adapter needs SPA UMP, not only the PipeWire audio ABI.
@@ -36,6 +37,7 @@ endif()
 
 pkg_check_modules(SndFile REQUIRED IMPORTED_TARGET sndfile>=1.0.28)
 pkg_check_modules(PangoCairo REQUIRED IMPORTED_TARGET pangocairo>=1.40)
+pkg_check_modules(Zstd REQUIRED IMPORTED_TARGET libzstd)
 find_path(DIVISI_POCKETFFT_INCLUDE_DIR NAMES pocketfft_hdronly.h
     DOC "System include directory for pocketfft_hdronly.h" REQUIRED)
 

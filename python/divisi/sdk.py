@@ -1,15 +1,18 @@
 """Stdlib client for the local Divisi JSON-RPC gateway (API v1)."""
 from __future__ import annotations
 
+import base64
+import binascii
+import hashlib
 import json
+import math
 import os
 import socket
+import stat
 import threading
 import uuid
-import stat
 from dataclasses import dataclass
-from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Iterator, Mapping, Sequence
 
 
 class DivisiError(RuntimeError):
@@ -66,34 +69,362 @@ class MediaReference:
     mime_type: str | None = None
     metadata: Mapping[str, Any] | None = None
 
+@dataclass(frozen=True)
+class MediaArtifactChunk:
+    """One verified-size, server-scoped chunk; data is decoded in memory only."""
+
+    job_id: str
+    artifact_id: str
+    offset: int
+    chunk_bytes: int
+    total_bytes: int
+    mime_type: str
+    sha256: str
+    data: bytes
+    done: bool
+    next_offset: int
+
+    def as_json(self) -> dict[str, Any]:
+        """Return the wire result shape for a caller that needs the Base64 chunk."""
+        return {
+            "job_id": self.job_id, "artifact_id": self.artifact_id,
+            "offset": self.offset, "chunk_bytes": self.chunk_bytes,
+            "total_bytes": self.total_bytes, "mime_type": self.mime_type,
+            "sha256": self.sha256,
+            "data_base64": base64.b64encode(self.data).decode("ascii"),
+            "done": self.done, "next_offset": self.next_offset,
+        }
+@dataclass(frozen=True)
+class AnalysisSignal:
+    """Typed selector for P2 offline analyze/compare snapshots."""
+
+    kind: str = "master"
+    track_id: str | None = None
+    track_ids: tuple[str, ...] | None = None
+    bus_id: str | None = None
+    device_id: str | None = None
+    probe_id: str | None = None
+    stage: str | None = None
+    solo: bool | None = None
+
+    @classmethod
+    def master(cls) -> "AnalysisSignal":
+        return cls()
+
+    @classmethod
+    def track(cls, track_id: str, *, solo: bool = False) -> "AnalysisSignal":
+        return cls(kind="track", track_id=track_id, solo=solo)
+
+    @classmethod
+    def solo_group(cls, track_ids: Sequence[str]) -> "AnalysisSignal":
+        if isinstance(track_ids, str) or not isinstance(track_ids, Sequence) or not track_ids:
+            raise ValueError("solo_group requires a non-empty track ID sequence")
+        return cls(kind="track", track_ids=tuple(track_ids), solo=True)
+
+    @classmethod
+    def bus(cls, bus_id: str, *, solo: bool = False) -> "AnalysisSignal":
+        return cls(kind="bus", bus_id=bus_id, solo=solo)
+
+    @classmethod
+    def device(cls, device_id: str, *, stage: str = "after",
+               solo: bool = False) -> "AnalysisSignal":
+        return cls(kind="device", device_id=device_id, stage=stage, solo=solo)
+
+    @classmethod
+    def probe(cls, probe_id: str) -> "AnalysisSignal":
+        return cls(kind="probe", probe_id=probe_id)
+
+    def as_json(self) -> dict[str, Any]:
+        params: dict[str, Any] = {"kind": self.kind}
+        for key in ("track_id", "track_ids", "bus_id", "device_id",
+                    "probe_id", "stage", "solo"):
+            value = getattr(self, key)
+            if value is not None:
+                params[key] = list(value) if key == "track_ids" else value
+        return params
+
+
+@dataclass(frozen=True)
+class CompareMember:
+    """A committed snapshot or owner-scoped staged preview; no client identity fields."""
+
+    branch: str
+    revision: str | None = None
+    base_revision: str | None = None
+    transaction_id: str | None = None
+
+    @classmethod
+    def committed(cls, branch: str, revision: str) -> "CompareMember":
+        return cls(branch=branch, revision=revision)
+
+    @classmethod
+    def staged_preview(cls, branch: str, base_revision: str,
+                       transaction_id: str) -> "CompareMember":
+        return cls(branch=branch, base_revision=base_revision, transaction_id=transaction_id)
+
+    def as_params(self) -> dict[str, str]:
+        if not isinstance(self.branch, str) or not self.branch:
+            raise ValueError("compare member branch must be a non-empty string")
+        if self.revision is not None:
+            if not isinstance(self.revision, str) or not self.revision or \
+                    self.base_revision is not None or self.transaction_id is not None:
+                raise ValueError("committed compare member requires only branch and revision")
+            return {"branch": self.branch, "revision": self.revision}
+        if not isinstance(self.base_revision, str) or not self.base_revision or \
+                not isinstance(self.transaction_id, str) or not self.transaction_id:
+            raise ValueError("preview compare member requires branch, base_revision, transaction_id")
+        return {"branch": self.branch, "base_revision": self.base_revision,
+                "transaction_id": self.transaction_id}
+
+
 
 _DEFAULT_CAPABILITIES = {
     "audio": False,
     "image": False,
     "structured_data": True,
     "local_file_refs": True,
+    "inline_media": False,
 }
 _INLINE_MEDIA_KEYS = frozenset({"base64", "data_base64", "audio_base64", "image_base64"})
+_MAX_MEDIA_CHUNK_BYTES = 512 * 1024
+_ANALYSIS_OUTPUTS = frozenset({"audio", "metrics", "routing", "envelope", "midi", "automation"})
+_ANALYSIS_VIEWS = frozenset({
+    "waveform", "spectrum", "spectrogram", "phase", "piano_roll", "automation",
+    "device_chain", "mixer",
+})
+_ANALYSIS_SIGNALS = frozenset({"master", "track", "bus", "device", "probe"})
+_ANALYSIS_CHANNELS = frozenset({"stereo", "left", "right", "mid", "side"})
+_ANALYSIS_FORMATS = frozenset({"float32", "pcm16", "pcm24", "pcm32"})
+_UINT64_MAX = (1 << 64) - 1
 
 
-def _without_inline_media(value: Any, *, allow_inline_media: bool = False) -> Any:
-    """Defensively keep media out of control JSON unless explicitly requested."""
-    if allow_inline_media:
-        return value
+def _validate_frame_window(start_frame: int | None, end_frame: int | None, *, required: bool = False) -> None:
+    if start_frame is None and end_frame is None:
+        if required:
+            raise ValueError("start_frame and end_frame are required")
+        return
+    if start_frame is None or end_frame is None:
+        raise ValueError("start_frame and end_frame must be supplied together")
+    if any(isinstance(frame, bool) or not isinstance(frame, int) or frame < 0
+           for frame in (start_frame, end_frame)):
+        raise ValueError("frame bounds must be non-negative integers")
+    if end_frame <= start_frame:
+        raise ValueError("frame range must be a non-empty half-open interval")
+
+def _validate_analysis_duration(start_frame: int | None, end_frame: int | None,
+                                sample_rate: int | None) -> None:
+    if start_frame is not None and end_frame is not None and sample_rate is not None and \
+            end_frame - start_frame > sample_rate * 30:
+        raise ValueError("analysis frame window exceeds 30 seconds at the requested sample rate")
+def _normalize_analysis_signal(signal: AnalysisSignal | Mapping[str, Any]) -> dict[str, Any]:
+    if isinstance(signal, AnalysisSignal):
+        params = signal.as_json()
+    elif isinstance(signal, Mapping):
+        params = dict(signal)
+    else:
+        raise ValueError("analyze/compare signal must be a tagged signal object")
+    kind = params.get("kind")
+    if not isinstance(kind, str) or kind not in _ANALYSIS_SIGNALS:
+        raise ValueError(f"unsupported tagged signal kind: {kind!r}")
+    allowed = {
+        "master": {"kind"},
+        "track": {"kind", "track_id", "track_ids", "solo"},
+        "bus": {"kind", "bus_id", "solo"},
+        "device": {"kind", "device_id", "stage", "solo"},
+        "probe": {"kind", "probe_id"},
+    }[kind]
+    if set(params) - allowed:
+        raise ValueError(f"signal kind {kind!r} contains unsupported fields")
+    if kind == "master":
+        return {"kind": kind}
+    if kind == "track":
+        has_track_id = "track_id" in params
+        has_track_ids = "track_ids" in params
+        if has_track_id == has_track_ids:
+            raise ValueError("track signal requires exactly one of track_id or track_ids")
+        if "solo" not in params or not isinstance(params["solo"], bool):
+            raise ValueError("track signal requires an explicit solo boolean")
+        solo = params["solo"]
+        if has_track_id:
+            track_id = params["track_id"]
+            if not isinstance(track_id, str) or not track_id:
+                raise ValueError("track signal track_id must be a non-empty string")
+            return {"kind": kind, "track_id": track_id, "solo": solo}
+        track_ids = params["track_ids"]
+        if isinstance(track_ids, str) or not isinstance(track_ids, Sequence) or not track_ids:
+            raise ValueError("track signal track_ids must be a non-empty sequence")
+        selected = list(track_ids)
+        if any(not isinstance(item, str) or not item for item in selected):
+            raise ValueError("track signal track_ids must be non-empty strings")
+        if len(set(selected)) != len(selected):
+            raise ValueError("track signal track_ids must be unique")
+        if len(selected) > 64:
+            raise ValueError("track signal track_ids may contain at most 64 IDs")
+        if not solo:
+            raise ValueError("track_ids requires solo=true")
+        return {"kind": kind, "track_ids": selected, "solo": True}
+    if kind in {"bus", "device"}:
+        id_key = "bus_id" if kind == "bus" else "device_id"
+        identifier = params.get(id_key)
+        if not isinstance(identifier, str) or not identifier:
+            raise ValueError(f"{kind} signal requires a non-empty {id_key}")
+        if "solo" not in params or not isinstance(params["solo"], bool):
+            raise ValueError(f"{kind} signal requires an explicit solo boolean")
+        normalized = {"kind": kind, id_key: identifier, "solo": params["solo"]}
+        if kind == "device":
+            stage = params.get("stage")
+            if not isinstance(stage, str) or stage not in {"before", "after"}:
+                raise ValueError("device signal requires stage before or after")
+            normalized["stage"] = stage
+        return normalized
+    probe_id = params.get("probe_id")
+    if not isinstance(probe_id, str) or not probe_id or len(probe_id) > 256:
+        raise ValueError("probe signal requires a non-empty probe_id of at most 256 characters")
+    return {"kind": "probe", "probe_id": probe_id}
+
+
+def _offline_options(*, signal: AnalysisSignal | Mapping[str, Any], channel: str,
+                     format: str, include_reference: bool | None,
+                     sample_rate: int | None, gain_db: float | None,
+                     outputs: Sequence[str] | None, views: Sequence[str] | None,
+                     taps: Sequence[str] | None, tap_preview_points: int,
+                     analysis: Mapping[str, Any] | None,
+                     width: int | None, height: int | None, seed: int | None) -> dict[str, Any]:
+    if not isinstance(channel, str) or channel not in _ANALYSIS_CHANNELS:
+        raise ValueError(f"unsupported analysis channel: {channel}")
+    if not isinstance(format, str) or format not in _ANALYSIS_FORMATS:
+        raise ValueError(f"unsupported audio format: {format}")
+    params: dict[str, Any] = {
+        "signal": _normalize_analysis_signal(signal),
+        "channel": channel,
+        "format": format,
+    }
+    if isinstance(tap_preview_points, bool) or not isinstance(tap_preview_points, int) or \
+            not 0 <= tap_preview_points <= 512:
+        raise ValueError("tap_preview_points must be between 0 and 512")
+    params["tap_preview_points"] = tap_preview_points
+    if include_reference is not None:
+        if not isinstance(include_reference, bool):
+            raise ValueError("include_reference must be a boolean")
+        params["include_reference"] = include_reference
+    if sample_rate is not None:
+        if isinstance(sample_rate, bool) or not isinstance(sample_rate, int) or \
+                not 8_000 <= sample_rate <= 96_000:
+            raise ValueError("sample_rate must be in 8000..96000 Hz")
+        params["sample_rate"] = sample_rate
+    if gain_db is not None:
+        if isinstance(gain_db, bool) or not isinstance(gain_db, (int, float)) or \
+                not math.isfinite(float(gain_db)) or not -60.0 <= float(gain_db) <= 12.0:
+            raise ValueError("gain_db must be a finite number within -60..12 dB")
+        params["gain_db"] = gain_db
+    if seed is not None:
+        if isinstance(seed, bool) or not isinstance(seed, int) or not 0 <= seed <= _UINT64_MAX:
+            raise ValueError("seed must be an unsigned 64-bit integer")
+        params["seed"] = seed
+    selected_width = width if width is not None else 1280
+    selected_height = height if height is not None else 720
+    if width is not None:
+        if isinstance(width, bool) or not isinstance(width, int) or not 320 <= width <= 4096:
+            raise ValueError("width must be between 320 and 4096")
+        params["width"] = width
+    if height is not None:
+        if isinstance(height, bool) or not isinstance(height, int) or not 200 <= height <= 4096:
+            raise ValueError("height must be between 200 and 4096")
+        params["height"] = height
+    if selected_width * selected_height > 16_000_000:
+        raise ValueError("analysis image dimensions exceed the 16 megapixel limit")
+    for label, values, allowed, maximum in (
+        ("outputs", outputs, _ANALYSIS_OUTPUTS, len(_ANALYSIS_OUTPUTS)),
+        ("views", views, _ANALYSIS_VIEWS, len(_ANALYSIS_VIEWS)),
+    ):
+        if values is not None:
+            if isinstance(values, str):
+                raise ValueError(f"{label} must be a sequence of names, not a string")
+            selected = list(values)
+            if len(selected) > maximum or any(not isinstance(item, str) or item not in allowed for item in selected):
+                raise ValueError(f"{label} contains unsupported or too many entries")
+            if len(set(selected)) != len(selected):
+                raise ValueError(f"{label} must not contain duplicates")
+            params[label] = selected
+    if taps is not None:
+        if isinstance(taps, str):
+            raise ValueError("taps must be a sequence of probe IDs, not a string")
+        selected_taps = list(taps)
+        if len(selected_taps) > 16 or any(
+                not isinstance(item, str) or not item or len(item) > 256 for item in selected_taps):
+            raise ValueError("taps must contain at most 16 probe IDs of 1..256 characters")
+        if len(set(selected_taps)) != len(selected_taps):
+            raise ValueError("taps must not contain duplicate probe IDs")
+        params["taps"] = selected_taps
+        if tap_preview_points and not selected_taps:
+            raise ValueError("tap_preview_points requires at least one offline taps probe ID")
+    elif tap_preview_points:
+        raise ValueError("tap_preview_points requires at least one offline taps probe ID")
+    if analysis is not None:
+        if not isinstance(analysis, Mapping):
+            raise ValueError("analysis settings must be an object")
+        allowed_analysis = {"fft_size", "fft_hop_size", "level_window_ms"}
+        if set(analysis) - allowed_analysis:
+            raise ValueError("analysis contains unsupported settings")
+        for key, value in analysis.items():
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise ValueError(f"analysis.{key} must be an integer")
+            if key == "fft_size":
+                if value < 256 or value > 32768 or value & (value - 1):
+                    raise ValueError("analysis.fft_size must be a power of two in 256..32768")
+            elif key == "fft_hop_size":
+                if value < 1 or value > 32768:
+                    raise ValueError("analysis.fft_hop_size must be in 1..32768")
+            elif not 1 <= value <= 10_000:
+                raise ValueError("analysis.level_window_ms must be in 1..10000")
+        if analysis.get("fft_hop_size", 512) > analysis.get("fft_size", 2048):
+            raise ValueError("analysis.fft_hop_size may not exceed fft_size")
+        params["analysis"] = dict(analysis)
+    return params
+
+
+
+
+def _without_inline_media(value: Any, capabilities: Mapping[str, Any], *,
+                          media_context: bool = False) -> Any:
+    """Redact payloads or paths the caller did not negotiate; recurse into errors too."""
     if isinstance(value, list):
-        return [_without_inline_media(item) for item in value]
-    if isinstance(value, dict):
-        omitted = False
-        result: dict[str, Any] = {}
-        for key, item in value.items():
-            if str(key).lower() in _INLINE_MEDIA_KEYS:
-                omitted = True
-            else:
-                result[key] = _without_inline_media(item)
-        if omitted:
-            result["inline_media_omitted"] = True
-        return result
-    return value
+        return [_without_inline_media(item, capabilities, media_context=media_context) for item in value]
+    if not isinstance(value, dict):
+        return value
+
+    mime_type = value.get("mime_type")
+    current_is_media = media_context or isinstance(mime_type, str) or any(
+        key in value for key in ("media", "media_ref", "artifact", "artifacts")
+    )
+    local_refs = bool(capabilities.get("local_file_refs", False))
+    inline = bool(capabilities.get("inline_media", False))
+    audio = bool(capabilities.get("audio", False))
+    image = bool(capabilities.get("image", False))
+    omitted_inline = False
+    omitted_path = False
+    result: dict[str, Any] = {}
+    for key, item in value.items():
+        normalized = str(key).lower()
+        if current_is_media and normalized == "path" and not local_refs:
+            omitted_path = True
+            continue
+        if normalized in _INLINE_MEDIA_KEYS:
+            allowed = inline and (
+                (isinstance(mime_type, str) and mime_type.startswith("audio/") and audio) or
+                (isinstance(mime_type, str) and mime_type.startswith("image/") and image) or
+                (not isinstance(mime_type, str) and audio and image)
+            )
+            if not allowed:
+                omitted_inline = True
+                continue
+        child_media = current_is_media or normalized in {"media", "media_ref", "artifact", "artifacts"}
+        result[key] = _without_inline_media(item, capabilities, media_context=child_media)
+    if omitted_inline:
+        result["inline_media_omitted"] = True
+    if omitted_path:
+        result["media_ref_omitted"] = True
+    return result
 
 
 class DivisiClient:
@@ -129,9 +460,10 @@ class DivisiClient:
         if allow_inline_media:
             self.capabilities["audio"] = True
             self.capabilities["image"] = True
+            self.capabilities["inline_media"] = True
         self.timeout = timeout
         self.max_frame_bytes = max_frame_bytes
-        self.allow_inline_media = allow_inline_media
+        self.allow_inline_media = bool(self.capabilities["inline_media"])
         self._sock: socket.socket | None = None
         self._buffer = bytearray()
         self._lock = threading.RLock()
@@ -144,6 +476,8 @@ class DivisiClient:
         self.session_id: str | None = None
         self.negotiated_capabilities: dict[str, Any] = {}
         self._methods: set[str] | None = None
+        self.method_versions: dict[str, int] = {}
+        self.scope: dict[str, Any] = {}
 
     def __enter__(self) -> "DivisiClient":
         self.connect()
@@ -189,7 +523,10 @@ class DivisiClient:
                 self.handshake = result
                 self.client_id = result.get("client_id")
                 self.session_id = result.get("session_id")
-                self.negotiated_capabilities = dict(result.get("capabilities", {}))
+                self.negotiated_capabilities = dict(_DEFAULT_CAPABILITIES)
+                self.negotiated_capabilities.update(result["capabilities"])
+                scope = result.get("scope")
+                self.scope = dict(scope) if isinstance(scope, dict) else {}
                 methods = result.get("methods")
                 if isinstance(methods, list):
                     self._methods = {
@@ -202,6 +539,14 @@ class DivisiClient:
                     self._methods = set(map(str, methods))
                 else:
                     self._methods = None
+                version_map = result.get("method_versions")
+                if isinstance(version_map, dict):
+                    self.method_versions = {
+                        str(name): int(version) for name, version in version_map.items()
+                        if isinstance(version, int) and not isinstance(version, bool)
+                    }
+                else:
+                    self.method_versions = {}
                 return self
             except BaseException:
                 self.close()
@@ -224,6 +569,19 @@ class DivisiClient:
             self._methods = None
             self._inflight_id = None
             self._cancelled_id = None
+            self.scope = {}
+            self.method_versions = {}
+
+    def reconnect(self) -> "DivisiClient":
+        """Open a new gateway session with the same explicit identity and grant."""
+        self.close()
+        return self.connect()
+
+    @property
+    def methods(self) -> frozenset[str] | None:
+        if self._sock is None:
+            self.connect()
+        return None if self._methods is None else frozenset(self._methods)
 
     def supports(self, method: str) -> bool | None:
         """Return advertised availability, or None when the server omitted discovery."""
@@ -240,7 +598,8 @@ class DivisiClient:
             response = self._exchange(method, dict(params or {}))
             if "error" in response:
                 error = response["error"]
-                data = error.get("data") if isinstance(error, dict) else None
+                error_data = error.get("data") if isinstance(error, dict) else None
+                data = _without_inline_media(error_data, self.negotiated_capabilities)
                 domain_code = data.get("code") if isinstance(data, dict) else None
                 raise DivisiError(
                     str(error.get("message", "JSON-RPC error")) if isinstance(error, dict) else "JSON-RPC error",
@@ -248,7 +607,7 @@ class DivisiClient:
                     data=data,
                     rpc_code=error.get("code") if isinstance(error, dict) and isinstance(error.get("code"), int) else None,
                 )
-            return _without_inline_media(response.get("result"), allow_inline_media=self.allow_inline_media)
+            return _without_inline_media(response.get("result"), self.negotiated_capabilities)
 
     def _exchange(self, method: str, params: Mapping[str, Any], *, handshake: bool = False) -> dict[str, Any]:
         if self._sock is None:
@@ -320,24 +679,97 @@ class DivisiClient:
 
     @staticmethod
     def _idem(key: str | None) -> str:
-        return key or uuid.uuid4().hex
+        if key is None:
+            return uuid.uuid4().hex
+        if not isinstance(key, str) or not key:
+            raise ValueError("idempotency_key must be a non-empty string")
+        if len(key) > 128:
+            raise ValueError("idempotency_key must not exceed 128 characters")
+        return key
+
+    @staticmethod
+    def _snapshot_params(*, branch: str | None, revision: str | None,
+                         base_revision: str | None, transaction_id: str | None,
+                         require_branch: bool) -> dict[str, str]:
+        if require_branch and (not isinstance(branch, str) or not branch):
+            raise ValueError("an explicit branch is required")
+        if branch is not None and (not isinstance(branch, str) or not branch):
+            raise ValueError("branch must be a non-empty string")
+        if revision is not None and (not isinstance(revision, str) or not revision):
+            raise ValueError("revision must be a non-empty string")
+        if base_revision is not None or transaction_id is not None:
+            if not isinstance(base_revision, str) or not base_revision or \
+                    not isinstance(transaction_id, str) or not transaction_id:
+                raise ValueError("preview requires both base_revision and transaction_id")
+            if revision is not None:
+                raise ValueError("a preview selector cannot include a committed revision")
+            if not branch:
+                raise ValueError("a preview selector requires an explicit branch")
+        params: dict[str, str] = {}
+        for key, value in (("branch", branch), ("revision", revision),
+                           ("base_revision", base_revision), ("transaction_id", transaction_id)):
+            if value is not None:
+                params[key] = value
+        return params
 
     def inspect(self, *, branch: str | None = None, revision: str | None = None,
+                base_revision: str | None = None, transaction_id: str | None = None,
                 object: str | None = None, id: str | None = None,
-                fields: Sequence[str] | None = None, offset: int = 0, limit: int = 100) -> Any:
-        p: dict[str, Any] = {"offset": offset, "limit": limit}
-        for key, value in (("branch", branch), ("revision", revision), ("object", object), ("id", id)):
-            if value is not None: p[key] = value
-        if fields is not None: p["fields"] = list(fields)
-        return self.call("inspect", p)
+                fields: Sequence[str] | None = None,
+                selectors: Sequence[Mapping[str, Any]] | None = None,
+                offset: int = 0, limit: int = 100) -> Any:
+        if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+            raise ValueError("offset must be a non-negative integer")
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 1000:
+            raise ValueError("limit must be between 1 and 1000")
+        params: dict[str, Any] = {"offset": offset, "limit": limit}
+        params.update(self._snapshot_params(branch=branch, revision=revision,
+                                            base_revision=base_revision,
+                                            transaction_id=transaction_id,
+                                            require_branch=False))
+        if object is not None:
+            params["object"] = object
+        if id is not None:
+            params["id"] = id
+        if fields is not None:
+            if isinstance(fields, str) or not isinstance(fields, Sequence):
+                raise ValueError("fields must be a sequence of non-empty field paths")
+            selected_fields = list(fields)
+            if any(not isinstance(field, str) or not field for field in selected_fields):
+                raise ValueError("fields must be a sequence of non-empty field paths")
+            params["fields"] = selected_fields
+        if selectors is not None:
+            if isinstance(selectors, str) or not isinstance(selectors, Sequence) or \
+                    len(selectors) > 1000 or any(not isinstance(selector, Mapping) for selector in selectors):
+                raise ValueError("selectors must be up to 1000 History selector objects")
+            params["selectors"] = [dict(selector) for selector in selectors]
+        if object == "selection" and selectors is None:
+            raise ValueError("inspect object 'selection' requires explicit History selectors")
+        return self.call("inspect", params)
 
-    def find(self, query: str, *, branch: str | None = None, revision: str | None = None,
-             object: str | None = None, limit: int = 100) -> Any:
-        p: dict[str, Any] = {"query": query, "limit": limit}
-        if branch is not None: p["branch"] = branch
-        if revision is not None: p["revision"] = revision
-        if object is not None: p["object"] = object
-        return self.call("find", p)
+    def find(self, query: str | None = None, *, branch: str,
+             revision: str | None = None, base_revision: str | None = None,
+             transaction_id: str | None = None, entity: str | None = None,
+             offset: int = 0, limit: int = 100) -> Any:
+        params: dict[str, Any] = self._snapshot_params(
+            branch=branch, revision=revision, base_revision=base_revision,
+            transaction_id=transaction_id, require_branch=True,
+        )
+        if query is not None:
+            if not isinstance(query, str):
+                raise ValueError("query must be a string")
+            params["query"] = query
+        if entity is not None:
+            if not isinstance(entity, str) or not entity:
+                raise ValueError("entity must be a non-empty string")
+            params["entity"] = entity
+        if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+            raise ValueError("offset must be a non-negative integer")
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 1000:
+            raise ValueError("limit must be between 1 and 1000")
+        params.update({"offset": offset, "limit": limit})
+        self._require_advertised("find")
+        return self.call("find", params)
 
     def branch(self, name: str, *, from_revision: str | None = None,
                source_branch: str | None = None, private: bool = True,
@@ -414,15 +846,87 @@ class DivisiClient:
     def observe(self, *, branch: str, revision: str | None = None, **options: Any) -> Any:
         return self._observe("observe", branch=branch, revision=revision, options=options)
 
-    def analyze(self, *, branch: str, revision: str | None = None, **options: Any) -> Any:
-        return self._observe("analyze", branch=branch, revision=revision, options=options)
+    def analyze(self, *, branch: str, start_frame: int, end_frame: int,
+                revision: str | None = None,
+                signal: AnalysisSignal | Mapping[str, Any] = AnalysisSignal(),
+                include_reference: bool | None = None, channel: str = "stereo",
+                sample_rate: int | None = None, gain_db: float | None = None,
+                format: str = "float32", outputs: Sequence[str] | None = None,
+                views: Sequence[str] | None = None, taps: Sequence[str] | None = None,
+                tap_preview_points: int = 0, analysis: Mapping[str, Any] | None = None,
+                width: int | None = None, height: int | None = None,
+                seed: int | None = None, idempotency_key: str | None = None) -> Any:
+        """Analyze one authorized snapshot; offline Graph taps share this job/window."""
+        if not isinstance(branch, str) or not branch:
+            raise ValueError("analyze requires an explicit branch for Python sessions")
+        if revision is not None and (not isinstance(revision, str) or not revision):
+            raise ValueError("revision must be a non-empty string when provided")
+        _validate_frame_window(start_frame, end_frame, required=True)
+        params: dict[str, Any] = {"branch": branch}
+        if revision is not None:
+            params["revision"] = revision
+        params.update(_offline_options(
+            signal=signal, channel=channel, format=format, include_reference=include_reference,
+            sample_rate=sample_rate, gain_db=gain_db, outputs=outputs, views=views,
+            taps=taps, tap_preview_points=tap_preview_points, analysis=analysis,
+            width=width, height=height, seed=seed,
+        ))
+        _validate_analysis_duration(start_frame, end_frame, sample_rate)
+        params["start_frame"] = start_frame
+        params["end_frame"] = end_frame
+        params["idempotency_key"] = self._idem(idempotency_key)
+        self._require_observation_media(outputs=outputs, views=views)
+        self._require_advertised("analyze")
+        return self.call("analyze", params)
 
-    def tap(self, *, branch: str, device_id: str, stage: str = "after",
-            revision: str | None = None, **options: Any) -> Any:
-        """Request a device tap through the supported `listen` observation method."""
-        return self._observe("listen", branch=branch, revision=revision,
-                             options={"signal": "device", "device_id": device_id,
-                                      "stage": stage, **options})
+    def _require_observation_media(self, *, outputs: Sequence[str] | None,
+                                   views: Sequence[str] | None) -> None:
+        if outputs and "audio" in outputs and not self.negotiated_capabilities.get("audio", False):
+            raise DivisiError("audio output was not negotiated", code="CAPABILITY_MISSING",
+                              data={"capability": "audio"})
+        if views and not self.negotiated_capabilities.get("image", False):
+            raise DivisiError("view images were not negotiated", code="CAPABILITY_MISSING",
+                              data={"capability": "image"})
+
+    def tap_start(self, *, branch: str, revision: str, source_id: str,
+                  duration_ms: int, idempotency_key: str | None = None) -> Any:
+        if any(not isinstance(value, str) or not value for value in (branch, revision, source_id)):
+            raise ValueError("tap.start requires non-empty branch, revision, and source_id")
+        if isinstance(duration_ms, bool) or not isinstance(duration_ms, int) or not 1 <= duration_ms <= 5000:
+            raise ValueError("duration_ms must be between 1 and 5000")
+        self._require_live_tap()
+        return self.call("tap.start", {
+            "branch": branch, "revision": revision, "source_id": source_id,
+            "duration_ms": duration_ms, "idempotency_key": self._idem(idempotency_key),
+        })
+
+    def tap_poll(self, tap_id: str, *, offset: int = 0, limit: int = 1024) -> Any:
+        if not tap_id:
+            raise ValueError("tap.poll requires tap_id")
+        if isinstance(offset, bool) or not isinstance(offset, int) or not 0 <= offset <= 262_144:
+            raise ValueError("tap sample offset must be between 0 and 262144")
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 4096:
+            raise ValueError("tap.poll limit must be between 1 and 4096")
+        self._require_live_tap()
+        return self.call("tap.poll", {"tap_id": tap_id, "offset": offset, "limit": limit})
+
+    def tap_cancel(self, tap_id: str) -> Any:
+        if not tap_id:
+            raise ValueError("tap.cancel requires tap_id")
+        self._require_live_tap()
+        return self.call("tap.cancel", {"tap_id": tap_id})
+
+    def _require_live_tap(self) -> None:
+        if not self.negotiated_capabilities.get("audio", False):
+            raise DivisiError("realtime tap audio was not negotiated", code="CAPABILITY_MISSING",
+                              data={"capability": "audio"})
+        if self.scope and not self.scope.get("shared_monitor", False):
+            raise DivisiError("realtime tap requires a shared-monitor grant", code="PERMISSION_DENIED")
+        if self.scope and not self.scope.get("audio_media_allowed", False):
+            raise DivisiError("realtime tap requires audio media scope", code="PERMISSION_DENIED")
+        if self._methods is not None and not {"tap.start", "tap.poll", "tap.cancel"} <= self._methods:
+            raise DivisiError("LiveInspector tap is not available for this client",
+                              code="METHOD_NOT_AVAILABLE", data={"method": "tap"})
 
     def _observe(self, method: str, *, branch: str, revision: str | None,
                  options: Mapping[str, Any]) -> Any:
@@ -432,6 +936,7 @@ class DivisiClient:
         if revision is not None:
             params["revision"] = revision
         return self.call(method, params)
+
 
     def observation_status(self, observation_id: str) -> Any:
         return self.call("observation.status", {"observation_id": observation_id})
@@ -448,16 +953,364 @@ class DivisiClient:
             p["after_sequence"] = after_sequence
         return self.call("gateway.monitor.poll", p)
 
-    def render(self, **options: Any) -> Any:
-        return self.call("render", options)
+    def media_chunk(self, job_id: str, artifact_id: str, *, offset: int = 0,
+                    max_bytes: int = _MAX_MEDIA_CHUNK_BYTES) -> MediaArtifactChunk:
+        """Fetch one bounded Base64 artifact chunk after explicit inline opt-in."""
+        if not job_id or not artifact_id:
+            raise ValueError("job_id and artifact_id must be non-empty")
+        if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+            raise ValueError("offset must be a non-negative integer")
+        if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or not 1 <= max_bytes <= _MAX_MEDIA_CHUNK_BYTES:
+            raise ValueError("max_bytes must be between 1 and 524288")
+        if not self.negotiated_capabilities.get("inline_media", False):
+            raise DivisiError("inline artifact chunks were not negotiated", code="CAPABILITY_MISSING",
+                              data={"capability": "inline_media"})
+        if self.supports("media.chunk") is False:
+            raise DivisiError("media chunk reader is not advertised by this gateway",
+                              code="METHOD_NOT_AVAILABLE", data={"method": "media.chunk"})
+        result = self.call("media.chunk", {"job_id": job_id, "artifact_id": artifact_id,
+                                           "offset": offset, "max_bytes": max_bytes})
+        if not isinstance(result, dict):
+            raise DivisiError("media.chunk returned a non-object result", code="INVALID_RESPONSE")
+        mime_type = result.get("mime_type")
+        if not isinstance(mime_type, str):
+            raise DivisiError("media chunk MIME type is invalid", code="INVALID_RESPONSE")
+        normalized_mime = mime_type.lower()
+        if normalized_mime.startswith("audio/"):
+            if not self.negotiated_capabilities.get("audio", False):
+                raise DivisiError("audio chunks were not negotiated", code="CAPABILITY_MISSING",
+                                  data={"capability": "audio"})
+        elif normalized_mime.startswith("image/"):
+            if not self.negotiated_capabilities.get("image", False):
+                raise DivisiError("image chunks were not negotiated", code="CAPABILITY_MISSING",
+                                  data={"capability": "image"})
+        else:
+            raise DivisiError("media chunk MIME type is not an audio or image artifact",
+                              code="INVALID_RESPONSE")
+        encoded = result.get("data_base64")
+        if not isinstance(encoded, str):
+            raise DivisiError("media chunk payload was withheld by negotiated capabilities",
+                              code="CAPABILITY_MISSING", data={
+                                  "capability": "audio_or_image",
+                                  "response": {key: value for key, value in result.items()
+                                               if key != "data_base64"},
+                              })
+        if len(encoded) > 4 * ((max_bytes + 2) // 3):
+            raise DivisiError("media chunk Base64 length exceeds the requested bound",
+                              code="INVALID_RESPONSE")
+        try:
+            data = base64.b64decode(encoded, validate=True)
+        except (ValueError, binascii.Error):
+            raise DivisiError("media chunk contains invalid Base64", code="INVALID_RESPONSE") from None
 
-    def compare(self, **options: Any) -> Any:
-        return self.call("compare", options)
+        def integer(name: str) -> int:
+            value = result.get(name)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise DivisiError(f"media chunk field {name} is invalid", code="INVALID_RESPONSE")
+            return value
+
+        if result.get("job_id") != job_id or result.get("artifact_id") != artifact_id or \
+                integer("offset") != offset:
+            raise DivisiError("media chunk identity or offset does not match the request",
+                              code="INVALID_RESPONSE")
+        digest = result.get("sha256")
+        done = result.get("done")
+        chunk_bytes = integer("chunk_bytes")
+        total_bytes = integer("total_bytes")
+        next_offset = integer("next_offset")
+        if not isinstance(digest, str) or len(digest) != 64 or \
+                any(char not in "0123456789abcdefABCDEF" for char in digest):
+            raise DivisiError("media chunk metadata is invalid", code="INVALID_RESPONSE")
+        if not isinstance(done, bool) or chunk_bytes != len(data) or chunk_bytes > max_bytes or \
+                next_offset != offset + chunk_bytes or next_offset > total_bytes or \
+                (done and next_offset != total_bytes) or (not done and next_offset >= total_bytes) or \
+                (not done and chunk_bytes == 0):
+            raise DivisiError("media chunk bounds are inconsistent", code="INVALID_RESPONSE")
+        if base64.b64encode(data).decode("ascii") != encoded:
+            raise DivisiError("media chunk Base64 is not canonical", code="INVALID_RESPONSE")
+        if done and offset == 0 and hashlib.sha256(data).hexdigest() != digest.lower():
+            raise DivisiError("complete media chunk SHA-256 verification failed", code="HASH_MISMATCH")
+        return MediaArtifactChunk(job_id, artifact_id, offset, chunk_bytes, total_bytes,
+                                  mime_type, digest.lower(), data, done, next_offset)
+
+    def iter_media_artifact(self, job_id: str, artifact_id: str, *,
+                            max_bytes: int = _MAX_MEDIA_CHUNK_BYTES,
+                            max_total_bytes: int = 512 * 1024 * 1024) -> Iterator[MediaArtifactChunk]:
+        """Stream chunks and verify the repeated full-artifact SHA-256 on exhaustion."""
+        if isinstance(max_total_bytes, bool) or not isinstance(max_total_bytes, int) or max_total_bytes < 0:
+            raise ValueError("max_total_bytes must be a non-negative integer")
+        offset = 0
+        digest = hashlib.sha256()
+        artifact_sha256: str | None = None
+        total_bytes: int | None = None
+        mime_type: str | None = None
+        while True:
+            chunk = self.media_chunk(job_id, artifact_id, offset=offset, max_bytes=max_bytes)
+            if total_bytes is None:
+                total_bytes = chunk.total_bytes
+                artifact_sha256 = chunk.sha256
+                mime_type = chunk.mime_type
+                if total_bytes > max_total_bytes:
+                    raise DivisiError("artifact exceeds the client download limit", code="RESOURCE_LIMIT",
+                                      data={"total_bytes": total_bytes, "max_total_bytes": max_total_bytes})
+            elif (chunk.total_bytes != total_bytes or chunk.sha256 != artifact_sha256 or
+                  chunk.mime_type != mime_type):
+                raise DivisiError("media chunk metadata changed during artifact download",
+                                  code="INVALID_RESPONSE")
+            digest.update(chunk.data)
+            offset = chunk.next_offset
+            yield chunk
+            if chunk.done:
+                if digest.hexdigest() != artifact_sha256:
+                    raise DivisiError("artifact SHA-256 verification failed", code="HASH_MISMATCH")
+                return
+
+    def read_media_artifact(self, job_id: str, artifact_id: str, *,
+                            max_bytes: int = _MAX_MEDIA_CHUNK_BYTES,
+                            max_total_bytes: int = 512 * 1024 * 1024) -> bytes:
+        """Collect a verified artifact only on explicit opt-in, with a bounded size."""
+        return b"".join(chunk.data for chunk in self.iter_media_artifact(
+            job_id, artifact_id, max_bytes=max_bytes, max_total_bytes=max_total_bytes))
+
+
+    def focus(self, *, branch: str, revision: str, start_frame: int,
+              end_frame: int, track_id: str | None = None) -> Any:
+        """Publish an explicit shared-monitor attention range; never changes transport."""
+        if any(not isinstance(value, str) or not value for value in (branch, revision)):
+            raise ValueError("focus requires an explicit branch and revision")
+        _validate_frame_window(start_frame, end_frame, required=True)
+        if track_id is not None and (not isinstance(track_id, str) or not track_id):
+            raise ValueError("track_id must be non-empty when provided")
+        if self.scope and not self.scope.get("shared_monitor", False):
+            raise DivisiError("explicit focus publishing requires a shared-monitor grant",
+                              code="PERMISSION_DENIED")
+        params: dict[str, Any] = {
+            "branch": branch, "revision": revision,
+            "start_frame": start_frame, "end_frame": end_frame,
+        }
+        if track_id is not None:
+            params["track_id"] = track_id
+        if self.supports("gateway.focus") is False:
+            raise DivisiError("explicit focus publishing is not granted by this gateway",
+                              code="METHOD_NOT_AVAILABLE", data={"method": "gateway.focus"})
+        return self.call("gateway.focus", params)
+
+    def render(self, *, branch: str, start_frame: int, end_frame: int, name: str,
+               revision: str | None = None, mix: bool | None = None,
+               stems: str | None = None, buses: bool | None = None,
+               returns: bool | None = None, midi: bool | None = None,
+               track_ids: Sequence[str] | None = None,
+               tail: Mapping[str, Any] | None = None,
+               idempotency_key: str | None = None) -> Any:
+        """Request a grant-authorized export; destination paths stay gateway-owned."""
+        if not isinstance(branch, str) or not branch or not isinstance(name, str) or \
+                not name or name in {".", ".."} or "/" in name or "\\" in name or "\0" in name:
+            raise ValueError("render requires branch and a safe one-component name")
+        if revision is not None and (not isinstance(revision, str) or not revision):
+            raise ValueError("revision must be a non-empty string when provided")
+        _validate_frame_window(start_frame, end_frame, required=True)
+        if stems is not None and (not isinstance(stems, str) or stems not in {"dry", "wet", "both"}):
+            raise ValueError("stems must be dry, wet, or both")
+        params: dict[str, Any] = {
+            "branch": branch, "start_frame": start_frame, "end_frame": end_frame,
+            "name": name, "idempotency_key": self._idem(idempotency_key),
+        }
+        if revision is not None:
+            params["revision"] = revision
+        if stems is not None:
+            params["stems"] = stems
+        for key, value in (("mix", mix), ("buses", buses), ("returns", returns), ("midi", midi)):
+            if value is not None:
+                if not isinstance(value, bool):
+                    raise ValueError(f"{key} must be a boolean")
+                params[key] = value
+        if track_ids is not None:
+            if isinstance(track_ids, str):
+                raise ValueError("track_ids must be a sequence, not a string")
+            selected = list(track_ids)
+            if any(not isinstance(item, str) or not item for item in selected):
+                raise ValueError("track_ids must contain non-empty track IDs")
+            if len(set(selected)) != len(selected):
+                raise ValueError("track_ids must be unique")
+            params["track_ids"] = selected
+        if tail is not None:
+            if not isinstance(tail, Mapping):
+                raise ValueError("tail must be an object")
+            allowed_tail = {"mode", "frames", "max_frames", "threshold_db", "quiet_frames"}
+            mode = tail.get("mode")
+            if set(tail) - allowed_tail or not isinstance(mode, str) or \
+                    mode not in {"none", "fixed_frames", "below_threshold"}:
+                raise ValueError("tail contains unsupported settings or mode")
+            for key in ("frames", "max_frames", "quiet_frames"):
+                value = tail.get(key)
+                if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value < 0):
+                    raise ValueError(f"tail.{key} must be a non-negative integer")
+            threshold = tail.get("threshold_db")
+            if threshold is not None and (isinstance(threshold, bool) or
+                                          not isinstance(threshold, (int, float)) or
+                                          not math.isfinite(float(threshold))):
+                raise ValueError("tail.threshold_db must be finite")
+            params["tail"] = dict(tail)
+        self._require_advertised("render")
+        return self.call("render", params)
+
+    def execute(self, *, branch: str, base_revision: str, source: str,
+                context: Any = None, idempotency_key: str | None = None) -> Any:
+        """Ask the authorized sandbox for proposals only; this never stages or commits."""
+        if not isinstance(branch, str) or not branch or not isinstance(base_revision, str) or \
+                not base_revision or not isinstance(source, str):
+            raise ValueError("execute requires branch, base_revision, and source")
+        try:
+            source_size = len(source.encode("utf-8"))
+        except UnicodeEncodeError:
+            raise ValueError("execute source must be valid UTF-8 text") from None
+        if source_size > 16 * 1024:
+            raise ValueError("execute source exceeds 16 KiB")
+        params: dict[str, Any] = {
+            "branch": branch, "base_revision": base_revision, "source": source,
+            "idempotency_key": self._idem(idempotency_key),
+        }
+        if context is not None:
+            if not isinstance(context, dict):
+                raise ValueError("execute context must be a JSON object")
+            try:
+                encoded_context = json.dumps(context, ensure_ascii=False, separators=(",", ":"),
+                                             allow_nan=False).encode("utf-8")
+            except (TypeError, ValueError, RecursionError, UnicodeEncodeError):
+                raise ValueError("execute context must be JSON-serializable") from None
+            if len(encoded_context) > 256 * 1024:
+                raise ValueError("execute context exceeds 256 KiB")
+            stack: list[tuple[Any, int]] = [(context, 1)]
+            nodes = 0
+            while stack:
+                item, depth = stack.pop()
+                nodes += 1
+                if depth > 32 or nodes > 10_000:
+                    raise ValueError("execute context exceeds its depth or node limit")
+                if isinstance(item, dict):
+                    if any(not isinstance(key, str) for key in item):
+                        raise ValueError("execute context object keys must be strings")
+                    stack.extend((value, depth + 1) for value in item.values())
+                elif isinstance(item, (list, tuple)):
+                    stack.extend((value, depth + 1) for value in item)
+                elif not (item is None or isinstance(item, (str, bool, int, float))):
+                    raise ValueError("execute context must contain only JSON values")
+            params["context"] = context
+        self._require_advertised("execute")
+        return self.call("execute", params)
+
+    def compare(self, members: Sequence[CompareMember | Mapping[str, Any]], *,
+                start_frame: int, end_frame: int,
+                signal: AnalysisSignal | Mapping[str, Any] = AnalysisSignal(),
+                include_reference: bool | None = None, channel: str = "stereo",
+                sample_rate: int | None = None, gain_db: float | None = None,
+                format: str = "float32", outputs: Sequence[str] | None = None,
+                views: Sequence[str] | None = None, taps: Sequence[str] | None = None,
+                tap_preview_points: int = 0, analysis: Mapping[str, Any] | None = None,
+                width: int | None = None, height: int | None = None,
+                seed: int | None = None, match: Mapping[str, Any] | None = None,
+                difference: Mapping[str, Any] | None = None,
+                idempotency_key: str | None = None) -> Any:
+        """Compare 2–3 authorized immutable revisions; never guesses an audition or edit."""
+        if isinstance(members, (str, bytes, Mapping)) or not isinstance(members, Sequence) or \
+                not 2 <= len(members) <= 3:
+            raise ValueError("compare requires 2..3 committed or staged-preview members")
+        normalized_members: list[dict[str, str]] = []
+        for member in members:
+            if isinstance(member, CompareMember):
+                normalized_members.append(member.as_params())
+                continue
+            if not isinstance(member, Mapping) or set(member) - {
+                    "branch", "revision", "base_revision", "transaction_id"}:
+                raise ValueError("compare members accept branch/revision or branch/base_revision/transaction_id")
+            normalized_members.append(CompareMember(
+                branch=member.get("branch"),
+                revision=member.get("revision"),
+                base_revision=member.get("base_revision"),
+                transaction_id=member.get("transaction_id"),
+            ).as_params())
+        _validate_frame_window(start_frame, end_frame, required=True)
+        params: dict[str, Any] = {
+            "members": normalized_members, "start_frame": start_frame, "end_frame": end_frame,
+            "idempotency_key": self._idem(idempotency_key),
+        }
+        params.update(_offline_options(
+            signal=signal, channel=channel, format=format, include_reference=include_reference,
+            sample_rate=sample_rate, gain_db=gain_db, outputs=outputs, views=views,
+            taps=taps, tap_preview_points=tap_preview_points, analysis=analysis,
+            width=width, height=height, seed=seed,
+        ))
+        _validate_analysis_duration(start_frame, end_frame, sample_rate)
+        if match is not None:
+            allowed_match = {"enabled", "true_peak_ceiling_dbtp", "silence_gate_lufs", "minimum_window_ms"}
+            if not isinstance(match, Mapping) or set(match) - allowed_match or \
+                    "enabled" not in match or not isinstance(match["enabled"], bool):
+                raise ValueError("match requires a boolean enabled setting and supported options")
+            for key in ("true_peak_ceiling_dbtp", "silence_gate_lufs"):
+                value = match.get(key)
+                if value is not None and (isinstance(value, bool) or
+                                          not isinstance(value, (int, float)) or
+                                          not math.isfinite(float(value))):
+                    raise ValueError(f"match.{key} must be a finite number")
+            value = match.get("minimum_window_ms")
+            if value is not None and (isinstance(value, bool) or
+                                      not isinstance(value, int) or not 1 <= value <= 10_000):
+                raise ValueError("match.minimum_window_ms must be in 1..10000")
+            params["match"] = dict(match)
+        if difference is not None:
+            allowed_difference = {
+                "reference_index", "candidate_index", "reference_start_frame",
+                "candidate_start_frame", "frame_count", "candidate_gain", "sign",
+            }
+            required_difference = allowed_difference
+            if not isinstance(difference, Mapping) or set(difference) - allowed_difference or \
+                    required_difference - set(difference):
+                raise ValueError("difference requires all supported comparison settings")
+            for key in ("reference_index", "candidate_index", "reference_start_frame",
+                        "candidate_start_frame", "frame_count"):
+                value = difference[key]
+                minimum = 1 if key == "frame_count" else 0
+                if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+                    raise ValueError(f"difference.{key} is out of range")
+            if difference["reference_index"] >= len(normalized_members) or \
+                    difference["candidate_index"] >= len(normalized_members) or \
+                    difference["reference_index"] == difference["candidate_index"]:
+                raise ValueError("difference member indices must select distinct compare members")
+            gain = difference["candidate_gain"]
+            if isinstance(gain, bool) or not isinstance(gain, (int, float)) or \
+                    not math.isfinite(float(gain)) or not 0 <= gain <= 4:
+                raise ValueError("difference.candidate_gain must be in 0..4")
+            reference_start = difference["reference_start_frame"]
+            candidate_start = difference["candidate_start_frame"]
+            frame_count = difference["frame_count"]
+            if reference_start < start_frame or candidate_start < start_frame or \
+                    reference_start > end_frame or candidate_start > end_frame or \
+                    frame_count > end_frame - reference_start or frame_count > end_frame - candidate_start:
+                raise ValueError("difference offsets and frame_count must fit the selected window")
+            if not isinstance(difference["sign"], str) or \
+                    difference["sign"] not in {"reference_minus_candidate", "candidate_minus_reference"}:
+                raise ValueError("difference.sign must be a supported comparison direction")
+            params["difference"] = dict(difference)
+        self._require_observation_media(outputs=outputs, views=views)
+        self._require_advertised("compare")
+        return self.call("compare", params)
+
+    def _require_advertised(self, method: str) -> None:
+        if self.supports(method) is False:
+            raise DivisiError(f"{method} is not advertised by this gateway",
+                              code="METHOD_NOT_AVAILABLE", data={"method": method})
     def request(self, method: str, params: Mapping[str, Any] | None = None) -> Any:
-        """Call a method and attach a session idempotency key to known mutations."""
+        """Call a method and attach a client-session idempotency key to submissions."""
         request_params = dict(params or {})
-        if method in {"branch", "edit", "commit", "merge", "rewind", "undo", "redo"}:
-            request_params.setdefault("idempotency_key", uuid.uuid4().hex)
+        if method in {"branch", "edit", "commit", "merge", "rewind", "undo", "redo",
+                      "analyze", "compare", "render", "execute", "tap.start"}:
+            key = request_params.get("idempotency_key")
+            if key is None:
+                request_params["idempotency_key"] = uuid.uuid4().hex
+            elif not isinstance(key, str) or not key:
+                raise ValueError("idempotency_key must be a non-empty string")
+            elif len(key) > 128:
+                raise ValueError("idempotency_key must not exceed 128 characters")
         return self.call(method, request_params)
 
     def raw(self, method: str, params: Mapping[str, Any] | None = None) -> Any:
@@ -466,4 +1319,7 @@ class DivisiClient:
 
 
 Client = DivisiClient
-__all__ = ["Client", "DivisiClient", "DivisiError", "MediaReference"]
+__all__ = [
+    "AnalysisSignal", "Client", "CompareMember", "DivisiClient", "DivisiError",
+    "MediaArtifactChunk", "MediaReference",
+]

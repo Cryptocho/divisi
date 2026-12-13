@@ -12,23 +12,29 @@ from typing import Any, Sequence
 from .sdk import DivisiClient, DivisiError, read_grant_file
 
 
-EXAMPLES = """Examples (the candidate stays private; audition is offline):
+EXAMPLES = """Examples (keep one persistent session; candidates stay private, audition is offline):
   export DIVISI_SOCKET=/absolute/runtimeDirectory/gateway.sock
-  PYTHONPATH=python .venv/bin/python -m divisi branch create take-b --from-revision r42
-  PYTHONPATH=python .venv/bin/python -m divisi edit --branch take-b --base-revision r42 --label '滤波器微调' \\
-      --ops '[{"op":"parameter.set","target":"lead-filter/cutoff","value":12000,"unit":"Hz"}]'
-  PYTHONPATH=python .venv/bin/python -m divisi commit --branch take-b --transaction-id tx-123 --expected-head r42
-  PYTHONPATH=python .venv/bin/python -m divisi listen --branch take-b --revision r43 --params '{"signal":"mix","duration_ms":12000}'
+  PYTHONPATH=python .venv/bin/python -m divisi --accept-audio shell
+  divisi> branch create take-b --from-revision r42
+  divisi> edit --branch take-b --base-revision r42 --label '滤波器微调' --ops '[{"op":"parameter.set","target":"lead-filter/cutoff","value":12000,"unit":"Hz"}]'
+  divisi> commit --branch take-b --transaction-id <transaction-id-from-edit> --expected-head <current-head>
+  divisi> listen --branch take-b
+  divisi> analyze --branch take-b --params '{"start_frame":0,"end_frame":48000,"signal":{"kind":"probe","probe_id":"synth-id/voice/0/out"},"outputs":["metrics"]}'
 
-Without a host-issued grant, use `PYTHONPATH=python .venv/bin/python -m divisi shell`
-to keep the anonymous identity on one persistent connection. If reconnecting with
-a host grant, pass `--client-identity` plus `--grant-file` (owner-only mode 0600)
-or set DIVISI_GRANT; credentials are never persisted by the SDK or CLI.
-Outputs are UTF-8 JSON and media stays in local references, not inline data.
+Optional find/analyze/compare/render/execute/tap/focus/media operations are accepted only
+when the connected Gateway advertises the method and the active grant/media scope permits it.
+MCP `tools/list` contains only methods advertised by the live Gateway.
+
+Keep the shell open through branch/edit/commit: an anonymous identity is random per connection.
+Replace the transaction/head placeholders with values from the JSON replies. Reconnection needs
+the host-issued `--client-identity` plus `--grant-file` (owner-only mode 0600), or `DIVISI_GRANT`;
+credentials are never persisted by the SDK or CLI. UTF-8 JSON is printed; media defaults to
+scoped local references, never inline bytes.
 
 Start the MCP stdio bridge with:
   PYTHONPATH=python .venv/bin/python -m divisi.mcp
 """
+
 def _utf8_stdio() -> None:
     for stream in (sys.stdin, sys.stdout, sys.stderr):
         reconfigure = getattr(stream, "reconfigure", None)
@@ -47,6 +53,14 @@ def _json_arg(value: str, *, label: str) -> Any:
     except json.JSONDecodeError as exc:
         raise ValueError(f"invalid {label} JSON at line {exc.lineno}, column {exc.colno}: {exc.msg}") from exc
 
+def _text_arg(value: str, *, label: str) -> str:
+    if value == "-":
+        return sys.stdin.read()
+    if value.startswith("@"):
+        return Path(value[1:]).read_text(encoding="utf-8")
+    return value
+
+
 
 def _add_json_params(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--params", default="{}", metavar="JSON|@FILE|-",
@@ -62,6 +76,7 @@ def _add_commands(parser: argparse.ArgumentParser) -> None:
     create.add_argument("name")
     create.add_argument("--from-revision")
     create.add_argument("--source-branch")
+    create.add_argument("--idempotency-key")
     branch_sub.add_parser("list", help="list branches visible to this client")
 
     edit = sub.add_parser("edit", help="validate and stage ops on an explicit branch (does not publish)")
@@ -92,20 +107,27 @@ def _add_commands(parser: argparse.ArgumentParser) -> None:
     history.add_argument("--offset", type=int, default=0)
     history.add_argument("--limit", type=int, default=100)
 
-    inspect = sub.add_parser("inspect", help="inspect the project snapshot or one object")
+    inspect = sub.add_parser("inspect", help="inspect the project snapshot or stable History selection")
     inspect.add_argument("--branch")
     inspect.add_argument("--revision")
+    inspect.add_argument("--base-revision")
+    inspect.add_argument("--transaction-id")
     inspect.add_argument("--object")
     inspect.add_argument("--id")
     inspect.add_argument("--fields", help="comma-separated field paths")
+    inspect.add_argument("--selectors", metavar="JSON|@FILE|-",
+                         help="explicit History selector array for object=selection")
     inspect.add_argument("--offset", type=int, default=0)
     inspect.add_argument("--limit", type=int, default=100)
 
-    find = sub.add_parser("find", help="search using host-supported find (availability is runtime-dependent)")
-    find.add_argument("query")
-    find.add_argument("--branch")
+    find = sub.add_parser("find", help="search authorized stable IDs/names (only when Gateway advertises find)")
+    find.add_argument("query", nargs="?", default=None)
+    find.add_argument("--branch", required=True)
     find.add_argument("--revision")
-    find.add_argument("--object")
+    find.add_argument("--base-revision")
+    find.add_argument("--transaction-id")
+    find.add_argument("--entity")
+    find.add_argument("--offset", type=int, default=0)
     find.add_argument("--limit", type=int, default=100)
 
     rewind = sub.add_parser("rewind", help="create a new candidate branch from an older revision")
@@ -113,19 +135,64 @@ def _add_commands(parser: argparse.ArgumentParser) -> None:
     rewind.add_argument("--name")
     rewind.add_argument("--idempotency-key")
 
-    for command, help_text in (("listen", "request a bounded, offline audition on a branch"),
-                               ("observe", "request an authorized off-screen project view"),
-                               ("analyze", "request metrics if the connected host provides this method"),
-                               ("render", "request a render if the connected host provides this method"),
-                               ("compare", "request an aligned comparison if the host provides this method")):
+    for command, help_text in (("listen", "request a bounded offline audition (host-advertised)"),
+                               ("observe", "request an authorized off-screen view (host-advertised)"),
+                               ("analyze", "analyze an authorized snapshot (P2c method; host-advertised)")):
         cmd = sub.add_parser(command, help=help_text)
-        cmd.add_argument("--branch")
+        cmd.add_argument("--branch", required=True)
         cmd.add_argument("--revision")
         _add_json_params(cmd)
+
+    render = sub.add_parser("render", help="request a grant-authorized export (only when Gateway advertises render)")
+    render.add_argument("--branch")
+    render.add_argument("--revision")
+    _add_json_params(render)
+
+    compare = sub.add_parser("compare", help="compare authorized snapshots/previews (only when Gateway advertises compare)")
+    _add_json_params(compare)
+
+    execute = sub.add_parser("execute", help="request sandbox proposals only (requires an advertised method and grant)")
+    execute.add_argument("--branch", required=True)
+    execute.add_argument("--base-revision", required=True)
+    execute.add_argument("--source", required=True, metavar="TEXT|@FILE|-",
+                         help="Python source text, a UTF-8 @FILE, or - for stdin")
+    execute.add_argument("--context", metavar="JSON|@FILE",
+                         help="optional JSON object supplied as sandbox context")
+    execute.add_argument("--idempotency-key")
 
     monitor = sub.add_parser("monitor", help="poll authorized gateway events (requires host shared-monitor grant)")
     monitor.add_argument("--after-sequence", type=int)
     monitor.add_argument("--limit", type=int, default=100)
+
+    focus = sub.add_parser("focus", help="share an explicit focus range; does not move transport (host/grant-gated)")
+    focus.add_argument("--branch", required=True)
+    focus.add_argument("--revision", required=True)
+    focus.add_argument("--start-frame", type=int, required=True)
+    focus.add_argument("--end-frame", type=int, required=True)
+    focus.add_argument("--track-id")
+
+    tap = sub.add_parser("tap", help="bounded shared-monitor realtime capture (only when Live tap methods are advertised)")
+    tap_sub = tap.add_subparsers(dest="tap_action", required=True)
+    tap_start = tap_sub.add_parser("start", help="start an owner-scoped capture (requires --accept-audio and host availability)")
+    tap_start.add_argument("--branch", required=True)
+    tap_start.add_argument("--revision", required=True)
+    tap_start.add_argument("--source-id", required=True)
+    tap_start.add_argument("--duration-ms", required=True, type=int)
+    tap_start.add_argument("--idempotency-key")
+    tap_poll = tap_sub.add_parser("poll", help="read one bounded sample page")
+    tap_poll.add_argument("tap_id")
+    tap_poll.add_argument("--offset", type=int, default=0)
+    tap_poll.add_argument("--limit", type=int, default=1024)
+    tap_cancel = tap_sub.add_parser("cancel", help="cancel an owned realtime tap")
+    tap_cancel.add_argument("tap_id")
+
+    media = sub.add_parser("media", help="retrieve inline artifact chunks only when negotiated and advertised")
+    media_sub = media.add_subparsers(dest="media_action", required=True)
+    chunk = media_sub.add_parser("chunk", help="fetch one Base64 chunk (explicit --inline-audio or --inline-images opt-in)")
+    chunk.add_argument("job_id")
+    chunk.add_argument("artifact_id")
+    chunk.add_argument("--offset", type=int, default=0)
+    chunk.add_argument("--max-bytes", type=int, default=512 * 1024)
 
     diff = sub.add_parser("diff", help="compare two authorized immutable revisions")
     diff.add_argument("--branch", required=True)
@@ -161,6 +228,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--socket", help="absolute gateway.sock path (default: DIVISI_SOCKET)")
     parser.add_argument("--client-identity", help="host-issued identity bound to a grant; omitted identities are random")
     parser.add_argument("--grant-file", help="read a host-issued grant from an owner-only UTF-8 file (mode 0600)")
+    parser.add_argument("--accept-audio", action="store_true",
+                        help="declare audio reception ability; defaults to local file references, not inline bytes")
+    parser.add_argument("--accept-images", action="store_true",
+                        help="declare image reception ability; defaults to local file references, not inline bytes")
+    parser.add_argument("--inline-audio", action="store_true",
+                        help="explicitly negotiate inline audio artifact chunks")
+    parser.add_argument("--inline-images", action="store_true",
+                        help="explicitly negotiate inline image artifact chunks")
     _add_commands(parser)
     return parser
 
@@ -170,7 +245,8 @@ def _run(client: DivisiClient, args: argparse.Namespace) -> Any:
     if command == "branch":
         if args.branch_action == "create":
             return client.branch(args.name, from_revision=args.from_revision,
-                                 source_branch=args.source_branch, private=True)
+                                 source_branch=args.source_branch, private=True,
+                                 idempotency_key=args.idempotency_key)
         return client.branches()
     if command == "edit":
         ops = _json_arg(args.ops, label="ops")
@@ -193,11 +269,19 @@ def _run(client: DivisiClient, args: argparse.Namespace) -> Any:
         return client.history(args.branch, offset=args.offset, limit=args.limit)
     if command == "inspect":
         fields = [part.strip() for part in args.fields.split(",") if part.strip()] if args.fields else None
-        return client.inspect(branch=args.branch, revision=args.revision, object=args.object,
-                              id=args.id, fields=fields, offset=args.offset, limit=args.limit)
+        selectors = _json_arg(args.selectors, label="selectors") if args.selectors else None
+        if selectors is not None and (not isinstance(selectors, list) or
+                                      any(not isinstance(item, dict) for item in selectors)):
+            raise ValueError("--selectors must decode to a JSON array of History selector objects")
+        return client.inspect(
+            branch=args.branch, revision=args.revision, base_revision=args.base_revision,
+            transaction_id=args.transaction_id, object=args.object, id=args.id,
+            fields=fields, selectors=selectors, offset=args.offset, limit=args.limit,
+        )
     if command == "find":
         return client.find(args.query, branch=args.branch, revision=args.revision,
-                           object=args.object, limit=args.limit)
+                           base_revision=args.base_revision, transaction_id=args.transaction_id,
+                           entity=args.entity, offset=args.offset, limit=args.limit)
     if command == "rewind":
         return client.rewind(args.revision, name=args.name, idempotency_key=args.idempotency_key)
     if command in {"listen", "observe", "analyze"}:
@@ -209,7 +293,7 @@ def _run(client: DivisiClient, args: argparse.Namespace) -> Any:
         options.pop("branch", None)
         options.pop("revision", None)
         return getattr(client, command)(branch=args.branch, revision=args.revision, **options)
-    if command in {"render", "compare"}:
+    if command == "render":
         options = _json_arg(args.params, label="params")
         if not isinstance(options, dict):
             raise ValueError("--params must decode to a JSON object")
@@ -217,7 +301,20 @@ def _run(client: DivisiClient, args: argparse.Namespace) -> Any:
             options.setdefault("branch", args.branch)
         if args.revision is not None:
             options.setdefault("revision", args.revision)
-        return getattr(client, command)(**options)
+        if not options.get("branch"):
+            raise ValueError("render requires --branch or branch in --params")
+        return client.render(**options)
+    if command == "compare":
+        options = _json_arg(args.params, label="params")
+        if not isinstance(options, dict):
+            raise ValueError("--params must decode to a JSON object")
+        return client.compare(**options)
+    if command == "execute":
+        source = _text_arg(args.source, label="source")
+        context = _json_arg(args.context, label="context") if args.context is not None else None
+        return client.execute(branch=args.branch, base_revision=args.base_revision,
+                              source=source, context=context,
+                              idempotency_key=args.idempotency_key)
     if command == "monitor":
         return client.monitor(after_sequence=args.after_sequence, limit=args.limit)
     if command == "diff":
@@ -225,6 +322,23 @@ def _run(client: DivisiClient, args: argparse.Namespace) -> Any:
                            offset=args.offset, limit=args.limit)
     if command in {"undo", "redo"}:
         return getattr(client, command)(args.branch)
+    if command == "focus":
+        return client.focus(branch=args.branch, revision=args.revision,
+                            start_frame=args.start_frame, end_frame=args.end_frame,
+                            track_id=args.track_id)
+    if command == "tap":
+        if args.tap_action == "start":
+            return client.tap_start(branch=args.branch, revision=args.revision,
+                                    source_id=args.source_id, duration_ms=args.duration_ms,
+                                    idempotency_key=args.idempotency_key)
+        if args.tap_action == "poll":
+            return client.tap_poll(args.tap_id, offset=args.offset, limit=args.limit)
+        if args.tap_action == "cancel":
+            return client.tap_cancel(args.tap_id)
+    if command == "media":
+        if args.media_action == "chunk":
+            return client.media_chunk(args.job_id, args.artifact_id, offset=args.offset,
+                                      max_bytes=args.max_bytes).as_json()
     if command in {"request", "rpc"}:
         params = _json_arg(args.params, label="params")
         if not isinstance(params, dict):
@@ -273,6 +387,17 @@ def _shell(client: DivisiClient, action_parser: argparse.ArgumentParser) -> int:
     return 0
 
 
+def _client_capabilities(args: argparse.Namespace) -> dict[str, bool] | None:
+    caps: dict[str, bool] = {}
+    if args.accept_audio or args.inline_audio:
+        caps["audio"] = True
+    if args.accept_images or args.inline_images:
+        caps["image"] = True
+    if args.inline_audio or args.inline_images:
+        caps["inline_media"] = True
+    return caps or None
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     _utf8_stdio()
     parser = build_parser()
@@ -281,7 +406,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         action_parser = build_action_parser()
     try:
         grant = read_grant_file(args.grant_file) if args.grant_file else None
-        with DivisiClient(args.socket, client_identity=args.client_identity, grant=grant) as client:
+        with DivisiClient(args.socket, client_identity=args.client_identity, grant=grant,
+                          capabilities=_client_capabilities(args)) as client:
             if args.command == "shell":
                 return _shell(client, action_parser)
             _print_json(_run(client, args))

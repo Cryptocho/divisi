@@ -42,66 +42,182 @@ def _schema(properties: Mapping[str, Any] | None = None, required: Sequence[str]
 
 _STRING = {"type": "string"}
 _INT = {"type": "integer", "minimum": 0}
+_UINT64 = {"type": "integer", "minimum": 0, "maximum": 18446744073709551615}
 _JSON = {}
+
+_NONEMPTY = {"type": "string", "minLength": 1}
+_IDEMPOTENCY_KEY = {"type": "string", "minLength": 1, "maxLength": 128}
+_PROBE_ID = {"type": "string", "minLength": 1, "maxLength": 256}
+_ANALYSIS_SIGNAL = {"oneOf": [
+    _schema({"kind": {"const": "master"}}, ("kind",)),
+    _schema({"kind": {"const": "track"}, "track_id": _NONEMPTY,
+             "solo": {"type": "boolean"}}, ("kind", "track_id", "solo")),
+    _schema({"kind": {"const": "track"},
+             "track_ids": {"type": "array", "minItems": 1, "maxItems": 64,
+                           "uniqueItems": True, "items": _NONEMPTY},
+             "solo": {"const": True}}, ("kind", "track_ids", "solo")),
+    _schema({"kind": {"const": "bus"}, "bus_id": _NONEMPTY,
+             "solo": {"type": "boolean"}}, ("kind", "bus_id", "solo")),
+    _schema({"kind": {"const": "device"}, "device_id": _NONEMPTY,
+             "stage": {"type": "string", "enum": ["before", "after"]},
+             "solo": {"type": "boolean"}}, ("kind", "device_id", "stage", "solo")),
+    _schema({"kind": {"const": "probe"}, "probe_id": _PROBE_ID}, ("kind", "probe_id")),
+]}
+_ANALYSIS_PROPERTIES: dict[str, Any] = {
+    "signal": _ANALYSIS_SIGNAL,
+    "idempotency_key": _IDEMPOTENCY_KEY,
+    "start_frame": _INT, "end_frame": _INT,
+    "include_reference": {"type": "boolean"},
+    "channel": {"type": "string", "enum": ["stereo", "left", "right", "mid", "side"]},
+    "sample_rate": {"type": "integer", "minimum": 8000, "maximum": 96000},
+    "gain_db": {"type": "number", "minimum": -60, "maximum": 12},
+    "format": {"type": "string", "enum": ["float32", "pcm16", "pcm24", "pcm32"]},
+    "outputs": {"type": "array", "items": {"type": "string",
+        "enum": ["audio", "metrics", "routing", "envelope", "midi", "automation"]}},
+    "views": {"type": "array", "items": {"type": "string",
+        "enum": ["waveform", "spectrum", "spectrogram", "phase", "piano_roll",
+                 "automation", "device_chain", "mixer"]}},
+    "taps": {"type": "array", "maxItems": 16, "items": _PROBE_ID},
+    "tap_preview_points": {"type": "integer", "minimum": 0, "maximum": 512},
+    "analysis": _schema({
+        "fft_size": {"type": "integer", "minimum": 256, "maximum": 32768},
+        "fft_hop_size": {"type": "integer", "minimum": 1, "maximum": 32768},
+        "level_window_ms": {"type": "integer", "minimum": 1, "maximum": 10000},
+    }),
+    "width": {"type": "integer", "minimum": 320, "maximum": 4096},
+    "height": {"type": "integer", "minimum": 200, "maximum": 4096},
+    "seed": _UINT64,
+}
+_COMPARE_MEMBER = {"oneOf": [
+    _schema({"branch": _NONEMPTY, "revision": _NONEMPTY}, ("branch", "revision")),
+    _schema({"branch": _NONEMPTY, "base_revision": _NONEMPTY,
+             "transaction_id": _NONEMPTY}, ("branch", "base_revision", "transaction_id")),
+]}
+_COMPARE_PROPERTIES = dict(_ANALYSIS_PROPERTIES)
+_COMPARE_PROPERTIES.update({
+    "members": {"type": "array", "minItems": 2, "maxItems": 3, "items": _COMPARE_MEMBER},
+    "match": _schema({
+        "enabled": {"type": "boolean"},
+        "true_peak_ceiling_dbtp": {"type": "number"},
+        "silence_gate_lufs": {"type": "number"},
+        "minimum_window_ms": {"type": "integer", "minimum": 1, "maximum": 10000},
+    }, ("enabled",)),
+    "difference": _schema({
+        "reference_index": _INT, "candidate_index": _INT,
+        "reference_start_frame": _INT, "candidate_start_frame": _INT,
+        "frame_count": {"type": "integer", "minimum": 1},
+        "candidate_gain": {"type": "number", "minimum": 0, "maximum": 4},
+        "sign": {"type": "string", "enum": ["reference_minus_candidate", "candidate_minus_reference"]},
+    }, ("reference_index", "candidate_index", "reference_start_frame",
+        "candidate_start_frame", "frame_count", "candidate_gain", "sign")),
+})
+_RENDER_SCHEMA = _schema({
+    "branch": _NONEMPTY, "revision": _NONEMPTY, "idempotency_key": _IDEMPOTENCY_KEY,
+    "start_frame": _INT, "end_frame": _INT, "name": _NONEMPTY,
+    "mix": {"type": "boolean"}, "stems": {"type": "string", "enum": ["dry", "wet", "both"]},
+    "buses": {"type": "boolean"}, "returns": {"type": "boolean"}, "midi": {"type": "boolean"},
+    "track_ids": {"type": "array", "items": _NONEMPTY},
+    "tail": _schema({
+        "mode": {"type": "string", "enum": ["none", "fixed_frames", "below_threshold"]},
+        "frames": _INT, "max_frames": _INT, "threshold_db": {"type": "number"},
+        "quiet_frames": _INT,
+    }, ("mode",)),
+}, ("branch", "start_frame", "end_frame", "name"))
+
 _TOOL_SPECS: dict[str, tuple[str, str, dict[str, Any]]] = {
-    "inspect": ("inspect", "Inspect authorized project or object data at a revision.", _schema({
-        "branch": _STRING, "revision": _STRING, "object": _STRING, "id": _STRING,
-        "fields": {"type": "array", "items": _STRING}, "offset": _INT, "limit": _INT,
+    "inspect": ("inspect", "Inspect authorized snapshot/object data or explicit History selections.", _schema({
+        "branch": _NONEMPTY, "revision": _NONEMPTY, "base_revision": _NONEMPTY,
+        "transaction_id": _NONEMPTY, "object": _STRING, "id": _STRING,
+        "fields": {"type": "array", "items": _NONEMPTY},
+        "selectors": {"type": "array", "maxItems": 1000, "items": _schema({
+            "entity": _NONEMPTY, "id": _NONEMPTY, "field": _NONEMPTY,
+            "key": _STRING, "parent_id": _STRING, "interval_start": _JSON,
+            "interval_end": _JSON,
+        }, ("entity", "id", "field"))},
+        "offset": _INT, "limit": {"type": "integer", "minimum": 1, "maximum": 1000},
     })),
-    "find": ("find", "Search project objects (only when the connected host advertises it).", _schema({
-        "query": _STRING, "branch": _STRING, "revision": _STRING, "object": _STRING, "limit": _INT,
-    }, ("query",))),
+    "find": ("find", "Search stable object IDs/names in an authorized committed or staged preview.", _schema({
+        "branch": _NONEMPTY, "revision": _NONEMPTY, "base_revision": _NONEMPTY,
+        "transaction_id": _NONEMPTY, "query": _STRING, "entity": _NONEMPTY,
+        "offset": _INT, "limit": {"type": "integer", "minimum": 1, "maximum": 1000},
+    }, ("branch",))),
     "branch": ("branch", "Create a private candidate branch; never switches the active mix.", _schema({
-        "name": _STRING, "from_revision": _STRING, "source_branch": _STRING,
-        "idempotency_key": _STRING,
+        "name": _NONEMPTY, "from_revision": _NONEMPTY, "source_branch": _NONEMPTY,
+        "idempotency_key": _IDEMPOTENCY_KEY,
     }, ("name",))),
     "branches": ("branches", "List branches visible to this session.", _schema()),
     "edit": ("edit", "Validate and stage operations on a private candidate branch.", _schema({
-        "branch": _STRING, "base_revision": _STRING,
+        "branch": _NONEMPTY, "base_revision": _NONEMPTY,
         "ops": {"type": "array", "items": {"type": "object"}},
-        "label": _STRING, "idempotency_key": _STRING,
+        "label": _STRING, "idempotency_key": _IDEMPOTENCY_KEY,
     }, ("branch", "base_revision", "ops"))),
     "commit": ("commit", "Commit a staged candidate transaction on its explicit branch.", _schema({
-        "branch": _STRING, "transaction_id": _STRING, "expected_head": _STRING,
-        "idempotency_key": _STRING,
+        "branch": _NONEMPTY, "transaction_id": _NONEMPTY, "expected_head": _NONEMPTY,
+        "idempotency_key": _IDEMPOTENCY_KEY,
     }, ("branch", "transaction_id", "expected_head"))),
     "merge": ("merge", "Merge an authorized candidate revision into an explicit target.", _schema({
-        "source_branch": _STRING, "source_revision": _STRING, "target_branch": _STRING,
-        "expected_head": _STRING, "base_revision": _STRING,
+        "source_branch": _NONEMPTY, "source_revision": _NONEMPTY, "target_branch": _NONEMPTY,
+        "expected_head": _NONEMPTY, "base_revision": _NONEMPTY,
         "selections": {"type": "array", "items": {"type": "object"}},
-        "label": _STRING, "idempotency_key": _STRING,
+        "label": _STRING, "idempotency_key": _IDEMPOTENCY_KEY,
     }, ("source_branch", "source_revision", "target_branch", "expected_head"))),
     "history": ("history", "List immutable revision metadata for an authorized branch.", _schema({
-        "branch": _STRING, "offset": _INT, "limit": _INT,
+        "branch": _NONEMPTY, "offset": _INT, "limit": {"type": "integer", "minimum": 1, "maximum": 1000},
     })),
-    "rewind": ("rewind", "Create a new candidate branch from an older revision; never rewrite history.", _schema({
-        "revision": _STRING, "name": _STRING, "idempotency_key": _STRING,
+    "rewind": ("rewind", "Create a candidate branch from an older revision; never rewrite history.", _schema({
+        "revision": _NONEMPTY, "name": _NONEMPTY, "idempotency_key": _IDEMPOTENCY_KEY,
     }, ("revision",))),
     "diff": ("diff", "Compare two authorized immutable revisions.", _schema({
-        "branch": _STRING, "base_revision": _STRING, "candidate_revision": _STRING,
-        "offset": _INT, "limit": _INT,
+        "branch": _NONEMPTY, "base_revision": _NONEMPTY, "candidate_revision": _NONEMPTY,
+        "offset": _INT, "limit": {"type": "integer", "minimum": 1, "maximum": 1000},
     }, ("branch", "base_revision", "candidate_revision"))),
-    "undo": ("undo", "Append a reverse commit to an authorized writable branch.", _schema({"branch": _STRING})),
-    "redo": ("redo", "Append a forward commit to an authorized writable branch.", _schema({"branch": _STRING})),
+    "undo": ("undo", "Append a reverse commit to an authorized writable branch.", _schema({"branch": _NONEMPTY})),
+    "redo": ("redo", "Append a forward commit to an authorized writable branch.", _schema({"branch": _NONEMPTY})),
     "listen": ("listen", "Request a bounded offline audition for an authorized snapshot.", _schema({
-        "branch": _STRING, "revision": _STRING, "signal": _STRING, "device_id": _STRING,
+        "branch": _NONEMPTY, "revision": _NONEMPTY, "signal": _STRING, "device_id": _NONEMPTY,
         "stage": _STRING, "duration_ms": {"type": "number", "minimum": 0},
-        "start_frame": _INT, "end_frame": _INT, "sample_rate": _INT,
+        "start_frame": _INT, "end_frame": _INT, "sample_rate": {"type": "integer", "minimum": 1},
         "format": _STRING, "channels": _STRING, "options": {"type": "object"},
     }, ("branch",), additional=True)),
     "observe": ("observe", "Request an off-screen view of an authorized snapshot.", _schema({
-        "branch": _STRING, "revision": _STRING, "view": _STRING, "start": _JSON,
+        "branch": _NONEMPTY, "revision": _NONEMPTY, "view": _STRING, "start": _JSON,
         "end": _JSON, "width": _INT, "height": _INT, "options": {"type": "object"},
     }, ("branch",), additional=True)),
-    "analyze": ("analyze", "Request analysis only if the connected host advertises it.", _schema({}, additional=True)),
+    "analyze": ("analyze", "Analyze one immutable snapshot/window with a caller idempotency key and offline Graph taps.",
+                _schema({"branch": _NONEMPTY, "revision": _NONEMPTY, **_ANALYSIS_PROPERTIES},
+                        ("branch", "start_frame", "end_frame"))),
     "monitor": ("gateway.monitor.poll", "Poll authorized gateway events (requires a shared-monitor grant).", _schema({
         "after_sequence": _INT, "limit": {"type": "integer", "minimum": 1, "maximum": 100},
     })),
-    "render": ("render", "Request a render only if the connected host advertises it.", _schema({}, additional=True)),
-    "compare": ("compare", "Request a comparison only if the connected host advertises it.", _schema({}, additional=True)),
-    "observation.status": ("observation.status", "Get owner-scoped observation job status.", _schema({"observation_id": _STRING}, ("observation_id",))),
-    "observation.get": ("observation.get", "Get a completed owner-scoped observation result.", _schema({"observation_id": _STRING}, ("observation_id",))),
-    "observation.cancel": ("observation.cancel", "Cancel an owner-scoped observation job.", _schema({"observation_id": _STRING}, ("observation_id",))),
+    "render": ("render", "Request an authorized export without client-provided paths.", _RENDER_SCHEMA),
+    "execute": ("execute", "Request idempotent sandbox proposals only; this never stages or commits.", _schema({
+        "branch": _NONEMPTY, "base_revision": _NONEMPTY, "idempotency_key": _IDEMPOTENCY_KEY,
+        "source": {"type": "string", "maxLength": 16384},
+        "context": _schema({}, additional=True),
+    }, ("branch", "base_revision", "source"))),
+    "compare": ("compare", "Compare 2–3 authorized immutable branches/previews in one aligned window.",
+                _schema(_COMPARE_PROPERTIES, ("members", "start_frame", "end_frame"))),
+    "tap.start": ("tap.start", "Start a bounded idempotent Live tap on the exact shared-monitor branch/revision.", _schema({
+        "branch": _NONEMPTY, "revision": _NONEMPTY, "source_id": _NONEMPTY,
+        "duration_ms": {"type": "integer", "minimum": 1, "maximum": 5000},
+        "idempotency_key": _IDEMPOTENCY_KEY,
+    }, ("branch", "revision", "source_id", "duration_ms"))),
+    "tap.poll": ("tap.poll", "Read an owner-scoped bounded Live tap sample page.", _schema({
+        "tap_id": _NONEMPTY, "offset": {"type": "integer", "minimum": 0, "maximum": 262144},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 4096},
+    }, ("tap_id",))),
+    "tap.cancel": ("tap.cancel", "Cancel an owner-scoped Live tap.", _schema({"tap_id": _NONEMPTY}, ("tap_id",))),
+    "focus": ("gateway.focus", "Publish an explicit focus range to a shared monitor; never moves transport.", _schema({
+        "branch": _NONEMPTY, "revision": _NONEMPTY, "start_frame": _INT,
+        "end_frame": _INT, "track_id": _NONEMPTY,
+    }, ("branch", "revision", "start_frame", "end_frame"))),
+    "media.chunk": ("media.chunk", "Fetch one bounded inline artifact chunk after capability opt-in.", _schema({
+        "job_id": _NONEMPTY, "artifact_id": _NONEMPTY, "offset": _INT,
+        "max_bytes": {"type": "integer", "minimum": 1, "maximum": 524288},
+    }, ("job_id", "artifact_id", "offset", "max_bytes"))),
+    "observation.status": ("observation.status", "Get owner-scoped observation job status.", _schema({"observation_id": _NONEMPTY}, ("observation_id",))),
+    "observation.get": ("observation.get", "Get a completed owner-scoped observation result.", _schema({"observation_id": _NONEMPTY}, ("observation_id",))),
+    "observation.cancel": ("observation.cancel", "Cancel an owner-scoped observation job.", _schema({"observation_id": _NONEMPTY}, ("observation_id",))),
 }
 
 
@@ -141,9 +257,21 @@ class MCPBridge:
         supported = self.client._methods
         if supported is None:
             return []
+        caps = self.client.negotiated_capabilities
+        scope = self.client.scope
+        shared_monitor = bool(scope.get("shared_monitor", False))
+        audio_tap = bool(caps.get("audio", False) and shared_monitor and
+                         scope.get("audio_media_allowed", False))
+        inline_media = bool(caps.get("inline_media", False))
         tools: list[dict[str, Any]] = []
         for name, (method, description, schema) in _TOOL_SPECS.items():
             if method not in supported:
+                continue
+            if name.startswith("tap.") and not audio_tap:
+                continue
+            if name == "media.chunk" and not inline_media:
+                continue
+            if method in {"gateway.focus", "gateway.monitor.poll"} and not shared_monitor:
                 continue
             tools.append({"name": name, "description": description, "inputSchema": schema})
         return tools
@@ -238,58 +366,88 @@ class MCPBridge:
     def _invoke_sync(self, name: str, args: Mapping[str, Any]) -> Any:
         method, _, _ = _TOOL_SPECS[name]
         if name == "branch":
-            return self.client.branch(str(args["name"]), from_revision=args.get("from_revision"),
+            return self.client.branch(args["name"], from_revision=args.get("from_revision"),
                                       source_branch=args.get("source_branch"), private=True,
                                       idempotency_key=args.get("idempotency_key"))
         if name == "edit":
-            return self.client.edit(str(args["branch"]), str(args["base_revision"]), args["ops"],
+            return self.client.edit(args["branch"], args["base_revision"], args["ops"],
                                     label=args.get("label", "Agent edit"),
                                     idempotency_key=args.get("idempotency_key"))
         if name == "commit":
-            return self.client.commit(str(args["branch"]), str(args["transaction_id"]),
-                                      str(args["expected_head"]), idempotency_key=args.get("idempotency_key"))
+            return self.client.commit(args["branch"], args["transaction_id"], args["expected_head"],
+                                      idempotency_key=args.get("idempotency_key"))
         if name == "merge":
-            return self.client.merge(str(args["source_branch"]), str(args["source_revision"]),
-                                     str(args["target_branch"]), str(args["expected_head"]),
+            return self.client.merge(args["source_branch"], args["source_revision"],
+                                     args["target_branch"], args["expected_head"],
                                      base_revision=args.get("base_revision"), selections=args.get("selections"),
                                      label=args.get("label"), idempotency_key=args.get("idempotency_key"))
         if name == "rewind":
-            return self.client.rewind(str(args["revision"]), name=args.get("name"),
+            return self.client.rewind(args["revision"], name=args.get("name"),
                                       idempotency_key=args.get("idempotency_key"))
         if name == "history":
             return self.client.history(args.get("branch"), offset=args.get("offset", 0), limit=args.get("limit", 100))
         if name == "inspect":
-            return self.client.inspect(branch=args.get("branch"), revision=args.get("revision"),
-                                       object=args.get("object"), id=args.get("id"), fields=args.get("fields"),
-                                       offset=args.get("offset", 0), limit=args.get("limit", 100))
+            return self.client.inspect(
+                branch=args.get("branch"), revision=args.get("revision"),
+                base_revision=args.get("base_revision"), transaction_id=args.get("transaction_id"),
+                object=args.get("object"), id=args.get("id"), fields=args.get("fields"),
+                selectors=args.get("selectors"), offset=args.get("offset", 0),
+                limit=args.get("limit", 100),
+            )
         if name == "find":
-            return self.client.find(str(args["query"]), branch=args.get("branch"), revision=args.get("revision"),
-                                    object=args.get("object"), limit=args.get("limit", 100))
+            return self.client.find(
+                args.get("query"), branch=args["branch"], revision=args.get("revision"),
+                base_revision=args.get("base_revision"), transaction_id=args.get("transaction_id"),
+                entity=args.get("entity"), offset=args.get("offset", 0), limit=args.get("limit", 100),
+            )
         if name == "branches":
             return self.client.branches()
         if name == "diff":
-            return self.client.diff(str(args["branch"]), str(args["base_revision"]),
-                                    str(args["candidate_revision"]), offset=args.get("offset", 0),
-                                    limit=args.get("limit", 100))
+            return self.client.diff(args["branch"], args["base_revision"], args["candidate_revision"],
+                                    offset=args.get("offset", 0), limit=args.get("limit", 100))
         if name in {"undo", "redo"}:
             return getattr(self.client, name)(args.get("branch"))
         if name == "listen":
-            branch = args.pop("branch")
-            revision = args.pop("revision", None)
-            return self.client.listen(branch=branch, revision=revision, **args)
+            options = dict(args)
+            branch = options.pop("branch")
+            revision = options.pop("revision", None)
+            return self.client.listen(branch=branch, revision=revision, **options)
         if name == "observe":
-            branch = args.pop("branch")
-            revision = args.pop("revision", None)
-            return self.client.observe(branch=branch, revision=revision, **args)
+            options = dict(args)
+            branch = options.pop("branch")
+            revision = options.pop("revision", None)
+            return self.client.observe(branch=branch, revision=revision, **options)
         if name == "analyze":
-            return self.client.analyze(branch=args.get("branch", ""), revision=args.get("revision"),
-                                       **{k: v for k, v in args.items() if k not in {"branch", "revision"}})
+            options = {key: value for key, value in args.items() if key not in {"branch", "revision"}}
+            return self.client.analyze(branch=args["branch"], revision=args.get("revision"), **options)
         if name == "monitor":
             return self.client.monitor(after_sequence=args.get("after_sequence"), limit=args.get("limit", 100))
-        if name in {"render", "compare"}:
-            return getattr(self.client, name)(**dict(args))
+        if name == "render":
+            return self.client.render(**dict(args))
+        if name == "execute":
+            return self.client.execute(branch=args["branch"], base_revision=args["base_revision"],
+                                       source=args["source"], context=args.get("context"),
+                                       idempotency_key=args.get("idempotency_key"))
+        if name == "compare":
+            return self.client.compare(**dict(args))
+        if name == "tap.start":
+            return self.client.tap_start(branch=args["branch"], revision=args["revision"],
+                                         source_id=args["source_id"], duration_ms=args["duration_ms"],
+                                         idempotency_key=args.get("idempotency_key"))
+        if name == "tap.poll":
+            return self.client.tap_poll(args["tap_id"], offset=args.get("offset", 0),
+                                        limit=args.get("limit", 1024))
+        if name == "tap.cancel":
+            return self.client.tap_cancel(args["tap_id"])
+        if name == "focus":
+            return self.client.focus(branch=args["branch"], revision=args["revision"],
+                                     start_frame=args["start_frame"], end_frame=args["end_frame"],
+                                     track_id=args.get("track_id"))
+        if name == "media.chunk":
+            return self.client.media_chunk(args["job_id"], args["artifact_id"],
+                                           offset=args["offset"], max_bytes=args["max_bytes"]).as_json()
         if name.startswith("observation."):
-            observation_id = str(args["observation_id"])
+            observation_id = args["observation_id"]
             return {"status": self.client.observation_status, "get": self.client.observation_get,
                     "cancel": self.client.observation_cancel}[name.split(".", 1)[1]](observation_id)
         return self.client.raw(method, args)
@@ -454,10 +612,18 @@ class MCPBridge:
             await asyncio.gather(*self._tasks, return_exceptions=True)
 
 
-async def _run(socket_path: str | None, grant: str | None, client_identity: str | None) -> None:
+async def _run(socket_path: str | None, grant: str | None, client_identity: str | None, *,
+               accept_audio: bool = False, accept_images: bool = False,
+               inline_audio: bool = False, inline_images: bool = False) -> None:
+    capabilities = {
+        "audio": accept_audio or inline_audio,
+        "image": accept_images or inline_images,
+        "structured_data": True,
+        "local_file_refs": True,
+        "inline_media": inline_audio or inline_images,
+    }
     client = DivisiClient(socket_path, client_identity=client_identity, grant=grant,
-                          capabilities={"audio": False, "image": False,
-                                        "structured_data": True, "local_file_refs": True})
+                          capabilities=capabilities)
     bridge = MCPBridge(client)
     try:
         await bridge.run()
@@ -471,10 +637,20 @@ def main(argv: Sequence[str] | None = None) -> int:
                         help="absolute gateway.sock path (default: DIVISI_SOCKET)")
     parser.add_argument("--client-identity", help="host-issued identity bound to a grant; omitted identities are random")
     parser.add_argument("--grant-file", help="read a host-issued grant from an owner-only UTF-8 file (mode 0600)")
+    parser.add_argument("--accept-audio", action="store_true",
+                        help="declare ability to receive authorized audio references")
+    parser.add_argument("--accept-images", action="store_true",
+                        help="declare ability to receive authorized image references")
+    parser.add_argument("--inline-audio", action="store_true",
+                        help="explicitly negotiate inline audio chunks (otherwise references only)")
+    parser.add_argument("--inline-images", action="store_true",
+                        help="explicitly negotiate inline image chunks (otherwise references only)")
     args = parser.parse_args(argv)
     try:
         grant = read_grant_file(args.grant_file) if args.grant_file else None
-        asyncio.run(_run(args.socket, grant, args.client_identity))
+        asyncio.run(_run(args.socket, grant, args.client_identity,
+                         accept_audio=args.accept_audio, accept_images=args.accept_images,
+                         inline_audio=args.inline_audio, inline_images=args.inline_images))
         return 0
     except (ValueError, OSError) as exc:
         print(f"divisi.mcp: {exc}", file=sys.stderr)

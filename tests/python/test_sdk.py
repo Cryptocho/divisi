@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import os
 import socket
@@ -15,7 +17,9 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT / "python") not in sys.path:
     sys.path.insert(0, str(ROOT / "python"))
 
-from divisi.sdk import DivisiClient, DivisiError, read_grant_file  # noqa: E402
+from divisi.sdk import (
+    AnalysisSignal, CompareMember, DivisiClient, DivisiError, read_grant_file,
+)  # noqa: E402
 
 
 class SocketGatewayMock:
@@ -23,9 +27,10 @@ class SocketGatewayMock:
 
     def __init__(self, handler: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
                  methods: list[str] | None = None, *, expected_identity: str | None = None,
-                 expected_grant: str | None = None):
+                 expected_grant: str | None = None, scope: dict[str, Any] | None = None):
         self.expected_identity = expected_identity
         self.expected_grant = expected_grant
+        self.scope = scope
         self.temp = tempfile.TemporaryDirectory(prefix="divisi-gw-")
         self.path = str(Path(self.temp.name) / "gateway.sock")
         self.methods = methods or ["branch", "edit", "commit", "inspect", "listen",
@@ -44,7 +49,6 @@ class SocketGatewayMock:
         self.listener.settimeout(0.1)
         self.thread = threading.Thread(target=self._serve, daemon=True)
         self.thread.start()
-
     def _record(self, request: dict[str, Any]) -> None:
         method = str(request.get("method"))
         with self._lock:
@@ -74,6 +78,8 @@ class SocketGatewayMock:
                     "session_id": "session-test", "client_id": "client-test",
                     "capabilities": params["capabilities"], "methods": self.methods,
                 }
+                if self.scope is not None:
+                    result["scope"] = self.scope
                 response = {"jsonrpc": "2.0", "id": request["id"], "result": result}
         elif method in {"$/cancelRequest", "notifications/cancelled"}:
             self.cancel_event.set()
@@ -174,7 +180,8 @@ class SDKTests(unittest.TestCase):
             methods = [r["method"] for r in gateway.requests]
             self.assertEqual(methods.count("gateway.handshake"), 1)
             self.assertEqual(gateway.requests[0]["params"]["capabilities"], {
-                "audio": False, "image": False, "structured_data": True, "local_file_refs": True,
+                "audio": False, "image": False, "structured_data": True,
+                "local_file_refs": True, "inline_media": False,
             })
             branch_request = next(r for r in gateway.requests if r["method"] == "branch")
             edit_request = next(r for r in gateway.requests if r["method"] == "edit")
@@ -189,7 +196,7 @@ class SDKTests(unittest.TestCase):
                 return {"error": {"code": -32000, "message": "stale", "data": {
                     "code": "STALE_REVISION", "current_head": "r9"}}}
             return {"result": {"media_ref": {"path": "/private/cache/a.wav", "mime_type": "audio/wav"},
-                               "audio_base64": "secret"}}
+                               "audio_base64": "secret", "data_base64": "secret"}}
 
         with SocketGatewayMock(handler) as gateway:
             with DivisiClient(gateway.path) as client:
@@ -200,6 +207,7 @@ class SDKTests(unittest.TestCase):
                 media = client.call("media")
                 self.assertEqual(media["media_ref"]["path"], "/private/cache/a.wav")
                 self.assertNotIn("audio_base64", media)
+                self.assertNotIn("data_base64", media)
                 self.assertTrue(media["inline_media_omitted"])
 
     def test_cancel_current_sends_gateway_control_notification(self) -> None:
@@ -275,7 +283,9 @@ class SDKTests(unittest.TestCase):
         self.assertIn("branch create", result.stdout)
         self.assertIn("listen --branch", result.stdout)
         self.assertIn("滤波器微调", result.stdout)
-        self.assertIn("candidate stays private", result.stdout)
+        self.assertIn("candidates stay private", result.stdout)
+        self.assertIn("transaction-id-from-edit", result.stdout)
+        self.assertIn("Keep the shell open through branch/edit/commit", result.stdout)
 
     def test_cli_request_command_auto_adds_idempotency_key(self) -> None:
         with SocketGatewayMock() as gateway:
@@ -322,6 +332,214 @@ class SDKTests(unittest.TestCase):
             self.assertEqual(edit["params"]["label"], "滤波器微调")
             self.assertIn("/scope/a.wav", completed.stdout)
             self.assertIn("divisi> ", completed.stderr)
+
+
+    def test_analyze_and_compare_send_tagged_signals_and_offline_taps(self) -> None:
+        methods = ["analyze", "compare"]
+
+        def handler(request: dict[str, Any]) -> dict[str, Any]:
+            if request["method"] == "analyze":
+                return {"result": {"heard": False, "seed": request["params"]["seed"],
+                                   "modality_activity": {"audio": "metrics_only"}}}
+            if request["method"] == "compare":
+                return {"result": {"heard": False,
+                                   "members": [{"seed": request["params"]["seed"]}]}}
+            return {"result": {"ok": True}}
+
+        with SocketGatewayMock(handler, methods=methods) as gateway:
+            with DivisiClient(gateway.path) as client:
+                analyzed = client.analyze(
+                    branch="candidate", revision="r1", start_frame=0, end_frame=48_000,
+                    signal=AnalysisSignal.probe("synth/voice/0/out"),
+                    taps=["filter/in"], tap_preview_points=4, outputs=["metrics"],
+                    seed=0,
+                    idempotency_key="analysis-retry",
+                )
+                compared = client.compare(
+                    [CompareMember.committed("candidate", "r1"),
+                     CompareMember.staged_preview("candidate", "r1", "tx-1")],
+                    start_frame=0, end_frame=48_000,
+                    signal=AnalysisSignal.track("lead"), taps=["filter/in"],
+                    tap_preview_points=2, outputs=["metrics"],
+                    seed=(1 << 64) - 1,
+                    difference={"reference_index": 0, "candidate_index": 1,
+                                "reference_start_frame": 0, "candidate_start_frame": 0,
+                                "frame_count": 48_000, "candidate_gain": 1.0,
+                                "sign": "candidate_minus_reference"},
+                )
+            analyze_params = next(r["params"] for r in gateway.requests if r["method"] == "analyze")
+            compare_params = next(r["params"] for r in gateway.requests if r["method"] == "compare")
+        self.assertFalse(analyzed["heard"])
+        self.assertFalse(compared["heard"])
+        self.assertEqual(analyzed["seed"], 0)
+        self.assertEqual(compared["members"][0]["seed"], (1 << 64) - 1)
+        self.assertEqual(analyze_params["signal"], {"kind": "probe", "probe_id": "synth/voice/0/out"})
+        self.assertEqual(analyze_params["taps"], ["filter/in"])
+        self.assertEqual(analyze_params["tap_preview_points"], 4)
+        self.assertNotIn("track_id", analyze_params)
+        self.assertEqual(analyze_params["idempotency_key"], "analysis-retry")
+        self.assertTrue(compare_params["idempotency_key"])
+        self.assertEqual(compare_params["signal"], {"kind": "track", "track_id": "lead", "solo": False})
+        self.assertEqual(compare_params["members"], [
+            {"branch": "candidate", "revision": "r1"},
+            {"branch": "candidate", "base_revision": "r1", "transaction_id": "tx-1"},
+        ])
+        self.assertTrue(all("member_id" not in member and "preview" not in member
+                            for member in compare_params["members"]))
+        self.assertNotIn("analyze.taps", [r["method"] for r in gateway.requests])
+
+    def test_multi_track_solo_uses_track_signal_kind_and_explicit_solo(self) -> None:
+        with SocketGatewayMock(methods=["analyze"]) as gateway:
+            with DivisiClient(gateway.path) as client:
+                client.analyze(
+                    branch="candidate", start_frame=0, end_frame=1,
+                    signal=AnalysisSignal.solo_group(["lead", "bass"]),
+                )
+                with self.assertRaisesRegex(ValueError, "unsupported tagged signal"):
+                    client.analyze(
+                        branch="candidate", start_frame=0, end_frame=1,
+                        signal={"kind": "solo", "track_ids": ["lead", "bass"]},
+                    )
+                with self.assertRaisesRegex(ValueError, "explicit solo"):
+                    client.analyze(
+                        branch="candidate", start_frame=0, end_frame=1,
+                        signal={"kind": "track", "track_id": "lead"},
+                    )
+        params = next(r["params"] for r in gateway.requests if r["method"] == "analyze")
+        self.assertEqual(params["signal"], {
+            "kind": "track", "track_ids": ["lead", "bass"], "solo": True,
+        })
+
+    def test_analyze_seed_validates_unsigned_64bit_bounds(self) -> None:
+        maximum = (1 << 64) - 1
+        with SocketGatewayMock(methods=["analyze"]) as gateway:
+            with DivisiClient(gateway.path) as client:
+                client.analyze(branch="candidate", start_frame=0, end_frame=1, seed=0)
+                client.analyze(branch="candidate", start_frame=0, end_frame=1, seed=maximum)
+                for invalid in (True, False, -1, maximum + 1, 1.0, "0"):
+                    with self.subTest(seed=invalid):
+                        with self.assertRaisesRegex(ValueError, "unsigned 64-bit"):
+                            client.analyze(branch="candidate", start_frame=0, end_frame=1, seed=invalid)
+        seeds = [request["params"]["seed"] for request in gateway.requests
+                 if request["method"] == "analyze"]
+        self.assertEqual(seeds, [0, maximum])
+
+    def test_idempotency_keys_are_bounded_to_128_characters(self) -> None:
+        methods = ["analyze"]
+        with SocketGatewayMock(methods=methods) as gateway:
+            with DivisiClient(gateway.path) as client:
+                client.analyze(
+                    branch="candidate", start_frame=0, end_frame=1,
+                    idempotency_key="k" * 128,
+                )
+                with self.assertRaisesRegex(ValueError, "128 characters"):
+                    client.analyze(
+                        branch="candidate", start_frame=0, end_frame=1,
+                        idempotency_key="k" * 129,
+                    )
+                with self.assertRaisesRegex(ValueError, "128 characters"):
+                    client.request("analyze", {"idempotency_key": "k" * 129})
+        keys = [request["params"]["idempotency_key"] for request in gateway.requests
+                if request["method"] == "analyze"]
+        self.assertEqual(keys, ["k" * 128])
+
+    def test_find_and_inspect_accept_owner_scoped_preview_selectors(self) -> None:
+        methods = ["find", "inspect"]
+        with SocketGatewayMock(methods=methods) as gateway:
+            with DivisiClient(gateway.path) as client:
+                client.find("cutoff", branch="candidate", base_revision="r1",
+                            transaction_id="tx-1", entity="device", offset=3, limit=20)
+                client.inspect(
+                    branch="candidate", base_revision="r1", transaction_id="tx-1",
+                    object="selection",
+                    selectors=[{"entity": "track", "id": "lead", "field": "name"}],
+                )
+        find_params = next(r["params"] for r in gateway.requests if r["method"] == "find")
+        inspect_params = next(r["params"] for r in gateway.requests if r["method"] == "inspect")
+        self.assertEqual(find_params["entity"], "device")
+        self.assertEqual((find_params["base_revision"], find_params["transaction_id"]), ("r1", "tx-1"))
+        self.assertEqual(inspect_params["object"], "selection")
+        self.assertEqual(inspect_params["selectors"][0]["id"], "lead")
+
+    def test_live_tap_and_focus_use_only_explicit_gated_wire_methods(self) -> None:
+        methods = ["tap.start", "tap.poll", "tap.cancel", "gateway.focus"]
+
+        def handler(request: dict[str, Any]) -> dict[str, Any]:
+            return {"result": {"tap_id": "tap-1", "accepted": True}}
+
+        with SocketGatewayMock(handler, methods=methods,
+                               scope={"shared_monitor": True, "audio_media_allowed": True}) as gateway:
+            with DivisiClient(gateway.path, capabilities={"audio": True}) as client:
+                client.tap_start(branch="candidate", revision="r2", source_id="voice/0/out",
+                                 duration_ms=120, idempotency_key="tap-retry")
+                client.tap_poll("tap-1", offset=4, limit=16)
+                client.tap_cancel("tap-1")
+                with self.assertRaisesRegex(ValueError, "262144"):
+                    client.tap_poll("tap-1", offset=262_145)
+                client.focus(branch="candidate", revision="r2", start_frame=10, end_frame=20, track_id="lead")
+        methods_sent = [r["method"] for r in gateway.requests]
+        self.assertEqual(methods_sent, ["gateway.handshake", "tap.start", "tap.poll", "tap.cancel", "gateway.focus"])
+        start = next(r["params"] for r in gateway.requests if r["method"] == "tap.start")
+        poll = next(r["params"] for r in gateway.requests if r["method"] == "tap.poll")
+        focus = next(r["params"] for r in gateway.requests if r["method"] == "gateway.focus")
+        self.assertEqual(start, {"branch": "candidate", "revision": "r2",
+                                 "source_id": "voice/0/out", "duration_ms": 120,
+                                 "idempotency_key": "tap-retry"})
+        self.assertEqual(poll, {"tap_id": "tap-1", "offset": 4, "limit": 16})
+        self.assertNotIn("idempotency_key", poll)
+        self.assertEqual((focus["start_frame"], focus["end_frame"], focus["track_id"]), (10, 20, "lead"))
+        with self.assertRaisesRegex(ValueError, "non-empty"):
+            DivisiClient("/nonexistent", client_identity="no-connect").focus(
+                branch="candidate", revision="r2", start_frame=20, end_frame=20)
+
+    def test_inline_media_chunk_stream_is_opt_in_bounded_and_hash_verified(self) -> None:
+        payload = b"private-audio-payload"
+        digest = hashlib.sha256(payload).hexdigest()
+
+        def handler(request: dict[str, Any]) -> dict[str, Any]:
+            params = request["params"]
+            offset = params["offset"]
+            data = payload[offset:offset + params["max_bytes"]]
+            next_offset = offset + len(data)
+            return {"result": {
+                "job_id": params["job_id"], "artifact_id": params["artifact_id"],
+                "offset": offset, "chunk_bytes": len(data), "total_bytes": len(payload),
+                "mime_type": "audio/wav", "sha256": digest,
+                "data_base64": base64.b64encode(data).decode("ascii"),
+                "done": next_offset == len(payload), "next_offset": next_offset,
+            }}
+
+        with SocketGatewayMock(handler, methods=["media.chunk"]) as gateway:
+            with DivisiClient(gateway.path, capabilities={"audio": True, "inline_media": True}) as client:
+                result = client.read_media_artifact("obs-1", "artifact-1", max_bytes=5)
+                single_chunk = client.media_chunk("obs-1", "artifact-1", max_bytes=len(payload))
+                self.assertTrue(single_chunk.done)
+                self.assertEqual(single_chunk.data, payload)
+        self.assertEqual(result, payload)
+        chunks = [r for r in gateway.requests if r["method"] == "media.chunk"]
+        self.assertEqual([r["params"]["offset"] for r in chunks], [0, 5, 10, 15, 20, 0])
+        self.assertTrue(all(r["params"]["max_bytes"] <= 512 * 1024 for r in chunks))
+        self.assertTrue(all("idempotency_key" not in request["params"] for request in chunks))
+
+    def test_typed_render_execute_keep_paths_and_commit_out_of_band(self) -> None:
+        methods = ["render", "execute"]
+        with SocketGatewayMock(methods=methods) as gateway:
+            with DivisiClient(gateway.path) as client:
+                client.execute(branch="candidate", base_revision="r4",
+                               source="propose(parameter='gain', value=-3)",
+                               context={"language": "zh"})
+                client.render(branch="candidate", revision="r4", start_frame=0,
+                              end_frame=48_000, name="候选导出")
+                with self.assertRaisesRegex(ValueError, "one-component"):
+                    client.render(branch="candidate", start_frame=0, end_frame=1,
+                                  name="../unsafe")
+        execute_params = next(r["params"] for r in gateway.requests if r["method"] == "execute")
+        render_params = next(r["params"] for r in gateway.requests if r["method"] == "render")
+        self.assertEqual(execute_params["context"], {"language": "zh"})
+        self.assertNotIn("path", execute_params)
+        self.assertNotIn("path", render_params)
+        self.assertTrue(execute_params["idempotency_key"])
+        self.assertTrue(render_params["idempotency_key"])
 
 
 if __name__ == "__main__":

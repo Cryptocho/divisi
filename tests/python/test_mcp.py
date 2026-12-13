@@ -20,10 +20,14 @@ MCP_METHODS = [
     "undo", "redo", "listen", "observe", "observation.status", "observation.cancel",
     "observation.get", "gateway.monitor.poll",
 ]
-
+P2_METHODS = MCP_METHODS + [
+    "find", "analyze", "compare", "render", "execute", "media.chunk", "gateway.focus",
+    "tap.start", "tap.poll", "tap.cancel",
+]
 
 def mcp_process(gateway: SocketGatewayMock, messages: list[dict[str, Any]], *,
-                client_identity: str | None = None, grant_file: str | None = None) -> subprocess.CompletedProcess[str]:
+                client_identity: str | None = None, grant_file: str | None = None,
+                extra_args: list[str] | None = None) -> subprocess.CompletedProcess[str]:
     env = dict(os.environ)
     env["PYTHONPATH"] = str(ROOT / "python")
     command = [sys.executable, "-m", "divisi.mcp", "--socket", gateway.path]
@@ -31,6 +35,8 @@ def mcp_process(gateway: SocketGatewayMock, messages: list[dict[str, Any]], *,
         command.extend(["--client-identity", client_identity])
     if grant_file is not None:
         command.extend(["--grant-file", grant_file])
+    if extra_args:
+        command.extend(extra_args)
     process = subprocess.Popen(command, cwd=ROOT, env=env, stdin=subprocess.PIPE,
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1)
     assert process.stdin is not None and process.stdout is not None and process.stderr is not None
@@ -82,7 +88,8 @@ class MCPStdioTests(unittest.TestCase):
             if method == "observation.get":
                 return {"result": {"result": {"media_ref": {"path": "/authorized/cache/listen.wav",
                                                                  "mime_type": "audio/wav"},
-                                               "frames": 12000, "audio_base64": "must-not-cross-stdio"}}}
+                                               "frames": 12000, "audio_base64": "must-not-cross-stdio",
+                                               "data_base64": "must-not-cross-stdio"}}}
             return {"result": {"ok": True}}
 
         with SocketGatewayMock(handler, methods=MCP_METHODS) as gateway:
@@ -141,11 +148,91 @@ class MCPStdioTests(unittest.TestCase):
             self.assertEqual(result["media_ref"]["path"], "/authorized/cache/listen.wav")
             self.assertNotIn("audio_base64", result)
             self.assertTrue(result["inline_media_omitted"])
+            self.assertNotIn("data_base64", result)
             self.assertTrue(any(frame.get("method") == "notifications/progress" and
                                 frame["params"].get("progressToken") == "listen-progress" for frame in frames))
             caps = next(r for r in gateway.requests if r["method"] == "gateway.handshake")["params"]["capabilities"]
             self.assertFalse(caps["audio"])
             self.assertTrue(caps["local_file_refs"])
+            self.assertFalse(caps["inline_media"])
+
+    def test_p2_tools_have_contract_schemas_and_analyze_call_uses_stdio(self) -> None:
+        def handler(request: dict[str, Any]) -> dict[str, Any]:
+            if request["method"] == "analyze":
+                return {"result": {"heard": False, "modality_activity": {"audio": "metrics_only"}}}
+            return {"result": {"ok": True}}
+
+        messages = [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+             "params": {"protocolVersion": "2025-11-25"}},
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+            {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
+                "name": "analyze", "arguments": {
+                    "branch": "candidate", "start_frame": 0, "end_frame": 48_000,
+                    "signal": {"kind": "probe", "probe_id": "synth/voice/0/out"},
+                    "outputs": ["metrics"], "taps": ["filter/in"], "tap_preview_points": 3,
+                    "idempotency_key": "stdio-analyze-retry",
+                },
+            }},
+        ]
+        with SocketGatewayMock(handler, methods=P2_METHODS,
+                               scope={"shared_monitor": True, "audio_media_allowed": True}) as gateway:
+            completed = mcp_process(gateway, messages, extra_args=["--inline-audio"])
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertEqual(completed.stderr, "")
+        frames = parse_frames(completed.stdout)
+        by_id = {frame.get("id"): frame for frame in frames if "id" in frame}
+        tools = {tool["name"]: tool for tool in by_id[2]["result"]["tools"]}
+        for name in ("find", "analyze", "compare", "render", "execute", "tap.start",
+                     "tap.poll", "tap.cancel", "focus", "media.chunk"):
+            self.assertIn(name, tools)
+        self.assertNotIn("tap", tools)
+        self.assertNotIn("analyze.taps", tools)
+        analyze_schema = tools["analyze"]["inputSchema"]
+        self.assertEqual(analyze_schema["required"], ["branch", "start_frame", "end_frame"])
+        self.assertIn("oneOf", analyze_schema["properties"]["signal"])
+        signal_variants = analyze_schema["properties"]["signal"]["oneOf"]
+        self.assertFalse(any(variant["properties"]["kind"].get("const") == "solo"
+                             for variant in signal_variants))
+        track_group = next(variant for variant in signal_variants
+                           if "track_ids" in variant["properties"])
+        self.assertEqual(track_group["properties"]["solo"]["const"], True)
+        seed_schema = analyze_schema["properties"]["seed"]
+        self.assertEqual(seed_schema["minimum"], 0)
+        self.assertEqual(seed_schema["maximum"], (1 << 64) - 1)
+        self.assertIn("idempotency_key", analyze_schema["properties"])
+        self.assertEqual(analyze_schema["properties"]["idempotency_key"]["maxLength"], 128)
+        self.assertEqual(tools["render"]["inputSchema"]["properties"]["idempotency_key"]["maxLength"], 128)
+        self.assertEqual(tools["execute"]["inputSchema"]["properties"]["idempotency_key"]["maxLength"], 128)
+        self.assertEqual(tools["tap.start"]["inputSchema"]["properties"]["idempotency_key"]["maxLength"], 128)
+        self.assertIn("idempotency_key", tools["render"]["inputSchema"]["properties"])
+        self.assertIn("idempotency_key", tools["execute"]["inputSchema"]["properties"])
+        self.assertIn("idempotency_key", tools["tap.start"]["inputSchema"]["properties"])
+        compare_members = tools["compare"]["inputSchema"]["properties"]["members"]
+        self.assertEqual((compare_members["minItems"], compare_members["maxItems"]), (2, 3))
+        compare_properties = tools["compare"]["inputSchema"]["properties"]
+        self.assertEqual(compare_properties["match"]["required"], ["enabled"])
+        self.assertEqual(compare_properties["difference"]["properties"]["candidate_gain"]["maximum"], 4)
+        self.assertEqual(set(compare_properties["difference"]["properties"]["sign"]["enum"]),
+                         {"reference_minus_candidate", "candidate_minus_reference"})
+        self.assertEqual(analyze_schema["properties"]["sample_rate"]["minimum"], 8000)
+        self.assertEqual(analyze_schema["properties"]["gain_db"]["maximum"], 12)
+        self.assertEqual(tools["tap.poll"]["inputSchema"]["properties"]["offset"]["maximum"], 262_144)
+        media_schema = tools["media.chunk"]["inputSchema"]["properties"]["max_bytes"]
+        self.assertEqual(media_schema["maximum"], 524_288)
+        self.assertNotIn("path", tools["render"]["inputSchema"]["properties"])
+        call = by_id[3]["result"]
+        self.assertFalse(call["isError"])
+        self.assertFalse(call["structuredContent"]["heard"])
+        params = next(r["params"] for r in gateway.requests if r["method"] == "analyze")
+        self.assertEqual(params["signal"], {"kind": "probe", "probe_id": "synth/voice/0/out"})
+        self.assertEqual(params["taps"], ["filter/in"])
+        self.assertEqual(params["idempotency_key"], "stdio-analyze-retry")
+        self.assertNotIn("analyze.taps", [r["method"] for r in gateway.requests])
+        caps = next(r["params"]["capabilities"] for r in gateway.requests
+                    if r["method"] == "gateway.handshake")
+        self.assertTrue(caps["inline_media"])
 
     def test_mcp_grant_file_identity_binding_and_mismatch(self) -> None:
         token = "mcp-fake-grant-do-not-log"

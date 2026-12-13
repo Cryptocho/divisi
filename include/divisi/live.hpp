@@ -1,9 +1,11 @@
 #pragma once
 
 #include <divisi/engine.hpp>
+#include <divisi/audition.hpp>
 #include <divisi/midi.hpp>
 #include <divisi/pipewire.hpp>
 #include <cstdint>
+#include <cstddef>
 #include <memory>
 #include <optional>
 #include <string>
@@ -61,6 +63,8 @@ struct LiveGraphStatus {
     bool compiling{};
     std::uint64_t request{};
     std::uint64_t activeRequest{};
+    std::string requestedProjectId;
+    std::string activeProjectId;
     std::string requestedBranch;
     std::string requestedRevision;
     std::string activeBranch;
@@ -155,6 +159,100 @@ struct LiveStats {
     PipeWireStats pipewire{};
 };
 
+/// Trusted Studio-only audition handoff. Member order in `audio` is authoritative
+/// (Original/A/B are 0/1/2); this ID never grants project or transport authority.
+struct LiveAuditionGroup {
+    std::string groupId;
+    std::shared_ptr<const AuditionGroup> audio;
+};
+
+struct LiveAuditionStatus {
+    std::string groupId;
+    AuditionReport report{};
+    std::uint64_t reportSequence{};
+};
+
+enum class LiveTapCaptureState : std::uint8_t {
+    preparing, capturing, complete, cancelled, failed
+};
+
+enum class LiveTapCaptureEndReason : std::uint8_t {
+    none, durationReached, sampleLimit, cancelled, projectChanged,
+    revisionChanged, unsupportedSource, compileFailed, sourceUnavailable
+};
+
+struct LiveProbeDescriptor {
+    std::string sourceId;
+    ProbeValueKind kind{ProbeValueKind::stereo};
+};
+
+/// Capture begins at the next available audio boundary; callers cannot seek Live.
+struct LiveTapCaptureRequest {
+    std::string sourceId;
+    std::string expectedProjectId;
+    std::string expectedBranch;
+    std::string expectedRevision;
+    std::uint32_t durationMs{1000}; // bounded to 1..5000 ms
+};
+
+struct LiveCapturedOverride {
+    LiveParameterTarget target;
+    std::uint64_t generation{};
+    double value{};
+};
+struct LiveTapContext {
+    LiveGraphStatus graph;
+    LiveTransportSnapshot transport;
+    std::vector<LiveCapturedOverride> activeOverrides;
+};
+
+struct LiveTapCaptureStatus {
+    std::uint64_t captureId{};
+    LiveTapCaptureState state{LiveTapCaptureState::preparing};
+    LiveTapCaptureEndReason endReason{LiveTapCaptureEndReason::none};
+    std::string projectId;
+    std::string branch;
+    std::string revision;
+    std::string sourceId;
+    std::string error;
+    ProbeValueKind kind{ProbeValueKind::stereo};
+    std::uint32_t sampleRate{};
+    std::uint64_t firstTimelineFrame{};
+    std::uint64_t firstMonotonicFrame{};
+    std::uint64_t lastTimelineFrame{};
+    std::uint64_t lastMonotonicFrame{};
+    std::uint64_t loopPassStart{};
+    std::uint64_t loopPassEnd{};
+    std::uint64_t requestedFrames{};
+    std::uint64_t capturedFrames{};
+    std::uint64_t lostFrames{};
+    std::uint64_t droppedFrames{};
+    bool truncated{};
+    std::vector<LiveCapturedOverride> activeOverrides;
+};
+
+struct LiveTapCapturePage {
+    LiveTapCaptureStatus status;
+    std::uint64_t nextOffset{};
+    std::vector<ProbeSample> samples;
+};
+
+/// Typed, opt-in control-side observation seam. Session may receive this
+/// separately from LiveSink; methods never run on the realtime callback.
+class LiveInspector {
+public:
+    virtual ~LiveInspector() = default;
+    [[nodiscard]] virtual LiveGraphStatus active_live_graph_status() const = 0;
+    [[nodiscard]] virtual LiveTapContext active_live_tap_context() const = 0;
+    [[nodiscard]] virtual std::vector<LiveProbeDescriptor> live_probe_descriptors() const = 0;
+    virtual bool begin_live_tap_capture(const LiveTapCaptureRequest& request,
+                                        std::uint64_t& captureId) = 0;
+    [[nodiscard]] virtual bool read_live_tap_capture(std::uint64_t captureId,
+        std::uint64_t offset, std::uint32_t limit, LiveTapCapturePage& page) const = 0;
+    virtual bool cancel_live_tap_capture(std::uint64_t captureId) noexcept = 0;
+    virtual bool release_live_tap_capture(std::uint64_t captureId) noexcept = 0;
+};
+
 /// Session-facing live sink. Publication only queues immutable snapshots for a
 /// worker; it never compiles a graph on the caller. Gesture calls are bounded,
 /// thread-safe queue writes and never enter the project journal.
@@ -175,7 +273,7 @@ public:
 /// Native PipeWire-backed real-time playback with the same standalone process()
 /// path used by tests. Graph compile/pre-roll happens on a worker; adoption and
 /// retirement happen at block boundaries without locks or destruction in audio.
-class LiveRuntime final : public LiveSink {
+class LiveRuntime final : public LiveSink, public LiveInspector {
 public:
     LiveRuntime();
     ~LiveRuntime() override;
@@ -207,6 +305,19 @@ public:
     bool set_midi_monitor_enabled(bool enabled) noexcept;
     bool set_metronome_enabled(bool enabled) noexcept;
 
+    /// Trusted Studio-only monitor; candidate indices 0/1/2 share one PCM window
+    /// and do not seize, seek, pause, or otherwise alter the main transport.
+    bool start_audition(LiveAuditionGroup group, std::uint64_t startFrame = 0,
+                        std::size_t member = 0, bool repeat = true,
+                        std::uint32_t crossfadeMs = 5);
+    bool select_audition_member(std::size_t member) noexcept;
+    bool select_next_audition_member() noexcept;
+    bool set_audition_matching(bool enabled) noexcept;
+    bool set_audition_repeat(bool enabled) noexcept;
+    bool set_audition_paused(bool paused) noexcept;
+    bool stop_audition() noexcept;
+    [[nodiscard]] LiveAuditionStatus audition_status() const;
+
     /// Take markers are acknowledged at the next audio boundary. Capture items
     /// are delivered FIFO; clean stopBoundary follows all MIDI strictly before its frame.
     bool begin_take(std::uint64_t takeId) noexcept;
@@ -218,6 +329,16 @@ public:
     /// pending/active take or the reserved terminal record could not be queued.
     bool finalize_interrupted_take(std::uint64_t takeId) noexcept;
     [[nodiscard]] bool poll_take_capture(LiveTakeCaptureEvent& event) noexcept;
+
+    [[nodiscard]] std::vector<LiveProbeDescriptor> live_probe_descriptors() const override;
+    [[nodiscard]] LiveGraphStatus active_live_graph_status() const override;
+    [[nodiscard]] LiveTapContext active_live_tap_context() const override;
+    bool begin_live_tap_capture(const LiveTapCaptureRequest& request,
+                                std::uint64_t& captureId) override;
+    [[nodiscard]] bool read_live_tap_capture(std::uint64_t captureId,
+        std::uint64_t offset, std::uint32_t limit, LiveTapCapturePage& page) const override;
+    bool cancel_live_tap_capture(std::uint64_t captureId) noexcept override;
+    bool release_live_tap_capture(std::uint64_t captureId) noexcept override;
 
     /// Transport calls enqueue bounded commands; seek and loop preparation are
     /// asynchronous graph work and become active at a safe block boundary.

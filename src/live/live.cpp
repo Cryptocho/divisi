@@ -32,6 +32,9 @@ constexpr std::size_t kMidiCriticalCapacity = 512;
 constexpr std::size_t kMidiActiveNoteCapacity = 2048;
 constexpr std::size_t kMidiKeyQueueCapacity = kMidiSourceCapacity * 16U * 128U;
 constexpr std::size_t kTakeCaptureCapacity = 8192;
+constexpr std::uint32_t kTapCaptureMaxDurationMs = 5'000;
+constexpr std::size_t kTapCaptureMaxFrames = 262'144;
+constexpr std::uint32_t kTapCapturePageLimit = 4'096;
 constexpr std::size_t kTakeCaptureReserved = 8;
 constexpr std::size_t kTransportHistoryCapacity = 128;
 constexpr std::uint32_t kMaxTapFrames = 8192;
@@ -482,6 +485,12 @@ struct TapBinding {
     TapHandle tap{};
     TapHandle monitorTap{};
 };
+struct ProbeBinding {
+    std::string sourceId;
+    ProbeHandle handle{};
+    ProbeHandle monitorHandle{};
+    ProbeValueKind kind{ProbeValueKind::stereo};
+};
 
 struct TempoFrameSegment {
     long double startQuarter{};
@@ -524,6 +533,8 @@ struct Graph {
     std::vector<ParameterBinding> parameters;
     std::vector<MeterBinding> meters;
     std::vector<TapBinding> taps;
+    std::array<bool, kMeterCapacity> activeMeterSlots{};
+    std::uint32_t masterMeter{std::numeric_limits<std::uint32_t>::max()};
     std::vector<TrackHandle> inputTrackHandles;
     std::vector<TrackHandle> monitorInputTrackHandles;
     std::vector<PerformanceEvent> performanceEvents;
@@ -531,6 +542,8 @@ struct Graph {
     std::vector<std::uint16_t> pausedLiveChannels;
     std::vector<float> scratchLeft;
     std::vector<float> scratchRight;
+    std::vector<Stereo> auditionMix;
+    std::vector<ProbeBinding> probes;
 };
 
 struct BuildRequest {
@@ -542,12 +555,84 @@ struct BuildRequest {
     bool forceCompile{};
     std::uint64_t transportSequenceAtBuild{};
     std::uint64_t restartEpochAtBuild{};
+    std::vector<std::string> probeSources;
+};
+struct GraphRequestInfo {
+    std::string projectId;
+    std::string branch;
+    std::string revision;
+    std::vector<LiveProbeDescriptor> probes;
+    std::optional<LoopRegion> loop;
+};
+struct CapturedOverrideValue {
+    std::uint32_t target{};
+    std::uint64_t generation{};
+    double value{};
+};
+struct TapCaptureState {
+    std::uint64_t id{};
+    std::string projectId;
+    std::string branch;
+    std::uint64_t branchId{};
+    std::string revision;
+    std::string sourceId;
+    std::uint32_t sampleRate{};
+    std::uint64_t requestedFrames{};
+    std::atomic<std::uint64_t> compileRequest{};
+    std::uint64_t graphRequest{};    // audio-thread-only
+    std::vector<ProbeSample> samples;
+    std::unique_ptr<CapturedOverrideValue[]> overrides;
+    std::size_t overrideCapacity{};
+    std::atomic<std::size_t> overrideCount{};
+    std::atomic<LiveTapCaptureState> state{LiveTapCaptureState::preparing};
+    std::atomic<LiveTapCaptureEndReason> endReason{LiveTapCaptureEndReason::none};
+    std::atomic<ProbeValueKind> kind{ProbeValueKind::stereo};
+    std::atomic<std::uint64_t> capturedFrames{};
+    std::atomic<std::uint64_t> lostFrames{};
+    std::atomic<std::uint64_t> droppedFrames{};
+    std::atomic<std::uint64_t> firstTimelineFrame{};
+    std::atomic<std::uint64_t> firstMonotonicFrame{};
+    std::atomic<std::uint64_t> lastTimelineFrame{};
+    std::atomic<std::uint64_t> lastMonotonicFrame{};
+    std::atomic<std::uint64_t> loopPassStart{};
+    std::atomic<std::uint64_t> loopPassEnd{};
+    std::atomic<bool> truncated{};
+    std::atomic<bool> cancelRequested{};
+    std::uint64_t lastBlockSequence{}; // audio-thread-only
+    std::uint64_t lastProbeDropped{};  // audio-thread-only
+    bool captureStarted{};             // audio-thread-only
+    bool subscribedMain{};             // audio-thread-only
+    bool subscribedMonitor{};          // audio-thread-only
+    bool selectedMonitor{};           // audio-thread-only
 };
 } // namespace
 
 struct LiveRuntime::Impl {
     LiveRuntime* owner{};
     PipeWireOutput pipewire;
+    mutable std::mutex auditionMutex;
+    std::vector<std::unique_ptr<AuditionMonitor>> auditionOwners;
+    std::atomic<AuditionMonitor*> activeAudition{};
+    std::atomic<bool> auditionProcessActive{};
+    std::atomic<bool> auditionPaused{};
+    std::string auditionGroupId;
+    std::string auditionProjectId;
+    std::atomic<std::uint64_t> auditionReportSequence{};
+    std::atomic<bool> auditionReportRequested{};
+    std::atomic<bool> auditionReportTransportPlaying{};
+    std::atomic<bool> auditionReportAudible{};
+    std::atomic<bool> auditionReportMatching{};
+    std::atomic<bool> auditionReportRepeating{};
+    std::atomic<std::int32_t> auditionReportSelectedMember{-1};
+    std::atomic<std::uint32_t> auditionReportSampleRate{};
+    std::atomic<std::uint64_t> auditionReportCursor{};
+    std::atomic<float> auditionReportAppliedGain{1.0F};
+    std::atomic<float> auditionReportMatchGain{1.0F};
+    std::atomic<float> auditionReportCandidatePeak{};
+    std::atomic<float> auditionReportPeakAfterGain{};
+    std::atomic<float> auditionReportAdditionalHeadroomDb{};
+    std::atomic<float> auditionReportRemainingHeadroomDb{};
+    std::atomic<float> auditionReportFadeProgress{1.0F};
 
     std::array<TargetRecord, kTargetCapacity> targets{};
     std::atomic<std::size_t> targetCount{};
@@ -627,6 +712,7 @@ struct LiveRuntime::Impl {
     bool workerExit{};
     std::optional<BuildRequest> queuedBuild;
     std::unordered_map<std::uint64_t, std::shared_ptr<const LiveCommittedSnapshot>> requestSnapshots;
+    std::vector<std::string> requestedProbeSources;
     std::shared_ptr<const LiveCommittedSnapshot> latestSnapshot;
     std::optional<LoopRegion> desiredLoop;
     std::uint64_t nextRequest{};
@@ -635,11 +721,19 @@ struct LiveRuntime::Impl {
     std::atomic<std::uint64_t> activeBranchId{};
     std::atomic<std::uint64_t> requestedBranchId{};
     std::atomic<std::uint64_t> activeTopologyHash{};
+    std::atomic<std::uint32_t> activeGraphSampleRate{};
     std::atomic<std::uint64_t> failedRequest{};
     std::atomic<bool> compiling{};
     mutable std::mutex statusMutex;
-    std::unordered_map<std::uint64_t, std::pair<std::string, std::string>> requestNames;
+    std::unordered_map<std::uint64_t, GraphRequestInfo> requestNames;
     std::string lastError;
+    mutable std::mutex tapCaptureMutex;
+    std::unique_ptr<TapCaptureState> tapCaptureOwner;
+    std::atomic<TapCaptureState*> activeTapCapture{};
+    std::atomic<std::uint64_t> tapCompileFailureRequest{};
+    std::atomic<LiveTapCaptureEndReason> tapCompileFailureReason{
+        LiveTapCaptureEndReason::compileFailed};
+    std::uint64_t nextTapCaptureId{};
 
     std::atomic<LiveTransportSnapshot::State> transportState{LiveTransportSnapshot::State::stopped};
     std::atomic<std::uint64_t> transportSequence{};
@@ -970,8 +1064,13 @@ struct LiveRuntime::Impl {
             transportCommandSequence.load(std::memory_order_acquire);
         const std::uint64_t requestRestartEpoch = restartEpoch.load(std::memory_order_acquire);
         BuildRequest request{id, latestSnapshot, desiredLoop, seekFrame, afterState, forceCompile,
-                             requestTransportSequence, requestRestartEpoch};
+                             requestTransportSequence, requestRestartEpoch, requestedProbeSources};
         queuedBuild = std::move(request);
+        if (TapCaptureState* capture = activeTapCapture.load(std::memory_order_acquire);
+            capture != nullptr &&
+            std::find(queuedBuild->probeSources.begin(), queuedBuild->probeSources.end(),
+                      capture->sourceId) != queuedBuild->probeSources.end())
+            capture->compileRequest.store(id, std::memory_order_release);
         if (seekFrame) {
             pendingSeekRestartEpoch.store(requestRestartEpoch, std::memory_order_release);
             pendingSeekFrame.store(*seekFrame, std::memory_order_release);
@@ -999,7 +1098,15 @@ struct LiveRuntime::Impl {
         compiling.store(true, std::memory_order_release);
         {
             std::lock_guard statusLock(statusMutex);
-            requestNames[id] = {latestSnapshot->branch, latestSnapshot->revision};
+            GraphRequestInfo info;
+            info.projectId = latestSnapshot->project->id;
+            info.branch = latestSnapshot->branch;
+            info.revision = latestSnapshot->revision;
+            info.loop = desiredLoop;
+            if (const auto active = requestNames.find(
+                    activeRequest.load(std::memory_order_acquire)); active != requestNames.end())
+                info.probes = active->second.probes;
+            requestNames[id] = std::move(info);
             lastError.clear();
             while (requestNames.size() > 16) {
                 auto oldest = requestNames.begin();
@@ -1026,11 +1133,152 @@ struct LiveRuntime::Impl {
             snapshot.compileOptions.engine.performanceEventCapacity,
             static_cast<std::uint32_t>(kMidiCriticalCapacity));
         auto stored = std::make_shared<const LiveCommittedSnapshot>(std::move(snapshot));
-        std::lock_guard lock(workerMutex);
-        latestSnapshot = std::move(stored);
-        if (!queueBuildLocked(std::nullopt, std::nullopt)) return false;
+        bool projectChanged = false;
+        bool sampleRateChanged = false;
+        bool queued = false;
+        {
+            std::lock_guard lock(workerMutex);
+            projectChanged = latestSnapshot != nullptr &&
+                latestSnapshot->project->id != stored->project->id;
+            sampleRateChanged = latestSnapshot != nullptr &&
+                latestSnapshot->compileOptions.engine.sampleRate !=
+                    stored->compileOptions.engine.sampleRate;
+            latestSnapshot = std::move(stored);
+            queued = queueBuildLocked(std::nullopt, std::nullopt);
+        }
+        if (projectChanged || sampleRateChanged) stopAuditionForProjectChange();
+        if (projectChanged)
+            cancelTapCaptureForChange(LiveTapCaptureEndReason::projectChanged);
+        else if (sampleRateChanged)
+            cancelTapCaptureForChange(LiveTapCaptureEndReason::revisionChanged);
+        return queued;
+    }
+    [[nodiscard]] bool startAudition(LiveAuditionGroup group, std::uint64_t startFrame,
+                                     std::size_t member, bool repeat,
+                                     std::uint32_t crossfadeMs) {
+        if (group.groupId.empty() || !group.audio || group.audio->member_count() == 0 ||
+            group.audio->member_count() > 3 || member >= group.audio->member_count()) return false;
+        const std::uint32_t sampleRate = activeGraphSampleRate.load(std::memory_order_acquire);
+        if (sampleRate == 0 || group.audio->sample_rate() != sampleRate) return false;
+        std::unique_lock workerLock(workerMutex);
+        if (!latestSnapshot ||
+            activeRequest.load(std::memory_order_acquire) !=
+                desiredRequest.load(std::memory_order_acquire)) return false;
+        const std::string projectId = latestSnapshot->project->id;
+        std::lock_guard auditionLock(auditionMutex);
+        AuditionMonitor* current = activeAudition.load(std::memory_order_acquire);
+        if (current != nullptr && current->sample_rate() != sampleRate &&
+            auditionProcessActive.load(std::memory_order_acquire)) {
+            (void)current->stop();
+            return false;
+        }
+        AuditionMonitor* monitor = current != nullptr && current->sample_rate() == sampleRate
+            ? current : getOrCreateAuditionMonitorLocked(sampleRate);
+        if (monitor == nullptr) return false;
+        (void)monitor->reclaim_retired();
+        if (!monitor->start(group.audio, startFrame, member, repeat, crossfadeMs)) return false;
+        activeAudition.store(monitor, std::memory_order_release);
+        auditionGroupId = std::move(group.groupId);
+        auditionProjectId = projectId;
+        auditionPaused.store(false, std::memory_order_release);
+        auditionProcessActive.store(true, std::memory_order_release);
         return true;
     }
+
+    [[nodiscard]] bool selectAuditionMember(std::size_t member) noexcept {
+        if (member > 2) return false;
+        std::lock_guard lock(auditionMutex);
+        AuditionMonitor* monitor = activeAudition.load(std::memory_order_acquire);
+        if (monitor == nullptr) return false;
+        const bool accepted = monitor->select_member(member);
+        if (accepted) auditionProcessActive.store(true, std::memory_order_release);
+        return accepted;
+    }
+
+    [[nodiscard]] bool selectNextAuditionMember() noexcept {
+        std::lock_guard lock(auditionMutex);
+        AuditionMonitor* monitor = activeAudition.load(std::memory_order_acquire);
+        if (monitor == nullptr) return false;
+        const bool accepted = monitor->select_next();
+        if (accepted) auditionProcessActive.store(true, std::memory_order_release);
+        return accepted;
+    }
+
+    [[nodiscard]] bool setAuditionMatching(bool enabled) noexcept {
+        std::lock_guard lock(auditionMutex);
+        AuditionMonitor* monitor = activeAudition.load(std::memory_order_acquire);
+        if (monitor == nullptr) return false;
+        const bool accepted = monitor->set_matching(enabled);
+        if (accepted) auditionProcessActive.store(true, std::memory_order_release);
+        return accepted;
+    }
+
+    [[nodiscard]] bool setAuditionRepeat(bool enabled) noexcept {
+        std::lock_guard lock(auditionMutex);
+        AuditionMonitor* monitor = activeAudition.load(std::memory_order_acquire);
+        if (monitor == nullptr) return false;
+        const bool accepted = monitor->set_repeat(enabled);
+        if (accepted) auditionProcessActive.store(true, std::memory_order_release);
+        return accepted;
+    }
+
+    [[nodiscard]] bool setAuditionPaused(bool paused) noexcept {
+        if (activeAudition.load(std::memory_order_acquire) == nullptr) return false;
+        auditionPaused.store(paused, std::memory_order_release);
+        auditionProcessActive.store(true, std::memory_order_release);
+        return true;
+    }
+
+    [[nodiscard]] bool stopAudition() noexcept {
+        std::lock_guard lock(auditionMutex);
+        AuditionMonitor* monitor = activeAudition.load(std::memory_order_acquire);
+        if (monitor == nullptr) return false;
+        const bool accepted = monitor->stop();
+        if (accepted) {
+            auditionPaused.store(false, std::memory_order_release);
+            auditionProcessActive.store(true, std::memory_order_release);
+        }
+        return accepted;
+    }
+
+    void stopAuditionForProjectChange() noexcept {
+        std::lock_guard lock(auditionMutex);
+        if (AuditionMonitor* monitor = activeAudition.load(std::memory_order_acquire))
+            (void)monitor->stop();
+        auditionPaused.store(false, std::memory_order_release);
+        auditionGroupId.clear();
+        auditionProjectId.clear();
+        if (activeAudition.load(std::memory_order_acquire) != nullptr)
+            auditionProcessActive.store(true, std::memory_order_release);
+    }
+    void cancelTapCaptureForChange(LiveTapCaptureEndReason reason) noexcept {
+        std::lock_guard lock(tapCaptureMutex);
+        TapCaptureState* capture = activeTapCapture.load(std::memory_order_acquire);
+        if (capture == nullptr) return;
+        capture->endReason.store(reason, std::memory_order_release);
+        capture->cancelRequested.store(true, std::memory_order_release);
+    }
+
+    [[nodiscard]] LiveAuditionStatus auditionStatus() const {
+        std::lock_guard lock(auditionMutex);
+        AuditionMonitor* monitor = activeAudition.load(std::memory_order_acquire);
+        if (monitor != nullptr) (void)monitor->reclaim_retired();
+        LiveAuditionStatus status;
+        status.groupId = auditionGroupId;
+        for (;;) {
+            const std::uint64_t before = auditionReportSequence.load(std::memory_order_acquire);
+            if ((before & 1U) != 0U) continue;
+            status.report = readAuditionReport();
+            const std::uint64_t after = auditionReportSequence.load(std::memory_order_acquire);
+            if (before == after) {
+                status.reportSequence = after / 2U;
+                break;
+            }
+        }
+        if (monitor != nullptr) (void)monitor->reclaim_retired();
+        return status;
+    }
+
 
     [[nodiscard]] bool scheduleSeek(std::uint64_t frame,
                                     std::optional<LiveTransportSnapshot::State> afterState) {
@@ -1152,14 +1400,17 @@ struct LiveRuntime::Impl {
         std::vector<std::string_view> mutedViews;
         std::vector<std::string> assetIds;
         std::vector<AudioAssetView> assetViews;
+        std::vector<std::string_view> probeViews;
         std::string error;
         try {
             soloViews.reserve(config.soloTrackIds.size());
             mutedViews.reserve(config.mutedTrackIds.size());
             assetIds.reserve(config.assets.size());
             assetViews.reserve(config.assets.size());
+            probeViews.reserve(request.probeSources.size());
             for (const std::string& id : config.soloTrackIds) soloViews.emplace_back(id);
             for (const std::string& id : config.mutedTrackIds) mutedViews.emplace_back(id);
+            for (const std::string& id : request.probeSources) probeViews.emplace_back(id);
             for (const AudioAssetView& asset : config.assets) assetIds.emplace_back(asset.assetId);
             for (std::size_t i = 0; i < config.assets.size(); ++i) {
                 const AudioAssetView& asset = config.assets[i];
@@ -1170,6 +1421,7 @@ struct LiveRuntime::Impl {
             options.mutedTrackIds = mutedViews;
             options.includeReferenceTracks = config.includeReferenceTracks;
             options.assets = assetViews;
+            options.probeSources = probeViews;
             graph->engine = Engine::compile(*request.source->project, config.engine, options, &error);
             std::string monitorError;
             graph->monitorEngine =
@@ -1189,9 +1441,26 @@ struct LiveRuntime::Impl {
         const std::uint32_t maxFrames = graph->engine->max_frames();
         graph->scratchLeft.resize(maxFrames);
         graph->scratchRight.resize(maxFrames);
+        graph->auditionMix.resize(maxFrames);
         try {
             graph->loop = request.loop;
             buildMetronomeGrid(*graph);
+            graph->probes.reserve(request.probeSources.size());
+            for (const std::string& sourceId : request.probeSources) {
+                if (!graph->engine->probe_supported(sourceId) ||
+                    !graph->monitorEngine->probe_supported(sourceId)) {
+                    reportCompileFailure(request.id, "unsupported live probe source: " + sourceId);
+                    return;
+                }
+                const ProbeHandle handle = graph->engine->find_probe(sourceId);
+                const ProbeHandle monitorHandle = graph->monitorEngine->find_probe(sourceId);
+                if (!handle || !monitorHandle) {
+                    reportCompileFailure(request.id, "compiled graph is missing a requested probe");
+                    return;
+                }
+                const ProbeValueKind kind = graph->engine->probe_buffer(handle).kind;
+                graph->probes.push_back({sourceId, handle, monitorHandle, kind});
+            }
             graph->performanceEvents.reserve(config.engine.performanceEventCapacity);
             graph->monitorPerformanceEvents.reserve(config.engine.performanceEventCapacity);
             for (const Track& track : request.source->project->tracks)
@@ -1267,8 +1536,11 @@ struct LiveRuntime::Impl {
                 const TapHandle monitorTap = graph->monitorEngine->find_tap(track.id);
                 if (tap && monitorTap) {
                     const std::uint32_t meter = findMeter(track.id, true);
-                    if (meter != std::numeric_limits<std::uint32_t>::max())
+                    if (track.kind == TrackKind::master) graph->masterMeter = meter;
+                    if (meter != std::numeric_limits<std::uint32_t>::max()) {
+                        graph->activeMeterSlots[meter] = true;
                         graph->meters.push_back({meter, tap, monitorTap});
+                    }
                     if (TapRecord* record = findTapRecord(track.id, maxFrames, true))
                         graph->taps.push_back({record, tap, monitorTap});
                 }
@@ -1392,6 +1664,18 @@ struct LiveRuntime::Impl {
         graph->clearsRestart = clearsRestart;
         graph->stateAfterAdoption = request.stateAfterAdoption;
 
+        try {
+            std::vector<LiveProbeDescriptor> descriptors;
+            descriptors.reserve(graph->probes.size());
+            for (const ProbeBinding& binding : graph->probes)
+                descriptors.push_back({binding.sourceId, binding.kind});
+            std::lock_guard lock(statusMutex);
+            if (auto it = requestNames.find(request.id); it != requestNames.end())
+                it->second.probes = std::move(descriptors);
+        } catch (...) {
+            reportCompileFailure(request.id, "live probe descriptor allocation failed");
+            return;
+        }
         if (request.id != desiredRequest.load(std::memory_order_acquire)) return;
         Graph* raw = graph.release();
         if (!readyQueue.push(raw)) {
@@ -1411,6 +1695,11 @@ struct LiveRuntime::Impl {
             if (playAfterSeekRequest.load(std::memory_order_acquire) == request)
                 playAfterPreparedSeek.store(false, std::memory_order_release);
         }
+        const auto captureFailureReason = error.find("unsupported") != std::string::npos
+            ? LiveTapCaptureEndReason::unsupportedSource
+            : LiveTapCaptureEndReason::compileFailed;
+        tapCompileFailureReason.store(captureFailureReason, std::memory_order_relaxed);
+        tapCompileFailureRequest.store(request, std::memory_order_release);
         if (request == desiredRequest.load(std::memory_order_acquire)) {
             requestedBranchId.store(activeBranchId.load(std::memory_order_acquire), std::memory_order_release);
             failedRequest.store(request, std::memory_order_release);
@@ -1709,6 +1998,304 @@ struct LiveRuntime::Impl {
             }
         }
     }
+    [[nodiscard]] AuditionMonitor* getOrCreateAuditionMonitorLocked(
+        std::uint32_t sampleRate) noexcept {
+        for (const auto& monitor : auditionOwners)
+            if (monitor->sample_rate() == sampleRate) return monitor.get();
+        if (auditionOwners.size() >= 8) return nullptr;
+        try {
+            auto monitor = std::make_unique<AuditionMonitor>(sampleRate);
+            if (!monitor->valid()) return nullptr;
+            AuditionMonitor* raw = monitor.get();
+            auditionOwners.push_back(std::move(monitor));
+            return raw;
+        } catch (...) {
+            return nullptr;
+        }
+    }
+
+    void publishAuditionReport(const AuditionReport& report) noexcept {
+        auditionReportSequence.fetch_add(1, std::memory_order_acq_rel);
+        auditionReportRequested.store(report.requested, std::memory_order_relaxed);
+        auditionReportTransportPlaying.store(report.transportPlaying, std::memory_order_relaxed);
+        auditionReportAudible.store(report.audible, std::memory_order_relaxed);
+        auditionReportMatching.store(report.matchingEnabled, std::memory_order_relaxed);
+        auditionReportRepeating.store(report.repeating, std::memory_order_relaxed);
+        auditionReportSelectedMember.store(report.selectedMember, std::memory_order_relaxed);
+        auditionReportSampleRate.store(report.sampleRate, std::memory_order_relaxed);
+        auditionReportCursor.store(report.cursor, std::memory_order_relaxed);
+        auditionReportAppliedGain.store(report.appliedGain, std::memory_order_relaxed);
+        auditionReportMatchGain.store(report.matchGain, std::memory_order_relaxed);
+        auditionReportCandidatePeak.store(report.candidatePeak, std::memory_order_relaxed);
+        auditionReportPeakAfterGain.store(report.peakAfterGain, std::memory_order_relaxed);
+        auditionReportAdditionalHeadroomDb.store(report.additionalHeadroomDb, std::memory_order_relaxed);
+        auditionReportRemainingHeadroomDb.store(report.remainingHeadroomDb, std::memory_order_relaxed);
+        auditionReportFadeProgress.store(report.fadeProgress, std::memory_order_relaxed);
+        auditionReportSequence.fetch_add(1, std::memory_order_release);
+        if (!report.requested && report.fadeProgress >= 1.0F)
+            auditionProcessActive.store(false, std::memory_order_release);
+    }
+
+    [[nodiscard]] AuditionReport readAuditionReport() const noexcept {
+        AuditionReport report;
+        for (;;) {
+            const std::uint64_t before = auditionReportSequence.load(std::memory_order_acquire);
+            if ((before & 1U) != 0U) continue;
+            report.requested = auditionReportRequested.load(std::memory_order_relaxed);
+            report.transportPlaying =
+                auditionReportTransportPlaying.load(std::memory_order_relaxed);
+            report.audible = auditionReportAudible.load(std::memory_order_relaxed);
+            report.matchingEnabled = auditionReportMatching.load(std::memory_order_relaxed);
+            report.repeating = auditionReportRepeating.load(std::memory_order_relaxed);
+            report.selectedMember =
+                auditionReportSelectedMember.load(std::memory_order_relaxed);
+            report.sampleRate = auditionReportSampleRate.load(std::memory_order_relaxed);
+            report.cursor = auditionReportCursor.load(std::memory_order_relaxed);
+            report.appliedGain = auditionReportAppliedGain.load(std::memory_order_relaxed);
+            report.matchGain = auditionReportMatchGain.load(std::memory_order_relaxed);
+            report.candidatePeak = auditionReportCandidatePeak.load(std::memory_order_relaxed);
+            report.peakAfterGain = auditionReportPeakAfterGain.load(std::memory_order_relaxed);
+            report.additionalHeadroomDb =
+                auditionReportAdditionalHeadroomDb.load(std::memory_order_relaxed);
+            report.remainingHeadroomDb =
+                auditionReportRemainingHeadroomDb.load(std::memory_order_relaxed);
+            report.fadeProgress = auditionReportFadeProgress.load(std::memory_order_relaxed);
+            if (before == auditionReportSequence.load(std::memory_order_acquire)) return report;
+        }
+    }
+
+    [[nodiscard]] bool applyAudition(Graph* graph, float* left, float* right,
+                                     std::uint32_t frames) noexcept {
+        if (!auditionProcessActive.load(std::memory_order_acquire) || graph == nullptr ||
+            frames > graph->auditionMix.size()) return false;
+        AuditionMonitor* monitor = activeAudition.load(std::memory_order_acquire);
+        if (monitor == nullptr) return false;
+        for (std::uint32_t i = 0; i < frames; ++i)
+            graph->auditionMix[i] = {left[i], right[i]};
+        const AuditionTransport auditionTransport = auditionPaused.load(std::memory_order_acquire)
+            ? AuditionTransport::paused : AuditionTransport::playing;
+        const AuditionReport report = monitor->process(
+            std::span<Stereo>(graph->auditionMix.data(), frames), auditionTransport);
+        for (std::uint32_t i = 0; i < frames; ++i) {
+            left[i] = graph->auditionMix[i].l;
+            right[i] = graph->auditionMix[i].r;
+        }
+        if (report.requested || report.fadeProgress < 1.0F) {
+            for (const MeterBinding& binding : graph->meters)
+                if (binding.meter != graph->masterMeter)
+                    publishMeter(binding.meter, std::span<const Stereo>{});
+        }
+        publishAuditionReport(report);
+        return true;
+    }
+    [[nodiscard]] ProbeBinding* findProbeBinding(Graph& graph,
+                                                 std::string_view sourceId) noexcept {
+        for (ProbeBinding& binding : graph.probes)
+            if (binding.sourceId == sourceId) return &binding;
+        return nullptr;
+    }
+
+    void finishTapCapture(Graph* graph, TapCaptureState& capture,
+                          LiveTapCaptureState state,
+                          LiveTapCaptureEndReason reason) noexcept {
+        if (graph != nullptr && capture.graphRequest == graph->request) {
+            if (ProbeBinding* binding = findProbeBinding(*graph, capture.sourceId)) {
+                if (capture.subscribedMain)
+                    (void)graph->engine->unsubscribe_probe(binding->handle);
+                if (capture.subscribedMonitor)
+                    (void)graph->monitorEngine->unsubscribe_probe(binding->monitorHandle);
+            }
+        }
+        const std::uint64_t captured = capture.capturedFrames.load(std::memory_order_relaxed);
+        if (captured < capture.requestedFrames || reason == LiveTapCaptureEndReason::sampleLimit ||
+            state != LiveTapCaptureState::complete)
+            capture.truncated.store(true, std::memory_order_relaxed);
+        capture.endReason.store(reason, std::memory_order_relaxed);
+        capture.state.store(state, std::memory_order_release);
+        TapCaptureState* expected = &capture;
+        (void)activeTapCapture.compare_exchange_strong(
+            expected, nullptr, std::memory_order_acq_rel, std::memory_order_acquire);
+    }
+
+    [[nodiscard]] TapCaptureState* validateTapCapture(Graph* graph) noexcept {
+        TapCaptureState* capture = activeTapCapture.load(std::memory_order_acquire);
+        if (capture == nullptr) return nullptr;
+        if (capture->cancelRequested.load(std::memory_order_acquire)) {
+            const LiveTapCaptureEndReason reason =
+                capture->endReason.load(std::memory_order_acquire);
+            const bool failed = reason == LiveTapCaptureEndReason::unsupportedSource ||
+                reason == LiveTapCaptureEndReason::compileFailed ||
+                reason == LiveTapCaptureEndReason::sourceUnavailable;
+            finishTapCapture(graph, *capture,
+                failed ? LiveTapCaptureState::failed : LiveTapCaptureState::cancelled,
+                reason == LiveTapCaptureEndReason::none
+                    ? LiveTapCaptureEndReason::cancelled : reason);
+            return nullptr;
+        }
+        if (graph == nullptr) return capture;
+        if (graph->source->project->id != capture->projectId) {
+            finishTapCapture(graph, *capture, LiveTapCaptureState::cancelled,
+                             LiveTapCaptureEndReason::projectChanged);
+            return nullptr;
+        }
+        if (graph->branch != capture->branch || graph->revision != capture->revision) {
+            finishTapCapture(graph, *capture, LiveTapCaptureState::cancelled,
+                             LiveTapCaptureEndReason::revisionChanged);
+            return nullptr;
+        }
+        if (capture->captureStarted && capture->graphRequest != graph->request) {
+            finishTapCapture(graph, *capture, LiveTapCaptureState::cancelled,
+                             LiveTapCaptureEndReason::revisionChanged);
+            return nullptr;
+        }
+        const std::uint64_t compileRequest =
+            capture->compileRequest.load(std::memory_order_acquire);
+        if (compileRequest != 0 &&
+            tapCompileFailureRequest.load(std::memory_order_acquire) == compileRequest) {
+            const LiveTapCaptureEndReason reason =
+                tapCompileFailureReason.load(std::memory_order_acquire);
+            finishTapCapture(graph, *capture, LiveTapCaptureState::failed, reason);
+            return nullptr;
+        }
+        return capture;
+    }
+
+    [[nodiscard]] ProbeBinding* prepareTapCapture(Graph& graph,
+                                                  bool monitorEngine) noexcept {
+        TapCaptureState* capture = validateTapCapture(&graph);
+        if (capture == nullptr) return nullptr;
+        ProbeBinding* binding = findProbeBinding(graph, capture->sourceId);
+        if (binding == nullptr) return nullptr;
+        capture->kind.store(binding->kind, std::memory_order_relaxed);
+        if (capture->captureStarted && capture->graphRequest != graph.request) {
+            finishTapCapture(&graph, *capture, LiveTapCaptureState::cancelled,
+                             LiveTapCaptureEndReason::revisionChanged);
+            return nullptr;
+        }
+        if ((capture->subscribedMain && monitorEngine) ||
+            (capture->subscribedMonitor && !monitorEngine)) {
+            capture->lastBlockSequence = 0;
+            capture->lastProbeDropped = 0;
+        }
+        if (capture->subscribedMain && monitorEngine) {
+            (void)graph.engine->unsubscribe_probe(binding->handle);
+            capture->subscribedMain = false;
+        }
+        if (capture->subscribedMonitor && !monitorEngine) {
+            (void)graph.monitorEngine->unsubscribe_probe(binding->monitorHandle);
+            capture->subscribedMonitor = false;
+        }
+        if (monitorEngine && !capture->subscribedMonitor) {
+            if (!graph.monitorEngine->subscribe_probe(binding->monitorHandle)) {
+                finishTapCapture(&graph, *capture, LiveTapCaptureState::failed,
+                                 LiveTapCaptureEndReason::sourceUnavailable);
+                return nullptr;
+            }
+            capture->subscribedMonitor = true;
+        } else if (!monitorEngine && !capture->subscribedMain) {
+            if (!graph.engine->subscribe_probe(binding->handle)) {
+                finishTapCapture(&graph, *capture, LiveTapCaptureState::failed,
+                                 LiveTapCaptureEndReason::sourceUnavailable);
+                return nullptr;
+            }
+            capture->subscribedMain = true;
+        }
+        capture->selectedMonitor = monitorEngine;
+        if (!capture->captureStarted) capture->graphRequest = graph.request;
+        return binding;
+    }
+
+    void snapshotCaptureOverrides(TapCaptureState& capture) noexcept {
+        const std::size_t count = targetCount.load(std::memory_order_acquire);
+        std::size_t write = 0;
+        for (std::size_t i = 0; i < count && write < capture.overrideCapacity; ++i) {
+            const TargetRecord& target = targets[i];
+            if (!target.registered.load(std::memory_order_acquire) ||
+                target.branchId != capture.branchId ||
+                !target.hasManualValue.load(std::memory_order_acquire)) continue;
+            capture.overrides[write++] = {
+                static_cast<std::uint32_t>(i),
+                target.generation.load(std::memory_order_acquire),
+                target.manualValue.load(std::memory_order_relaxed)};
+        }
+        capture.overrideCount.store(write, std::memory_order_release);
+    }
+
+    void captureProbeBlock(Graph& graph, ProbeBinding& binding, bool monitorEngine,
+                           std::uint64_t monotonicStart, std::uint64_t timelineStart,
+                           std::uint64_t loopPassStart, bool playing,
+                           std::uint32_t frames) noexcept {
+        TapCaptureState* capture = validateTapCapture(&graph);
+        if (capture == nullptr) return;
+        Engine& engine = monitorEngine ? *graph.monitorEngine : *graph.engine;
+        const ProbeHandle handle = monitorEngine ? binding.monitorHandle : binding.handle;
+        const ProbeBlockView view = engine.probe_buffer(handle);
+        if (!view.subscribed || view.samples.empty() ||
+            (capture->lastBlockSequence != 0 &&
+             view.blockSequence == capture->lastBlockSequence)) return;
+        if (capture->lastBlockSequence != 0 &&
+            view.blockSequence > capture->lastBlockSequence + 1U) {
+            capture->lostFrames.fetch_add(
+                (view.blockSequence - capture->lastBlockSequence - 1U) *
+                    std::max<std::uint32_t>(view.frameCount, 1U),
+                std::memory_order_relaxed);
+        }
+        capture->lastBlockSequence = view.blockSequence;
+        if (view.droppedFrames > capture->lastProbeDropped)
+            capture->droppedFrames.fetch_add(view.droppedFrames - capture->lastProbeDropped,
+                                             std::memory_order_relaxed);
+        capture->lastProbeDropped = view.droppedFrames;
+        capture->kind.store(view.kind, std::memory_order_relaxed);
+        const std::uint64_t captured = capture->capturedFrames.load(std::memory_order_relaxed);
+        const std::uint64_t remaining = captured < capture->requestedFrames
+            ? capture->requestedFrames - captured : 0;
+        const std::size_t storageRemaining = captured < capture->samples.size()
+            ? capture->samples.size() - static_cast<std::size_t>(captured) : 0;
+        const std::size_t count = std::min<std::size_t>(
+            view.samples.size(), std::min<std::uint64_t>(remaining, storageRemaining));
+        if (count == 0) {
+            const bool sampleLimit = captured < capture->requestedFrames;
+            finishTapCapture(&graph, *capture, LiveTapCaptureState::complete,
+                sampleLimit ? LiveTapCaptureEndReason::sampleLimit :
+                              LiveTapCaptureEndReason::durationReached);
+            return;
+        }
+        const std::uint64_t passEnd = loopPassStart +
+            (playing ? loopWrapCount(timelineStart, frames, graph.loop) : 0U);
+        if (!capture->captureStarted) {
+            capture->graphRequest = graph.request;
+            capture->loopPassStart.store(loopPassStart, std::memory_order_relaxed);
+            snapshotCaptureOverrides(*capture);
+        }
+        for (std::size_t i = 0; i < count; ++i) {
+            ProbeSample sample = view.samples[i];
+            sample.monotonicFrame = monotonicStart + i;
+            if (!playing) sample.timelineFrame = timelineStart;
+            capture->samples[static_cast<std::size_t>(captured) + i] = sample;
+        }
+        if (!capture->captureStarted) {
+            const ProbeSample& first = capture->samples[static_cast<std::size_t>(captured)];
+            capture->firstTimelineFrame.store(first.timelineFrame, std::memory_order_relaxed);
+            capture->firstMonotonicFrame.store(first.monotonicFrame, std::memory_order_relaxed);
+            capture->captureStarted = true;
+            capture->state.store(LiveTapCaptureState::capturing, std::memory_order_release);
+        }
+        const ProbeSample& last = capture->samples[static_cast<std::size_t>(captured) + count - 1U];
+        capture->lastTimelineFrame.store(last.timelineFrame, std::memory_order_relaxed);
+        capture->lastMonotonicFrame.store(last.monotonicFrame, std::memory_order_relaxed);
+        capture->loopPassEnd.store(passEnd, std::memory_order_relaxed);
+        capture->capturedFrames.store(captured + count, std::memory_order_release);
+        if (view.frameCount > view.samples.size())
+            capture->lostFrames.fetch_add(view.frameCount - view.samples.size(),
+                                          std::memory_order_relaxed);
+        if (captured + count >= capture->requestedFrames) {
+            finishTapCapture(&graph, *capture, LiveTapCaptureState::complete,
+                             LiveTapCaptureEndReason::durationReached);
+        } else if (captured + count >= capture->samples.size()) {
+            finishTapCapture(&graph, *capture, LiveTapCaptureState::complete,
+                             LiveTapCaptureEndReason::sampleLimit);
+        }
+    }
 
     void adoptGraphIfReady(std::uint64_t currentFrame) noexcept {
         collectReadyGraphs();
@@ -1729,6 +2316,7 @@ struct LiveRuntime::Impl {
         activeRequest.store(activeGraph->request, std::memory_order_release);
         activeBranchId.store(activeGraph->branchId, std::memory_order_release);
         activeTopologyHash.store(activeGraph->topologyHash, std::memory_order_release);
+        activeGraphSampleRate.store(activeGraph->engine->sample_rate(), std::memory_order_release);
         publishedTimeline.store(activeGraph->engine->frame_position(), std::memory_order_relaxed);
         if (activeGraph->anchorTransport) {
             transportAnchor.store(activeGraph->targetTimeline, std::memory_order_release);
@@ -1883,6 +2471,7 @@ struct LiveRuntime::Impl {
         std::fill_n(left, frames, 0.0F);
         std::fill_n(right, frames, 0.0F);
         if (frames == 0) return true;
+        const std::size_t currentMeterCount = meterCount.load(std::memory_order_acquire);
         liveSampleRate.store(sampleRate, std::memory_order_release);
         const std::uint64_t blockStart = publishedMonotonic.load(std::memory_order_acquire);
         const std::uint64_t blockEnd = blockStart + frames;
@@ -1891,6 +2480,7 @@ struct LiveRuntime::Impl {
         const auto previousState = transportState.load(std::memory_order_acquire);
         const bool transportStopped = processTransportCommands(blockStart);
         adoptGraphIfReady(blockStart);
+        (void)validateTapCapture(activeGraph);
         const auto state = transportState.load(std::memory_order_acquire);
         const bool playing = state == LiveTransportSnapshot::State::playing;
         const bool monitor = midiMonitorEnabled.load(std::memory_order_acquire);
@@ -1903,6 +2493,8 @@ struct LiveRuntime::Impl {
             activeGraph->monitorEngine->sample_rate() == sampleRate &&
             frames <= activeGraph->engine->max_frames() &&
             frames <= activeGraph->monitorEngine->max_frames();
+        const bool auditionMetersIsolated =
+            auditionProcessActive.load(std::memory_order_acquire);
         const std::uint64_t timelineStart = activeGraph != nullptr
             ? activeGraph->engine->frame_position()
             : publishedTimeline.load(std::memory_order_relaxed);
@@ -1983,6 +2575,7 @@ struct LiveRuntime::Impl {
 
         collectQueuedEvents(blockStart);
         bool rendered = true;
+        bool blockHadAudioRender = false;
         std::array<MetronomeTick, 128> metronomeTicks{};
         std::size_t metronomeTickCount = 0;
         std::size_t midiCursor = 0;
@@ -2008,8 +2601,13 @@ struct LiveRuntime::Impl {
                     tailFramesLeft.load(std::memory_order_relaxed) != 0;
                 const bool keyboardVoiceActive = hasActiveKeyboardMidiNotes();
                 const bool keyboardTailActive = keyboardAuditionTailActive;
+                const bool tapMonitorEngine = !playing && !tailActive;
+                ProbeBinding* captureBinding =
+                    prepareTapCapture(*activeGraph, tapMonitorEngine);
+                const std::uint64_t loopPassSegmentStart = loopPass;
                 const bool shouldRender = playing || monitor || tailActive ||
                     keyboardVoiceActive || keyboardTailActive ||
+                    captureBinding != nullptr || pendingParameterApplications != 0 ||
                     !performanceEvents.empty();
                 const std::uint64_t timelineSegmentStart = activeGraph->engine->frame_position();
                 const std::size_t appliedMidiCount = performanceEvents.size();
@@ -2039,6 +2637,7 @@ struct LiveRuntime::Impl {
                     if (!playing && (monitor || appliedMidiCount != 0))
                         midiMonitorBlocks.fetch_add(1, std::memory_order_relaxed);
                     if (!rendered) break;
+                    blockHadAudioRender = true;
                     if (!playing && keyboardAuditionTailActive)
                         updateKeyboardAuditionTail(left + offset, right + offset,
                                                   amount, sampleRate);
@@ -2052,14 +2651,18 @@ struct LiveRuntime::Impl {
                         midiInputAppliedEvents.fetch_add(appliedMidiCount, std::memory_order_relaxed);
                         lastMidiAppliedMonotonicFrame.store(cursor, std::memory_order_relaxed);
                     }
+                    if (captureBinding != nullptr)
+                        captureProbeBlock(*activeGraph, *captureBinding, tapMonitorEngine,
+                            cursor, timelineSegmentStart, loopPassSegmentStart, playing, amount);
                     if (playing)
                         loopPass += loopWrapCount(timelineSegmentStart, amount, loop);
-                    const bool tapMonitorEngine = !playing && !tailActive;
                     Engine& tapEngine = tapMonitorEngine
                         ? *activeGraph->monitorEngine : *activeGraph->engine;
                     for (const MeterBinding& binding : activeGraph->meters) {
                         const TapHandle tap = tapMonitorEngine ? binding.monitorTap : binding.tap;
-                        if (tap) publishMeter(binding.meter, tapEngine.tap_buffer(tap));
+                        if (tap && !auditionMetersIsolated &&
+                            !auditionProcessActive.load(std::memory_order_acquire))
+                            publishMeter(binding.meter, tapEngine.tap_buffer(tap));
                     }
                     for (const TapBinding& binding : activeGraph->taps) {
                         const TapHandle tap = tapMonitorEngine ? binding.monitorTap : binding.tap;
@@ -2097,7 +2700,32 @@ struct LiveRuntime::Impl {
                 std::span<const MetronomeTick>(metronomeTicks.data(), metronomeTickCount),
                 sampleRate);
         }
-        finishTakeIfReady(blockStart, timelineStart, blockLoopPass, loop, playing, sampleRate);
+        const bool auditionProcessed = rendered &&
+            applyAudition(activeGraph, left, right, frames);
+        if (rendered && activeGraph != nullptr &&
+            activeGraph->masterMeter != std::numeric_limits<std::uint32_t>::max() &&
+            frames <= activeGraph->auditionMix.size()) {
+            if (!auditionProcessed)
+                for (std::uint32_t i = 0; i < frames; ++i)
+                    activeGraph->auditionMix[i] = {left[i], right[i]};
+            publishMeter(activeGraph->masterMeter,
+                std::span<const Stereo>(activeGraph->auditionMix.data(), frames));
+        }
+        const bool hideUnderlyingMeters = auditionMetersIsolated ||
+            auditionProcessed || auditionProcessActive.load(std::memory_order_acquire);
+        const bool publishedMaster = rendered && activeGraph != nullptr &&
+            activeGraph->masterMeter != std::numeric_limits<std::uint32_t>::max() &&
+            frames <= activeGraph->auditionMix.size();
+        for (std::size_t i = 0; i < currentMeterCount; ++i) {
+            const bool isMaster = activeGraph != nullptr &&
+                i == activeGraph->masterMeter;
+            if ((hideUnderlyingMeters && !isMaster) ||
+                (!blockHadAudioRender && !(isMaster && publishedMaster)) ||
+                (activeGraph == nullptr || i >= activeGraph->activeMeterSlots.size() ||
+                 !activeGraph->activeMeterSlots[i]))
+                publishMeter(static_cast<std::uint32_t>(i), std::span<const Stereo>{});
+        }
+        finishTakeIfReady(timelineStart, blockLoopPass, loop, playing, sampleRate);
         if (midiCursor != 0)
             pendingMidiEvents.erase(pendingMidiEvents.begin(),
                 pendingMidiEvents.begin() + static_cast<std::ptrdiff_t>(midiCursor));
@@ -2105,6 +2733,8 @@ struct LiveRuntime::Impl {
             std::fill_n(left, frames, 0.0F);
             std::fill_n(right, frames, 0.0F);
             renderFailures.fetch_add(1, std::memory_order_relaxed);
+            for (std::size_t i = 0; i < currentMeterCount; ++i)
+                publishMeter(static_cast<std::uint32_t>(i), std::span<const Stereo>{});
         }
         publishedLoopPass.store(loopPass, std::memory_order_relaxed);
         publishedMonotonic.store(blockEnd, std::memory_order_relaxed);
@@ -3068,8 +3698,8 @@ struct LiveRuntime::Impl {
         }
     }
 
-    void finishTakeIfReady(std::uint64_t blockStart, std::uint64_t timelineStart,
-                           std::uint64_t blockLoopPass, std::optional<LoopRegion> loop,
+    void finishTakeIfReady(std::uint64_t timelineStart, std::uint64_t blockLoopPass,
+                           std::optional<LoopRegion> loop,
                            bool playing, std::uint32_t sampleRate) noexcept {
         if (activeTakeId == 0 || !takeStopPending ||
             !captureSourcesWatermarked(takeStopFrame)) return;
@@ -3574,18 +4204,231 @@ struct LiveRuntime::Impl {
         result.activeRequest = activeRequest.load(std::memory_order_acquire);
         std::lock_guard lock(statusMutex);
         if (const auto it = requestNames.find(result.request); it != requestNames.end()) {
-            result.requestedBranch = it->second.first;
-            result.requestedRevision = it->second.second;
+            result.requestedProjectId = it->second.projectId;
+            result.requestedBranch = it->second.branch;
+            result.requestedRevision = it->second.revision;
         }
         if (const auto it = requestNames.find(result.activeRequest); it != requestNames.end()) {
-            result.activeBranch = it->second.first;
-            result.activeRevision = it->second.second;
+            result.activeProjectId = it->second.projectId;
+            result.activeBranch = it->second.branch;
+            result.activeRevision = it->second.revision;
         }
         result.error = lastError;
         if (result.error.empty() && failedRequest.load(std::memory_order_acquire) == result.request)
             result.error = "live committed parameter update was rejected";
         return result;
     }
+    [[nodiscard]] std::vector<LiveProbeDescriptor> probeDescriptors() const {
+        const std::uint64_t active = activeRequest.load(std::memory_order_acquire);
+        std::lock_guard lock(statusMutex);
+        if (const auto it = requestNames.find(active); it != requestNames.end())
+            return it->second.probes;
+        return {};
+    }
+    [[nodiscard]] LiveTapContext activeLiveTapContext() const {
+        LiveTapContext context;
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            const std::uint64_t before = activeRequest.load(std::memory_order_acquire);
+            context.graph = graphStatus();
+            context.transport = transportSnapshot();
+            const std::uint64_t after = activeRequest.load(std::memory_order_acquire);
+            if (before == after && context.graph.activeRequest == after) break;
+        }
+        {
+            std::lock_guard statusLock(statusMutex);
+            if (const auto active = requestNames.find(context.graph.activeRequest);
+                active != requestNames.end())
+                context.transport.loop = active->second.loop;
+        }
+        const std::uint64_t branch = branchHash(context.graph.activeBranch);
+        std::lock_guard lock(registryMutex);
+        const std::size_t count = targetCount.load(std::memory_order_acquire);
+        context.activeOverrides.reserve(count);
+        for (std::size_t i = 0; i < count; ++i) {
+            const TargetRecord& target = targets[i];
+            if (!target.registered.load(std::memory_order_acquire) ||
+                target.branchId != branch ||
+                !target.hasManualValue.load(std::memory_order_acquire)) continue;
+            context.activeOverrides.push_back({target.target,
+                target.generation.load(std::memory_order_acquire),
+                target.manualValue.load(std::memory_order_relaxed)});
+        }
+        return context;
+    }
+    [[nodiscard]] bool beginLiveTapCapture(const LiveTapCaptureRequest& request,
+                                           std::uint64_t& captureId) {
+        captureId = 0;
+        if (request.sourceId.empty() || request.expectedProjectId.empty() ||
+            request.expectedBranch.empty() || request.expectedRevision.empty() ||
+            request.durationMs == 0 || request.durationMs > kTapCaptureMaxDurationMs)
+            return false;
+        const LiveGraphStatus status = graphStatus();
+        if (status.compiling || status.activeRequest == 0 ||
+            status.activeRequest != status.request ||
+            status.activeProjectId != request.expectedProjectId ||
+            status.activeBranch != request.expectedBranch ||
+            status.activeRevision != request.expectedRevision) return false;
+        const std::uint32_t sampleRate = activeGraphSampleRate.load(std::memory_order_acquire);
+        if (sampleRate == 0) return false;
+        const std::uint64_t requestedFrames =
+            (static_cast<std::uint64_t>(sampleRate) * request.durationMs + 999U) / 1000U;
+        if (requestedFrames == 0) return false;
+        const std::size_t storedFrames = static_cast<std::size_t>(
+            std::min<std::uint64_t>(requestedFrames, kTapCaptureMaxFrames));
+        std::unique_ptr<TapCaptureState> capture;
+        try {
+            capture = std::make_unique<TapCaptureState>();
+            capture->projectId = request.expectedProjectId;
+            capture->branch = request.expectedBranch;
+            capture->branchId = branchHash(request.expectedBranch);
+            capture->revision = request.expectedRevision;
+            capture->sourceId = request.sourceId;
+            capture->sampleRate = sampleRate;
+            capture->requestedFrames = requestedFrames;
+            capture->samples.resize(storedFrames);
+            capture->overrides = std::make_unique<CapturedOverrideValue[]>(kTargetCapacity);
+            capture->overrideCapacity = kTargetCapacity;
+            capture->truncated.store(requestedFrames > storedFrames, std::memory_order_relaxed);
+        } catch (...) {
+            return false;
+        }
+        const std::vector<LiveProbeDescriptor> descriptors = probeDescriptors();
+        const bool predeclared = std::any_of(descriptors.begin(), descriptors.end(),
+            [&](const LiveProbeDescriptor& descriptor) {
+                return descriptor.sourceId == request.sourceId;
+            });
+
+        std::lock_guard captureLock(tapCaptureMutex);
+        if (tapCaptureOwner != nullptr ||
+            activeTapCapture.load(std::memory_order_acquire) != nullptr) return false;
+        {
+            std::lock_guard workerLock(workerMutex);
+            if (!latestSnapshot || latestSnapshot->project->id != request.expectedProjectId ||
+                latestSnapshot->branch != request.expectedBranch ||
+                latestSnapshot->revision != request.expectedRevision ||
+                activeRequest.load(std::memory_order_acquire) != status.activeRequest ||
+                desiredRequest.load(std::memory_order_acquire) != status.activeRequest ||
+                compiling.load(std::memory_order_acquire)) return false;
+            const bool sourceAlreadyRequested = std::find(
+                requestedProbeSources.begin(), requestedProbeSources.end(), request.sourceId) !=
+                requestedProbeSources.end();
+            if (!sourceAlreadyRequested) requestedProbeSources.push_back(request.sourceId);
+            if (!predeclared && !queueBuildLocked(std::nullopt, std::nullopt, true)) {
+                if (!sourceAlreadyRequested)
+                    requestedProbeSources.erase(std::remove(requestedProbeSources.begin(),
+                        requestedProbeSources.end(), request.sourceId), requestedProbeSources.end());
+                return false;
+            }
+            capture->compileRequest.store(predeclared ? status.activeRequest :
+                desiredRequest.load(std::memory_order_acquire), std::memory_order_relaxed);
+        }
+        capture->id = ++nextTapCaptureId;
+        captureId = capture->id;
+        tapCaptureOwner = std::move(capture);
+        activeTapCapture.store(tapCaptureOwner.get(), std::memory_order_release);
+        return true;
+    }
+    [[nodiscard]] bool cancelLiveTapCapture(std::uint64_t captureId) noexcept {
+        std::lock_guard lock(tapCaptureMutex);
+        if (tapCaptureOwner == nullptr || tapCaptureOwner->id != captureId) return false;
+        if (activeTapCapture.load(std::memory_order_acquire) == tapCaptureOwner.get()) {
+            tapCaptureOwner->endReason.store(LiveTapCaptureEndReason::cancelled,
+                                             std::memory_order_release);
+            tapCaptureOwner->cancelRequested.store(true, std::memory_order_release);
+        }
+        return true;
+    }
+
+    [[nodiscard]] bool releaseLiveTapCapture(std::uint64_t captureId) noexcept {
+        std::lock_guard captureLock(tapCaptureMutex);
+        if (tapCaptureOwner == nullptr || tapCaptureOwner->id != captureId ||
+            activeTapCapture.load(std::memory_order_acquire) == tapCaptureOwner.get()) return false;
+        const LiveTapCaptureState state = tapCaptureOwner->state.load(std::memory_order_acquire);
+        if (state == LiveTapCaptureState::preparing || state == LiveTapCaptureState::capturing)
+            return false;
+        const std::string& sourceId = tapCaptureOwner->sourceId;
+        {
+            std::lock_guard workerLock(workerMutex);
+            requestedProbeSources.erase(std::remove(requestedProbeSources.begin(),
+                requestedProbeSources.end(), sourceId), requestedProbeSources.end());
+        }
+        tapCaptureOwner.reset();
+        return true;
+    }
+
+    [[nodiscard]] bool readLiveTapCapture(std::uint64_t captureId, std::uint64_t offset,
+                                          std::uint32_t limit,
+                                          LiveTapCapturePage& page) const {
+        if (limit == 0) return false;
+        std::lock_guard captureLock(tapCaptureMutex);
+        if (tapCaptureOwner == nullptr || tapCaptureOwner->id != captureId) return false;
+        const TapCaptureState& capture = *tapCaptureOwner;
+        const LiveGraphStatus graph = graphStatus();
+        if (graph.activeProjectId != capture.projectId || graph.activeBranch != capture.branch ||
+            graph.activeRevision != capture.revision) {
+            TapCaptureState& mutableCapture = *tapCaptureOwner;
+            mutableCapture.endReason.store(
+                graph.activeProjectId != capture.projectId
+                    ? LiveTapCaptureEndReason::projectChanged
+                    : LiveTapCaptureEndReason::revisionChanged,
+                std::memory_order_release);
+            mutableCapture.cancelRequested.store(true, std::memory_order_release);
+            return false;
+        }
+        const std::uint64_t captured = capture.capturedFrames.load(std::memory_order_acquire);
+        if (offset > captured) return false;
+        const std::uint32_t count = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+            std::min(limit, kTapCapturePageLimit), captured - offset));
+        page.samples.assign(capture.samples.begin() + static_cast<std::ptrdiff_t>(offset),
+                            capture.samples.begin() +
+                                static_cast<std::ptrdiff_t>(offset + count));
+        page.nextOffset = offset + count;
+        LiveTapCaptureStatus& status = page.status;
+        status.captureId = capture.id;
+        status.state = capture.state.load(std::memory_order_acquire);
+        status.endReason = capture.endReason.load(std::memory_order_acquire);
+        if (capture.cancelRequested.load(std::memory_order_acquire) &&
+            (status.state == LiveTapCaptureState::preparing ||
+             status.state == LiveTapCaptureState::capturing)) {
+            status.state = status.endReason == LiveTapCaptureEndReason::compileFailed ||
+                           status.endReason == LiveTapCaptureEndReason::unsupportedSource ||
+                           status.endReason == LiveTapCaptureEndReason::sourceUnavailable
+                ? LiveTapCaptureState::failed : LiveTapCaptureState::cancelled;
+        }
+        status.projectId = capture.projectId;
+        status.branch = capture.branch;
+        status.revision = capture.revision;
+        status.sourceId = capture.sourceId;
+        status.kind = capture.kind.load(std::memory_order_relaxed);
+        status.sampleRate = capture.sampleRate;
+        status.firstTimelineFrame = capture.firstTimelineFrame.load(std::memory_order_relaxed);
+        status.firstMonotonicFrame = capture.firstMonotonicFrame.load(std::memory_order_relaxed);
+        status.lastTimelineFrame = capture.lastTimelineFrame.load(std::memory_order_relaxed);
+        status.lastMonotonicFrame = capture.lastMonotonicFrame.load(std::memory_order_relaxed);
+        status.loopPassStart = capture.loopPassStart.load(std::memory_order_relaxed);
+        status.loopPassEnd = capture.loopPassEnd.load(std::memory_order_relaxed);
+        status.requestedFrames = capture.requestedFrames;
+        status.capturedFrames = captured;
+        status.lostFrames = capture.lostFrames.load(std::memory_order_relaxed);
+        status.droppedFrames = capture.droppedFrames.load(std::memory_order_relaxed);
+        status.truncated = capture.truncated.load(std::memory_order_relaxed);
+        if (status.state == LiveTapCaptureState::failed) {
+            status.error = graph.error.empty() ? "live probe capture failed" : graph.error;
+        }
+        const std::size_t overrideCount = capture.overrideCount.load(std::memory_order_acquire);
+        {
+            std::lock_guard registryLock(registryMutex);
+            const std::size_t targetsAvailable = targetCount.load(std::memory_order_acquire);
+            for (std::size_t i = 0; i < overrideCount; ++i) {
+                const CapturedOverrideValue& value = capture.overrides[i];
+                if (value.target >= targetsAvailable) continue;
+                status.activeOverrides.push_back(
+                    {targets[value.target].target, value.generation, value.value});
+            }
+        }
+        return true;
+    }
+
 
     [[nodiscard]] std::vector<LiveParameterSnapshot> parameterSnapshots() const {
         std::vector<LiveParameterSnapshot> result;
@@ -3712,6 +4555,29 @@ bool LiveRuntime::set_metronome_enabled(bool enabled) noexcept {
     impl_->metronomeEnabled.store(enabled, std::memory_order_release);
     return true;
 }
+
+bool LiveRuntime::start_audition(LiveAuditionGroup group, std::uint64_t startFrame,
+                                 std::size_t member, bool repeat,
+                                 std::uint32_t crossfadeMs) {
+    return impl_->startAudition(std::move(group), startFrame, member, repeat, crossfadeMs);
+}
+bool LiveRuntime::select_audition_member(std::size_t member) noexcept {
+    return impl_->selectAuditionMember(member);
+}
+bool LiveRuntime::select_next_audition_member() noexcept {
+    return impl_->selectNextAuditionMember();
+}
+bool LiveRuntime::set_audition_matching(bool enabled) noexcept {
+    return impl_->setAuditionMatching(enabled);
+}
+bool LiveRuntime::set_audition_repeat(bool enabled) noexcept {
+    return impl_->setAuditionRepeat(enabled);
+}
+bool LiveRuntime::set_audition_paused(bool paused) noexcept {
+    return impl_->setAuditionPaused(paused);
+}
+bool LiveRuntime::stop_audition() noexcept { return impl_->stopAudition(); }
+LiveAuditionStatus LiveRuntime::audition_status() const { return impl_->auditionStatus(); }
 bool LiveRuntime::begin_take(std::uint64_t takeId) noexcept {
     return impl_->beginTake(takeId);
 }
@@ -3822,6 +4688,29 @@ bool LiveRuntime::process(float* left, float* right, std::uint32_t frames,
 
 LiveTransportSnapshot LiveRuntime::transport() const noexcept { return impl_->transportSnapshot(); }
 LiveGraphStatus LiveRuntime::graph_status() const { return impl_->graphStatus(); }
+LiveGraphStatus LiveRuntime::active_live_graph_status() const {
+    return impl_->graphStatus();
+}
+LiveTapContext LiveRuntime::active_live_tap_context() const {
+    return impl_->activeLiveTapContext();
+}
+std::vector<LiveProbeDescriptor> LiveRuntime::live_probe_descriptors() const {
+    return impl_->probeDescriptors();
+}
+bool LiveRuntime::begin_live_tap_capture(const LiveTapCaptureRequest& request,
+                                         std::uint64_t& captureId) {
+    return impl_->beginLiveTapCapture(request, captureId);
+}
+bool LiveRuntime::read_live_tap_capture(std::uint64_t captureId, std::uint64_t offset,
+                                        std::uint32_t limit, LiveTapCapturePage& page) const {
+    return impl_->readLiveTapCapture(captureId, offset, limit, page);
+}
+bool LiveRuntime::cancel_live_tap_capture(std::uint64_t captureId) noexcept {
+    return impl_->cancelLiveTapCapture(captureId);
+}
+bool LiveRuntime::release_live_tap_capture(std::uint64_t captureId) noexcept {
+    return impl_->releaseLiveTapCapture(captureId);
+}
 std::vector<LiveParameterSnapshot> LiveRuntime::parameter_snapshots() const {
     return impl_->parameterSnapshots();
 }

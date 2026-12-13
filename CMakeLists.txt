@@ -82,8 +82,8 @@ divisi_library(delivery src/delivery/delivery.cpp)
 target_link_libraries(divisi_delivery PUBLIC divisi::media)
 
 divisi_library(live src/live/live.cpp)
-target_link_libraries(divisi_live PUBLIC divisi::engine divisi::pipewire PRIVATE
-    divisi::catalog Threads::Threads)
+target_link_libraries(divisi_live PUBLIC divisi::audition divisi::engine divisi::pipewire PRIVATE
+    divisi::catalog divisi::take Threads::Threads)
 
 divisi_library(session
     src/session/session.cpp src/session/protocol.cpp src/session/assets.cpp

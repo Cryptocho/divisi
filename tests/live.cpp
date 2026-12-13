@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -98,6 +99,20 @@ constexpr std::uint32_t kMaxFrames = 512;
         const LiveGraphStatus status = live.graph_status();
         if (status.activeRequest == request && status.activeRevision == revision) return true;
         std::this_thread::yield();
+    } while (std::chrono::steady_clock::now() < deadline);
+    return false;
+}
+
+[[nodiscard]] bool waitForActiveRealtime(LiveRuntime& live, std::uint64_t request,
+                                         std::string_view revision) {
+    std::array<float, kBlock> left{};
+    std::array<float, kBlock> right{};
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    do {
+        if (!processBlock(live, left, right)) return false;
+        const LiveGraphStatus status = live.graph_status();
+        if (status.activeRequest == request && status.activeRevision == revision) return true;
+        std::this_thread::sleep_for(std::chrono::microseconds(2'667));
     } while (std::chrono::steady_clock::now() < deadline);
     return false;
 }
@@ -675,6 +690,263 @@ TEST_CASE("stop with preserved tails renders only the deliberate arrangement tai
         [](float sample) { return std::abs(sample) < 1.0e-7F; }));
 }
 
+
+TEST_CASE("Live meters clear silent paused blocks and retain keyboard monitor levels") {
+    LiveRuntime live;
+    REQUIRE(live.publish_committed_snapshot(snapshot(makeLiveProject(1.0), "meter-pause")));
+    CHECK(waitForActive(live, live.graph_status().request, "meter-pause"));
+    REQUIRE(live.set_active_input_track("live.voice"));
+    REQUIRE(live.play());
+    std::array<float, kBlock> left{};
+    std::array<float, kBlock> right{};
+    REQUIRE(processBlock(live, left, right));
+    const auto voiceMeter = [&]() {
+        const auto meters = live.track_meters();
+        const auto it = std::find_if(meters.begin(), meters.end(), [](const auto& item) {
+            return item.trackId == "live.voice";
+        });
+        return it == meters.end() ? LiveTrackMeter{} : *it;
+    };
+    CHECK(voiceMeter().peakLeft > 0.0F);
+
+    REQUIRE(live.pause());
+    REQUIRE(processBlock(live, left, right));
+    REQUIRE(live.set_midi_monitor_enabled(false));
+    REQUIRE(processBlock(live, left, right));
+    CHECK(voiceMeter().peakLeft == 0.0F);
+    CHECK(voiceMeter().rmsLeft == 0.0F);
+    CHECK(live.transport().timelineFrame == kBlock);
+
+    REQUIRE(live.submit_keyboard_note("live.voice", 67, 105, true));
+    REQUIRE(processBlock(live, left, right));
+    CHECK(std::any_of(left.begin(), left.end(),
+        [](float sample) { return std::abs(sample) > 1.0e-6F; }));
+    CHECK(voiceMeter().peakLeft > 0.0F);
+    CHECK(live.transport().timelineFrame == kBlock);
+}
+
+TEST_CASE("Live meters never flicker to zero during concurrent sustained rendering") {
+    LiveRuntime live;
+    REQUIRE(live.publish_committed_snapshot(snapshot(makeLiveProject(1.0), "meter-steady")));
+    CHECK(waitForActive(live, live.graph_status().request, "meter-steady"));
+    REQUIRE(live.play());
+
+    std::array<float, kBlock> left{};
+    std::array<float, kBlock> right{};
+    REQUIRE(processBlock(live, left, right));
+    const auto readVoicePeak = [&]() {
+        const auto meters = live.track_meters();
+        const auto it = std::find_if(meters.begin(), meters.end(), [](const auto& item) {
+            return item.trackId == "live.voice";
+        });
+        return it == meters.end() ? 0.0F : it->peakLeft;
+    };
+    REQUIRE(readVoicePeak() > 0.0F);
+
+    std::atomic<bool> done{false};
+    std::atomic<std::uint32_t> zeroReadings{0};
+    std::thread reader([&] {
+        while (!done.load(std::memory_order_acquire)) {
+            if (readVoicePeak() == 0.0F)
+                zeroReadings.fetch_add(1, std::memory_order_relaxed);
+            std::this_thread::yield();
+        }
+    });
+
+    bool allCallbacksSucceeded = true;
+    for (int block = 0; block < 500; ++block) {
+        if (!processBlock(live, left, right)) {
+            allCallbacksSucceeded = false;
+            break;
+        }
+    }
+    done.store(true, std::memory_order_release);
+    reader.join();
+    CHECK(allCallbacksSucceeded);
+    CHECK(zeroReadings.load(std::memory_order_relaxed) == 0);
+    CHECK(readVoicePeak() > 0.0F);
+}
+
+TEST_CASE("Live audition is transport-isolated and reports the actual monitor member") {
+    LiveRuntime live;
+    REQUIRE(live.publish_committed_snapshot(snapshot(makeLiveProject(1.0), "audition-main")));
+    CHECK(waitForActive(live, live.graph_status().request, "audition-main"));
+
+    const auto member = [](float value, float matchGain) {
+        AuditionMember result;
+        result.samples.assign(8U * kBlock, Stereo{value, value * 0.5F});
+        result.matchGain = matchGain;
+        return result;
+    };
+    std::vector<AuditionMember> members;
+    members.push_back(member(0.125F, 1.0F));  // Original
+    members.push_back(member(0.25F, 0.5F));   // A
+    members.push_back(member(0.375F, 0.25F)); // B
+    auto group = make_audition_group(48'000, std::move(members));
+    REQUIRE(group.has_value());
+    REQUIRE(live.start_audition(
+        LiveAuditionGroup{"review-group", group.value()}, 0, 0, true, 0));
+
+    std::array<float, kBlock> left{};
+    std::array<float, kBlock> right{};
+    REQUIRE(processBlock(live, left, right));
+    CHECK(left[0] == doctest::Approx(0.125F));
+    CHECK(live.transport().state == LiveTransportSnapshot::State::stopped);
+    CHECK(live.transport().timelineFrame == 0);
+    auto status = live.audition_status();
+    CHECK(status.groupId == "review-group");
+    CHECK(status.report.selectedMember == 0);
+    CHECK(status.report.cursor == kBlock);
+    CHECK(status.report.audible);
+
+    REQUIRE(live.select_audition_member(1));
+    REQUIRE(processBlock(live, left, right));
+    CHECK(left[0] == doctest::Approx(0.125F)); // A compensated by 0.5.
+    status = live.audition_status();
+    CHECK(status.report.selectedMember == 1);
+    CHECK(status.report.appliedGain == doctest::Approx(0.5F));
+    CHECK(status.report.cursor == 2U * kBlock);
+
+    REQUIRE(live.set_audition_matching(false));
+    REQUIRE(processBlock(live, left, right));
+    CHECK(left[0] == doctest::Approx(0.25F));
+    status = live.audition_status();
+    CHECK(status.report.appliedGain == doctest::Approx(1.0F));
+    CHECK(status.report.cursor == 3U * kBlock);
+
+    REQUIRE(live.set_audition_paused(true));
+    REQUIRE(processBlock(live, left, right));
+    CHECK(std::all_of(left.begin(), left.end(),
+        [](float sample) { return sample == 0.0F; }));
+    status = live.audition_status();
+    CHECK_FALSE(status.report.transportPlaying);
+    CHECK_FALSE(status.report.audible);
+    CHECK(status.report.cursor == 3U * kBlock);
+    CHECK(live.transport().state == LiveTransportSnapshot::State::stopped);
+    CHECK(live.transport().timelineFrame == 0);
+
+    REQUIRE(live.set_audition_paused(false));
+    REQUIRE(live.set_audition_matching(true));
+    REQUIRE(live.select_audition_member(2));
+    REQUIRE(processBlock(live, left, right));
+    CHECK(left[0] == doctest::Approx(0.09375F)); // B compensated by 0.25.
+    status = live.audition_status();
+    CHECK(status.report.selectedMember == 2);
+    CHECK(status.report.appliedGain == doctest::Approx(0.25F));
+    CHECK(status.report.cursor == 4U * kBlock);
+    CHECK(live.transport().timelineFrame == 0);
+
+    const std::uint64_t reportBeforeStop = status.reportSequence;
+    REQUIRE(live.stop_audition());
+    REQUIRE(processBlock(live, left, right));
+    CHECK(std::all_of(left.begin(), left.end(),
+        [](float sample) { return sample == 0.0F; }));
+    status = live.audition_status();
+    CHECK_FALSE(status.report.requested);
+    CHECK(status.report.selectedMember == -1);
+    CHECK(status.reportSequence > reportBeforeStop);
+    CHECK(live.transport().timelineFrame == 0);
+
+    REQUIRE(live.start_audition(
+        LiveAuditionGroup{"review-project-switch", group.value()}, 0, 1, true, 0));
+    REQUIRE(processBlock(live, left, right));
+    CHECK(left[0] == doctest::Approx(0.125F));
+    Project replacement = makeLiveProject(1.0);
+    replacement.id = "live.replacement.project";
+    REQUIRE(live.publish_committed_snapshot(snapshot(std::move(replacement), "audition-r2")));
+    REQUIRE(processBlock(live, left, right));
+    CHECK_FALSE(live.audition_status().report.requested);
+    CHECK(live.audition_status().groupId.empty());
+    CHECK(waitForActive(live, live.graph_status().request, "audition-r2"));
+}
+
+TEST_CASE("Live probe capture is opt-in, bounded, provenance-pinned, and cancellable") {
+    LiveRuntime live;
+    REQUIRE(live.publish_committed_snapshot(snapshot(makeLiveProject(1.0), "probe-r1")));
+    CHECK(waitForActive(live, live.graph_status().request, "probe-r1"));
+    REQUIRE(live.play());
+    std::array<float, kBlock> left{};
+    std::array<float, kBlock> right{};
+    REQUIRE(processBlock(live, left, right));
+
+    const LiveParameterTarget cutoff{"main", ParameterAddress{"live.filter", "cutoff"}};
+    const std::uint64_t generation = live.target_generation(cutoff);
+    REQUIRE(live.parameter_gesture_begin({cutoff, generation, 7'500.0}));
+    REQUIRE(live.parameter_gesture_change({cutoff, generation, 7'500.0}));
+    REQUIRE(processBlock(live, left, right));
+    const LiveTransportSnapshot beforeCapture = live.transport();
+    const LiveTapContext context = live.active_live_tap_context();
+    CHECK(context.graph.activeProjectId == "live.test.project");
+    CHECK(context.graph.activeBranch == "main");
+    CHECK(context.graph.activeRevision == "probe-r1");
+    CHECK(context.transport.state == LiveTransportSnapshot::State::playing);
+    CHECK(std::any_of(context.activeOverrides.begin(), context.activeOverrides.end(),
+        [&](const LiveCapturedOverride& value) {
+            return value.target.address.deviceId == cutoff.address.deviceId &&
+                   value.target.address.key == cutoff.address.key &&
+                   value.value == doctest::Approx(7'500.0);
+        }));
+
+    LiveTapCaptureRequest request;
+    request.sourceId = "live.voice";
+    request.expectedProjectId = "live.test.project";
+    request.expectedBranch = "main";
+    request.expectedRevision = "probe-r1";
+    request.durationMs = 1;
+    std::uint64_t captureId = 0;
+    REQUIRE(live.begin_live_tap_capture(request, captureId));
+    REQUIRE(captureId != 0);
+    CHECK(live.transport().state == LiveTransportSnapshot::State::playing);
+    const std::uint64_t probeRequest = live.graph_status().request;
+    const bool probeReady = waitForActiveRealtime(live, probeRequest, "probe-r1");
+    INFO(live.graph_status().error);
+    CHECK(probeReady);
+    CHECK(live.transport().state == LiveTransportSnapshot::State::playing);
+    CHECK(live.transport().timelineFrame >= beforeCapture.timelineFrame);
+    const auto descriptors = live.live_probe_descriptors();
+    CHECK(std::any_of(descriptors.begin(), descriptors.end(),
+        [](const LiveProbeDescriptor& descriptor) { return descriptor.sourceId == "live.voice"; }));
+
+    LiveTapCapturePage page;
+    REQUIRE(live.read_live_tap_capture(captureId, 0, 4'096, page));
+    CHECK(page.status.state == LiveTapCaptureState::complete);
+    CHECK(page.status.endReason == LiveTapCaptureEndReason::durationReached);
+    CHECK(page.status.projectId == "live.test.project");
+    CHECK(page.status.branch == "main");
+    CHECK(page.status.revision == "probe-r1");
+    CHECK(page.status.sourceId == "live.voice");
+    CHECK(page.status.kind == ProbeValueKind::stereo);
+    CHECK(page.status.sampleRate == 48'000);
+    CHECK(page.status.capturedFrames == 48);
+    CHECK(page.status.requestedFrames == 48);
+    CHECK(page.samples.size() == 48);
+    CHECK(page.status.lostFrames == 0);
+    CHECK(page.status.droppedFrames == 0);
+    CHECK_FALSE(page.status.truncated);
+    REQUIRE_FALSE(page.samples.empty());
+    CHECK(std::any_of(page.samples.begin(), page.samples.end(),
+        [](const ProbeSample& sample) { return std::abs(sample.stereo.l) > 1.0e-6F; }));
+    CHECK(page.samples.front().monotonicFrame == page.status.firstMonotonicFrame);
+    CHECK(page.samples.front().timelineFrame == page.status.firstTimelineFrame);
+    CHECK(std::any_of(page.status.activeOverrides.begin(), page.status.activeOverrides.end(),
+        [&](const LiveCapturedOverride& value) {
+            return value.target.address.deviceId == cutoff.address.deviceId &&
+                   value.target.address.key == cutoff.address.key;
+        }));
+    REQUIRE(live.release_live_tap_capture(captureId));
+
+    request.durationMs = 1'000;
+    std::uint64_t cancelledId = 0;
+    REQUIRE(live.begin_live_tap_capture(request, cancelledId));
+    REQUIRE(live.cancel_live_tap_capture(cancelledId));
+    REQUIRE(processBlock(live, left, right));
+    LiveTapCapturePage cancelledPage;
+    REQUIRE(live.read_live_tap_capture(cancelledId, 0, 4'096, cancelledPage));
+    CHECK(cancelledPage.status.state == LiveTapCaptureState::cancelled);
+    CHECK(cancelledPage.status.endReason == LiveTapCaptureEndReason::cancelled);
+    CHECK(cancelledPage.samples.empty());
+    REQUIRE(live.release_live_tap_capture(cancelledId));
+}
 
 TEST_CASE("MIDI monitor can be paused independently and disconnect releases held notes") {
     LiveRuntime live;

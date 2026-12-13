@@ -203,6 +203,51 @@ TEST_CASE("pad asset dependencies, key collisions, ranges and pad bus cycles are
     CHECK(readOnly.issues.front().code == "not_automatable");
     CHECK(before.automation.size() == 1);
 
+    const auto correctEmptyLane = applyOperations(before, json::array({
+        {{"op", "automation.create"}, {"automation", {{"id", "automation.empty"},
+         {"target", "device.filter/cutoff"}, {"unit", "Hz"}}}},
+    }));
+    REQUIRE(correctEmptyLane.ok());
+    CHECK(correctEmptyLane.candidate->automation.size() == 2);
+
+    const auto correctEmptyArray = applyOperations(before, json::array({
+        {{"op", "automation.create"}, {"automation", {{"id", "automation.empty_array"},
+         {"target", "device.filter/cutoff"}, {"unit", "Hz"}, {"points", json::array()}}}},
+    }));
+    REQUIRE(correctEmptyArray.ok());
+    CHECK(correctEmptyArray.candidate->automation.size() == 2);
+
+    const auto wrongUnitAbsentPoints = applyOperations(before, json::array({
+        {{"op", "automation.create"}, {"automation", {{"id", "automation.bad_unit.absent"},
+         {"target", "device.filter/cutoff"}, {"unit", "kHz"}}}},
+    }));
+    CHECK_FALSE(wrongUnitAbsentPoints.ok());
+    CHECK(wrongUnitAbsentPoints.issues.front().code == "invalid_unit");
+    CHECK(wrongUnitAbsentPoints.issues.front().opIndex == 0);
+
+    const auto wrongUnitEmptyPoints = applyOperations(before, json::array({
+        {{"op", "automation.create"}, {"automation", {{"id", "automation.bad_unit.empty"},
+         {"target", "device.filter/cutoff"}, {"unit", "kHz"}, {"points", json::array()}}}},
+    }));
+    CHECK_FALSE(wrongUnitEmptyPoints.ok());
+    CHECK(wrongUnitEmptyPoints.issues.front().code == "invalid_unit");
+    CHECK(wrongUnitEmptyPoints.issues.front().opIndex == 0);
+
+    const auto wrongRemoveUnit = applyOperations(before, json::array({
+        {{"op", "automation.point.remove"}, {"automation_id", "automation.cutoff"},
+         {"at", musicalTime(0)}, {"unit", "kHz"}},
+    }));
+    CHECK_FALSE(wrongRemoveUnit.ok());
+    CHECK(wrongRemoveUnit.issues.front().code == "invalid_unit");
+    CHECK(before.automation.front().points.size() == 2);
+
+    const auto correctRemoveUnit = applyOperations(before, json::array({
+        {{"op", "automation.point.remove"}, {"automation_id", "automation.cutoff"},
+         {"at", musicalTime(0)}, {"unit", "Hz"}},
+    }));
+    REQUIRE(correctRemoveUnit.ok());
+    CHECK(correctRemoveUnit.candidate->automation.front().points.size() == 1);
+
     const auto cycle = applyOperations(importedProject(), json::array({
         {{"op", "track.create"}, {"track", {{"id", "bus.one"}, {"kind", "bus"}}}},
         {{"op", "track.create"}, {"track", {{"id", "bus.two"}, {"kind", "bus"}}}},

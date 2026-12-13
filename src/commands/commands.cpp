@@ -1392,8 +1392,9 @@ void applyOne(Project& p, const Json& op) {
         const auto* spec = catalog_parameter(targetDevice.kind, a.target.key);
         if (!spec) fail("automation.target", "capability_missing", "automation target is not in stable device catalog");
         if (!spec->automatable || spec->readOnly) fail("automation.target", "not_automatable", "parameter does not support automation");
-        materializeAutomationParameter(targetDevice, *spec);
         const auto unit = text(body, {"unit"}, "automation.unit");
+        if (unit != spec->unit) fail("automation.unit", "invalid_unit", "expected unit '" + spec->unit + "'");
+        materializeAutomationParameter(targetDevice, *spec);
         a.interpolation = optionalText(body, {"interpolation"}, "linear", "automation.interpolation");
         if (a.interpolation != "step" && a.interpolation != "linear" && a.interpolation != "cubic")
             fail("automation.interpolation", "invalid_value", "interpolation must be step, linear, or cubic");
@@ -1459,6 +1460,13 @@ void applyOne(Project& p, const Json& op) {
         auto pointIt = std::find_if(laneIt->points.begin(), laneIt->points.end(), [&](const AutomationPoint& pt) { return pt.at == at; });
         if (kind == "automation.point.remove") {
             if (pointIt == laneIt->points.end()) fail("at", "invalid_reference", "no point at requested time");
+            if (const auto* unitValue = lookup(op, {"unit"})) {
+                const auto& targetDevice = device(p, laneIt->target.deviceId, "automation.target");
+                const auto* spec = catalog_parameter(targetDevice.kind, laneIt->target.key);
+                if (!spec) fail("target", "capability_missing", "automation target is not in stable device catalog");
+                const auto unit = typed<std::string>(*unitValue, "unit", "parameter unit");
+                if (unit != spec->unit) fail("unit", "invalid_unit", "expected unit '" + spec->unit + "'");
+            }
             laneIt->points.erase(pointIt);
         } else {
             auto& d = device(p, laneIt->target.deviceId, "automation.target");

@@ -251,6 +251,14 @@ public:
     [[nodiscard]] SynthInspection inspect() const noexcept;
     // Copies exact runtime state when sample rate and voice capacity match; otherwise no-op.
     void copy_state_from(const Synthesizer& other) noexcept;
+    // Preflight/merge active voices selected by (token & mask) == value, replacing only that namespace.
+    // Compatible polyphonic state only; never copies SynthParameters or replaces other target voices.
+    // Both instances must be quiescent (no concurrent render/events); no locks or allocation are used.
+    [[nodiscard]] bool can_copy_performance_voices_from(
+        const Synthesizer& source, NoteToken tokenMask, NoteToken tokenValue) const noexcept;
+    // Same preflight as above; false is atomic (no state mutation).
+    [[nodiscard]] bool copy_performance_voices_from(
+        const Synthesizer& source, NoteToken tokenMask, NoteToken tokenValue) noexcept;
     [[nodiscard]] SynthVoiceInfo inspectVoice(std::size_t index) const noexcept;
     [[nodiscard]] std::uint32_t maxVoices() const noexcept { return maxVoices_; }
     [[nodiscard]] double sampleRate() const noexcept { return sampleRate_; }

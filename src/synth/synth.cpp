@@ -438,4 +438,126 @@ void Synthesizer::copy_state_from(const Synthesizer& other) noexcept {
     tapsEnabled_ = other.tapsEnabled_;
 }
 
+bool Synthesizer::can_copy_performance_voices_from(const Synthesizer& source,
+                                                   NoteToken tokenMask,
+                                                   NoteToken tokenValue) const noexcept {
+    if ((tokenValue & ~tokenMask) != 0U) return false;
+    if (this == &source) return true;
+    const auto selected = [tokenMask, tokenValue](const Voice& voice) noexcept {
+        return voice.active && (voice.token & tokenMask) == tokenValue;
+    };
+    std::size_t sourceCount = 0;
+    std::size_t replaceCount = 0;
+    std::size_t freeCount = 0;
+    std::array<bool, 16> affectedChannels{};
+    for (std::size_t i = 0; i < source.maxVoices_; ++i) {
+        const Voice& voice = source.voices_[i];
+        if (!selected(voice)) continue;
+        if (voice.channel >= affectedChannels.size()) return false;
+        affectedChannels[voice.channel] = true;
+        ++sourceCount;
+    }
+    for (std::size_t i = 0; i < maxVoices_; ++i) {
+        const Voice& voice = voices_[i];
+        if (!voice.active) {
+            ++freeCount;
+            continue;
+        }
+        if (!selected(voice)) continue;
+        if (voice.channel >= affectedChannels.size()) return false;
+        affectedChannels[voice.channel] = true;
+        ++replaceCount;
+    }
+    if (sourceCount == 0 && replaceCount == 0) return true;
+    if (sourceCount != 0 &&
+        (sampleRate_ != source.sampleRate_ ||
+         parameters_.playMode != SynthPlayMode::polyphonic ||
+         source.parameters_.playMode != SynthPlayMode::polyphonic)) return false;
+    if (sourceCount == 0 && parameters_.playMode != SynthPlayMode::polyphonic) return false;
+    if (sourceCount > freeCount + replaceCount) return false;
+
+    for (std::size_t channel = 0; channel < affectedChannels.size(); ++channel) {
+        if (!affectedChannels[channel]) continue;
+        const bool sourcePedal = source.channelSustain_[channel] || source.sustainPedalDown_;
+        if (sustainPedalDown_ && !sourcePedal) return false;
+        if (channelSustain_[channel] == sourcePedal) continue;
+        for (std::size_t i = 0; i < maxVoices_; ++i) {
+            const Voice& voice = voices_[i];
+            if (voice.active && !selected(voice) && voice.channel == channel) return false;
+        }
+    }
+    return true;
+}
+
+bool Synthesizer::copy_performance_voices_from(const Synthesizer& source,
+                                               NoteToken tokenMask,
+                                               NoteToken tokenValue) noexcept {
+    if (!can_copy_performance_voices_from(source, tokenMask, tokenValue)) return false;
+    if (this == &source) return true;
+    const auto selected = [tokenMask, tokenValue](const Voice& voice) noexcept {
+        return voice.active && (voice.token & tokenMask) == tokenValue;
+    };
+    std::array<std::size_t, kSynthMaxVoices> targetSlots{};
+    std::size_t targetSlotCount = 0;
+    std::array<bool, 16> affectedChannels{};
+    std::size_t sourceCount = 0;
+    for (std::size_t i = 0; i < maxVoices_; ++i) {
+        if (!voices_[i].active || selected(voices_[i])) targetSlots[targetSlotCount++] = i;
+        if (selected(voices_[i])) affectedChannels[voices_[i].channel] = true;
+    }
+    for (std::size_t i = 0; i < source.maxVoices_; ++i) {
+        const Voice& voice = source.voices_[i];
+        if (!selected(voice)) continue;
+        affectedChannels[voice.channel] = true;
+        ++sourceCount;
+    }
+    if (targetSlotCount < sourceCount) return false;
+
+    for (std::size_t i = 0; i < maxVoices_; ++i) {
+        if (selected(voices_[i])) voices_[i] = Voice{};
+    }
+    std::size_t destination = 0;
+    std::uint64_t newestAge = ageCounter_;
+    const std::array<std::uint8_t, 2> unison{parameters_.unison, parameters_.oscillator2Unison};
+    for (std::size_t i = 0; i < source.maxVoices_; ++i) {
+        const Voice& sourceVoice = source.voices_[i];
+        if (!selected(sourceVoice)) continue;
+        Voice migrated = sourceVoice;
+        migrated.filter.copy_state_from(sourceVoice.filter);
+        migrated.filter.set_cutoff(parameters_.filterCutoffHz);
+        migrated.filter.set_resonance(parameters_.filterResonance);
+        migrated.filter.set_mode(parameters_.filterMode);
+        migrated.filter.set_drive_db(parameters_.filterDriveDb);
+        migrated.filter.set_oversample(parameters_.filterOversample);
+        for (std::size_t bank = 0; bank < unison.size(); ++bank) {
+            for (std::size_t lane = 0; lane < unison[bank]; ++lane) {
+                migrated.increment[bank][lane] = std::clamp(
+                    static_cast<float>(migrated.frequencyHz / sampleRate_) *
+                        detuneRatios_[bank][lane],
+                    0.0F, 0.45F);
+            }
+        }
+        migrated.subIncrement = std::clamp(
+            static_cast<float>(migrated.frequencyHz / sampleRate_) *
+                std::exp2(-parameters_.subOctaves),
+            0.0F, 0.45F);
+        if (!tapsEnabled_) {
+            migrated.oscillator1Tap = {};
+            migrated.oscillator2Tap = {};
+            migrated.subTap = {};
+            migrated.filterInputTap = {};
+            migrated.filterOutputTap = {};
+            migrated.voiceOutputTap = {};
+        }
+        voices_[targetSlots[destination++]] = migrated;
+        newestAge = std::max(newestAge, migrated.age);
+    }
+    ageCounter_ = newestAge;
+    for (std::size_t channel = 0; channel < affectedChannels.size(); ++channel) {
+        if (affectedChannels[channel])
+            channelSustain_[channel] = source.channelSustain_[channel] || source.sustainPedalDown_;
+    }
+    return true;
+}
+
 } // namespace divisi

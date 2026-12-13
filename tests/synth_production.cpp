@@ -146,6 +146,226 @@ TEST_CASE("subscribed final voice tap matches the one-voice mix without changing
     }
 }
 
+TEST_CASE("selective performance migration preserves held PCM, pedal, and arrangement voices") {
+    constexpr NoteToken liveMask = 0x8000000000000000ULL;
+    constexpr NoteToken liveToken = liveMask | 0x1234ULL;
+    constexpr NoteToken arrangementToken = 0x1234ULL;
+    const SynthConfig config{48000.0, 4, 0xC001D00DULL};
+    SynthParameters oldParameters{};
+    oldParameters.level = 0.82F;
+    oldParameters.attackMs = 0.0F;
+    oldParameters.decayMs = 0.0F;
+    oldParameters.sustain = 0.68F;
+    oldParameters.releaseMs = 20.0F;
+    oldParameters.unison = 3;
+    oldParameters.oscillator2Unison = 2;
+    oldParameters.filterEnabled = true;
+    oldParameters.filterCutoffHz = 3300.0F;
+    oldParameters.filterResonance = 1.2F;
+    oldParameters.filterDriveDb = 4.0F;
+    oldParameters.subBypassFilter = false;
+    SynthParameters newParameters = oldParameters;
+
+    Synthesizer source(config);
+    Synthesizer reference(config);
+    Synthesizer candidate(config);
+    source.setParameters(oldParameters);
+    reference.setParameters(oldParameters);
+    candidate.setParameters(newParameters);
+    source.noteOn(2, liveToken, 60, 0.83F);
+    reference.noteOn(2, liveToken, 60, 0.83F);
+    source.set_sustain_pedal(2, true);
+    reference.set_sustain_pedal(2, true);
+    source.noteOff(liveToken, 2);
+    reference.noteOff(liveToken, 2);
+    candidate.noteOn(1, arrangementToken, 48, 0.74F);
+    std::array<Stereo, 128> sourcePreroll{};
+    std::array<Stereo, 128> referencePreroll{};
+    std::array<Stereo, 128> candidatePreroll{};
+    source.render(sourcePreroll.data(), static_cast<std::uint32_t>(sourcePreroll.size()));
+    reference.render(referencePreroll.data(), static_cast<std::uint32_t>(referencePreroll.size()));
+    candidate.render(candidatePreroll.data(), static_cast<std::uint32_t>(candidatePreroll.size()));
+    candidate.enable_taps(true);
+    reference.enable_taps(true);
+
+    CHECK(candidate.can_copy_performance_voices_from(source, liveMask, liveMask));
+    CHECK(candidate.copy_performance_voices_from(source, liveMask, liveMask));
+    CHECK(candidate.inspect().activeVoices == 2);
+    CHECK(candidate.inspectVoice(0).token == arrangementToken);
+    CHECK(candidate.inspectVoice(1).token == liveToken);
+    CHECK(candidate.inspectVoice(1).sustained);
+    CHECK_FALSE(candidate.inspectVoice(1).keyDown);
+    CHECK(candidate.parameters().level == doctest::Approx(newParameters.level));
+    CHECK(candidate.parameters().unison == newParameters.unison);
+
+    candidate.set_sustain_pedal(2, false);
+    reference.set_sustain_pedal(2, false);
+    CHECK(candidate.inspectVoice(1).stage == SynthEnvelopeStage::release);
+    for (int frame = 0; frame < 128; ++frame) {
+        const Stereo expected = reference.renderSample();
+        (void)candidate.renderSample();
+        const SynthVoiceInfo live = candidate.inspectVoice(1);
+        CHECK(live.active);
+        CHECK(live.voiceOutputTap.l == expected.l);
+        CHECK(live.voiceOutputTap.r == expected.r);
+    }
+    CHECK(candidate.inspectVoice(0).active);
+    CHECK(candidate.inspectVoice(1).active);
+    for (int frame = 0; frame < 1024; ++frame) {
+        (void)reference.renderSample();
+        (void)candidate.renderSample();
+    }
+    CHECK_FALSE(candidate.inspectVoice(1).active);
+    CHECK(candidate.inspectVoice(0).active);
+    CHECK(candidate.inspectVoice(0).token == arrangementToken);
+    CHECK(candidate.inspect().activeVoices == 1);
+}
+
+TEST_CASE("performance migration replaces matching tokens and is idempotent") {
+    constexpr NoteToken liveMask = 0x8000000000000000ULL;
+    constexpr NoteToken liveToken = liveMask | 0x55ULL;
+    constexpr NoteToken staleToken = liveMask | 0x99ULL;
+    constexpr NoteToken arrangementToken = 7;
+    const SynthConfig config{48000.0, 3, 0x515151ULL};
+    SynthParameters sourceParameters{};
+    sourceParameters.level = 0.91F;
+    SynthParameters targetParameters{};
+    targetParameters.level = 0.36F;
+    targetParameters.attackMs = 0.0F;
+    targetParameters.decayMs = 0.0F;
+    targetParameters.sustain = 1.0F;
+    Synthesizer source(config);
+    Synthesizer candidate(config);
+    source.setParameters(sourceParameters);
+    candidate.setParameters(targetParameters);
+    source.noteOn(2, liveToken, 70, 0.78F);
+    candidate.noteOn(1, arrangementToken, 47, 0.67F);
+    candidate.noteOn(0, staleToken, 58, 0.9F);
+    candidate.set_sustain_pedal(0, true);
+    std::array<Stereo, 32> sourcePreroll{};
+    std::array<Stereo, 32> candidatePreroll{};
+    source.render(sourcePreroll.data(), static_cast<std::uint32_t>(sourcePreroll.size()));
+    candidate.render(candidatePreroll.data(), static_cast<std::uint32_t>(candidatePreroll.size()));
+    const SynthVoiceInfo arrangementBefore = candidate.inspectVoice(0);
+
+    CHECK(candidate.can_copy_performance_voices_from(source, liveMask, liveMask));
+    CHECK(candidate.copy_performance_voices_from(source, liveMask, liveMask));
+    CHECK(candidate.inspect().activeVoices == 2);
+    CHECK(candidate.inspectVoice(0).token == arrangementToken);
+    CHECK(candidate.inspectVoice(0).phase == arrangementBefore.phase);
+    CHECK(candidate.inspectVoice(1).token == liveToken);
+    CHECK(candidate.inspectVoice(1).token != staleToken);
+    CHECK(candidate.parameters().level == doctest::Approx(targetParameters.level));
+
+    Synthesizer afterFirstCopy(config);
+    afterFirstCopy.copy_state_from(candidate);
+    CHECK(candidate.can_copy_performance_voices_from(source, liveMask, liveMask));
+    CHECK(candidate.copy_performance_voices_from(source, liveMask, liveMask));
+    std::array<Stereo, 32> repeated{};
+    std::array<Stereo, 32> baseline{};
+    candidate.render(repeated.data(), static_cast<std::uint32_t>(repeated.size()));
+    afterFirstCopy.render(baseline.data(), static_cast<std::uint32_t>(baseline.size()));
+    for (std::size_t i = 0; i < repeated.size(); ++i) {
+        CHECK(repeated[i].l == baseline[i].l);
+        CHECK(repeated[i].r == baseline[i].r);
+    }
+    CHECK(candidate.parameters().level == doctest::Approx(targetParameters.level));
+
+    Synthesizer emptySource(config);
+    CHECK(candidate.can_copy_performance_voices_from(emptySource, liveMask, liveMask));
+    CHECK(candidate.copy_performance_voices_from(emptySource, liveMask, liveMask));
+    CHECK(candidate.inspect().activeVoices == 1);
+    CHECK(candidate.inspectVoice(0).token == arrangementToken);
+    candidate.noteOn(0, 31, 52, 0.7F);
+    candidate.noteOff(31, 0);
+    const SynthVoiceInfo pedalCheck = candidate.inspectVoice(1);
+    CHECK(pedalCheck.token == 31);
+    CHECK_FALSE(pedalCheck.sustained);
+    CHECK(pedalCheck.stage == SynthEnvelopeStage::release);
+}
+
+TEST_CASE("performance migration preflight rejects insufficient slots, pedal collisions, and sample-rate mismatch atomically") {
+    constexpr NoteToken liveMask = 0x8000000000000000ULL;
+    constexpr NoteToken liveA = liveMask | 0x11ULL;
+    constexpr NoteToken liveB = liveMask | 0x22ULL;
+    const SynthConfig smallConfig{48000.0, 2, 0x717171ULL};
+    Synthesizer twoLives(smallConfig);
+    twoLives.noteOn(1, liveA, 60, 0.8F);
+    twoLives.noteOn(2, liveB, 64, 0.8F);
+    Synthesizer fullCandidate(smallConfig);
+    fullCandidate.noteOn(1, 11, 48, 0.7F);
+    fullCandidate.noteOn(2, liveMask | 0x33ULL, 55, 0.7F);
+    Synthesizer fullBefore(smallConfig);
+    fullBefore.copy_state_from(fullCandidate);
+    CHECK_FALSE(fullCandidate.can_copy_performance_voices_from(twoLives, liveMask, liveMask));
+    CHECK_FALSE(fullCandidate.copy_performance_voices_from(twoLives, liveMask, liveMask));
+    std::array<Stereo, 64> fullActual{};
+    std::array<Stereo, 64> fullExpected{};
+    fullCandidate.render(fullActual.data(), static_cast<std::uint32_t>(fullActual.size()));
+    fullBefore.render(fullExpected.data(), static_cast<std::uint32_t>(fullExpected.size()));
+    for (std::size_t i = 0; i < fullActual.size(); ++i) {
+        CHECK(fullActual[i].l == fullExpected[i].l);
+        CHECK(fullActual[i].r == fullExpected[i].r);
+    }
+
+    Synthesizer pedalSource({48000.0, 2, 0x818181ULL});
+    Synthesizer pedalCandidate({48000.0, 2, 0x818181ULL});
+    pedalSource.noteOn(0, liveA, 60, 0.8F);
+    pedalSource.set_sustain_pedal(0, true);
+    pedalCandidate.noteOn(0, 12, 48, 0.7F);
+    Synthesizer pedalBefore({48000.0, 2, 0x818181ULL});
+    pedalBefore.copy_state_from(pedalCandidate);
+    CHECK_FALSE(pedalCandidate.can_copy_performance_voices_from(pedalSource, liveMask, liveMask));
+    CHECK_FALSE(pedalCandidate.copy_performance_voices_from(pedalSource, liveMask, liveMask));
+    std::array<Stereo, 64> pedalActual{};
+    std::array<Stereo, 64> pedalExpected{};
+    pedalCandidate.render(pedalActual.data(), static_cast<std::uint32_t>(pedalActual.size()));
+    pedalBefore.render(pedalExpected.data(), static_cast<std::uint32_t>(pedalExpected.size()));
+    for (std::size_t i = 0; i < pedalActual.size(); ++i) {
+        CHECK(pedalActual[i].l == pedalExpected[i].l);
+        CHECK(pedalActual[i].r == pedalExpected[i].r);
+    }
+
+    Synthesizer rateSource({48000.0, 1, 0x919191ULL});
+    Synthesizer rateCandidate({44100.0, 2, 0x919191ULL});
+    rateSource.noteOn(0, liveA, 60, 0.8F);
+    rateCandidate.noteOn(0, 13, 48, 0.7F);
+    Synthesizer rateBefore({44100.0, 2, 0x919191ULL});
+    rateBefore.copy_state_from(rateCandidate);
+    CHECK_FALSE(rateCandidate.can_copy_performance_voices_from(rateSource, liveMask, liveMask));
+    CHECK_FALSE(rateCandidate.copy_performance_voices_from(rateSource, liveMask, liveMask));
+    std::array<Stereo, 32> rateActual{};
+    std::array<Stereo, 32> rateExpected{};
+    rateCandidate.render(rateActual.data(), static_cast<std::uint32_t>(rateActual.size()));
+    rateBefore.render(rateExpected.data(), static_cast<std::uint32_t>(rateExpected.size()));
+    for (std::size_t i = 0; i < rateActual.size(); ++i) {
+        CHECK(rateActual[i].l == rateExpected[i].l);
+        CHECK(rateActual[i].r == rateExpected[i].r);
+    }
+}
+
+TEST_CASE("empty performance migration is a bitwise no-op") {
+    constexpr NoteToken liveMask = 0x8000000000000000ULL;
+    const SynthConfig targetConfig{48000.0, 2, 0xA1A1A1ULL};
+    Synthesizer emptySource({44100.0, 2, 0xA1A1A1ULL});
+    Synthesizer candidate(targetConfig);
+    candidate.noteOn(1, 25, 55, 0.9F);
+    std::array<Stereo, 32> preroll{};
+    candidate.render(preroll.data(), static_cast<std::uint32_t>(preroll.size()));
+    Synthesizer before(targetConfig);
+    before.copy_state_from(candidate);
+    CHECK(candidate.can_copy_performance_voices_from(emptySource, liveMask, liveMask));
+    CHECK(candidate.copy_performance_voices_from(emptySource, liveMask, liveMask));
+    std::array<Stereo, 64> actual{};
+    std::array<Stereo, 64> expected{};
+    candidate.render(actual.data(), static_cast<std::uint32_t>(actual.size()));
+    before.render(expected.data(), static_cast<std::uint32_t>(expected.size()));
+    for (std::size_t i = 0; i < actual.size(); ++i) {
+        CHECK(actual[i].l == expected[i].l);
+        CHECK(actual[i].r == expected[i].r);
+    }
+}
+
 
 TEST_CASE("Sub remains centered and bypasses filter independently of both oscillator banks") {
     Synthesizer dry({48000.0, 1, 91});

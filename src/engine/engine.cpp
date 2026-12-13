@@ -7,12 +7,14 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <numbers>
 #include <queue>
 #include <set>
@@ -32,7 +34,33 @@ constexpr double kMinSampleRate = 8000.0;
 constexpr double kMaxSampleRate = 384000.0;
 constexpr std::uint64_t kPerformanceTokenBit = 1ULL << 63U;
 constexpr std::size_t kMaxLivePerformanceVoices = 4096;
+constexpr std::size_t kMaxProbeSources = 512;
+constexpr std::size_t kMaxProbeBufferBytes = 32U * 1024U * 1024U;
 constexpr std::uint64_t kArrangementTokenMask = ~kPerformanceTokenBit;
+
+struct GraphLifecycleCounters {
+    std::mutex mutex;
+    EngineGraphLifecycleSnapshot snapshot;
+};
+
+[[nodiscard]] GraphLifecycleCounters& graphLifecycleCounters() noexcept {
+    static GraphLifecycleCounters counters;
+    return counters;
+}
+
+void recordGraphCreated() {
+    GraphLifecycleCounters& counters = graphLifecycleCounters();
+    const std::lock_guard lock(counters.mutex);
+    ++counters.snapshot.liveGraphs;
+    ++counters.snapshot.totalCreated;
+}
+
+void recordGraphDestroyed() noexcept {
+    GraphLifecycleCounters& counters = graphLifecycleCounters();
+    const std::lock_guard lock(counters.mutex);
+    if (counters.snapshot.liveGraphs != 0) --counters.snapshot.liveGraphs;
+    ++counters.snapshot.totalDestroyed;
+}
 
 [[nodiscard]] constexpr std::uint8_t performancePriority(PerformanceEventKind kind) noexcept {
     switch (kind) {
@@ -223,6 +251,9 @@ struct RuntimeDevice {
     bool hasSidechain{};
     bool sidechainPreFader{true};
     float latestOutput{};
+    std::vector<SynthVoiceInfo> probeVoiceCache;
+    std::vector<std::uint32_t> probeVoiceCacheOffset;
+    bool probeTapsEnabled{};
 };
 
 struct AutomationValue {
@@ -333,6 +364,44 @@ struct TapStorage {
     std::vector<Stereo> samples;
 };
 
+enum class ProbeSourceKind : std::uint8_t { tap, voice, envelopeOut, gainReduction };
+enum class VoiceProbeField : std::uint8_t {
+    oscillator1, oscillator2, sub, filterInput, filterOutput, voiceOutput,
+    envelope1, envelope2, outputPeak, midiNote, frequencyHz, targetFrequencyHz,
+    oscillator1Phase, oscillator2Phase, subPhase, voiceLfo1Phase, voiceLfo2Phase,
+    modulationContribution
+};
+struct ProbeSourceResolution {
+    ProbeValueKind valueKind{ProbeValueKind::stereo};
+    ProbeSourceKind sourceKind{ProbeSourceKind::tap};
+    std::size_t deviceIndex{kInvalid};
+    std::size_t tapIndex{kInvalid};
+    std::uint32_t voiceIndex{};
+    std::uint32_t voiceSubIndex{};
+    VoiceProbeField voiceField{VoiceProbeField::oscillator1};
+};
+struct RuntimeProbe {
+    std::string id;
+    ProbeValueKind valueKind{ProbeValueKind::stereo};
+    ProbeSourceKind sourceKind{ProbeSourceKind::tap};
+    std::size_t deviceIndex{kInvalid};
+    std::size_t tapIndex{kInvalid};
+    std::uint32_t voiceIndex{};
+    std::uint32_t voiceSubIndex{};
+    VoiceProbeField voiceField{VoiceProbeField::oscillator1};
+    std::vector<ProbeSample> samples;
+    std::atomic<bool> subscribed{};
+    bool captureThisBlock{};
+    bool lastBlockCaptured{};
+    std::uint32_t frameCount{};
+    std::uint64_t firstTimelineFrame{};
+    std::uint64_t firstMonotonicFrame{};
+    std::uint64_t blockSequence{};
+    std::uint64_t droppedFrames{};
+    std::uint64_t lastReadSequence{};
+    std::uint32_t lastCapturedFrames{};
+};
+
 struct LiveEvent {
     std::uint64_t frame{};
     std::uint64_t order{};
@@ -373,6 +442,8 @@ struct LivePerformanceVoice {
 } // namespace
 
 struct Engine::Impl {
+    Impl();
+    ~Impl();
     EngineConfig config;
     Project project;
     EngineCompileOptions options;
@@ -393,6 +464,12 @@ struct Engine::Impl {
     std::vector<std::size_t> topoOrder;
     std::vector<TapStorage> taps;
     std::map<std::string, std::uint32_t, std::less<>> tapLookup;
+    std::vector<std::string> probeSourceIds;
+    std::vector<std::unique_ptr<RuntimeProbe>> probes;
+    std::map<std::string, std::uint32_t, std::less<>> probeLookup;
+    std::vector<std::vector<std::uint32_t>> probesByDevice;
+    std::vector<std::uint32_t> activeProbeIndices;
+    bool probeCaptureBlock{};
     std::map<std::string, std::map<std::string, std::uint32_t, std::less<>>, std::less<>> parameterLookup;
     std::vector<std::size_t> masterTracks;
     std::vector<Stereo> accum;
@@ -433,6 +510,7 @@ struct Engine::Impl {
     std::uint64_t stableEventOrder{};
     std::size_t eventCursor{};
     std::uint32_t lastTapFrames{};
+    std::uint32_t currentProbeBlockFrames{};
     std::size_t masterTrack{kInvalid};
     bool loopActive{};
     bool stopped{};
@@ -462,7 +540,12 @@ struct Engine::Impl {
     [[nodiscard]] bool buildAutomationAndModulation(std::string& error);
     [[nodiscard]] bool sortGraph(std::string& error);
     [[nodiscard]] bool buildTaps(std::string& error);
+    [[nodiscard]] bool buildProbes(std::string& error);
+    [[nodiscard]] bool resolveProbeSource(std::string_view sourceId,
+                                          ProbeSourceResolution& result) const noexcept;
     void processSample(Stereo& output, std::uint32_t blockOffset, bool monitorOnly) noexcept;
+    void beginProbeBlock(std::uint32_t frames, bool capture) noexcept;
+    void captureProbeSamples(std::uint32_t blockOffset) noexcept;
     void stop(bool preserveEffectTails) noexcept;
     void processRange(float* left, float* right, std::uint32_t frames,
                       bool loopEnabled, bool advanceOutputFrame, bool monitorOnly = false) noexcept;
@@ -502,6 +585,9 @@ struct Engine::Impl {
     void pushFault(std::size_t deviceIndex, std::uint8_t code) noexcept;
 };
 
+Engine::Impl::Impl() { recordGraphCreated(); }
+Engine::Impl::~Impl() { recordGraphDestroyed(); }
+
 std::unique_ptr<Engine::Impl> Engine::Impl::create(const Project& source, EngineConfig requested,
                                                    const EngineCompileOptions& requestedOptions,
                                                    std::string& error, bool checkpointBuild) {
@@ -522,6 +608,19 @@ std::unique_ptr<Engine::Impl> Engine::Impl::create(const Project& source, Engine
             error = "fault event capacity exceeds realtime bound";
             return {};
         }
+        if (!requestedOptions.probeSources.empty()) {
+            if (requestedOptions.probeSources.size() > kMaxProbeSources ||
+                requested.maxFrames > kMaxProbeBufferBytes / sizeof(ProbeSample)) {
+                error = "probe request exceeds preallocated source or memory limit";
+                return {};
+            }
+            const std::size_t bytesPerProbe =
+                static_cast<std::size_t>(requested.maxFrames) * sizeof(ProbeSample);
+            if (requestedOptions.probeSources.size() > kMaxProbeBufferBytes / bytesPerProbe) {
+                error = "probe request exceeds preallocated source or memory limit";
+                return {};
+            }
+        }
         auto impl = std::make_unique<Impl>();
         impl->config = requested;
         impl->performanceEvents.resize(requested.performanceEventCapacity);
@@ -533,6 +632,9 @@ std::unique_ptr<Engine::Impl> Engine::Impl::create(const Project& source, Engine
         for (const std::string_view id : requestedOptions.soloTrackIds) impl->soloIds.emplace_back(id);
         impl->mutedIds.reserve(requestedOptions.mutedTrackIds.size());
         for (const std::string_view id : requestedOptions.mutedTrackIds) impl->mutedIds.emplace_back(id);
+        impl->probeSourceIds.reserve(requestedOptions.probeSources.size());
+        for (const std::string_view id : requestedOptions.probeSources)
+            impl->probeSourceIds.emplace_back(id);
         impl->assetIds.reserve(requestedOptions.assets.size());
         impl->assetViews.reserve(requestedOptions.assets.size());
         for (const AudioAssetView& asset : requestedOptions.assets) {
@@ -574,7 +676,7 @@ std::unique_ptr<Engine::Impl> Engine::Impl::create(const Project& source, Engine
 bool Engine::Impl::build(std::string& error) {
     if (!buildDevices(error) || !buildParameters(error) || !buildRoutes(error) ||
         !buildEventsAndClips(error) || !buildAutomationAndModulation(error) ||
-        !sortGraph(error) || !buildTaps(error)) {
+        !sortGraph(error) || !buildTaps(error) || !buildProbes(error)) {
         return false;
     }
     for (std::size_t index = 0; index < parameters.size(); ++index) {
@@ -1687,6 +1789,184 @@ bool Engine::Impl::buildTaps(std::string& error) {
     return true;
 }
 
+bool Engine::Impl::resolveProbeSource(std::string_view sourceId,
+                                      ProbeSourceResolution& result) const noexcept {
+    result = {};
+    if (sourceId.empty()) return false;
+    const auto directTap = tapLookup.find(sourceId);
+    if (directTap != tapLookup.end()) {
+        result.sourceKind = ProbeSourceKind::tap;
+        result.tapIndex = directTap->second;
+        return true;
+    }
+
+    std::size_t deviceIndex = kInvalid;
+    std::size_t deviceIdLength = 0;
+    for (std::size_t index = 0; index < devices.size(); ++index) {
+        const std::string& id = devices[index].id;
+        if (id.size() <= deviceIdLength || sourceId.size() <= id.size() ||
+            sourceId.substr(0, id.size()) != id || sourceId[id.size()] != '/') continue;
+        deviceIndex = index;
+        deviceIdLength = id.size();
+    }
+    if (deviceIndex == kInvalid) return false;
+    const RuntimeDevice& device = devices[deviceIndex];
+    const std::string_view suffix = sourceId.substr(deviceIdLength + 1);
+    result.deviceIndex = deviceIndex;
+
+    if (suffix == "dry" || suffix == "in") {
+        result.sourceKind = ProbeSourceKind::tap;
+        result.tapIndex = device.dryTapIndex;
+        return true;
+    }
+    if (suffix == "out") {
+        if (device.kind == RuntimeKind::envelope) {
+            result.sourceKind = ProbeSourceKind::envelopeOut;
+            result.valueKind = ProbeValueKind::scalar;
+        } else {
+            result.sourceKind = ProbeSourceKind::tap;
+            result.tapIndex = device.tapIndex;
+        }
+        return true;
+    }
+    if (suffix == "gain_reduction_db" &&
+        (device.kind == RuntimeKind::compressor || device.kind == RuntimeKind::gain)) {
+        result.sourceKind = ProbeSourceKind::gainReduction;
+        result.valueKind = ProbeValueKind::scalar;
+        return true;
+    }
+    if (!suffix.starts_with("voice/") || device.kind != RuntimeKind::synth) return false;
+    const auto* synth = std::get_if<Synthesizer>(&device.state);
+    if (synth == nullptr) return false;
+    const std::string_view voiceAndField = suffix.substr(6);
+    const std::size_t separator = voiceAndField.find('/');
+    if (separator == std::string_view::npos) return false;
+    const std::string_view slotText = voiceAndField.substr(0, separator);
+    std::uint32_t voiceIndex{};
+    const auto [end, error] = std::from_chars(slotText.data(),
+        slotText.data() + slotText.size(), voiceIndex);
+    if (error != std::errc{} || end != slotText.data() + slotText.size() ||
+        voiceIndex >= synth->maxVoices()) return false;
+    const std::string_view field = voiceAndField.substr(separator + 1);
+    result.sourceKind = ProbeSourceKind::voice;
+    result.voiceIndex = voiceIndex;
+    if (field == "out") {
+        result.voiceField = VoiceProbeField::voiceOutput;
+    } else if (field == "osc1") {
+        result.voiceField = VoiceProbeField::oscillator1;
+    } else if (field == "osc2") {
+        result.voiceField = VoiceProbeField::oscillator2;
+    } else if (field == "sub") {
+        result.voiceField = VoiceProbeField::sub;
+    } else if (field == "filter-in") {
+        result.voiceField = VoiceProbeField::filterInput;
+    } else if (field == "filter-out") {
+        result.voiceField = VoiceProbeField::filterOutput;
+    } else if (field == "envelope") {
+        result.voiceField = VoiceProbeField::envelope1;
+        result.valueKind = ProbeValueKind::scalar;
+    } else if (field == "envelope2") {
+        result.voiceField = VoiceProbeField::envelope2;
+        result.valueKind = ProbeValueKind::scalar;
+    } else if (field == "output-peak") {
+        result.voiceField = VoiceProbeField::outputPeak;
+        result.valueKind = ProbeValueKind::scalar;
+    } else if (field == "pitch" || field == "midi-note") {
+        result.voiceField = VoiceProbeField::midiNote;
+        result.valueKind = ProbeValueKind::scalar;
+    } else if (field == "frequency-hz") {
+        result.voiceField = VoiceProbeField::frequencyHz;
+        result.valueKind = ProbeValueKind::scalar;
+    } else if (field == "target-frequency-hz") {
+        result.voiceField = VoiceProbeField::targetFrequencyHz;
+        result.valueKind = ProbeValueKind::scalar;
+    } else if (field == "phase" || field == "osc1/phase/0") {
+        result.voiceField = VoiceProbeField::oscillator1Phase;
+        result.valueKind = ProbeValueKind::scalar;
+    } else if (field == "sub/phase") {
+        result.voiceField = VoiceProbeField::subPhase;
+        result.valueKind = ProbeValueKind::scalar;
+    } else if (field == "voice-lfo1/phase") {
+        result.voiceField = VoiceProbeField::voiceLfo1Phase;
+        result.valueKind = ProbeValueKind::scalar;
+    } else if (field == "voice-lfo2/phase") {
+        result.voiceField = VoiceProbeField::voiceLfo2Phase;
+        result.valueKind = ProbeValueKind::scalar;
+    } else if (field.starts_with("osc1/phase/") || field.starts_with("osc2/phase/")) {
+        const bool oscillator1 = field.starts_with("osc1/");
+        const std::string_view laneText = field.substr(11);
+        std::uint32_t lane{};
+        const auto [laneEnd, laneError] = std::from_chars(
+            laneText.data(), laneText.data() + laneText.size(), lane);
+        if (laneError != std::errc{} || laneEnd != laneText.data() + laneText.size() ||
+            lane >= kSynthMaxUnison) return false;
+        result.voiceField = oscillator1 ? VoiceProbeField::oscillator1Phase
+                                        : VoiceProbeField::oscillator2Phase;
+        result.voiceSubIndex = lane;
+        result.valueKind = ProbeValueKind::scalar;
+    } else if (field.starts_with("modulation/")) {
+        const std::string_view destination = field.substr(11);
+        if (destination == "pitch_semitones") result.voiceSubIndex = 0;
+        else if (destination == "filter_cutoff_octaves") result.voiceSubIndex = 1;
+        else if (destination == "oscillator1_level") result.voiceSubIndex = 2;
+        else if (destination == "oscillator2_level") result.voiceSubIndex = 3;
+        else if (destination == "stereo_width") result.voiceSubIndex = 4;
+        else return false;
+        result.voiceField = VoiceProbeField::modulationContribution;
+        result.valueKind = ProbeValueKind::scalar;
+    } else {
+        return false;
+    }
+    return true;
+}
+
+bool Engine::Impl::buildProbes(std::string& error) {
+    if (probeSourceIds.empty()) return true;
+    probes.reserve(probeSourceIds.size());
+    activeProbeIndices.reserve(probeSourceIds.size());
+    probesByDevice.resize(devices.size());
+    for (const std::string& sourceId : probeSourceIds) {
+        if (probeLookup.contains(sourceId)) {
+            error = "duplicate probe source ID: " + sourceId;
+            return false;
+        }
+        ProbeSourceResolution source;
+        if (!resolveProbeSource(sourceId, source)) {
+            error = "unsupported probe source: " + sourceId;
+            return false;
+        }
+        auto probe = std::make_unique<RuntimeProbe>();
+        probe->id = sourceId;
+        probe->valueKind = source.valueKind;
+        probe->sourceKind = source.sourceKind;
+        probe->deviceIndex = source.deviceIndex;
+        probe->tapIndex = source.tapIndex;
+        probe->voiceIndex = source.voiceIndex;
+        probe->voiceSubIndex = source.voiceSubIndex;
+        probe->voiceField = source.voiceField;
+        probe->samples.resize(config.maxFrames);
+        const auto probeIndex = static_cast<std::uint32_t>(probes.size());
+        probeLookup.emplace(probe->id, probeIndex);
+        if (source.sourceKind != ProbeSourceKind::tap) {
+            probesByDevice[source.deviceIndex].push_back(probeIndex);
+            if (source.sourceKind == ProbeSourceKind::voice) {
+                RuntimeDevice& runtime = devices[source.deviceIndex];
+                const auto* synth = std::get_if<Synthesizer>(&runtime.state);
+                if (synth == nullptr) {
+                    error = "voice probe source is not a synth: " + sourceId;
+                    return false;
+                }
+                const std::size_t voiceCount = synth->maxVoices();
+                runtime.probeVoiceCache.resize(voiceCount);
+                runtime.probeVoiceCacheOffset.assign(voiceCount, kInvalid);
+            }
+        }
+        probes.push_back(std::move(probe));
+    }
+    return true;
+}
+
+
 void Engine::Impl::publishParameter(std::size_t index) noexcept {
     if (index >= parameters.size()) return;
     publishedTargets[index].store(static_cast<float>(parameters[index].targetNow), std::memory_order_relaxed);
@@ -2376,6 +2656,135 @@ void Engine::Impl::applyPerformanceEventsAt(std::uint32_t blockOffset) noexcept 
     }
 }
 
+void Engine::Impl::beginProbeBlock(std::uint32_t frames, bool capture) noexcept {
+    currentProbeBlockFrames = frames;
+    probeCaptureBlock = capture && frames != 0 && !probes.empty();
+    activeProbeIndices.clear();
+    for (std::size_t deviceIndex = 0; deviceIndex < devices.size(); ++deviceIndex) {
+        RuntimeDevice& device = devices[deviceIndex];
+        if (device.probeVoiceCache.empty()) continue;
+        bool tapsNeeded = false;
+        if (probeCaptureBlock) {
+            for (const std::uint32_t probeIndex : probesByDevice[deviceIndex]) {
+                const RuntimeProbe& probe = *probes[probeIndex];
+                if (probe.sourceKind == ProbeSourceKind::voice &&
+                    probe.subscribed.load(std::memory_order_acquire)) {
+                    tapsNeeded = true;
+                    break;
+                }
+            }
+        }
+        if (device.probeTapsEnabled != tapsNeeded) {
+            if (auto* synth = std::get_if<Synthesizer>(&device.state))
+                synth->enable_taps(tapsNeeded);
+            device.probeTapsEnabled = tapsNeeded;
+        }
+        std::fill(device.probeVoiceCacheOffset.begin(),
+                  device.probeVoiceCacheOffset.end(), kInvalid);
+    }
+
+    for (std::size_t index = 0; index < probes.size(); ++index) {
+        RuntimeProbe& probe = *probes[index];
+        if (probe.lastBlockCaptured && probe.lastReadSequence < probe.blockSequence)
+            probe.droppedFrames += probe.lastCapturedFrames;
+        probe.captureThisBlock = probeCaptureBlock &&
+            probe.subscribed.load(std::memory_order_acquire);
+        probe.lastBlockCaptured = probe.captureThisBlock;
+        if (!probe.captureThisBlock) {
+            probe.frameCount = 0;
+            probe.lastCapturedFrames = 0;
+            continue;
+        }
+        if (probe.blockSequence != std::numeric_limits<std::uint64_t>::max())
+            ++probe.blockSequence;
+        probe.firstTimelineFrame = timelineFrame;
+        probe.firstMonotonicFrame = monotonicFrame;
+        probe.frameCount = frames;
+        probe.lastCapturedFrames = frames;
+        activeProbeIndices.push_back(static_cast<std::uint32_t>(index));
+    }
+    probeCaptureBlock = !activeProbeIndices.empty();
+}
+
+void Engine::Impl::captureProbeSamples(std::uint32_t blockOffset) noexcept {
+    if (!probeCaptureBlock || blockOffset >= currentProbeBlockFrames) return;
+    for (const std::uint32_t probeIndex : activeProbeIndices) {
+        RuntimeProbe& probe = *probes[probeIndex];
+        ProbeSample sample;
+        sample.timelineFrame = timelineFrame;
+        sample.monotonicFrame = monotonicFrame;
+        switch (probe.sourceKind) {
+        case ProbeSourceKind::tap:
+            if (probe.tapIndex >= taps.size()) continue;
+            sample.stereo = taps[probe.tapIndex].samples[blockOffset];
+            break;
+        case ProbeSourceKind::envelopeOut: {
+            if (probe.deviceIndex >= devices.size()) continue;
+            const auto* envelope = std::get_if<EnvelopeFollower>(&devices[probe.deviceIndex].state);
+            if (envelope == nullptr) continue;
+            sample.value = envelope->normalized_output();
+            break;
+        }
+        case ProbeSourceKind::gainReduction: {
+            if (probe.deviceIndex >= devices.size()) continue;
+            const RuntimeDevice& device = devices[probe.deviceIndex];
+            if (const auto* compressor = std::get_if<Compressor>(&device.state))
+                sample.value = compressor->gain_reduction_db();
+            else if (const auto* gain = std::get_if<Gain>(&device.state))
+                sample.value = gain->gain_reduction_db();
+            else
+                continue;
+            break;
+        }
+        case ProbeSourceKind::voice: {
+            if (probe.deviceIndex >= devices.size()) continue;
+            RuntimeDevice& device = devices[probe.deviceIndex];
+            if (probe.voiceIndex >= device.probeVoiceCache.size()) continue;
+            if (device.probeVoiceCacheOffset[probe.voiceIndex] != blockOffset) {
+                const auto* synth = std::get_if<Synthesizer>(&device.state);
+                if (synth == nullptr) continue;
+                device.probeVoiceCache[probe.voiceIndex] = synth->inspectVoice(probe.voiceIndex);
+                device.probeVoiceCacheOffset[probe.voiceIndex] = blockOffset;
+            }
+            const SynthVoiceInfo& voice = device.probeVoiceCache[probe.voiceIndex];
+            sample.active = voice.active;
+            if (!voice.active) break;
+            sample.voiceToken = voice.token;
+            sample.channel = static_cast<std::uint8_t>(voice.channel);
+            sample.pitch = voice.midiNote;
+            switch (probe.voiceField) {
+            case VoiceProbeField::oscillator1: sample.stereo = voice.oscillator1Tap; break;
+            case VoiceProbeField::oscillator2: sample.stereo = voice.oscillator2Tap; break;
+            case VoiceProbeField::sub: sample.stereo = voice.subTap; break;
+            case VoiceProbeField::filterInput: sample.stereo = voice.filterInputTap; break;
+            case VoiceProbeField::filterOutput: sample.stereo = voice.filterOutputTap; break;
+            case VoiceProbeField::voiceOutput: sample.stereo = voice.voiceOutputTap; break;
+            case VoiceProbeField::envelope1: sample.value = voice.envelope; break;
+            case VoiceProbeField::envelope2: sample.value = voice.envelope2; break;
+            case VoiceProbeField::outputPeak: sample.value = voice.outputPeak; break;
+            case VoiceProbeField::midiNote: sample.value = voice.midiNote; break;
+            case VoiceProbeField::frequencyHz: sample.value = voice.frequencyHz; break;
+            case VoiceProbeField::targetFrequencyHz: sample.value = voice.targetFrequencyHz; break;
+            case VoiceProbeField::oscillator1Phase:
+                sample.value = voice.oscillatorPhases[0][probe.voiceSubIndex];
+                break;
+            case VoiceProbeField::oscillator2Phase:
+                sample.value = voice.oscillatorPhases[1][probe.voiceSubIndex];
+                break;
+            case VoiceProbeField::subPhase: sample.value = voice.subPhase; break;
+            case VoiceProbeField::voiceLfo1Phase: sample.value = voice.voiceLfoPhases[0]; break;
+            case VoiceProbeField::voiceLfo2Phase: sample.value = voice.voiceLfoPhases[1]; break;
+            case VoiceProbeField::modulationContribution:
+                sample.value = voice.modulationContributions[probe.voiceSubIndex];
+                break;
+            }
+            break;
+        }
+        }
+        probe.samples[blockOffset] = sample;
+    }
+}
+
 void Engine::Impl::processSample(Stereo& output, std::uint32_t blockOffset, bool monitorOnly) noexcept {
     std::fill(accum.begin(), accum.end(), Stereo{});
     std::fill(sidechainAccum.begin(), sidechainAccum.end(), Stereo{});
@@ -2487,11 +2896,13 @@ void Engine::Impl::processSample(Stereo& output, std::uint32_t blockOffset, bool
     }
     output = postFader[masterTrack];
     taps[masterTapIndex].samples[static_cast<std::size_t>(lastTapFrames)] = output;
+    if (probeCaptureBlock) captureProbeSamples(blockOffset);
 }
 
 void Engine::Impl::processRange(float* left, float* right, std::uint32_t frames,
                                 bool loopEnabled, bool advanceOutputFrame, bool monitorOnly) noexcept {
     lastTapFrames = 0;
+    beginProbeBlock(frames, advanceOutputFrame);
     for (std::uint32_t offset = 0; offset < frames; ++offset) {
         if (advanceOutputFrame) {
             drainControlQueue();
@@ -2541,6 +2952,7 @@ void Engine::Impl::renderDiscard(std::uint64_t frames) noexcept {
 }
 
 bool Engine::Impl::resetState() noexcept {
+    beginProbeBlock(0, false);
     livePerformanceVoices.clear();
     performanceCompactionPending = false;
     for (RuntimeTrack& track : tracks) track.performanceSustain.fill(false);
@@ -2707,6 +3119,9 @@ void Engine::Impl::copyRuntimeStateFrom(const Impl& source) noexcept {
         case RuntimeKind::synth:
             copyNodeStateIfPresent<Synthesizer>(destination.state, from.state);
             rebindWavetables(destination);
+            if (destination.probeTapsEnabled)
+                if (auto* synth = std::get_if<Synthesizer>(&destination.state))
+                    synth->enable_taps(true);
             break;
         case RuntimeKind::sampler:
         case RuntimeKind::drums: copyNodeStateIfPresent<DrumRack>(destination.state, from.state); break;
@@ -2796,6 +3211,12 @@ std::unique_ptr<Engine> Engine::compile(const Project& project, EngineConfig con
     return std::unique_ptr<Engine>(new Engine(std::move(impl)));
 }
 
+EngineGraphLifecycleSnapshot Engine::process_graph_lifecycle_snapshot() noexcept {
+    GraphLifecycleCounters& counters = graphLifecycleCounters();
+    const std::lock_guard lock(counters.mutex);
+    return counters.snapshot;
+}
+
 bool Engine::render(float* left, float* right, std::uint32_t frames) noexcept {
     return render(left, right, frames, {});
 }
@@ -2806,6 +3227,7 @@ bool Engine::render(float* left, float* right, std::uint32_t frames,
     if (frames == 0) {
         if (!events.empty()) return false;
         impl_->lastTapFrames = 0;
+        impl_->beginProbeBlock(0, false);
         return true;
     }
     if (!impl_->preparePerformanceEvents(events, frames)) return false;
@@ -2822,6 +3244,7 @@ bool Engine::render_monitor(float* left, float* right, std::uint32_t frames,
     if (frames == 0) {
         if (!events.empty()) return false;
         impl_->lastTapFrames = 0;
+        impl_->beginProbeBlock(0, false);
         return true;
     }
     if (!impl_->preparePerformanceEvents(events, frames)) return false;
@@ -3026,6 +3449,62 @@ std::span<const Stereo> Engine::tap_buffer(TapHandle handle) const noexcept {
     const TapStorage& tap = impl_->taps[handle.value];
     const std::size_t length = std::min<std::size_t>(impl_->lastTapFrames, tap.samples.size());
     return {tap.samples.data(), length};
+}
+
+bool Engine::probe_supported(std::string_view sourceId) const noexcept {
+    if (!impl_) return false;
+    ProbeSourceResolution resolution;
+    return impl_->resolveProbeSource(sourceId, resolution);
+}
+
+ProbeHandle Engine::find_probe(std::string_view sourceId) const noexcept {
+    if (!impl_) return {};
+    const auto found = impl_->probeLookup.find(sourceId);
+    return found == impl_->probeLookup.end() ? ProbeHandle{} : ProbeHandle{found->second};
+}
+
+bool Engine::subscribe_probe(ProbeHandle handle) noexcept {
+    if (!impl_ || !handle || handle.value >= impl_->probes.size()) return false;
+    impl_->probes[handle.value]->subscribed.store(true, std::memory_order_release);
+    return true;
+}
+
+bool Engine::unsubscribe_probe(ProbeHandle handle) noexcept {
+    if (!impl_ || !handle || handle.value >= impl_->probes.size()) return false;
+    impl_->probes[handle.value]->subscribed.store(false, std::memory_order_release);
+    return true;
+}
+
+ProbeBlockView Engine::probe_buffer(ProbeHandle handle) const noexcept {
+    if (!impl_ || !handle || handle.value >= impl_->probes.size()) return {};
+    RuntimeProbe& probe = *impl_->probes[handle.value];
+    if (!probe.lastBlockCaptured) {
+        const bool subscribed = probe.subscribed.load(std::memory_order_acquire);
+        return {probe.id, probe.valueKind, {}, probe.firstTimelineFrame,
+                probe.firstMonotonicFrame, 0, probe.blockSequence,
+                probe.droppedFrames, subscribed};
+    }
+    probe.lastReadSequence = probe.blockSequence;
+    return {probe.id, probe.valueKind,
+            std::span<const ProbeSample>(probe.samples.data(), probe.frameCount),
+            probe.firstTimelineFrame, probe.firstMonotonicFrame, probe.frameCount,
+            probe.blockSequence, probe.droppedFrames, true};
+}
+
+ProbeSampleStatus Engine::probe_sample(ProbeHandle handle, std::uint64_t monotonicFrame,
+                                      ProbeSample& sample) const noexcept {
+    if (!impl_ || !handle || handle.value >= impl_->probes.size())
+        return ProbeSampleStatus::invalidHandle;
+    RuntimeProbe& probe = *impl_->probes[handle.value];
+    if (!probe.lastBlockCaptured) {
+        return probe.subscribed.load(std::memory_order_acquire)
+            ? ProbeSampleStatus::unavailable : ProbeSampleStatus::unsubscribed;
+    }
+    const std::uint64_t offset = monotonicFrame - probe.firstMonotonicFrame;
+    if (offset >= probe.frameCount) return ProbeSampleStatus::stale;
+    sample = probe.samples[static_cast<std::size_t>(offset)];
+    probe.lastReadSequence = probe.blockSequence;
+    return ProbeSampleStatus::available;
 }
 
 } // namespace divisi

@@ -39,6 +39,10 @@ struct EngineCompileOptions {
     bool includeReferenceTracks{false};
     /// Non-owning immutable decoded assets, indexed by Asset::id.
     std::span<const AudioAssetView> assets{};
+    /// Internal sources to preallocate for sample-exact observation. IDs are copied
+    /// during compile; an unsupported requested source makes compilation fail.
+    /// Predeclared probes start unsubscribed and capture only after subscribe_probe().
+    std::span<const std::string_view> probeSources{};
 };
 
 enum class LoopMode : std::uint8_t {
@@ -72,10 +76,57 @@ struct DeviceHandle {
     [[nodiscard]] explicit operator bool() const noexcept { return value != ~std::uint32_t{0}; }
 };
 
+struct ProbeHandle {
+    std::uint32_t value{~std::uint32_t{0}};
+    [[nodiscard]] explicit operator bool() const noexcept { return value != ~std::uint32_t{0}; }
+};
+
+enum class ProbeValueKind : std::uint8_t { stereo, scalar };
+enum class ProbeSampleStatus : std::uint8_t {
+    available,
+    invalidHandle,
+    unsubscribed,
+    unavailable,
+    stale,
+};
+
+struct ProbeSample {
+    std::uint64_t timelineFrame{};
+    std::uint64_t monotonicFrame{};
+    Stereo stereo{}; // used when ProbeBlockView::kind == stereo
+    float value{};   // scalar units are source-specific (e.g. normalized envelope, dB attenuation)
+    std::uint64_t voiceToken{};
+    std::uint8_t channel{};
+    std::uint8_t pitch{};
+    bool active{true}; // inactive voice slot is a valid silent sample, not an unsupported source
+    // Tone oscillator/sub/filter audio taps are current-frame, pre-envelope-advance;
+    // per-voice envelope values are post-envelope-advance.
+};
+
+struct ProbeBlockView {
+    std::string_view sourceId;
+    ProbeValueKind kind{ProbeValueKind::stereo};
+    std::span<const ProbeSample> samples{};
+    std::uint64_t firstTimelineFrame{};
+    std::uint64_t firstMonotonicFrame{};
+    std::uint32_t frameCount{};
+    std::uint64_t blockSequence{};
+    std::uint64_t droppedFrames{};
+    bool subscribed{};
+};
+
 /// Latched DSP fault reported without callback-side string formatting.
 struct EngineFault {
     DeviceHandle device{};
     std::uint8_t code{}; // numeric EffectFaultCode, zero is never queued
+};
+
+/// Process-wide Engine::Impl graph lifecycle totals, including failed compile
+/// attempts and retained loop checkpoint graphs. Moves do not affect these counts.
+struct EngineGraphLifecycleSnapshot {
+    std::uint64_t liveGraphs{};
+    std::uint64_t totalCreated{};
+    std::uint64_t totalDestroyed{};
 };
 
 enum class PerformanceEventKind : std::uint8_t {
@@ -137,6 +188,10 @@ public:
         EngineConfig config = {},
         const EngineCompileOptions& options = {},
         std::string* error = nullptr);
+
+    /// Consistent process-wide Impl graph counters; never read/updated in render().
+    [[nodiscard]] static EngineGraphLifecycleSnapshot
+    process_graph_lifecycle_snapshot() noexcept;
 
     ~Engine();
     Engine(Engine&&) noexcept;
@@ -218,6 +273,22 @@ public:
     /// `<deviceId>/dry` = device input; `master` = master post-fader.
     [[nodiscard]] TapHandle find_tap(std::string_view nodeId) const noexcept;
     [[nodiscard]] std::span<const Stereo> tap_buffer(TapHandle handle) const noexcept;
+
+    /// Internal sample probes. Predeclare source IDs in compile options; unsupported
+    /// paths are queryable with probe_supported() and rejected at compile, not zeroed.
+    /// Subscriptions are numeric, allocation-free, and take effect at block boundaries.
+    [[nodiscard]] bool probe_supported(std::string_view sourceId) const noexcept;
+    [[nodiscard]] ProbeHandle find_probe(std::string_view sourceId) const noexcept;
+    [[nodiscard]] bool subscribe_probe(ProbeHandle handle) noexcept;
+    [[nodiscard]] bool unsubscribe_probe(ProbeHandle handle) noexcept;
+    /// Last captured block; spans remain valid until next render/reset/seek.
+    /// Read/copy after render returns on the owning thread, never concurrently with render.
+    [[nodiscard]] ProbeBlockView probe_buffer(ProbeHandle handle) const noexcept;
+    /// Copy one exact sample from the latest captured block by monotonic frame.
+    /// stale means the requested frame is no longer in the last block.
+    [[nodiscard]] ProbeSampleStatus probe_sample(ProbeHandle handle,
+                                                 std::uint64_t monotonicFrame,
+                                                 ProbeSample& sample) const noexcept;
 
 private:
     struct Impl;

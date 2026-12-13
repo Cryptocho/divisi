@@ -11,6 +11,8 @@
 #include <string_view>
 #include <utility>
 #include <vector>
+#include <atomic>
+#include <thread>
 
 namespace {
 using namespace divisi;
@@ -1607,4 +1609,334 @@ TEST_CASE("legacy oscillator-2 followers track playback automation, gestures, se
     REQUIRE(committed->seek(0));
     CHECK(committed->parameter_target(committedParent) == doctest::Approx(9.0));
     CHECK(committed->parameter_target(committedChild) == doctest::Approx(9.0));
+}
+TEST_CASE("P2c probes expose only predeclared device, envelope, filter, and compressor signals") {
+    SidechainFixture fixture = makeSidechainProject(true);
+    Track* chord = findTrack(fixture.project, "test.chord");
+    REQUIRE(chord != nullptr);
+    chord->deviceIds.push_back("test.compressor");
+    Device compressor;
+    compressor.id = "test.compressor";
+    compressor.kind = "compressor";
+    compressor.parameters = {{"threshold_db", -60.0}, {"ratio", 20.0},
+                             {"attack_ms", 0.1}, {"release_ms", 50.0}, {"makeup_db", 0.0}};
+    fixture.project.devices.push_back(std::move(compressor));
+
+    constexpr std::array<std::string_view, 9> ids{
+        "test.chord", "test.filter/in", "test.filter", "test.envelope",
+        "test.envelope/out", "test.compressor/in", "test.compressor/out",
+        "test.compressor/gain_reduction_db", "test.gain/gain_reduction_db"};
+    EngineCompileOptions options;
+    options.assets = std::span<const AudioAssetView>(&fixture.assetView, 1);
+    options.probeSources = ids;
+    EngineConfig config;
+    config.maxFrames = 64;
+    std::string error;
+    auto engine = Engine::compile(fixture.project, config, options, &error);
+    REQUIRE_MESSAGE(engine != nullptr, error);
+    CHECK(engine->probe_supported("test.saw.synth/voice/0/out"));
+    CHECK_FALSE(engine->find_probe("test.saw.synth/voice/0/out"));
+    CHECK_FALSE(engine->probe_supported("test.compressor/voice/0/out"));
+
+    constexpr std::array<std::string_view, 1> unsupported{"test.filter/voice/0/out"};
+    EngineCompileOptions invalidOptions = options;
+    invalidOptions.probeSources = unsupported;
+    auto invalid = Engine::compile(fixture.project, config, invalidOptions, &error);
+    CHECK_FALSE(invalid);
+    CHECK(error.find("unsupported probe source") != std::string::npos);
+    EngineConfig oversizedConfig = config;
+    oversizedConfig.maxFrames = 1'000'000;
+    auto oversized = Engine::compile(fixture.project, oversizedConfig, options, &error);
+    CHECK_FALSE(oversized);
+    CHECK(error.find("probe request exceeds") != std::string::npos);
+
+    std::array<ProbeHandle, ids.size()> handles{};
+    for (std::size_t index = 0; index < ids.size(); ++index) {
+        handles[index] = engine->find_probe(ids[index]);
+        REQUIRE(handles[index]);
+        const ProbeBlockView before = engine->probe_buffer(handles[index]);
+        CHECK_FALSE(before.subscribed);
+        CHECK(before.frameCount == 0);
+        CHECK(before.samples.empty());
+        REQUIRE(engine->subscribe_probe(handles[index]));
+        ProbeSample pending{};
+        CHECK(engine->probe_sample(handles[index], 0, pending) == ProbeSampleStatus::unavailable);
+    }
+
+    std::array<float, 64> left{}, right{};
+    REQUIRE(engine->render(left.data(), right.data(), 64));
+    for (std::size_t index = 0; index < ids.size(); ++index) {
+        const ProbeBlockView block = engine->probe_buffer(handles[index]);
+        CHECK(block.sourceId == ids[index]);
+        CHECK(block.kind == ((index == 4 || index >= 7) ? ProbeValueKind::scalar
+                                                        : ProbeValueKind::stereo));
+        CHECK(block.subscribed);
+        CHECK(block.frameCount == 64);
+        CHECK(block.samples.size() == 64);
+        CHECK(block.firstTimelineFrame == 0);
+        CHECK(block.firstMonotonicFrame == 0);
+        CHECK(block.blockSequence == 1);
+        CHECK(block.droppedFrames == 0);
+        REQUIRE(!block.samples.empty());
+        CHECK(block.samples[0].timelineFrame == 0);
+        CHECK(block.samples[0].monotonicFrame == 0);
+    }
+    for (const std::size_t index : {0U, 1U, 2U, 3U, 5U, 6U}) {
+        long double energy = 0.0L;
+        for (const ProbeSample& sample : engine->probe_buffer(handles[index]).samples)
+            energy += static_cast<long double>(sample.stereo.l) * sample.stereo.l +
+                      static_cast<long double>(sample.stereo.r) * sample.stereo.r;
+        CHECK(energy > 1.0e-5L);
+    }
+    CHECK(engine->probe_buffer(handles[4]).samples.back().value > 0.0F);
+    CHECK(engine->probe_buffer(handles[7]).samples.back().value > 0.0F);
+    CHECK(std::isfinite(engine->probe_buffer(handles[8]).samples.back().value));
+
+    ProbeSample exact{};
+    CHECK(engine->probe_sample(handles[0], 17, exact) == ProbeSampleStatus::available);
+    CHECK(exact.timelineFrame == 17);
+    CHECK(exact.monotonicFrame == 17);
+    CHECK(engine->probe_sample(handles[0], 64, exact) == ProbeSampleStatus::stale);
+    CHECK(engine->probe_sample(ProbeHandle{}, 17, exact) == ProbeSampleStatus::invalidHandle);
+
+    // Reading the prior block synchronously causes no loss; leaving one block unread is reported.
+    REQUIRE(engine->render(left.data(), right.data(), 64));
+    for (std::size_t index = 0; index < ids.size(); ++index) {
+        if (index == 7) continue;
+        const ProbeBlockView block = engine->probe_buffer(handles[index]);
+        CHECK(block.blockSequence == 2);
+        CHECK(block.firstMonotonicFrame == 64);
+        CHECK(block.firstTimelineFrame == 64);
+        CHECK(block.droppedFrames == 0);
+    }
+    REQUIRE(engine->render(left.data(), right.data(), 64));
+    for (std::size_t index = 0; index < ids.size(); ++index) {
+        const ProbeBlockView block = engine->probe_buffer(handles[index]);
+        CHECK(block.blockSequence == 3);
+        CHECK(block.firstMonotonicFrame == 128);
+        CHECK(block.firstTimelineFrame == 128);
+        CHECK(block.droppedFrames == (index == 7 ? 64U : 0U));
+    }
+    REQUIRE(engine->unsubscribe_probe(handles[1]));
+    REQUIRE(engine->render(left.data(), right.data(), 4));
+    CHECK_FALSE(engine->probe_buffer(handles[1]).subscribed);
+    CHECK(engine->probe_buffer(handles[1]).samples.empty());
+    CHECK(engine->probe_sample(handles[1], 128, exact) == ProbeSampleStatus::unsubscribed);
+}
+
+TEST_CASE("P2c per-voice probes include final audio, pitch, phase lanes, and modulation contributions") {
+    Project project = makeSynthProject(120.0,
+        {makeNote("test.probe.note", MusicalTime{0, 1}, MusicalTime{8, 1}, 60)});
+    Device& synth = project.devices.front();
+    synth.parameters["waveform"] = 2.0;
+    synth.parameters["oscillator2_level"] = 0.25;
+    synth.parameters["oscillator2_waveform"] = 3.0;
+    synth.parameters["sub_level"] = 0.25;
+    synth.parameters["filter_enabled"] = 1.0;
+    synth.parameters["filter_cutoff_hz"] = 2'400.0;
+    synth.parameters["env2_sustain"] = 1.0;
+    synth.parameters["mod_velocity_pitch_semitones"] = 7.0;
+
+    constexpr std::array<std::string_view, 21> ids{
+        "test.synth/voice/0/out", "test.synth/voice/0/osc1",
+        "test.synth/voice/0/osc2", "test.synth/voice/0/sub",
+        "test.synth/voice/0/filter-in", "test.synth/voice/0/filter-out",
+        "test.synth/voice/0/envelope", "test.synth/voice/0/envelope2",
+        "test.synth/voice/0/output-peak", "test.synth/voice/0/pitch",
+        "test.synth/voice/0/frequency-hz", "test.synth/voice/0/target-frequency-hz",
+        "test.synth/voice/0/phase", "test.synth/voice/0/osc1/phase/0",
+        "test.synth/voice/0/osc1/phase/1", "test.synth/voice/0/osc2/phase/0",
+        "test.synth/voice/0/sub/phase", "test.synth/voice/0/voice-lfo1/phase",
+        "test.synth/voice/0/voice-lfo2/phase",
+        "test.synth/voice/0/modulation/pitch_semitones", "master"};
+    EngineCompileOptions options;
+    options.probeSources = ids;
+    EngineConfig config;
+    config.maxFrames = 16;
+    std::string error;
+    auto engine = Engine::compile(project, config, options, &error);
+    REQUIRE_MESSAGE(engine != nullptr, error);
+    auto baseline = Engine::compile(project, config);
+    REQUIRE(baseline != nullptr);
+    CHECK(engine->probe_supported("test.synth/voice/0/osc2/phase/15"));
+    CHECK_FALSE(engine->find_probe("test.synth/voice/0/osc2/phase/15"));
+    CHECK_FALSE(engine->probe_supported("test.synth/voice/0/modulation/not_a_destination"));
+
+    std::array<ProbeHandle, ids.size()> handles{};
+    for (std::size_t index = 0; index < ids.size(); ++index) {
+        handles[index] = engine->find_probe(ids[index]);
+        REQUIRE(handles[index]);
+        CHECK_FALSE(engine->probe_buffer(handles[index]).subscribed);
+    }
+
+    std::array<float, 16> left{}, right{}, baselineLeft{}, baselineRight{};
+    REQUIRE(engine->render(left.data(), right.data(), 16));
+    REQUIRE(baseline->render(baselineLeft.data(), baselineRight.data(), 16));
+    for (std::size_t index = 0; index < 16; ++index) {
+        CHECK(left[index] == doctest::Approx(baselineLeft[index]).epsilon(1.0e-7));
+        CHECK(right[index] == doctest::Approx(baselineRight[index]).epsilon(1.0e-7));
+    }
+    for (const ProbeHandle handle : handles)
+        CHECK_FALSE(engine->probe_buffer(handle).subscribed);
+
+    REQUIRE(engine->reset());
+    REQUIRE(baseline->reset());
+    for (const ProbeHandle handle : handles) REQUIRE(engine->subscribe_probe(handle));
+    REQUIRE(engine->render(left.data(), right.data(), 16));
+    REQUIRE(baseline->render(baselineLeft.data(), baselineRight.data(), 16));
+    for (std::size_t index = 0; index < 16; ++index) {
+        CHECK(left[index] == doctest::Approx(baselineLeft[index]).epsilon(1.0e-7));
+        CHECK(right[index] == doctest::Approx(baselineRight[index]).epsilon(1.0e-7));
+    }
+    const auto probe = [&](std::size_t index) { return engine->probe_buffer(handles[index]); };
+    for (std::size_t index = 0; index < ids.size(); ++index) {
+        const ProbeBlockView block = probe(index);
+        CHECK(block.frameCount == 16);
+        REQUIRE(block.samples.size() == 16);
+        CHECK(block.kind == ((index >= 6 && index <= 19) ? ProbeValueKind::scalar
+                                                         : ProbeValueKind::stereo));
+        for (const ProbeSample& sample : block.samples) {
+            CHECK(sample.active);
+            if (index < 20) {
+                CHECK(sample.voiceToken != 0);
+                CHECK(sample.channel == 0);
+                CHECK(sample.pitch == 60);
+            }
+        }
+    }
+    long double voiceOutputEnergy = 0.0L;
+    for (std::size_t index = 0; index < 16; ++index) {
+        const Stereo voiceOutput = probe(0).samples[index].stereo;
+        CHECK(voiceOutput.l == doctest::Approx(left[index]).epsilon(1.0e-6));
+        CHECK(voiceOutput.r == doctest::Approx(right[index]).epsilon(1.0e-6));
+        voiceOutputEnergy += static_cast<long double>(voiceOutput.l) * voiceOutput.l +
+                             static_cast<long double>(voiceOutput.r) * voiceOutput.r;
+    }
+    CHECK(voiceOutputEnergy > 1.0e-5L);
+    CHECK(probe(7).samples.back().value > 0.0F);
+    CHECK(probe(8).samples.back().value > 0.0F);
+    CHECK(probe(9).samples.back().value == doctest::Approx(60.0));
+    CHECK(probe(10).samples.back().value > probe(11).samples.back().value);
+    CHECK(probe(11).samples.back().value == doctest::Approx(261.625565).epsilon(1.0e-5));
+    CHECK(probe(12).samples.back().value ==
+          doctest::Approx(probe(13).samples.back().value).epsilon(1.0e-7));
+    for (const std::size_t index : {13U, 14U, 15U, 16U, 17U, 18U}) {
+        CHECK(probe(index).samples.back().value >= 0.0F);
+        CHECK(probe(index).samples.back().value < 1.0F);
+    }
+    CHECK(probe(19).samples.back().value == doctest::Approx(7.0).epsilon(1.0e-5));
+}
+
+TEST_CASE("P2c probe timestamps remain graph-clock exact across loop wraps") {
+    Project project = makeSynthProject(120.0,
+        {makeNote("test.loop.probe", MusicalTime{0, 1}, MusicalTime{8, 1}, 48)});
+    constexpr std::array<std::string_view, 1> ids{"test.synth/voice/0/out"};
+    EngineCompileOptions options;
+    options.probeSources = ids;
+    EngineConfig config;
+    config.maxFrames = 16;
+    auto engine = Engine::compile(project, config, options);
+    REQUIRE(engine != nullptr);
+    const ProbeHandle handle = engine->find_probe(ids[0]);
+    REQUIRE(handle);
+    REQUIRE(engine->subscribe_probe(handle));
+    REQUIRE(engine->set_loop({0, 5, LoopMode::restartFromPreRoll}));
+    std::array<float, 16> left{}, right{};
+    REQUIRE(engine->render(left.data(), right.data(), 16));
+    const ProbeBlockView block = engine->probe_buffer(handle);
+    REQUIRE(block.samples.size() == 16);
+    CHECK(block.blockSequence == 1);
+    CHECK(block.firstTimelineFrame == 0);
+    CHECK(block.firstMonotonicFrame == 0);
+    for (std::size_t index = 0; index < block.samples.size(); ++index) {
+        CHECK(block.samples[index].monotonicFrame == index);
+        CHECK(block.samples[index].timelineFrame == index % 5);
+        CHECK(block.samples[index].active);
+        CHECK(block.samples[index].voiceToken != 0);
+    }
+    CHECK(engine->monotonic_frame_position() == 16);
+    CHECK(engine->frame_position() == 1);
+    ProbeSample sample{};
+    CHECK(engine->probe_sample(handle, 6, sample) == ProbeSampleStatus::available);
+    CHECK(sample.monotonicFrame == 6);
+    CHECK(sample.timelineFrame == 1);
+}
+
+TEST_CASE("Engine graph lifecycle snapshot counts failed builds, checkpoints, moves, and concurrent cleanup") {
+    const EngineGraphLifecycleSnapshot before = Engine::process_graph_lifecycle_snapshot();
+    Project project = makeSynthProject(120.0,
+        {makeNote("test.lifecycle.note", MusicalTime{0, 1}, MusicalTime{8, 1}, 60)});
+    EngineConfig config;
+    config.maxFrames = 16;
+
+    constexpr std::array<std::string_view, 1> badIds{"test.synth/voice/99/out"};
+    EngineCompileOptions badOptions;
+    badOptions.probeSources = badIds;
+    std::string error;
+    auto failed = Engine::compile(project, config, badOptions, &error);
+    CHECK_FALSE(failed);
+    CHECK(error.find("unsupported probe source") != std::string::npos);
+    const EngineGraphLifecycleSnapshot afterFailure = Engine::process_graph_lifecycle_snapshot();
+    CHECK(afterFailure.liveGraphs == before.liveGraphs);
+    CHECK(afterFailure.totalCreated == before.totalCreated + 1);
+    CHECK(afterFailure.totalDestroyed == before.totalDestroyed + 1);
+
+    {
+        auto first = Engine::compile(project, config);
+        auto second = Engine::compile(project, config);
+        REQUIRE(first != nullptr);
+        REQUIRE(second != nullptr);
+        const EngineGraphLifecycleSnapshot beforeMove = Engine::process_graph_lifecycle_snapshot();
+        Engine moved(std::move(*first));
+        CHECK(Engine::process_graph_lifecycle_snapshot().liveGraphs == beforeMove.liveGraphs);
+        REQUIRE(moved.set_loop({0, 8, LoopMode::restartFromPreRoll}));
+        const EngineGraphLifecycleSnapshot withCheckpoint = Engine::process_graph_lifecycle_snapshot();
+        CHECK(withCheckpoint.liveGraphs == beforeMove.liveGraphs + 1);
+        CHECK(withCheckpoint.totalCreated == beforeMove.totalCreated + 1);
+        moved.clear_loop();
+        const EngineGraphLifecycleSnapshot afterCheckpointRelease =
+            Engine::process_graph_lifecycle_snapshot();
+        CHECK(afterCheckpointRelease.liveGraphs == beforeMove.liveGraphs);
+        CHECK(afterCheckpointRelease.totalDestroyed == beforeMove.totalDestroyed + 1);
+
+        const EngineGraphLifecycleSnapshot beforeAssignment = Engine::process_graph_lifecycle_snapshot();
+        moved = std::move(*second);
+        const EngineGraphLifecycleSnapshot afterAssignment = Engine::process_graph_lifecycle_snapshot();
+        CHECK(afterAssignment.totalCreated == beforeAssignment.totalCreated);
+        CHECK(afterAssignment.totalDestroyed == beforeAssignment.totalDestroyed + 1);
+        CHECK(afterAssignment.liveGraphs == beforeAssignment.liveGraphs - 1);
+    }
+    const EngineGraphLifecycleSnapshot afterMoves = Engine::process_graph_lifecycle_snapshot();
+    CHECK(afterMoves.liveGraphs == before.liveGraphs);
+    CHECK(afterMoves.totalCreated - before.totalCreated ==
+          afterMoves.totalDestroyed - before.totalDestroyed);
+    CHECK(afterMoves.liveGraphs == afterMoves.totalCreated - afterMoves.totalDestroyed);
+
+    const EngineGraphLifecycleSnapshot concurrentBefore =
+        Engine::process_graph_lifecycle_snapshot();
+    std::atomic<bool> candidateReady{};
+    std::atomic<bool> releaseCandidate{};
+    std::atomic<bool> candidateSucceeded{};
+    std::thread worker([&] {
+        auto candidate = Engine::compile(project, config);
+        candidateSucceeded.store(candidate != nullptr, std::memory_order_release);
+        candidateReady.store(true, std::memory_order_release);
+        while (!releaseCandidate.load(std::memory_order_acquire))
+            std::this_thread::yield();
+        candidate.reset();
+    });
+    while (!candidateReady.load(std::memory_order_acquire)) std::this_thread::yield();
+    const EngineGraphLifecycleSnapshot concurrentLive =
+        Engine::process_graph_lifecycle_snapshot();
+    CHECK(candidateSucceeded.load(std::memory_order_acquire));
+    CHECK(concurrentLive.liveGraphs == concurrentBefore.liveGraphs + 1);
+    CHECK(concurrentLive.totalCreated == concurrentBefore.totalCreated + 1);
+    CHECK(concurrentLive.totalDestroyed == concurrentBefore.totalDestroyed);
+    releaseCandidate.store(true, std::memory_order_release);
+    worker.join();
+    const EngineGraphLifecycleSnapshot concurrentAfter =
+        Engine::process_graph_lifecycle_snapshot();
+    CHECK(concurrentAfter.liveGraphs == concurrentBefore.liveGraphs);
+    CHECK(concurrentAfter.totalCreated - concurrentBefore.totalCreated ==
+          concurrentAfter.totalDestroyed - concurrentBefore.totalDestroyed);
 }

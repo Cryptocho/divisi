@@ -369,7 +369,7 @@ TEST_CASE("delivery preserves native source frame offsets at 48k to 44.1k and 44
         {48'000, 48'000, 44'100},
         {44'100, 44'100, 48'000},
     }};
-    for (const RateCase rates : cases) {
+    for (const RateCase& rates : cases) {
         const auto caseRoot = directory.root() /
             (std::to_string(rates.assetRate) + "-to-" + std::to_string(rates.renderRate));
         std::filesystem::create_directories(caseRoot);
@@ -393,10 +393,10 @@ TEST_CASE("delivery preserves native source frame offsets at 48k to 44.1k and 44
         CHECK(wav->sampleRate == rates.renderRate);
         REQUIRE(wav->samples.size() == rates.renderRate / 2U);
 
-        const long double rateRatio = static_cast<long double>(rates.assetRate) / rates.renderRate;
         for (std::size_t i = 0; i < wav->samples.size(); ++i) {
             const long double sourcePosition = static_cast<long double>(rates.assetRate) / 2.0L +
-                                               static_cast<long double>(i) * rateRatio;
+                static_cast<long double>(i) * static_cast<long double>(rates.assetRate) /
+                    static_cast<long double>(rates.renderRate);
             const auto first = static_cast<std::uint64_t>(std::floor(sourcePosition));
             const auto second = std::min<std::uint64_t>(first + 1U, rates.assetRate - 1U);
             const float fraction = static_cast<float>(sourcePosition - std::floor(sourcePosition));
@@ -410,6 +410,125 @@ TEST_CASE("delivery preserves native source frame offsets at 48k to 44.1k and 44
             CHECK(wav->samples[i].l == doctest::Approx(expected).epsilon(1e-5));
             CHECK(wav->samples[i].r == doctest::Approx(expected).epsilon(1e-5));
         }
+    }
+}
+
+TEST_CASE("delivery maps absolute project-frame audio anchors to each output sample rate") {
+    TemporaryDirectory directory;
+    Project project = audio_project(directory.root(), 48'000, 48'000);
+    std::vector<Stereo> impulse(48'000, Stereo{});
+    impulse[1'000] = {1.0F, 1.0F};
+    impulse[1'999] = {0.5F, 0.5F};
+    project.assets[0] = make_managed_asset(directory.root(), "absolute-impulse.wav",
+                                           "asset.main", impulse, 48'000);
+    Clip* source = findClip(project, "clip.main");
+    REQUIRE(source != nullptr);
+    source->timebase = ClipTimebase::absolute;
+    source->sourceStartFrame = 1'000;
+    source->sourceEndFrame = 2'000;
+    source->absoluteFrameAnchor = 48'000;
+    source->absoluteDurationFrames = 1'000;
+
+    for (const std::uint32_t outputRate : {44'100U, 96'000U, 48'000U}) {
+        const auto scaleFrame = [outputRate](std::uint64_t projectFrame) {
+            const long double exact = static_cast<long double>(projectFrame) * outputRate / 48'000.0L;
+            return static_cast<std::uint64_t>(std::floor(exact + 0.5L));
+        };
+        const std::uint64_t anchorFrame = scaleFrame(48'000);
+        CHECK(anchorFrame == outputRate);
+        const std::uint64_t clipEndFrame = scaleFrame(49'000);
+        ExportPlan plan;
+        plan.destination = directory.root() / ("absolute-" + std::to_string(outputRate));
+        plan.sampleRate = outputRate;
+        plan.startFrame = anchorFrame - 64;
+        plan.endFrame = clipEndFrame + 64;
+        plan.blockFrames = 128;
+        plan.dryStems = true;
+        plan.wetStems = true;
+
+        const auto exported = export_snapshot(project, directory.root(), plan);
+        REQUIRE(exported);
+        CHECK(exported->manifest.startFrame == plan.startFrame);
+        CHECK(exported->manifest.endFrame == plan.endFrame);
+        CHECK(exported->manifest.sampleRate == outputRate);
+        REQUIRE(exported->manifest.artifacts.size() == 3);
+        std::ifstream manifestFile(exported->directory / "manifest.json");
+        const nlohmann::json manifest = nlohmann::json::parse(manifestFile);
+        CHECK(manifest.at("start_frame") == plan.startFrame);
+        CHECK(manifest.at("end_frame") == plan.endFrame);
+        CHECK(manifest.at("sample_rate") == outputRate);
+        CHECK(exported->manifest.stemsReconstructMix);
+        CHECK(exported->manifest.nonAdditiveReasons.empty());
+
+        const auto mix = decode_audio_file(exported->directory / "mix.wav");
+        REQUIRE(mix);
+        CHECK(mix->sampleRate == outputRate);
+        REQUIRE(mix->samples.size() == plan.endFrame - plan.startFrame);
+        const std::size_t anchorOffset = static_cast<std::size_t>(anchorFrame - plan.startFrame);
+        const std::size_t endOffset = static_cast<std::size_t>(clipEndFrame - plan.startFrame);
+        REQUIRE(anchorOffset == 64);
+        REQUIRE(endOffset < mix->samples.size());
+        CHECK(mix->samples[anchorOffset - 1].l == doctest::Approx(0.0F));
+        CHECK(mix->samples[anchorOffset].l == doctest::Approx(1.0F));
+        CHECK(mix->samples[endOffset - 1].l == doctest::Approx(0.5F));
+        CHECK(mix->samples[endOffset].l == doctest::Approx(0.0F));
+        for (const auto& artifact : exported->manifest.artifacts) {
+            CHECK(artifact.startFrame == plan.startFrame);
+            CHECK(artifact.frames == mix->samples.size());
+            CHECK(artifact.sampleRate == outputRate);
+            const auto stem = decode_audio_file(exported->directory / artifact.fileName);
+            REQUIRE(stem);
+            CHECK(stem->samples.size() == mix->samples.size());
+            for (std::size_t i = 0; i < mix->samples.size(); ++i) {
+                CHECK(stem->samples[i].l == doctest::Approx(mix->samples[i].l).epsilon(1e-6));
+                CHECK(stem->samples[i].r == doctest::Approx(mix->samples[i].r).epsilon(1e-6));
+            }
+            CHECK(stem->samples[anchorOffset].l == doctest::Approx(1.0F));
+            CHECK(stem->samples[endOffset].l == doctest::Approx(0.0F));
+            CHECK(stem->samples[endOffset - 1].l == doctest::Approx(0.5F));
+        }
+    }
+}
+
+TEST_CASE("delivery rejects unknown builtin algorithm versions without publishing partial groups") {
+    TemporaryDirectory directory;
+    for (const std::string& kind : {std::string("synth"), std::string("saturation")}) {
+        Project project;
+        project.id = "algorithm.project." + kind;
+        project.name = "Unknown algorithm";
+        project.revisionId = "algorithm.unknown";
+        project.sampleRate = 48'000;
+        project.tempoMap = {{MusicalTime{0}, 120.0, {}}};
+        project.timeSignatureMap = {{MusicalTime{0}, 4, 4, {}}};
+
+        Track instrument;
+        instrument.id = "track.algorithm";
+        instrument.kind = TrackKind::instrument;
+        instrument.deviceIds = {"device.unknown"};
+        Track master;
+        master.id = "algorithm.master";
+        master.kind = TrackKind::master;
+        project.tracks = {instrument, master};
+
+        Device device;
+        device.id = "device.unknown";
+        device.kind = kind;
+        device.algorithmVersion = 999;
+        project.devices = {device};
+
+        ExportPlan plan;
+        plan.destination = directory.root() / ("unknown-" + kind);
+        plan.endFrame = 256;
+        const auto exported = export_snapshot(project, directory.root(), plan);
+        REQUIRE_FALSE(exported);
+        CHECK(exported.error().code == DeliveryError::Code::graphError);
+        CHECK(exported.error().message.find("device.unknown") != std::string::npos);
+        CHECK(exported.error().message.find("999") != std::string::npos);
+        CHECK_FALSE(std::filesystem::exists(plan.destination));
+        CHECK_FALSE(std::filesystem::exists(plan.destination / "manifest.json"));
+    }
+    for (const auto& entry : std::filesystem::directory_iterator(directory.root())) {
+        CHECK(entry.path().filename().string().find(".divisi-export-tmp-") == std::string::npos);
     }
 }
 

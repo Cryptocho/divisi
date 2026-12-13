@@ -1,22 +1,30 @@
 #include <divisi/demo.hpp>
 #include <divisi/engine.hpp>
+#include <divisi/audition.hpp>
+#include <divisi/history.hpp>
 #include <divisi/commands.hpp>
 #include <divisi/kit.hpp>
 #include <divisi/live.hpp>
 #include <divisi/session.hpp>
+#include <divisi/authorized_jobs.hpp>
 #include <divisi/media.hpp>
 
 #include <doctest/doctest.h>
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
 #include <fstream>
 #include <iterator>
+#include <map>
 #include <atomic>
 #include <filesystem>
 #include <string>
 #include <stdexcept>
 #include <utility>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -27,6 +35,8 @@ struct RecordingLiveSink final : divisi::LiveSink {
     std::vector<std::string> projectIds;
     std::vector<std::size_t> trackCounts;
     std::vector<std::string> masterTrackIds;
+    std::vector<std::vector<std::pair<std::string, std::uint32_t>>> deviceAlgorithmVersions;
+    bool acceptPublications{true};
     bool publish_committed_snapshot(divisi::LiveCommittedSnapshot snapshot) override {
         publications.emplace_back(snapshot.branch, snapshot.revision);
         projectIds.push_back(snapshot.project ? snapshot.project->id : std::string{});
@@ -38,7 +48,14 @@ struct RecordingLiveSink final : divisi::LiveSink {
             if (master != snapshot.project->tracks.end()) masterId = master->id;
         }
         masterTrackIds.push_back(std::move(masterId));
-        return true;
+        std::vector<std::pair<std::string, std::uint32_t>> versions;
+        if (snapshot.project) {
+            for (const auto& device : snapshot.project->devices) {
+                versions.emplace_back(device.id, device.algorithmVersion);
+            }
+        }
+        deviceAlgorithmVersions.push_back(std::move(versions));
+        return acceptPublications;
     }
     bool parameter_gesture_begin(const divisi::LiveParameterGesture&) noexcept override { return true; }
     bool parameter_gesture_change(const divisi::LiveParameterGesture&) noexcept override { return true; }
@@ -46,6 +63,81 @@ struct RecordingLiveSink final : divisi::LiveSink {
     bool parameter_gesture_end(const divisi::LiveParameterGesture&) noexcept override { return true; }
     bool submit_agent_parameter(const divisi::LiveParameterGesture&) noexcept override { return true; }
     bool invalidate_agent_target(const divisi::LiveParameterTarget&, std::uint64_t) noexcept override { return true; }
+};
+
+struct RecordingLiveInspector final : divisi::LiveInspector {
+    divisi::LiveTapContext context;
+    std::uint64_t nextCaptureId{1};
+    std::map<std::uint64_t, divisi::LiveTapCapturePage> captures;
+    std::vector<divisi::LiveTapCaptureRequest> requests;
+    std::vector<std::uint64_t> cancelled;
+    std::vector<std::uint64_t> released;
+    mutable std::vector<std::uint32_t> readLimits;
+
+    divisi::LiveGraphStatus active_live_graph_status() const override { return context.graph; }
+    divisi::LiveTapContext active_live_tap_context() const override { return context; }
+    std::vector<divisi::LiveProbeDescriptor> live_probe_descriptors() const override {
+        return {{"synth/voice/0/osc1", divisi::ProbeValueKind::stereo}};
+    }
+    bool begin_live_tap_capture(const divisi::LiveTapCaptureRequest& request,
+                                std::uint64_t& captureId) override {
+        if (context.graph.compiling || request.expectedProjectId != context.graph.activeProjectId ||
+            request.expectedBranch != context.graph.activeBranch ||
+            request.expectedRevision != context.graph.activeRevision ||
+            request.durationMs == 0 || request.durationMs > 5'000) return false;
+        requests.push_back(request);
+        captureId = nextCaptureId++;
+        divisi::LiveTapCapturePage page;
+        page.status.captureId = captureId;
+        page.status.state = divisi::LiveTapCaptureState::capturing;
+        page.status.projectId = request.expectedProjectId;
+        page.status.branch = request.expectedBranch;
+        page.status.revision = request.expectedRevision;
+        page.status.sourceId = request.sourceId;
+        page.status.kind = divisi::ProbeValueKind::stereo;
+        page.status.sampleRate = 48'000;
+        page.status.requestedFrames = static_cast<std::uint64_t>(request.durationMs) * 48;
+        page.status.capturedFrames = 1;
+        page.status.firstTimelineFrame = 100;
+        page.status.firstMonotonicFrame = 200;
+        page.status.lastTimelineFrame = 100;
+        page.status.lastMonotonicFrame = 200;
+        page.status.activeOverrides = context.activeOverrides;
+        divisi::ProbeSample sample;
+        sample.timelineFrame = 100;
+        sample.monotonicFrame = 200;
+        sample.stereo = {0.25F, -0.25F};
+        page.samples.push_back(sample);
+        page.nextOffset = 1;
+        captures.emplace(captureId, std::move(page));
+        return true;
+    }
+    bool read_live_tap_capture(std::uint64_t captureId, std::uint64_t offset,
+                               std::uint32_t limit,
+                               divisi::LiveTapCapturePage& page) const override {
+        const auto found = captures.find(captureId);
+        if (found == captures.end() || limit == 0 || limit > 4096) return false;
+        readLimits.push_back(limit);
+        page.status = found->second.status;
+        const auto begin = std::min<std::size_t>(offset, found->second.samples.size());
+        const auto end = std::min(found->second.samples.size(), begin + limit);
+        page.samples.assign(found->second.samples.begin() + static_cast<std::ptrdiff_t>(begin),
+                            found->second.samples.begin() + static_cast<std::ptrdiff_t>(end));
+        page.nextOffset = end;
+        return true;
+    }
+    bool cancel_live_tap_capture(std::uint64_t captureId) noexcept override {
+        cancelled.push_back(captureId);
+        const auto found = captures.find(captureId);
+        if (found == captures.end()) return false;
+        found->second.status.state = divisi::LiveTapCaptureState::cancelled;
+        found->second.status.endReason = divisi::LiveTapCaptureEndReason::cancelled;
+        return true;
+    }
+    bool release_live_tap_capture(std::uint64_t captureId) noexcept override {
+        released.push_back(captureId);
+        return captures.erase(captureId) != 0;
+    }
 };
 
 struct ScopedObservationProvider final : divisi::ObservationProvider {
@@ -63,15 +155,69 @@ struct ScopedObservationProvider final : divisi::ObservationProvider {
             root = projectRoot;
             return {{"job_id", jobId}, {"observation_id", jobId}, {"state", "queued"}};
         }
-        if (params.value("observation_id", std::string{}) != jobId ||
-            client.clientId != owner || snapshot.id != projectId ||
-            projectRoot.lexically_normal() != root.lexically_normal()) {
+        const auto requestedJob = params.value("observation_id",
+            params.value("job_id", std::string{}));
+        if (requestedJob != jobId || client.clientId != owner ||
+            snapshot.id != projectId || projectRoot.lexically_normal() != root.lexically_normal()) {
             return {{"code", "NOT_FOUND"}};
         }
         if (method == "observation.status") return {{"job_id", jobId}, {"state", "completed"}};
         if (method == "observation.get") return {{"job_id", jobId}, {"result", "owned"}};
         if (method == "observation.cancel") return {{"job_id", jobId}, {"cancelled", true}};
+        if (method == "media.chunk") {
+            const auto offset = params.value("offset", std::size_t{0});
+            return {{"job_id", jobId}, {"artifact_id", params.value("artifact_id", std::string{})},
+                    {"offset", offset}, {"chunk_bytes", 1}, {"total_bytes", 1},
+                    {"mime_type", "audio/wav"}, {"sha256", "test-hash"},
+                    {"data_base64", "AA=="}, {"done", true}, {"next_offset", offset + 1}};
+        }
         return {{"code", "UNSUPPORTED"}};
+};
+};
+
+struct RecordingObservationProvider final : divisi::ObservationProvider {
+    std::string lastMethod;
+    Json lastParams{Json::object()};
+    divisi::Project lastSnapshot;
+    std::vector<divisi::Project> lastSnapshots;
+    std::size_t submitCount{};
+    std::size_t groupSubmitCount{};
+
+    Json submit(std::string_view method, const Json& params, const divisi::Project& snapshot,
+                const std::filesystem::path&, const divisi::ClientContext&) override {
+        lastMethod = std::string(method);
+        lastParams = params;
+        lastSnapshot = snapshot;
+        ++submitCount;
+        return {{"accepted", true}, {"job_id", "recorded-job"}};
+    }
+
+    Json submitGroup(std::string_view method, const Json& params,
+                     std::span<const divisi::Project> snapshots,
+                     const std::filesystem::path&,
+                     const divisi::ClientContext&) override {
+        lastMethod = std::string(method);
+        lastParams = params;
+        lastSnapshots.assign(snapshots.begin(), snapshots.end());
+        ++groupSubmitCount;
+        return {{"accepted", true}, {"group_id", "recorded-group"},
+                {"job_id", "recorded-group-job"}};
+    }
+    std::shared_ptr<const divisi::AuditionGroup> audition;
+
+    std::expected<std::shared_ptr<const divisi::AuditionGroup>, divisi::ObservationAccessError>
+    auditionGroup(std::string_view jobId, const divisi::ClientContext& client,
+                  const std::filesystem::path&) const override {
+        if (!client.trustedUser) {
+            return std::unexpected(divisi::ObservationAccessError{
+                "FORBIDDEN", "trusted in-process access is required"});
+        }
+        if (jobId != "recorded-group-job" || lastMethod != "compare" ||
+            !lastParams.value("audition_group", false) || !audition) {
+            return std::unexpected(divisi::ObservationAccessError{
+                "NOT_FOUND", "requested compare audition group is unavailable"});
+        }
+        return audition;
     }
 };
 
@@ -206,6 +352,84 @@ void mutateSameSize(const std::filesystem::path& path) {
     REQUIRE(committed.contains("result"));
     return committed.at("result").at("revision").get<std::string>();
 }
+constexpr std::uint32_t kSessionTapBlock = 128;
+
+[[nodiscard]] divisi::Project makeSessionTapProject() {
+    divisi::Project project;
+    project.id = "session.tap.project";
+    project.name = "Session Live tap integration";
+    project.sampleRate = 48'000;
+
+    divisi::Track master;
+    master.id = "session.tap.master";
+    master.name = "Master";
+    master.kind = divisi::TrackKind::master;
+    master.order = 1;
+
+    divisi::Track voice;
+    voice.id = "demo.mid_saw";
+    voice.name = "Sustained voice";
+    voice.kind = divisi::TrackKind::instrument;
+    voice.order = 0;
+    voice.outputId = master.id;
+    voice.deviceIds = {"demo.mid_saw.synth"};
+    project.tracks = {master, voice};
+
+    divisi::Device synth;
+    synth.id = "demo.mid_saw.synth";
+    synth.kind = "synth";
+    synth.seed = 123;
+    synth.parameters = {{"level", 1.0}, {"unison", 1.0}, {"detune_cents", 0.0},
+                        {"stereo_width", 0.0}, {"attack_ms", 0.0}, {"decay_ms", 0.0},
+                        {"sustain", 1.0}, {"release_ms", 0.0}, {"sub_level", 0.0},
+                        {"oscillator2_level", 0.0}, {"waveform", 4.0}};
+    project.devices.push_back(std::move(synth));
+
+    divisi::Pattern pattern;
+    pattern.id = "session.tap.pattern";
+    pattern.name = "Sustained note";
+    pattern.loopDuration = divisi::MusicalTime{8, 1};
+    divisi::Note note;
+    note.id = "session.tap.note";
+    note.start = divisi::MusicalTime{0, 1};
+    note.length = divisi::MusicalTime{8, 1};
+    note.pitch = 60;
+    note.velocity = 1.0;
+    pattern.notes.push_back(std::move(note));
+    project.patterns.push_back(std::move(pattern));
+
+    divisi::Clip clip;
+    clip.id = "session.tap.clip";
+    clip.trackId = voice.id;
+    clip.length = divisi::MusicalTime{8, 1};
+    clip.patternId = "session.tap.pattern";
+    project.clips.push_back(std::move(clip));
+    return project;
+}
+
+[[nodiscard]] bool processSessionTapBlock(divisi::LiveRuntime& live) {
+    std::array<float, kSessionTapBlock> left{};
+    std::array<float, kSessionTapBlock> right{};
+    return live.process(left.data(), right.data(), kSessionTapBlock, 48'000);
+}
+
+[[nodiscard]] bool waitForSessionTapGraph(divisi::LiveRuntime& live, std::uint64_t request,
+                                         std::string_view revision) {
+    std::array<float, kSessionTapBlock> left{};
+    std::array<float, kSessionTapBlock> right{};
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    do {
+        if (!live.process(left.data(), right.data(), kSessionTapBlock, 48'000)) return false;
+        const auto graph = live.graph_status();
+        if (graph.request != request || graph.requestedRevision != revision) return false;
+        if (!graph.compiling && graph.activeRequest == request && graph.activeRevision == revision)
+            return true;
+        if (!graph.compiling && graph.activeRequest != request && !graph.error.empty()) return false;
+        std::this_thread::sleep_for(std::chrono::microseconds(2'667));
+    } while (std::chrono::steady_clock::now() < deadline);
+    return false;
+}
+
 } // namespace
 
 TEST_CASE("A02 shared Pattern edits and instance-only edits undo back to shared references") {
@@ -515,6 +739,99 @@ TEST_CASE("A09 invalid batches are atomic and request retries are idempotent") {
     CHECK(after.at("result").at("revisions").size() == initialCount + 1);
 }
 
+TEST_CASE("Session reopens unsupported positive algorithm versions for inspection without legacy DSP fallback") {
+    ScratchRepository scratch("session-unsupported-algorithm-version");
+    auto project = divisi::make_demo_project();
+    const auto device = std::find_if(project.devices.begin(), project.devices.end(),
+        [](const auto& item) { return item.id == "demo.chord_bus.filter"; });
+    REQUIRE(device != project.devices.end());
+    const auto deviceId = device->id;
+    device->algorithmVersion = 2;
+    auto created = divisi::Session::createNew(scratch.root, std::move(project));
+    created.reset();
+
+    RecordingLiveSink live;
+    live.acceptPublications = false;
+    divisi::SessionOptions options;
+    options.live = &live;
+    auto session = divisi::Session::open(scratch.root, options);
+    const auto trusted = divisi::ClientContext::trustedStudio();
+    const auto base = session->state(trusted).headRevision;
+    REQUIRE(live.publications.size() == 1);
+    REQUIRE(live.deviceAlgorithmVersions.size() == 1);
+    const auto liveDevice = std::find_if(live.deviceAlgorithmVersions.front().begin(),
+        live.deviceAlgorithmVersions.front().end(),
+        [&](const auto& item) { return item.first == deviceId; });
+    REQUIRE(liveDevice != live.deviceAlgorithmVersions.front().end());
+    CHECK(liveDevice->second == 2);
+
+    const auto inspected = rpc(*session, "inspect", {
+        {"branch", "main"}, {"revision", base}, {"object", "device"}, {"id", deviceId},
+    }, trusted, "unsupported-algorithm-inspect");
+    REQUIRE(inspected.contains("result"));
+    CHECK(inspected.at("result").at("data").at("algorithm_version") == 2);
+
+    const auto rejectedEdit = rpc(*session, "edit", {
+        {"branch", "main"}, {"base_revision", base}, {"idempotency_key", "unsupported-algorithm-edit"},
+        {"ops", Json::array({{{"op", "parameter.set"},
+            {"target", "demo.chord_bus.filter/cutoff"}, {"value", 8'200.0}, {"unit", "Hz"}}})},
+    }, trusted, "unsupported-algorithm-edit");
+    REQUIRE(errorCode(rejectedEdit) == "UNRESOLVED_DEPENDENCY");
+    const auto message = rejectedEdit.at("error").at("message").get<std::string>();
+    CHECK(message.find("unsupported_device_algorithm_version:") != std::string::npos);
+    CHECK(message.find(deviceId) != std::string::npos);
+    CHECK(message.find("requested=2") != std::string::npos);
+    CHECK(message.find("supported=1") != std::string::npos);
+    CHECK(session->state(trusted).headRevision == base);
+    const auto afterFailure = rpc(*session, "inspect", {
+        {"branch", "main"}, {"revision", base}, {"object", "device"}, {"id", deviceId},
+    }, trusted, "unsupported-algorithm-inspect-after-failure");
+    REQUIRE(afterFailure.contains("result"));
+    CHECK(afterFailure.at("result").at("data").at("algorithm_version") == 2);
+    CHECK(live.publications.size() == 1);
+}
+
+TEST_CASE("Session commit rejects unsupported algorithm diagnostic without moving the branch head") {
+    ScratchRepository scratch("session-unsupported-algorithm-commit");
+    auto project = divisi::make_demo_project();
+    const auto device = std::find_if(project.devices.begin(), project.devices.end(),
+        [](const auto& item) { return item.id == "demo.chord_bus.filter"; });
+    REQUIRE(device != project.devices.end());
+    const auto deviceId = device->id;
+    device->algorithmVersion = 2;
+    std::size_t compileCalls = 0;
+    divisi::SessionOptions options;
+    options.compileCandidate = [&](const divisi::Project&) -> std::optional<std::string> {
+        ++compileCalls;
+        if (compileCalls == 1) return std::nullopt;
+        return "unsupported_device_algorithm_version: device '" + deviceId +
+               "' (kind 'filter') requested=2 supported=1; Built-in support is version 1 only";
+    };
+    auto session = divisi::Session::createNew(scratch.root, std::move(project), options);
+    const auto trusted = divisi::ClientContext::trustedStudio();
+    const auto base = session->state(trusted).headRevision;
+    const auto staged = rpc(*session, "edit", {
+        {"branch", "main"}, {"base_revision", base}, {"idempotency_key", "unsupported-commit-stage"},
+        {"ops", Json::array({{{"op", "parameter.set"},
+            {"target", "demo.chord_bus.filter/cutoff"}, {"value", 8'200.0}, {"unit", "Hz"}}})},
+    }, trusted, "unsupported-commit-stage");
+    REQUIRE(staged.contains("result"));
+    CHECK(compileCalls == 1);
+    const auto transaction = staged.at("result").at("transaction_id").get<std::string>();
+    const auto rejectedCommit = rpc(*session, "commit", {
+        {"branch", "main"}, {"transaction_id", transaction}, {"expected_head", base},
+        {"idempotency_key", "unsupported-commit-reject"},
+    }, trusted, "unsupported-commit-reject");
+    REQUIRE(errorCode(rejectedCommit) == "UNRESOLVED_DEPENDENCY");
+    const auto message = rejectedCommit.at("error").at("message").get<std::string>();
+    CHECK(message.find("unsupported_device_algorithm_version:") != std::string::npos);
+    CHECK(message.find(deviceId) != std::string::npos);
+    CHECK(message.find("requested=2") != std::string::npos);
+    CHECK(message.find("supported=1") != std::string::npos);
+    CHECK(compileCalls == 2);
+    CHECK(session->state(trusted).headRevision == base);
+}
+
 TEST_CASE("Session permissions scope branches and explicit revision reads") {
     ScratchRepository scratch("permission-scope");
     auto session = divisi::Session::createDemo(scratch.root, testOptions());
@@ -529,9 +846,24 @@ TEST_CASE("Session permissions scope branches and explicit revision reads") {
     CHECK(errorCode(deniedMain) == "PERMISSION_DENIED");
 
     divisi::ClientContext reader;
+
     reader.clientId = "reader";
     reader.permissions = {divisi::Permission::readProject};
     reader.readableBranches = {"main"};
+    const auto humanBranchResult = rpc(*session, "branch", {
+        {"name", "human-unlisted"}, {"from_revision", base}, {"private", false},
+        {"idempotency_key", "scope-human-branch"},
+    }, trusted, "scope-human-branch-request");
+    REQUIRE(humanBranchResult.contains("result"));
+    const auto humanBranch = humanBranchResult.at("result").at("branch").get<std::string>();
+    const auto hiddenHumanBranch = rpc(*session, "inspect", {
+        {"branch", humanBranch}, {"object", "summary"},
+    }, reader, "scope-hidden-human-branch");
+    CHECK(errorCode(hiddenHumanBranch) == "PERMISSION_DENIED");
+    reader.readableBranches.insert(humanBranch);
+    CHECK(rpc(*session, "inspect", {{"branch", humanBranch}, {"object", "summary"}},
+              reader, "scope-explicit-human-branch").contains("result"));
+    reader.readableBranches.erase(humanBranch);
     const auto deniedBranch = rpc(*session, "branch", {
         {"name", "readonly-branch"}, {"from_revision", base}, {"idempotency_key", "scope-deny-create"},
     }, reader, "scope-denied-create");
@@ -560,8 +892,760 @@ TEST_CASE("Session permissions scope branches and explicit revision reads") {
     CHECK(std::none_of(branches.at("result").at("branches").begin(), branches.at("result").at("branches").end(),
         [&](const auto& branch) { return branch.at("name") == privateBranch; }));
     CHECK_FALSE(session->canUndo(reader, privateBranch));
+    CHECK(std::none_of(branches.at("result").at("branches").begin(), branches.at("result").at("branches").end(),
+        [&](const auto& branch) { return branch.at("name") == humanBranch; }));
+    session.reset();
+    auto reopened = divisi::Session::open(scratch.root, testOptions());
+    const auto hiddenAfterReopen = rpc(*reopened, "inspect", {
+        {"branch", humanBranch}, {"object", "summary"},
+    }, reader, "scope-hidden-after-reopen");
+    CHECK(errorCode(hiddenAfterReopen) == "PERMISSION_DENIED");
 }
 
+TEST_CASE("createBranch and rewind are separate permissions for historical bases") {
+    ScratchRepository scratch("branch-rewind-scope");
+    auto session = divisi::Session::createDemo(scratch.root, testOptions());
+    const auto trusted = divisi::ClientContext::trustedStudio();
+    const auto originalHead = session->state(trusted).headRevision;
+    divisi::ClientContext brancher;
+    brancher.clientId = "branch-only-client";
+    brancher.permissions = {divisi::Permission::readProject, divisi::Permission::createBranch};
+    brancher.readableBranches = {"main"};
+
+    const auto fromCurrent = rpc(*session, "branch", {
+        {"name", "branch-from-main-head"}, {"from_revision", originalHead},
+        {"idempotency_key", "branch-from-main-head"},
+    }, brancher, "branch-from-main-head");
+    REQUIRE(fromCurrent.contains("result"));
+    const auto privateCandidate = fromCurrent.at("result").at("branch").get<std::string>();
+    const auto fromPrivateCurrent = rpc(*session, "branch", {
+        {"name", "branch-from-private-head"}, {"source_branch", privateCandidate},
+        {"idempotency_key", "branch-from-private-head"},
+    }, brancher, "branch-from-private-head");
+    REQUIRE(fromPrivateCurrent.contains("result"));
+    const auto privateChild = fromPrivateCurrent.at("result").at("branch").get<std::string>();
+
+    const auto mainHead = commitEdit(*session, trusted, "main", originalHead,
+        Json::array({{{"op", "parameter.set"}, {"target", "demo.chord_bus.filter/cutoff"},
+            {"value", 9'100.0}, {"unit", "Hz"}}}), "branch-rewind-main-advance");
+    const auto privateHead = commitEdit(*session, trusted, privateCandidate, originalHead,
+        Json::array({{{"op", "parameter.set"}, {"target", "demo.chord_bus.filter/resonance"},
+            {"value", 1.1}, {"unit", "Q"}}}), "branch-rewind-private-advance");
+    REQUIRE(!mainHead.empty());
+    REQUIRE(!privateHead.empty());
+    const auto privateChildHead = commitEdit(*session, trusted, privateChild, originalHead,
+        Json::array({{{"op", "parameter.set"}, {"target", "demo.chord_bus.filter/cutoff"},
+            {"value", 8'900.0}, {"unit", "Hz"}}}), "branch-rewind-private-child-advance");
+    REQUIRE(!privateChildHead.empty());
+
+    const auto currentFromMain = rpc(*session, "branch", {
+        {"name", "branch-current-main-after-advance"}, {"source_branch", "main"},
+        {"idempotency_key", "branch-current-main-after-advance"},
+    }, brancher, "branch-current-main-after-advance");
+    REQUIRE(currentFromMain.contains("result"));
+    const auto deniedHistorical = rpc(*session, "branch", {
+        {"name", "branch-historical-denied"}, {"source_branch", "main"},
+        {"from_revision", originalHead}, {"idempotency_key", "branch-historical-denied"},
+    }, brancher, "branch-historical-denied");
+    CHECK(errorCode(deniedHistorical) == "PERMISSION_DENIED");
+    const auto deniedWithoutSource = rpc(*session, "branch", {
+        {"name", "branch-historical-no-source-denied"}, {"from_revision", originalHead},
+        {"idempotency_key", "branch-historical-no-source-denied"},
+    }, brancher, "branch-historical-no-source-denied");
+    CHECK(errorCode(deniedWithoutSource) == "PERMISSION_DENIED");
+
+    brancher.permissions.insert(divisi::Permission::rewind);
+    const auto allowedNoSource = rpc(*session, "branch", {
+        {"name", "branch-historical-no-source-allowed"}, {"from_revision", originalHead},
+        {"idempotency_key", "branch-historical-no-source-allowed"},
+    }, brancher, "branch-historical-no-source-allowed");
+    REQUIRE(allowedNoSource.contains("result"));
+    const auto allowedHistorical = rpc(*session, "branch", {
+        {"name", "branch-historical-allowed"}, {"source_branch", "main"},
+        {"from_revision", originalHead}, {"idempotency_key", "branch-historical-allowed"},
+    }, brancher, "branch-historical-allowed");
+    REQUIRE(allowedHistorical.contains("result"));
+
+    const auto trustedHistorical = rpc(*session, "branch", {
+        {"name", "branch-trusted-history"}, {"from_revision", originalHead},
+        {"idempotency_key", "branch-trusted-history"},
+    }, trusted, "branch-trusted-history");
+    REQUIRE(trustedHistorical.contains("result"));
+    divisi::ClientContext rewindOnly;
+    rewindOnly.clientId = "rewind-only-client";
+    rewindOnly.permissions = {divisi::Permission::readProject, divisi::Permission::rewind};
+    rewindOnly.readableBranches = {"main"};
+    const auto missingCreate = rpc(*session, "branch", {
+        {"name", "branch-rewind-only-denied"}, {"source_branch", "main"},
+        {"from_revision", originalHead}, {"idempotency_key", "branch-rewind-only-denied"},
+    }, rewindOnly, "branch-rewind-only-denied");
+    CHECK(errorCode(missingCreate) == "PERMISSION_DENIED");
+    rewindOnly.permissions.insert(divisi::Permission::createBranch);
+    const auto bothPermissions = rpc(*session, "branch", {
+        {"name", "branch-both-permissions"}, {"source_branch", "main"},
+        {"from_revision", originalHead}, {"idempotency_key", "branch-both-permissions"},
+    }, rewindOnly, "branch-both-permissions");
+    REQUIRE(bothPermissions.contains("result"));
+}
+
+TEST_CASE("Session P2c compare scopes each member and sends exact staged preview snapshots") {
+    ScratchRepository scratch("compare-scope");
+    auto provider = std::make_shared<RecordingObservationProvider>();
+    auto options = testOptions();
+    options.observations = provider;
+    auto session = divisi::Session::createDemo(scratch.root, options);
+    const auto trusted = divisi::ClientContext::trustedStudio();
+    const auto base = session->state(trusted).headRevision;
+
+    const auto variantCreated = rpc(*session, "branch", {
+        {"name", "compare-variant"}, {"from_revision", base}, {"private", false},
+        {"idempotency_key", "compare-variant-create"},
+    }, trusted, "compare-variant-create");
+    REQUIRE(variantCreated.contains("result"));
+    const auto variant = variantCreated.at("result").at("branch").get<std::string>();
+    const auto variantRevision = commitEdit(*session, trusted, variant, base,
+        Json::array({{{"op", "parameter.set"}, {"target", "demo.chord_bus.filter/cutoff"},
+            {"value", 9'200.0}, {"unit", "Hz"}}}), "compare-variant-edit");
+    REQUIRE(!variantRevision.empty());
+
+    divisi::ClientContext reader;
+    reader.clientId = "compare-reader";
+    reader.permissions = {divisi::Permission::readProject, divisi::Permission::observe};
+    reader.readableBranches = {"main", variant};
+    const auto committed = rpc(*session, "compare", {
+        {"members", Json::array({
+            {{"branch", "main"}, {"revision", base}},
+            {{"branch", variant}, {"revision", variantRevision}},
+        })},
+        {"start_frame", 0}, {"end_frame", 4'800}, {"signal", {{"kind", "master"}}},
+        {"idempotency_key", "compare-committed"},
+    }, reader, "compare-committed");
+    REQUIRE(committed.contains("result"));
+    CHECK(committed.at("result").at("group_id") == "recorded-group");
+    REQUIRE(provider->groupSubmitCount == 1);
+    REQUIRE(provider->lastSnapshots.size() == 2);
+    CHECK(provider->lastMethod == "compare");
+    REQUIRE(provider->lastParams.at("members").size() == 2);
+    CHECK(provider->lastParams.at("members")[0].at("preview") == false);
+    CHECK(provider->lastParams.at("members")[0].at("committed") == true);
+    CHECK(provider->lastParams.at("members")[0].at("member_id") !=
+          provider->lastParams.at("members")[1].at("member_id"));
+    const auto findDevice = rpc(*session, "find", {
+        {"branch", "main"}, {"revision", base}, {"entity", "device"},
+        {"query", "demo.chord_bus.filter"},
+    }, reader, "compare-find-device");
+    REQUIRE(findDevice.contains("result"));
+    REQUIRE(findDevice.at("result").at("matches").size() == 1);
+    const auto selected = findDevice.at("result").at("matches")[0].at("selector");
+    const auto inspectedSelection = rpc(*session, "inspect", {
+        {"branch", "main"}, {"revision", base}, {"object", "selection"},
+        {"selectors", Json::array({selected})},
+    }, reader, "compare-inspect-selection");
+    REQUIRE(inspectedSelection.contains("result"));
+    CHECK(inspectedSelection.at("result").at("data")[0].at("object").at("id") ==
+          "demo.chord_bus.filter");
+
+    const Json taps = Json::array({"synth/voice/0/osc1"});
+    const auto analysis = rpc(*session, "analyze", {
+        {"branch", "main"}, {"revision", base}, {"start_frame", 0}, {"end_frame", 4'800},
+        {"signal", {{"kind", "probe"}, {"probe_id", "synth/voice/0/out"}}},
+        {"taps", taps}, {"idempotency_key", "analyze-taps"},
+    }, reader, "analyze-taps");
+    REQUIRE(analysis.contains("result"));
+    CHECK(provider->lastMethod == "analyze");
+    CHECK(provider->lastParams.at("taps") == taps);
+    CHECK(provider->lastParams.at("signal").at("probe_id") == "synth/voice/0/out");
+
+    const auto hiddenCreated = rpc(*session, "branch", {
+        {"name", "compare-hidden"}, {"from_revision", base}, {"private", false},
+        {"idempotency_key", "compare-hidden-create"},
+    }, trusted, "compare-hidden-create");
+    REQUIRE(hiddenCreated.contains("result"));
+    const auto hiddenBranch = hiddenCreated.at("result").at("branch").get<std::string>();
+    const auto denied = rpc(*session, "compare", {
+        {"members", Json::array({
+            {{"branch", "main"}, {"revision", base}},
+            {{"branch", hiddenBranch}, {"revision", base}},
+        })},
+        {"start_frame", 0}, {"end_frame", 4'800},
+        {"idempotency_key", "compare-hidden-member"},
+    }, reader, "compare-hidden-member");
+    CHECK(errorCode(denied) == "PERMISSION_DENIED");
+    CHECK(provider->groupSubmitCount == 1);
+
+    const auto staged = rpc(*session, "edit", {
+        {"branch", "main"}, {"base_revision", base}, {"idempotency_key", "compare-stage-edit"},
+        {"ops", Json::array({{{"op", "parameter.set"}, {"target", "demo.chord_bus.filter/cutoff"},
+            {"value", 9'400.0}, {"unit", "Hz"}}})},
+    }, trusted, "compare-stage-edit");
+    REQUIRE(staged.contains("result"));
+    const auto transaction = staged.at("result").at("transaction_id").get<std::string>();
+    const auto preview = rpc(*session, "compare", {
+        {"members", Json::array({
+            {{"branch", "main"}, {"revision", base}},
+            {{"branch", "main"}, {"base_revision", base}, {"transaction_id", transaction}},
+        })},
+        {"start_frame", 0}, {"end_frame", 4'800}, {"signal", {{"kind", "master"}}},
+        {"idempotency_key", "compare-staged-preview"},
+    }, trusted, "compare-staged-preview");
+    REQUIRE(preview.contains("result"));
+    REQUIRE(provider->lastSnapshots.size() == 2);
+    CHECK(provider->lastParams.at("members")[1].at("preview") == true);
+    CHECK(provider->lastParams.at("members")[1].at("base_revision") == base);
+    CHECK(provider->lastParams.at("members")[1].at("transaction_id") == transaction);
+    const auto* previewCutoff = divisi::findParameter(
+        provider->lastSnapshots[1], {"demo.chord_bus.filter", "cutoff"});
+    REQUIRE(previewCutoff != nullptr);
+    CHECK(*previewCutoff == doctest::Approx(9'400.0));
+    CHECK(session->state(trusted).headRevision == base);
+    std::vector<divisi::AuditionMember> members;
+    members.push_back({{{0.1F, 0.1F}}, 1.0F});
+    members.push_back({{{0.2F, 0.2F}}, 1.0F});
+    const auto group = divisi::make_audition_group(48'000, std::move(members));
+    REQUIRE(group.has_value());
+    provider->audition = group.value();
+    const auto auditionCompare = rpc(*session, "compare", {
+        {"members", Json::array({
+            {{"branch", "main"}, {"revision", base}},
+            {{"branch", variant}, {"revision", variantRevision}},
+        })},
+        {"start_frame", 0}, {"end_frame", 4'800}, {"signal", {{"kind", "master"}}},
+        {"audition_group", true}, {"idempotency_key", "compare-audition-group"},
+    }, trusted, "compare-audition-group");
+    REQUIRE(auditionCompare.contains("result"));
+    const auto audition = session->auditionGroup("recorded-group-job", trusted);
+    REQUIRE(audition.has_value());
+    REQUIRE(audition.value());
+    CHECK(audition.value()->member_count() == 2);
+    const auto untrustedAudition = session->auditionGroup("recorded-group-job", reader);
+    CHECK_FALSE(untrustedAudition.has_value());
+    CHECK(untrustedAudition.error().code == "FORBIDDEN");
+}
+
+TEST_CASE("Session trusted multi-source merge previews, commits once, and undoes together") {
+    ScratchRepository scratch("session-multi-merge");
+    auto session = divisi::Session::createDemo(scratch.root, testOptions());
+    const auto trusted = divisi::ClientContext::trustedStudio();
+    const auto base = session->state(trusted).headRevision;
+    const auto baseProject = session->snapshot(trusted, "main", base);
+
+    const auto branchAResult = rpc(*session, "branch", {
+        {"name", "merge-a"}, {"from_revision", base}, {"private", false},
+        {"idempotency_key", "merge-a-create"},
+    }, trusted, "merge-a-create");
+    REQUIRE(branchAResult.contains("result"));
+    const auto branchA = branchAResult.at("result").at("branch").get<std::string>();
+    const auto revisionA = commitEdit(*session, trusted, branchA, base,
+        Json::array({{{"op", "parameter.set"}, {"target", "demo.chord_bus.filter/cutoff"},
+            {"value", 9'600.0}, {"unit", "Hz"}}}), "merge-a-edit");
+    REQUIRE(!revisionA.empty());
+
+    const auto branchBResult = rpc(*session, "branch", {
+        {"name", "merge-b"}, {"from_revision", base}, {"private", false},
+        {"idempotency_key", "merge-b-create"},
+    }, trusted, "merge-b-create");
+    REQUIRE(branchBResult.contains("result"));
+    const auto branchB = branchBResult.at("result").at("branch").get<std::string>();
+    const auto revisionB = commitEdit(*session, trusted, branchB, base,
+        Json::array({{{"op", "parameter.set"}, {"target", "demo.chord_bus.filter/resonance"},
+            {"value", 1.2}, {"unit", "Q"}}}), "merge-b-edit");
+    REQUIRE(!revisionB.empty());
+
+    const auto projectA = session->snapshot(trusted, branchA, revisionA);
+    const auto projectB = session->snapshot(trusted, branchB, revisionB);
+    const auto changesA = divisi::history::diff(baseProject, projectA);
+    const auto changesB = divisi::history::diff(baseProject, projectB);
+    const auto selectorFor = [](const auto& changes, std::string_view key) {
+        const auto found = std::find_if(changes.begin(), changes.end(), [&](const auto& change) {
+            return change.selector.entity == divisi::history::ChangeEntity::device &&
+                   change.selector.field == "parameters" && change.selector.key == key;
+        });
+        if (found == changes.end()) throw std::runtime_error("parameter selector is missing");
+        return divisi::history::selectorToJson(found->selector);
+    };
+    const auto cutoffSelector = selectorFor(changesA, "cutoff");
+    const auto resonanceSelector = selectorFor(changesB, "resonance");
+
+    const auto staged = rpc(*session, "merge", {
+        {"target_branch", "main"}, {"expected_head", base}, {"preview", true},
+        {"idempotency_key", "multi-merge-preview"},
+        {"sources", Json::array({
+            {{"source_branch", branchA}, {"source_revision", revisionA}, {"base_revision", base},
+             {"selections", Json::array({{{"selector", cutoffSelector},
+                                            {"decision", "takeCandidate"}}})}},
+            {{"source_branch", branchB}, {"source_revision", revisionB}, {"base_revision", base},
+             {"selections", Json::array({{{"selector", resonanceSelector},
+                                            {"decision", "takeCandidate"}}})}},
+        })},
+    }, trusted, "multi-merge-preview");
+    REQUIRE(staged.contains("result"));
+    const auto transaction = staged.at("result").at("transaction_id").get<std::string>();
+    CHECK(staged.at("result").at("preview") == true);
+    CHECK(staged.at("result").at("merge") == true);
+    CHECK(session->state(trusted).headRevision == base);
+
+    const auto committed = rpc(*session, "commit", {
+        {"branch", "main"}, {"transaction_id", transaction}, {"expected_head", base},
+        {"idempotency_key", "multi-merge-commit"},
+    }, trusted, "multi-merge-commit");
+    REQUIRE(committed.contains("result"));
+    const auto mergeRevision = committed.at("result").at("revision").get<std::string>();
+    const auto history = rpc(*session, "history", {{"branch", "main"}, {"limit", 1}},
+                             trusted, "multi-merge-history");
+    REQUIRE(history.contains("result"));
+    REQUIRE(history.at("result").at("revisions").size() == 1);
+    const auto parents = history.at("result").at("revisions")[0].at("parents");
+    REQUIRE(parents.size() == 3);
+    CHECK(std::find(parents.begin(), parents.end(), base) != parents.end());
+    CHECK(std::find(parents.begin(), parents.end(), revisionA) != parents.end());
+    CHECK(std::find(parents.begin(), parents.end(), revisionB) != parents.end());
+    const auto mergedProject = session->snapshot(trusted, "main", mergeRevision);
+    const auto* mergedCutoff = divisi::findParameter(
+        mergedProject, {"demo.chord_bus.filter", "cutoff"});
+    const auto* mergedResonance = divisi::findParameter(
+        mergedProject, {"demo.chord_bus.filter", "resonance"});
+    REQUIRE(mergedCutoff != nullptr);
+    REQUIRE(mergedResonance != nullptr);
+    CHECK(*mergedCutoff == doctest::Approx(9'600.0));
+    CHECK(*mergedResonance == doctest::Approx(1.2));
+
+    CHECK(session->undo(trusted, "main").ok);
+    const auto undone = session->snapshot(trusted, "main");
+    const auto* undoneCutoff = divisi::findParameter(
+        undone, {"demo.chord_bus.filter", "cutoff"});
+    const auto* undoneResonance = divisi::findParameter(
+        undone, {"demo.chord_bus.filter", "resonance"});
+    REQUIRE(undoneCutoff != nullptr);
+    REQUIRE(undoneResonance != nullptr);
+    const auto* baseCutoff = divisi::findParameter(baseProject, {"demo.chord_bus.filter", "cutoff"});
+    const auto* baseResonance = divisi::findParameter(baseProject, {"demo.chord_bus.filter", "resonance"});
+    REQUIRE(baseCutoff != nullptr);
+    REQUIRE(baseResonance != nullptr);
+    CHECK(*undoneCutoff == doctest::Approx(*baseCutoff));
+    CHECK(*undoneResonance == doctest::Approx(*baseResonance));
+    const auto undoHead = session->state(trusted).headRevision;
+    const auto stagedWithGesture = rpc(*session, "merge", {
+        {"target_branch", "main"}, {"expected_head", undoHead}, {"preview", true},
+        {"idempotency_key", "multi-merge-gesture-preview"},
+        {"sources", Json::array({
+            {{"source_branch", branchA}, {"source_revision", revisionA}, {"base_revision", base},
+             {"selections", Json::array({{{"selector", cutoffSelector},
+                                            {"decision", "takeCandidate"}}})}},
+            {{"source_branch", branchB}, {"source_revision", revisionB}, {"base_revision", base},
+             {"selections", Json::array({{{"selector", resonanceSelector},
+                                            {"decision", "takeCandidate"}}})}},
+        })},
+    }, trusted, "multi-merge-gesture-preview");
+    REQUIRE(stagedWithGesture.contains("result"));
+    const auto gestureTransaction =
+        stagedWithGesture.at("result").at("transaction_id").get<std::string>();
+    auto [gestureToken, gestureBegin] = session->beginGesture(
+        trusted, "main", {"demo.chord_bus.filter", "cutoff"}, *baseCutoff);
+    REQUIRE(gestureBegin.ok);
+    const auto blockedByGesture = rpc(*session, "commit", {
+        {"branch", "main"}, {"transaction_id", gestureTransaction}, {"expected_head", undoHead},
+        {"idempotency_key", "multi-merge-gesture-commit"},
+    }, trusted, "multi-merge-gesture-commit");
+    CHECK(errorCode(blockedByGesture) == "HUMAN_OVERRIDE");
+    CHECK(session->state(trusted).headRevision == undoHead);
+    CHECK(session->cancelGesture(trusted, gestureToken.value).ok);
+}
+
+TEST_CASE("Session multi-source merge rejects cross-source conflicts and clears stale source proposals") {
+    ScratchRepository scratch("session-multi-merge-stale");
+    auto session = divisi::Session::createDemo(scratch.root, testOptions());
+    const auto trusted = divisi::ClientContext::trustedStudio();
+    const auto base = session->state(trusted).headRevision;
+    const auto baseProject = session->snapshot(trusted, "main", base);
+    const auto makeSourceBranch = [&](std::string_view name) {
+        const auto created = rpc(*session, "branch", {
+            {"name", name}, {"from_revision", base}, {"private", false},
+            {"idempotency_key", std::string(name) + "-create"},
+        }, trusted, std::string(name) + "-create");
+        if (!created.contains("result")) throw std::runtime_error("source branch creation failed");
+        return created.at("result").at("branch").get<std::string>();
+    };
+    const auto selectorFor = [&](const std::string& branch, const std::string& revision,
+                                 std::string_view parameter) {
+        const auto candidate = session->snapshot(trusted, branch, revision);
+        const auto changes = divisi::history::diff(baseProject, candidate);
+        const auto found = std::find_if(changes.begin(), changes.end(), [&](const auto& change) {
+            return change.selector.entity == divisi::history::ChangeEntity::device &&
+                   change.selector.field == "parameters" && change.selector.key == parameter;
+        });
+        if (found == changes.end()) throw std::runtime_error("parameter selector is missing");
+        return divisi::history::selectorToJson(found->selector);
+    };
+
+    const auto conflictA = makeSourceBranch("conflict-a");
+    const auto conflictB = makeSourceBranch("conflict-b");
+    const auto conflictRevisionA = commitEdit(*session, trusted, conflictA, base,
+        Json::array({{{"op", "parameter.set"}, {"target", "demo.chord_bus.filter/cutoff"},
+            {"value", 9'000.0}, {"unit", "Hz"}}}), "conflict-a-edit");
+    const auto conflictRevisionB = commitEdit(*session, trusted, conflictB, base,
+        Json::array({{{"op", "parameter.set"}, {"target", "demo.chord_bus.filter/cutoff"},
+            {"value", 10'000.0}, {"unit", "Hz"}}}), "conflict-b-edit");
+    REQUIRE(!conflictRevisionA.empty());
+    REQUIRE(!conflictRevisionB.empty());
+    const auto cutoffA = selectorFor(conflictA, conflictRevisionA, "cutoff");
+    const auto cutoffB = selectorFor(conflictB, conflictRevisionB, "cutoff");
+    const auto conflict = rpc(*session, "merge", {
+        {"target_branch", "main"}, {"expected_head", base}, {"preview", true},
+        {"idempotency_key", "multi-merge-conflict"},
+        {"sources", Json::array({
+            {{"source_branch", conflictA}, {"source_revision", conflictRevisionA},
+             {"base_revision", base}, {"selections", Json::array({
+                 {{"selector", cutoffA}, {"decision", "takeCandidate"}},
+             })}},
+            {{"source_branch", conflictB}, {"source_revision", conflictRevisionB},
+             {"base_revision", base}, {"selections", Json::array({
+                 {{"selector", cutoffB}, {"decision", "takeCandidate"}},
+             })}},
+        })},
+    }, trusted, "multi-merge-conflict");
+    CHECK(errorCode(conflict) == "CONFLICT");
+    CHECK(session->state(trusted).headRevision == base);
+
+    const auto staleSource = makeSourceBranch("stale-source");
+    const auto pinnedSourceRevision = commitEdit(*session, trusted, staleSource, base,
+        Json::array({{{"op", "parameter.set"}, {"target", "demo.chord_bus.filter/cutoff"},
+            {"value", 9'300.0}, {"unit", "Hz"}}}), "stale-source-pinned-edit");
+    REQUIRE(!pinnedSourceRevision.empty());
+    const auto cutoff = selectorFor(staleSource, pinnedSourceRevision, "cutoff");
+    const auto staged = rpc(*session, "merge", {
+        {"target_branch", "main"}, {"expected_head", base}, {"preview", true},
+        {"idempotency_key", "multi-merge-stale-preview"},
+        {"sources", Json::array({{
+            {"source_branch", staleSource}, {"source_revision", pinnedSourceRevision},
+            {"base_revision", base}, {"selections", Json::array({
+                {{"selector", cutoff}, {"decision", "takeCandidate"}},
+            })},
+        }})},
+    }, trusted, "multi-merge-stale-preview");
+    REQUIRE(staged.contains("result"));
+    const auto transaction = staged.at("result").at("transaction_id").get<std::string>();
+    const auto advancedSource = commitEdit(*session, trusted, staleSource, pinnedSourceRevision,
+        Json::array({{{"op", "parameter.set"}, {"target", "demo.chord_bus.filter/resonance"},
+            {"value", 1.5}, {"unit", "Q"}}}), "stale-source-advance");
+    REQUIRE(!advancedSource.empty());
+    const auto staleCommit = rpc(*session, "commit", {
+        {"branch", "main"}, {"transaction_id", transaction}, {"expected_head", base},
+        {"idempotency_key", "multi-merge-stale-commit"},
+    }, trusted, "multi-merge-stale-commit");
+    CHECK(errorCode(staleCommit) == "STALE_REVISION");
+    CHECK(session->state(trusted).headRevision == base);
+    const auto expiredPreview = rpc(*session, "inspect", {
+        {"branch", "main"}, {"base_revision", base}, {"transaction_id", transaction},
+        {"object", "summary"},
+    }, trusted, "multi-merge-expired-preview");
+    CHECK(errorCode(expiredPreview) == "NOT_FOUND");
+}
+
+TEST_CASE("Session authorized render and execute require independent permission and JobAuthority") {
+    ScratchRepository scratch("authorized-job-scope");
+    auto provider = std::make_shared<RecordingObservationProvider>();
+    auto options = testOptions();
+    options.observations = provider;
+    auto session = divisi::Session::createDemo(scratch.root, options);
+    const auto trusted = divisi::ClientContext::trustedStudio();
+    const auto base = session->state(trusted).headRevision;
+
+    const auto exportDirectory = scratch.root / "exports";
+    std::filesystem::create_directories(exportDirectory);
+    auto renderRevocation = std::make_shared<divisi::JobRevocation>();
+    auto renderAuthorityResult = divisi::JobAuthority::issueForTrustedGate(
+        std::optional<std::filesystem::path>{exportDirectory}, false, renderRevocation);
+    REQUIRE(renderAuthorityResult.has_value());
+    divisi::ClientContext renderer;
+    renderer.clientId = "scoped-renderer";
+    renderer.permissions = {divisi::Permission::readProject, divisi::Permission::render};
+    renderer.readableBranches = {"main"};
+    renderer.jobAuthority = renderAuthorityResult.value();
+    const auto render = rpc(*session, "render", {
+        {"branch", "main"}, {"start_frame", 0}, {"end_frame", 4'800},
+        {"name", "authorized.wav"}, {"idempotency_key", "render-authorized"},
+    }, renderer, "render-authorized");
+    REQUIRE(render.contains("result"));
+    CHECK(provider->lastMethod == "render");
+    CHECK(provider->lastSnapshot.revisionId == base);
+
+    auto noGrant = renderer;
+    noGrant.clientId = "renderer-without-job-grant";
+    noGrant.jobAuthority.reset();
+    const auto deniedRender = rpc(*session, "render", {
+        {"branch", "main"}, {"start_frame", 0}, {"end_frame", 4'800},
+        {"name", "denied.wav"}, {"idempotency_key", "render-no-grant"},
+    }, noGrant, "render-no-grant");
+    CHECK(errorCode(deniedRender) == "PERMISSION_DENIED");
+
+    auto executeRevocation = std::make_shared<divisi::JobRevocation>();
+    auto executeAuthorityResult = divisi::JobAuthority::issueForTrustedGate(
+        std::nullopt, true, executeRevocation);
+    REQUIRE(executeAuthorityResult.has_value());
+    divisi::ClientContext executor;
+    executor.clientId = "scoped-executor";
+    executor.permissions = {divisi::Permission::execute, divisi::Permission::writeMain};
+    executor.writableBranches = {"main"};
+    executor.jobAuthority = executeAuthorityResult.value();
+    const auto execute = rpc(*session, "execute", {
+        {"branch", "main"}, {"base_revision", base}, {"source", "def generate(context): return []"},
+        {"idempotency_key", "execute-authorized"},
+    }, executor, "execute-authorized");
+    REQUIRE(execute.contains("result"));
+    CHECK(provider->lastMethod == "execute");
+    CHECK(provider->lastSnapshot.revisionId == base);
+
+    auto noWrite = executor;
+    noWrite.clientId = "executor-without-write";
+    noWrite.permissions = {divisi::Permission::execute};
+    noWrite.writableBranches.clear();
+    const auto deniedExecute = rpc(*session, "execute", {
+        {"branch", "main"}, {"base_revision", base}, {"source", "def generate(context): return []"},
+        {"idempotency_key", "execute-no-write"},
+    }, noWrite, "execute-no-write");
+    CHECK(errorCode(deniedExecute) == "PERMISSION_DENIED");
+
+    executeRevocation->revoke();
+    const auto revokedStatus = rpc(*session, "observation.status", {
+        {"observation_id", "recorded-job"},
+    }, executor, "execute-revoked-status");
+    CHECK(errorCode(revokedStatus) == "PERMISSION_DENIED");
+}
+
+TEST_CASE("Session Live tap is branch-scoped, owner-scoped, bounded, and cleared on graph change") {
+    ScratchRepository scratch("live-tap-session");
+    RecordingLiveInspector inspector;
+    auto options = testOptions();
+    options.liveInspector = &inspector;
+    auto session = divisi::Session::createDemo(scratch.root, options);
+    const auto trusted = divisi::ClientContext::trustedStudio();
+    const auto state = session->state(trusted);
+    inspector.context.graph.activeProjectId = state.projectId;
+    inspector.context.graph.request = 1;
+    inspector.context.graph.activeRequest = 1;
+    inspector.context.graph.requestedProjectId = state.projectId;
+    inspector.context.graph.requestedBranch = "main";
+    inspector.context.graph.requestedRevision = state.headRevision;
+    inspector.context.graph.activeBranch = "main";
+    inspector.context.graph.activeRevision = state.headRevision;
+    inspector.context.transport.state = divisi::LiveTransportSnapshot::State::playing;
+    inspector.context.transport.timelineFrame = 123;
+    inspector.context.transport.monotonicFrame = 456;
+    inspector.context.transport.loopPass = 2;
+    divisi::LiveCapturedOverride manualOverride;
+    manualOverride.target.branch = "main";
+    manualOverride.target.address = {"demo.chord_bus.filter", "cutoff"};
+    manualOverride.generation = 7;
+    manualOverride.value = 9'600.0;
+    inspector.context.activeOverrides.push_back(manualOverride);
+
+    divisi::ClientContext monitor;
+    monitor.clientId = "monitor-client";
+    monitor.permissions = {divisi::Permission::readProject};
+    monitor.readableBranches = {"main"};
+    monitor.sharedMonitor = true;
+    monitor.audioMediaAllowed = true;
+    CHECK(session->hasLiveTapInspector());
+
+    const auto found = rpc(*session, "find", {
+        {"branch", "main"}, {"revision", state.headRevision}, {"entity", "tap"},
+        {"query", "osc1"},
+    }, monitor, "live-tap-find");
+    REQUIRE(found.contains("result"));
+    REQUIRE(found.at("result").at("matches").size() == 1);
+    CHECK(found.at("result").at("matches")[0].at("source_id") == "synth/voice/0/osc1");
+    const auto inspected = rpc(*session, "inspect", {
+        {"branch", "main"}, {"revision", state.headRevision}, {"object", "tap"},
+        {"id", "synth/voice/0/osc1"},
+    }, monitor, "live-tap-inspect");
+    REQUIRE(inspected.contains("result"));
+    CHECK(inspected.at("result").at("live").at("transport").at("timeline_frame") == 123);
+    REQUIRE(inspected.at("result").at("live").at("active_overrides").size() == 1);
+
+    const auto started = rpc(*session, "tap.start", {
+        {"branch", "main"}, {"revision", state.headRevision},
+        {"source_id", "synth/voice/0/osc1"}, {"duration_ms", 1000},
+        {"idempotency_key", "live-tap-start"},
+    }, monitor, "live-tap-start");
+    REQUIRE(started.contains("result"));
+    const auto tapId = started.at("result").at("tap_id").get<std::string>();
+    REQUIRE(inspector.requests.size() == 1);
+    REQUIRE(inspector.readLimits.size() == 1);
+    CHECK(inspector.readLimits.front() == 1);
+    CHECK(inspector.requests.front().expectedProjectId == state.projectId);
+    CHECK(inspector.requests.front().expectedBranch == "main");
+    CHECK(inspector.requests.front().expectedRevision == state.headRevision);
+
+    auto foreign = monitor;
+    foreign.clientId = "foreign-monitor";
+    const auto foreignPoll = rpc(*session, "tap.poll", {{"tap_id", tapId}}, foreign,
+                                 "live-tap-foreign-poll");
+    CHECK(errorCode(foreignPoll) == "NOT_FOUND");
+    CHECK(inspector.cancelled.empty());
+    auto trustedForeign = divisi::ClientContext::trustedStudio();
+    trustedForeign.clientId = "other-trusted-studio";
+    const auto trustedForeignPoll = rpc(*session, "tap.poll", {{"tap_id", tapId}},
+                                       trustedForeign, "live-tap-trusted-foreign-poll");
+    CHECK(errorCode(trustedForeignPoll) == "NOT_FOUND");
+    const auto trustedForeignCancel = rpc(*session, "tap.cancel", {{"tap_id", tapId}},
+                                          trustedForeign, "live-tap-trusted-foreign-cancel");
+    CHECK(errorCode(trustedForeignCancel) == "NOT_FOUND");
+    CHECK(inspector.cancelled.empty());
+
+    const auto page = rpc(*session, "tap.poll", {{"tap_id", tapId}, {"offset", 0}, {"limit", 1}},
+                          monitor, "live-tap-poll");
+    REQUIRE(page.contains("result"));
+    CHECK(page.at("result").at("branch") == "main");
+    CHECK(page.at("result").at("revision") == state.headRevision);
+    REQUIRE(page.at("result").at("samples").size() == 1);
+    CHECK(page.at("result").at("samples")[0].at("timeline_frame") == 100);
+    CHECK(page.at("result").at("samples")[0].at("stereo").at("left") == doctest::Approx(0.25));
+    CHECK(inspector.readLimits.size() == 2);
+    CHECK(inspector.readLimits.back() == 1);
+    CHECK_FALSE(page.at("result").at("samples")[0].contains("voice_token"));
+    REQUIRE(page.at("result").at("active_overrides").size() == 1);
+
+    const auto cancelled = rpc(*session, "tap.cancel", {{"tap_id", tapId}}, monitor,
+                               "live-tap-cancel");
+    REQUIRE(cancelled.contains("result"));
+    CHECK(cancelled.at("result").at("cancelled") == true);
+    REQUIRE(inspector.released.size() == 1);
+
+    const auto staleStart = rpc(*session, "tap.start", {
+        {"branch", "main"}, {"revision", state.headRevision},
+        {"source_id", "synth/voice/0/osc1"}, {"duration_ms", 500},
+        {"idempotency_key", "live-tap-stale-start"},
+    }, monitor, "live-tap-stale-start");
+    REQUIRE(staleStart.contains("result"));
+    inspector.context.graph.activeRevision = "new-active-revision";
+    const auto stalePoll = rpc(*session, "tap.poll", {
+        {"tap_id", staleStart.at("result").at("tap_id")},
+    }, monitor, "live-tap-stale-poll");
+    CHECK(errorCode(stalePoll) == "STALE_REVISION");
+    CHECK(inspector.cancelled.size() == 2);
+    CHECK(inspector.released.size() == 2);
+}
+
+TEST_CASE("Session real LiveRuntime tap start/poll/cancel preserves the first sample and transport") {
+    ScratchRepository scratch("session-live-runtime-tap");
+    divisi::LiveRuntime live;
+    divisi::SessionOptions options;
+    options.live = &live;
+    options.liveInspector = &live;
+    auto session = divisi::Session::createNew(scratch.root, makeSessionTapProject(), options);
+    const auto trusted = divisi::ClientContext::trustedStudio();
+    const auto project = session->state(trusted);
+
+    auto graph = live.graph_status();
+    const bool initialGraphReady =
+        waitForSessionTapGraph(live, graph.request, project.headRevision);
+    const auto initialGraphAfter = live.graph_status();
+    INFO("initial request=" << graph.request << " after=" << initialGraphAfter.request
+        << " active=" << initialGraphAfter.activeRequest << " compiling="
+        << initialGraphAfter.compiling << " error=" << initialGraphAfter.error);
+    REQUIRE(initialGraphReady);
+    REQUIRE(live.play());
+    graph = live.graph_status();
+    const bool playingGraphReady =
+        waitForSessionTapGraph(live, graph.request, project.headRevision);
+    const auto playingGraphAfter = live.graph_status();
+    INFO("play request=" << graph.request << " after=" << playingGraphAfter.request
+        << " active=" << playingGraphAfter.activeRequest << " compiling="
+        << playingGraphAfter.compiling << " error=" << playingGraphAfter.error);
+    REQUIRE(playingGraphReady);
+    const auto beforeTap = live.transport();
+    REQUIRE(beforeTap.state == divisi::LiveTransportSnapshot::State::playing);
+    CHECK_FALSE(beforeTap.loop.has_value());
+
+    const std::string sourceId = "demo.mid_saw.synth/voice/0/out";
+    const auto descriptors = live.live_probe_descriptors();
+    REQUIRE(std::none_of(descriptors.begin(), descriptors.end(), [&](const auto& descriptor) {
+        return descriptor.sourceId == sourceId;
+    }));
+    const auto started = rpc(*session, "tap.start", {
+        {"branch", "main"}, {"revision", project.headRevision},
+        {"source_id", sourceId}, {"duration_ms", 5'000},
+        {"idempotency_key", "session-live-runtime-tap-start"},
+    }, trusted, "session-live-runtime-tap-start");
+    REQUIRE(started.contains("result"));
+    const auto tapId = started.at("result").at("tap_id").get<std::string>();
+    CHECK(started.at("result").at("project_id") == project.projectId);
+    CHECK(started.at("result").at("branch") == "main");
+    CHECK(started.at("result").at("revision") == project.headRevision);
+    CHECK(started.at("result").at("source_id") == sourceId);
+
+    const auto immediatelyAfterStart = live.transport();
+    CHECK(immediatelyAfterStart.state == beforeTap.state);
+    CHECK(immediatelyAfterStart.timelineFrame == beforeTap.timelineFrame);
+    CHECK(immediatelyAfterStart.monotonicFrame == beforeTap.monotonicFrame);
+    CHECK_FALSE(immediatelyAfterStart.loop.has_value());
+    CHECK(immediatelyAfterStart.loopPass == beforeTap.loopPass);
+
+    const auto preparingPage = rpc(*session, "tap.poll", {
+        {"tap_id", tapId}, {"offset", 0}, {"limit", 64},
+    }, trusted, "session-live-runtime-tap-preparing-poll");
+    REQUIRE(preparingPage.contains("result"));
+    CHECK(preparingPage.at("result").at("state") == "preparing");
+    CHECK(preparingPage.at("result").at("done") == false);
+    CHECK(preparingPage.at("result").at("project_id") == project.projectId);
+    CHECK(preparingPage.at("result").at("branch") == "main");
+    CHECK(preparingPage.at("result").at("revision") == project.headRevision);
+    CHECK(preparingPage.at("result").at("source_id") == sourceId);
+    CHECK(preparingPage.at("result").at("samples").empty());
+
+    graph = live.graph_status();
+    const bool tapGraphReady =
+        waitForSessionTapGraph(live, graph.request, project.headRevision);
+    const auto tapGraphAfter = live.graph_status();
+    INFO("tap request=" << graph.request << " after=" << tapGraphAfter.request
+        << " active=" << tapGraphAfter.activeRequest << " compiling="
+        << tapGraphAfter.compiling << " error=" << tapGraphAfter.error);
+    REQUIRE(tapGraphReady);
+    for (int block = 0; block < 8; ++block) REQUIRE(processSessionTapBlock(live));
+    const auto afterCapture = live.transport();
+    CHECK(afterCapture.state == beforeTap.state);
+    CHECK(afterCapture.monotonicFrame > beforeTap.monotonicFrame);
+    CHECK(afterCapture.timelineFrame >= beforeTap.timelineFrame);
+    CHECK_FALSE(afterCapture.loop.has_value());
+    CHECK(afterCapture.loopPass == beforeTap.loopPass);
+
+    const auto page = rpc(*session, "tap.poll", {
+        {"tap_id", tapId}, {"offset", 0}, {"limit", 64},
+    }, trusted, "session-live-runtime-tap-poll");
+    REQUIRE(page.contains("result"));
+    const auto& result = page.at("result");
+    CHECK(result.at("project_id") == project.projectId);
+    CHECK(result.at("branch") == "main");
+    CHECK(result.at("revision") == project.headRevision);
+    CHECK(result.at("source_id") == sourceId);
+    CHECK(result.at("sample_rate") == 48'000);
+    CHECK(result.at("state") == "capturing");
+    CHECK(result.at("done") == false);
+    CHECK(result.at("requested_frames") > 0);
+    REQUIRE_FALSE(result.at("samples").empty());
+    CHECK(result.at("samples")[0].at("timeline_frame") == result.at("first_timeline_frame"));
+    CHECK(std::any_of(result.at("samples").begin(), result.at("samples").end(), [](const Json& sample) {
+        return std::abs(sample.at("stereo").at("left").get<double>()) > 1.0e-6 ||
+               std::abs(sample.at("stereo").at("right").get<double>()) > 1.0e-6;
+    }));
+
+    const auto cancelled = rpc(*session, "tap.cancel", {{"tap_id", tapId}}, trusted,
+                               "session-live-runtime-tap-cancel");
+    REQUIRE(cancelled.contains("result"));
+    CHECK(cancelled.at("result").at("cancelled") == true);
+    REQUIRE(processSessionTapBlock(live));
+    const auto cancelledPage = rpc(*session, "tap.poll", {
+        {"tap_id", tapId}, {"offset", 0}, {"limit", 1},
+    }, trusted, "session-live-runtime-tap-cancelled-poll");
+    REQUIRE(cancelledPage.contains("result"));
+    CHECK(cancelledPage.at("result").at("state") == "cancelled");
+    CHECK(cancelledPage.at("result").at("done") == true);
+    const auto afterCancel = live.transport();
+    CHECK(afterCancel.state == beforeTap.state);
+    CHECK(afterCancel.monotonicFrame > afterCapture.monotonicFrame);
+    CHECK_FALSE(afterCancel.loop.has_value());
+    CHECK(afterCancel.loopPass == beforeTap.loopPass);
+}
 TEST_CASE("Session reopens durable repository and exposes project asset roots") {
     ScratchRepository scratch("session-reopen");
     auto session = divisi::Session::createDemo(scratch.root, testOptions());
@@ -723,6 +1807,12 @@ TEST_CASE("observation job controls require the job owner, not a repeated branch
                                owner, "observation-cancel");
     REQUIRE(cancelled.contains("result"));
     CHECK(cancelled.at("result").at("cancelled"));
+    const auto chunk = rpc(*session, "media.chunk", {
+        {"job_id", jobId}, {"artifact_id", "artifact-test"}, {"offset", 0}, {"max_bytes", 1024},
+    }, owner, "observation-media-chunk");
+    REQUIRE(chunk.contains("result"));
+    CHECK(chunk.at("result").at("job_id") == jobId);
+    CHECK(chunk.at("result").at("done") == true);
 
     divisi::ClientContext other;
     other.clientId = "other-observer";
@@ -731,6 +1821,11 @@ TEST_CASE("observation job controls require the job owner, not a repeated branch
                              other, "observation-foreign");
     REQUIRE(foreign.contains("result"));
     CHECK(foreign.at("result").at("code") == "NOT_FOUND");
+    const auto foreignChunk = rpc(*session, "media.chunk", {
+        {"job_id", jobId}, {"artifact_id", "artifact-test"}, {"offset", 0}, {"max_bytes", 1024},
+    }, other, "observation-media-foreign");
+    REQUIRE(foreignChunk.contains("result"));
+    CHECK(foreignChunk.at("result").at("code") == "NOT_FOUND");
 }
 
 TEST_CASE("P2 audio clip import preserves source frames, clones history/assets, and undoes once") {

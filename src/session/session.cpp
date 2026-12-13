@@ -95,6 +95,30 @@ struct GestureParameterSpec {
 
 } // namespace
 
+nlohmann::json ObservationProvider::submitGroup(
+    std::string_view method, const nlohmann::json& params,
+    std::span<const Project> immutableSnapshots,
+    const std::filesystem::path& projectRoot,
+    const ClientContext& client) {
+    (void)method;
+    (void)params;
+    (void)immutableSnapshots;
+    (void)projectRoot;
+    (void)client;
+    return {{"error", {{"code", "CAPABILITY_MISSING"},
+                       {"message", "group observations are not supported"}}}};
+}
+
+std::expected<std::shared_ptr<const AuditionGroup>, ObservationAccessError>
+ObservationProvider::auditionGroup(std::string_view jobId, const ClientContext& client,
+                                  const std::filesystem::path& projectRoot) const {
+    (void)jobId;
+    (void)client;
+    (void)projectRoot;
+    return std::unexpected(ObservationAccessError{
+        "CAPABILITY_MISSING", "audition groups are not supported by this provider"});
+}
+
 Session::Impl::Impl(Repository repo, SessionOptions sessionOptions)
     : repository(std::make_unique<Repository>(std::move(repo))),
       options(std::move(sessionOptions)), ownerThread(std::this_thread::get_id()) {
@@ -139,6 +163,15 @@ Session::Impl::Impl(Repository repo, SessionOptions sessionOptions)
     }
 }
 
+Session::Impl::~Impl() {
+    if (!options.liveInspector) return;
+    for (const auto& [tapId, capture] : tapCaptures) {
+        (void)tapId;
+        options.liveInspector->cancel_live_tap_capture(capture.liveCaptureId);
+        options.liveInspector->release_live_tap_capture(capture.liveCaptureId);
+    }
+}
+
 void Session::Impl::requireOwnerThread() const {
     if (std::this_thread::get_id() != ownerThread) {
         throw std::runtime_error("Session must be used on its owning control thread");
@@ -157,9 +190,7 @@ bool Session::Impl::canRead(const ClientContext& client, std::string_view branch
         !client.permissions.contains(Permission::createBranch)) return false;
     if (client.readableBranches.contains(branch)) return true;
     const auto owner = branchOwners.find(branch);
-    return owner != branchOwners.end() &&
-           (owner->second == client.clientId ||
-            (owner->second.empty() && client.permissions.contains(Permission::readProject)));
+    return owner != branchOwners.end() && owner->second == client.clientId;
 }
 
 bool Session::Impl::canReadRevision(const ClientContext& client,
@@ -178,6 +209,56 @@ bool Session::Impl::canReadRevision(const ClientContext& client,
                 // A broken first-parent edge must not broaden a client's readable scope.
                 break;
             }
+        }
+    }
+    return false;
+}
+
+bool Session::Impl::branchContainsRevision(std::string_view branch,
+                                           std::string_view targetRevision) const {
+    std::string current;
+    try {
+        current = repository->head(branch).headRevision;
+    } catch (...) {
+        return false;
+    }
+    std::set<std::string, std::less<>> visited;
+    while (!current.empty() && visited.insert(current).second) {
+        if (current == targetRevision) return true;
+        try {
+            const auto info = repository->revision(current);
+            current = info.parents.empty() ? std::string{} : info.parents.front();
+        } catch (...) {
+            return false;
+        }
+    }
+    return false;
+}
+
+bool Session::Impl::canReadRevisionFromBranch(const ClientContext& client,
+                                              std::string_view branch,
+                                              std::string_view targetRevision) const {
+    if (!client.trustedUser) {
+        return canRead(client, branch) && branchContainsRevision(branch, targetRevision);
+    }
+    std::string head;
+    try {
+        head = repository->head(branch).headRevision;
+    } catch (...) {
+        return false;
+    }
+    std::vector<std::string> pending{std::move(head)};
+    std::set<std::string, std::less<>> visited;
+    while (!pending.empty()) {
+        auto current = std::move(pending.back());
+        pending.pop_back();
+        if (!visited.insert(current).second) continue;
+        if (current == targetRevision) return true;
+        try {
+            const auto info = repository->revision(current);
+            pending.insert(pending.end(), info.parents.begin(), info.parents.end());
+        } catch (...) {
+            // Broken history edges cannot authorize a revision.
         }
     }
     return false;
@@ -215,7 +296,9 @@ Project Session::Impl::loadAuthorized(const ClientContext& client,
                                       std::string_view revision) const {
     if (!canRead(client, branch)) throw std::runtime_error("permission denied for branch read");
     if (!revision.empty()) {
-        if (!canReadRevision(client, revision)) throw std::runtime_error("permission denied for revision read");
+        if (!canReadRevisionFromBranch(client, branch, revision)) {
+            throw std::runtime_error("permission denied for branch revision read");
+        }
         return repository->loadRevision(revision);
     }
     return repository->loadRevision(repository->head(branch).headRevision);
@@ -366,6 +449,19 @@ bool Session::Impl::generationsMatch(const StagedTransaction& transaction,
             return false;
         }
     }
+    for (const auto& deviceId : transaction.dependencyDevices) {
+        const auto prefix = deviceId + "/";
+        for (const auto& [key, current] : generations) {
+            if (key.first != transaction.branch || !std::string_view(key.second).starts_with(prefix)) continue;
+            const auto recorded = std::find_if(transaction.generations.begin(), transaction.generations.end(),
+                [&](const auto& entry) { return entry.first == key.second; });
+            const auto observed = recorded == transaction.generations.end() ? 0 : recorded->second;
+            if (current != observed) {
+                if (conflictTarget) *conflictTarget = key.second;
+                return false;
+            }
+        }
+    }
     return true;
 }
 
@@ -398,7 +494,8 @@ SessionResult Session::Impl::commitCandidate(const ClientContext& client,
         return result;
     }
     if (const auto compileError = compile(candidate)) {
-        const bool unresolved = compileError->find("asset loading failed") != std::string::npos;
+        const bool unresolved = compileError->find("asset loading failed") != std::string::npos ||
+            compileError->starts_with("unsupported_device_algorithm_version:");
         auto result = failure(unresolved ? "UNRESOLVED_DEPENDENCY" : "INVALID_EDIT",
                               "candidate failed engine compilation: " + *compileError);
         result.branch = std::string(branch);
@@ -576,6 +673,25 @@ std::filesystem::path Session::assetRoot() const {
     return impl_->repository->root() / "assets";
 }
 
+bool Session::hasLiveTapInspector() const noexcept {
+    return impl_ && impl_->options.liveInspector != nullptr;
+}
+
+std::expected<std::shared_ptr<const AuditionGroup>, ObservationAccessError>
+Session::auditionGroup(std::string_view jobId, const ClientContext& client) const {
+    impl_->requireOwnerThread();
+    if (!client.trustedUser) {
+        return std::unexpected(ObservationAccessError{
+            "FORBIDDEN", "trusted in-process access is required"});
+    }
+    if (!impl_->options.observations) {
+        return std::unexpected(ObservationAccessError{
+            "CAPABILITY_MISSING", "no observation provider is installed"});
+    }
+    return impl_->options.observations->auditionGroup(
+        jobId, client, impl_->repository->root());
+}
+
 std::vector<BranchSnapshot> Session::branches(const ClientContext& client) const {
     impl_->requireOwnerThread();
     std::vector<BranchSnapshot> result;
@@ -719,6 +835,27 @@ SessionResult Session::releaseClient(std::string_view clientId) {
                            gesture.branch, head.headRevision, {},
                            formatParameterAddress(gesture.target), gesture.generation, {}, {}});
         it = impl_->gestures.erase(it);
+    }
+    for (auto it = impl_->tapCaptures.begin(); it != impl_->tapCaptures.end();) {
+        if (it->second.clientId != clientId) {
+            ++it;
+            continue;
+        }
+        it->second.cancelRequested = true;
+        it->second.ownerReleased = true;
+        it->second.initialPage.reset();
+        if (!impl_->options.liveInspector) {
+            it = impl_->tapCaptures.erase(it);
+            continue;
+        }
+        it->second.cancelAccepted =
+            impl_->options.liveInspector->cancel_live_tap_capture(it->second.liveCaptureId);
+        if (it->second.terminalReleased ||
+            impl_->options.liveInspector->release_live_tap_capture(it->second.liveCaptureId)) {
+            it = impl_->tapCaptures.erase(it);
+        } else {
+            ++it;
+        }
     }
     impl_->notifyPending();
     return result;

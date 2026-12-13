@@ -14,7 +14,9 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <span>
 #include <vector>
+#include <expected>
 
 namespace divisi {
 
@@ -28,6 +30,15 @@ enum class Permission {
     rewind,
     importAssets,
     observe,
+    render,
+    execute,
+};
+
+class JobAuthority;
+class AuditionGroup;
+struct ObservationAccessError {
+    std::string code;
+    std::string message;
 };
 
 /// Supplied by an in-process caller or trusted transport adapter; Session never
@@ -35,13 +46,17 @@ enum class Permission {
 struct ClientContext {
     std::string clientId;
     bool trustedUser{false};
+    bool sharedMonitor{false};
+    bool audioMediaAllowed{false};
     std::set<Permission> permissions;
     std::set<std::string, std::less<>> readableBranches;
     std::set<std::string, std::less<>> writableBranches;
     std::set<std::string, std::less<>> mergeTargets;
+    std::shared_ptr<const JobAuthority> jobAuthority;
 
     [[nodiscard]] static ClientContext trustedStudio();
 };
+
 
 struct SessionOptions;
 class ObservationProvider;
@@ -202,6 +217,7 @@ struct SessionEvent {
 using SessionObserver = std::function<void(const SessionEvent&)>;
 using SubscriptionId = std::uint64_t;
 class LiveSink;
+class LiveInspector;
 
 /// Session delegates long observations to an injected provider; it must return
 /// promptly with a completed result or a task-id response, never block dispatch
@@ -214,11 +230,23 @@ public:
                                                 const Project& immutableSnapshot,
                                                 const std::filesystem::path& projectRoot,
                                                 const ClientContext& client) = 0;
+    /// Group-aware provider seam. The default fails closed for providers that
+    /// have not implemented multi-snapshot comparison.
+    [[nodiscard]] virtual nlohmann::json submitGroup(
+        std::string_view method, const nlohmann::json& params,
+        std::span<const Project> immutableSnapshots,
+        const std::filesystem::path& projectRoot,
+        const ClientContext& client);
+    /// Trusted host-only accessor for a completed compare audition group.
+    [[nodiscard]] virtual std::expected<std::shared_ptr<const AuditionGroup>, ObservationAccessError>
+    auditionGroup(std::string_view jobId, const ClientContext& client,
+                  const std::filesystem::path& projectRoot) const;
 };
 
 struct SessionOptions {
     std::shared_ptr<ObservationProvider> observations;
     LiveSink* live{}; // non-owning; must outlive Session
+    LiveInspector* liveInspector{}; // optional, non-owning; must outlive Session
     /// Optional compiler hook for test/integration injection. Returning an error
     /// rejects candidate before any staged or durable state changes; absent uses Engine::compile.
     std::function<std::optional<std::string>(const Project&)> compileCandidate;
@@ -258,6 +286,11 @@ public:
     [[nodiscard]] SessionState state(const ClientContext& client) const;
     [[nodiscard]] std::filesystem::path projectRoot() const;
     [[nodiscard]] std::filesystem::path assetRoot() const;
+    /// True when the optional typed Live inspector is installed for this Session.
+    [[nodiscard]] bool hasLiveTapInspector() const noexcept;
+    /// Host-only typed accessor; untrusted callers receive a FORBIDDEN error.
+    [[nodiscard]] std::expected<std::shared_ptr<const AuditionGroup>, ObservationAccessError>
+    auditionGroup(std::string_view jobId, const ClientContext& client) const;
     [[nodiscard]] std::vector<BranchSnapshot> branches(const ClientContext& client) const;
     [[nodiscard]] nlohmann::json diff(const ClientContext& client, std::string_view branch,
                                       std::string_view baseRevision,

@@ -9,6 +9,7 @@
 
 #include <map>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <unordered_map>
 #include <utility>
@@ -16,6 +17,11 @@
 namespace divisi {
 
 struct Session::Impl {
+    struct SourcePin {
+        std::string branch;
+        std::string revision;
+    };
+
     struct StagedTransaction {
         std::string id;
         std::string clientId;
@@ -25,7 +31,30 @@ struct Session::Impl {
         Project before;
         Project candidate;
         std::vector<std::pair<std::string, std::uint64_t>> generations;
+        std::vector<std::string> additionalParents;
+        std::vector<SourcePin> sourcePins;
+        std::vector<std::string> dependencyDevices;
+        bool mergePreview{false};
         nlohmann::json changes;
+    };
+
+    struct TapCapture {
+        std::string id;
+        std::string clientId;
+        std::string projectId;
+        std::string projectRoot;
+        std::string branch;
+        std::string revision;
+        std::string sourceId;
+        std::uint64_t liveCaptureId{};
+        std::uint64_t setupRequest{};
+        std::uint64_t setupActiveRequest{};
+        bool cancelRequested{false};
+        bool cancelAccepted{false};
+        bool ownerReleased{false};
+        bool terminalReleased{false};
+        std::optional<nlohmann::json> initialPage;
+        std::optional<nlohmann::json> lastStatusPage;
     };
 
     struct Gesture {
@@ -59,6 +88,7 @@ struct Session::Impl {
     std::uint64_t nextGeneration{1};
     std::map<std::string, std::string, std::less<>> branchOwners;
     std::map<std::string, StagedTransaction, std::less<>> transactions;
+    std::map<std::string, TapCapture, std::less<>> tapCaptures;
     std::map<std::string, Gesture, std::less<>> gestures;
     std::map<std::pair<std::string, std::string>, std::uint64_t> generations;
     std::map<std::pair<std::string, std::string>, IdempotencyEntry> idempotency;
@@ -70,7 +100,7 @@ struct Session::Impl {
     mutable std::mutex mutex;
 
     Impl(Repository repo, SessionOptions sessionOptions);
-    ~Impl() = default;
+    ~Impl();
 
     void requireOwnerThread() const;
     [[nodiscard]] bool permitted(const ClientContext& client, Permission permission) const;
@@ -89,6 +119,11 @@ struct Session::Impl {
     [[nodiscard]] std::string author(const ClientContext& client) const;
     [[nodiscard]] bool canReadRevision(const ClientContext& client,
                                        std::string_view revision) const;
+    [[nodiscard]] bool canReadRevisionFromBranch(const ClientContext& client,
+                                                 std::string_view branch,
+                                                 std::string_view revision) const;
+    [[nodiscard]] bool branchContainsRevision(std::string_view branch,
+                                              std::string_view revision) const;
     [[nodiscard]] SessionResult commitCandidate(const ClientContext& client,
                                                 std::string_view branch,
                                                 std::string_view expectedHead,

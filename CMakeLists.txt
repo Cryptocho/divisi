@@ -95,7 +95,7 @@ divisi_library(session
     src/session/session.cpp src/session/protocol.cpp src/session/assets.cpp
     src/session/device_assets.cpp src/session/kit.cpp src/session/save_as.cpp)
 target_link_libraries(divisi_session PUBLIC divisi::model PRIVATE
-    divisi::catalog divisi::commands divisi::demo divisi::engine divisi::history divisi::journal
+    divisi::authorized_jobs divisi::catalog divisi::commands divisi::demo divisi::engine divisi::history divisi::journal
     divisi::live divisi::media divisi::sampler divisi::synth Threads::Threads)
 
 divisi_library(observation_views src/observation/views.cpp)

@@ -1,10 +1,13 @@
 #include "session_internal.hpp"
 
 #include <divisi/commands.hpp>
+#include <divisi/authorized_jobs.hpp>
+#include <divisi/live.hpp>
 
 #include <algorithm>
 #include <charconv>
 #include <cmath>
+#include <cctype>
 #include <limits>
 #include <set>
 #include <stdexcept>
@@ -176,7 +179,10 @@ struct RpcFault final : std::runtime_error {
 
 [[nodiscard]] bool hasMutationKey(std::string_view method) {
     return method == "branch" || method == "edit" || method == "commit" ||
-           method == "merge" || method == "rewind" || method == "undo" || method == "redo";
+           method == "merge" || method == "discard" || method == "rewind" ||
+           method == "undo" || method == "redo" || method == "analyze" ||
+           method == "compare" || method == "render" || method == "execute" ||
+           method == "tap.start";
 }
 
 [[nodiscard]] bool revisionAncestor(Repository& repository, std::string_view descendant,
@@ -273,6 +279,177 @@ struct RpcFault final : std::runtime_error {
     }
     return selected;
 }
+[[nodiscard]] Json objectById(const Json& array, std::string_view id) {
+    if (!array.is_array()) return nullptr;
+    const auto found = std::find_if(array.begin(), array.end(), [&](const Json& item) {
+        return item.is_object() && item.value("id", std::string{}) == std::string(id);
+    });
+    return found == array.end() ? Json(nullptr) : *found;
+}
+
+[[nodiscard]] Json selectorObject(const Json& root, const history::ChangeSelector& selector) {
+    using history::ChangeEntity;
+    if (selector.entity == ChangeEntity::project) return root;
+    if (selector.entity == ChangeEntity::tempoPoint ||
+        selector.entity == ChangeEntity::timeSignaturePoint) {
+        const auto key = selector.entity == ChangeEntity::tempoPoint ? "tempo_map" : "time_signature_map";
+        for (const auto& item : root.value(key, Json::array())) {
+            if (!item.is_object() || !item.contains("at")) continue;
+            const auto& at = item.at("at");
+            if (at.is_object() && at.contains("numerator") && at.contains("denominator") &&
+                MusicalTime{at.at("numerator").get<std::int64_t>(),
+                            at.at("denominator").get<std::int64_t>()}.toString() == selector.id) {
+                return item;
+            }
+        }
+        return nullptr;
+    }
+    const auto object = [&](std::string_view key) {
+        return objectById(root.value(std::string(key), Json::array()), selector.id);
+    };
+    switch (selector.entity) {
+    case ChangeEntity::track: return object("tracks");
+    case ChangeEntity::device: {
+        auto result = object("devices");
+        if (result.is_object() && selector.field == "parameters" && !selector.key.empty()) {
+            return result.value("parameters", Json::object()).value(selector.key, Json(nullptr));
+        }
+        return result;
+    }
+    case ChangeEntity::pattern: return object("patterns");
+    case ChangeEntity::clip: return object("clips");
+    case ChangeEntity::automation: return object("automation");
+    case ChangeEntity::modulation: return object("modulations");
+    case ChangeEntity::asset: return object("assets");
+    case ChangeEntity::output: return object("outputs");
+    case ChangeEntity::send: {
+        auto track = objectById(root.value("tracks", Json::array()), selector.parentId);
+        return track.is_object() ? objectById(track.value("sends", Json::array()), selector.id) : Json(nullptr);
+    }
+    case ChangeEntity::note: {
+        auto pattern = objectById(root.value("patterns", Json::array()), selector.parentId);
+        return pattern.is_object() ? objectById(pattern.value("notes", Json::array()), selector.id) : Json(nullptr);
+    }
+    case ChangeEntity::pad: {
+        auto device = objectById(root.value("devices", Json::array()), selector.parentId);
+        return device.is_object() ? objectById(device.value("pads", Json::array()), selector.id) : Json(nullptr);
+    }
+    default: return nullptr;
+    }
+}
+
+[[nodiscard]] std::string lowerAscii(std::string value) {
+    std::transform(value.begin(), value.end(), value.begin(), [](unsigned char ch) {
+        return static_cast<char>(std::tolower(ch));
+    });
+    return value;
+}
+
+[[nodiscard]] Json findSnapshot(const Project& project, const Json& params,
+                                std::string_view branch, std::string_view revision) {
+    const auto query = stringParam(params, "query", false, {});
+    if (query.size() > 256) paramsFault("query exceeds 256 characters");
+    auto entityFilter = stringParam(params, "entity", false, {});
+    if (entityFilter == "notes" || entityFilter == "sends" || entityFilter == "pads") {
+        entityFilter.pop_back();
+    } else if (entityFilter == "tracks" || entityFilter == "devices" ||
+               entityFilter == "patterns" || entityFilter == "clips" ||
+               entityFilter == "assets" || entityFilter == "outputs" ||
+               entityFilter == "modulations") {
+        entityFilter.pop_back();
+    } else if (entityFilter == "automation_lanes" || entityFilter == "automation_lane") {
+        entityFilter = "automation";
+    }
+    if (entityFilter == "tempo") entityFilter = "tempo_point";
+    if (entityFilter == "time_signature") entityFilter = "time_signature_point";
+    const auto queryLower = lowerAscii(query);
+    const auto offset = sizeParam(params, "offset", 0, 1'000'000);
+    const auto limit = sizeParam(params, "limit", 100, 1000);
+    const auto root = toJson(project);
+    std::size_t total = 0;
+    Json page = Json::array();
+    const auto appendMatch = [&](Json match) {
+        if (total >= offset && page.size() < limit) page.push_back(std::move(match));
+        ++total;
+    };
+    const auto add = [&](history::ChangeEntity entity, std::string id, std::string parent,
+                         const Json& object, const std::string& displayEntity = {}) {
+        std::string name = object.value("name", std::string{});
+        if (name.empty()) name = object.value("label", std::string{});
+        if (name.empty()) name = object.value("key", std::string{});
+        const auto kind = object.value("kind", std::string{});
+        const auto entityName = displayEntity.empty() ? history::entityName(entity) : displayEntity;
+        if (!entityFilter.empty() && entityFilter != entityName) return;
+        if (!queryLower.empty() &&
+            lowerAscii(id + " " + name + " " + kind).find(queryLower) == std::string::npos) return;
+        history::ChangeSelector selector;
+        selector.entity = entity;
+        selector.id = std::move(id);
+        selector.parentId = std::move(parent);
+        appendMatch({{"selector", history::selectorToJson(selector)},
+                     {"entity", entityName}, {"id", selector.id},
+                     {"name", name}, {"kind", kind}});
+    };
+    const auto addArray = [&](std::string_view key, history::ChangeEntity entity) {
+        for (const auto& item : root.value(std::string(key), Json::array())) {
+            add(entity, item.value("id", std::string{}), {}, item);
+        }
+    };
+    addArray("tracks", history::ChangeEntity::track);
+    addArray("devices", history::ChangeEntity::device);
+    addArray("patterns", history::ChangeEntity::pattern);
+    addArray("clips", history::ChangeEntity::clip);
+    addArray("automation", history::ChangeEntity::automation);
+    addArray("modulations", history::ChangeEntity::modulation);
+    addArray("assets", history::ChangeEntity::asset);
+    addArray("outputs", history::ChangeEntity::output);
+    for (const auto& device : root.value("devices", Json::array())) {
+        const auto deviceId = device.value("id", std::string{});
+        for (const auto& pad : device.value("pads", Json::array())) {
+            add(history::ChangeEntity::pad, pad.value("id", std::string{}), deviceId, pad);
+        }
+        const auto parameters = device.value("parameters", Json::object());
+        for (auto it = parameters.begin(); it != parameters.end(); ++it) {
+            history::ChangeSelector selector{history::ChangeEntity::device, deviceId,
+                                               "parameters", it.key(), {}, {}, {}};
+            const auto& name = it.key();
+            if ((entityFilter.empty() || entityFilter == "parameter") &&
+                (queryLower.empty() || lowerAscii(deviceId + " " + name + " " +
+                    device.value("kind", std::string{})).find(queryLower) != std::string::npos)) {
+                appendMatch({{"selector", history::selectorToJson(selector)},
+                             {"entity", "parameter"}, {"id", deviceId + "/" + name},
+                             {"name", name}, {"kind", device.value("kind", std::string{})}});
+        }
+    }
+    }
+    for (const auto& track : root.value("tracks", Json::array())) {
+        const auto trackId = track.value("id", std::string{});
+        for (const auto& send : track.value("sends", Json::array())) {
+            add(history::ChangeEntity::send, send.value("id", std::string{}), trackId, send);
+        }
+    }
+    for (const auto& pattern : root.value("patterns", Json::array())) {
+        const auto patternId = pattern.value("id", std::string{});
+        for (const auto& note : pattern.value("notes", Json::array())) {
+            add(history::ChangeEntity::note, note.value("id", std::string{}), patternId, note);
+        }
+    }
+    for (const auto& point : root.value("tempo_map", Json::array())) {
+        const auto& at = point.at("at");
+        const auto time = MusicalTime{at.at("numerator").get<std::int64_t>(),
+                                      at.at("denominator").get<std::int64_t>()}.toString();
+        add(history::ChangeEntity::tempoPoint, time, {}, point);
+    }
+    for (const auto& point : root.value("time_signature_map", Json::array())) {
+        const auto& at = point.at("at");
+        const auto time = MusicalTime{at.at("numerator").get<std::int64_t>(),
+                                      at.at("denominator").get<std::int64_t>()}.toString();
+        add(history::ChangeEntity::timeSignaturePoint, time, {}, point);
+    }
+    return {{"branch", branch}, {"revision", revision}, {"query", query},
+            {"entity", entityFilter}, {"offset", offset}, {"total", total},
+            {"has_more", total > offset + page.size()}, {"matches", std::move(page)}};
+}
 
 [[nodiscard]] Json inspectSnapshot(const Project& project, const Json& params,
                                   std::string_view branch, std::string_view revision) {
@@ -295,6 +472,28 @@ struct RpcFault final : std::runtime_error {
         };
     } else if (object == "project") {
         data = projectJson;
+    } else if (object == "selection") {
+        const auto selectors = params.find("selectors");
+        if (selectors == params.end() || !selectors->is_array()) {
+            paramsFault("inspect selection requires a selectors array");
+        }
+        if (selectors->size() > 1000) paramsFault("inspect selection exceeds 1000 selectors");
+        total = selectors->size();
+        const auto begin = std::min(offset, total);
+        const auto end = std::min(total, begin + limit);
+        data = Json::array();
+        for (std::size_t i = begin; i < end; ++i) {
+            if (!selectors->at(i).is_object()) paramsFault("each History selector must be an object");
+            history::ChangeSelector selector;
+            try {
+                selector = history::selectorFromJson(selectors->at(i));
+            } catch (...) {
+                paramsFault("invalid History selector");
+            }
+            data.push_back({{"selector", history::selectorToJson(selector)},
+                            {"object", selectorObject(projectJson, selector)}});
+        }
+        hasMore = end < total;
     } else if (object == "note" || object == "notes") {
         Json notes = Json::array();
         for (const auto& pattern : projectJson.at("patterns")) {
@@ -352,7 +551,15 @@ struct RpcFault final : std::runtime_error {
     if (params.contains("fields")) {
         if (data.is_array()) {
             Json selected = Json::array();
-            for (const auto& item : data) selected.push_back(selectFields(item, params.at("fields")));
+            for (auto item : data) {
+                if (object == "selection" && item.is_object() && item.contains("object") &&
+                    item.at("object").is_object()) {
+                    item["object"] = selectFields(item.at("object"), params.at("fields"));
+                    selected.push_back(std::move(item));
+                } else {
+                    selected.push_back(selectFields(item, params.at("fields")));
+                }
+            }
             data = std::move(selected);
         } else if (data.is_object()) {
             data = selectFields(data, params.at("fields"));
@@ -401,6 +608,183 @@ struct RpcFault final : std::runtime_error {
         selections.push_back({history::selectorFromJson(*selectorIt), parsed});
     }
     return selections;
+}
+
+[[nodiscard]] std::string tapStateName(LiveTapCaptureState state) {
+    switch (state) {
+    case LiveTapCaptureState::preparing: return "preparing";
+    case LiveTapCaptureState::capturing: return "capturing";
+    case LiveTapCaptureState::complete: return "complete";
+    case LiveTapCaptureState::cancelled: return "cancelled";
+    case LiveTapCaptureState::failed: return "failed";
+    }
+    return "failed";
+}
+
+[[nodiscard]] std::string tapEndReasonName(LiveTapCaptureEndReason reason) {
+    switch (reason) {
+    case LiveTapCaptureEndReason::none: return "none";
+    case LiveTapCaptureEndReason::durationReached: return "duration_reached";
+    case LiveTapCaptureEndReason::sampleLimit: return "sample_limit";
+    case LiveTapCaptureEndReason::cancelled: return "cancelled";
+    case LiveTapCaptureEndReason::projectChanged: return "project_changed";
+    case LiveTapCaptureEndReason::revisionChanged: return "revision_changed";
+    case LiveTapCaptureEndReason::unsupportedSource: return "unsupported_source";
+    case LiveTapCaptureEndReason::compileFailed: return "compile_failed";
+    case LiveTapCaptureEndReason::sourceUnavailable: return "source_unavailable";
+    }
+    return "failed";
+}
+
+[[nodiscard]] std::string tapKindName(ProbeValueKind kind) {
+    return kind == ProbeValueKind::stereo ? "stereo" : "scalar";
+}
+
+[[nodiscard]] Json tapPageJson(std::string_view tapId, std::uint64_t offset,
+                               const LiveTapCapturePage& page) {
+    const auto& status = page.status;
+    Json samples = Json::array();
+    for (const auto& sample : page.samples) {
+        samples.push_back({
+            {"timeline_frame", sample.timelineFrame},
+            {"monotonic_frame", sample.monotonicFrame},
+            {"stereo", {{"left", sample.stereo.l}, {"right", sample.stereo.r}}},
+            {"value", sample.value}, {"channel", sample.channel},
+            {"pitch", sample.pitch}, {"active", sample.active},
+        });
+    }
+    Json overrides = Json::array();
+    constexpr std::size_t maxOverrides = 256;
+    const auto overrideCount = std::min(status.activeOverrides.size(), maxOverrides);
+    for (std::size_t i = 0; i < overrideCount; ++i) {
+        const auto& item = status.activeOverrides[i];
+        overrides.push_back({
+            {"branch", item.target.branch},
+            {"device_id", item.target.address.deviceId},
+            {"key", item.target.address.key},
+            {"generation", item.generation}, {"value", item.value},
+        });
+    }
+    const bool overridesTruncated = status.activeOverrides.size() > maxOverrides;
+    const bool done = status.state == LiveTapCaptureState::complete ||
+                      status.state == LiveTapCaptureState::cancelled ||
+                      status.state == LiveTapCaptureState::failed;
+    return {
+        {"tap_id", tapId}, {"state", tapStateName(status.state)}, {"done", done},
+        {"offset", offset}, {"next_offset", page.nextOffset},
+        {"project_id", status.projectId}, {"branch", status.branch},
+        {"revision", status.revision}, {"source_id", status.sourceId},
+        {"kind", tapKindName(status.kind)}, {"sample_rate", status.sampleRate},
+        {"first_timeline_frame", status.firstTimelineFrame},
+        {"first_monotonic_frame", status.firstMonotonicFrame},
+        {"last_timeline_frame", status.lastTimelineFrame},
+        {"last_monotonic_frame", status.lastMonotonicFrame},
+        {"loop_pass_start", status.loopPassStart}, {"loop_pass_end", status.loopPassEnd},
+        {"requested_frames", status.requestedFrames},
+        {"captured_frames", status.capturedFrames}, {"lost_frames", status.lostFrames},
+        {"dropped_frames", status.droppedFrames}, {"truncated", status.truncated},
+        {"end_reason", tapEndReasonName(status.endReason)},
+        {"active_overrides", std::move(overrides)}, {"samples", std::move(samples)},
+        {"active_overrides_truncated", overridesTruncated},
+    };
+}
+
+[[nodiscard]] Json tapContextJson(const LiveTapContext& context) {
+    const auto transportName = [&] {
+        switch (context.transport.state) {
+        case LiveTransportSnapshot::State::stopped: return "stopped";
+        case LiveTransportSnapshot::State::playing: return "playing";
+        case LiveTransportSnapshot::State::paused: return "paused";
+        }
+        return "stopped";
+    }();
+    Json loop = nullptr;
+    if (context.transport.loop) {
+        loop = {{"start_frame", context.transport.loop->startFrame},
+                {"end_frame", context.transport.loop->endFrame}};
+    }
+    Json overrides = Json::array();
+    constexpr std::size_t maxOverrides = 256;
+    const auto overrideCount = std::min(context.activeOverrides.size(), maxOverrides);
+    for (std::size_t i = 0; i < overrideCount; ++i) {
+        const auto& item = context.activeOverrides[i];
+        overrides.push_back({
+            {"branch", item.target.branch},
+            {"device_id", item.target.address.deviceId},
+            {"key", item.target.address.key},
+            {"generation", item.generation}, {"value", item.value},
+        });
+    }
+    const bool overridesTruncated = context.activeOverrides.size() > maxOverrides;
+    return {
+        {"project_id", context.graph.activeProjectId},
+        {"branch", context.graph.activeBranch},
+        {"revision", context.graph.activeRevision},
+        {"transport", {{"state", transportName},
+                       {"timeline_frame", context.transport.timelineFrame},
+                       {"monotonic_frame", context.transport.monotonicFrame},
+                       {"loop", std::move(loop)}, {"loop_pass", context.transport.loopPass}}},
+        {"active_overrides", std::move(overrides)},
+        {"active_overrides_truncated", overridesTruncated},
+    };
+}
+
+[[nodiscard]] Json inspectLiveTapDescriptors(const LiveTapContext& context,
+                                             const std::vector<LiveProbeDescriptor>& descriptors,
+                                             const Json& params,
+                                             std::string_view branch,
+                                             std::string_view revision) {
+    const auto id = stringParam(params, "id", false, {});
+    const auto offset = sizeParam(params, "offset", 0, 1'000'000);
+    const auto limit = sizeParam(params, "limit", 100, 1000);
+    Json matches = Json::array();
+    for (const auto& descriptor : descriptors) {
+        if (!id.empty() && descriptor.sourceId != id) continue;
+        matches.push_back({{"source_id", descriptor.sourceId},
+                           {"kind", tapKindName(descriptor.kind)}});
+    }
+    const auto total = matches.size();
+    Json data;
+    bool hasMore = false;
+    if (!id.empty()) {
+        data = matches.empty() ? Json(nullptr) : matches.front();
+    } else {
+        const auto begin = std::min(offset, total);
+        const auto end = std::min(total, begin + limit);
+        data = Json::array();
+        for (std::size_t i = begin; i < end; ++i) data.push_back(std::move(matches[i]));
+        hasMore = end < total;
+    }
+    return {{"branch", branch}, {"revision", revision}, {"object", "tap"},
+            {"data", std::move(data)}, {"offset", offset}, {"total", total},
+            {"has_more", hasMore}, {"live", tapContextJson(context)}};
+}
+
+[[nodiscard]] Json findLiveTapDescriptors(const LiveTapContext& context,
+                                           const std::vector<LiveProbeDescriptor>& descriptors,
+                                           const Json& params,
+                                           std::string_view branch,
+                                           std::string_view revision) {
+    const auto query = stringParam(params, "query", false, {});
+    if (query.size() > 256) paramsFault("query exceeds 256 characters");
+    const auto lowered = lowerAscii(query);
+    const auto offset = sizeParam(params, "offset", 0, 1'000'000);
+    const auto limit = sizeParam(params, "limit", 100, 1000);
+    Json matches = Json::array();
+    for (const auto& descriptor : descriptors) {
+        const auto kind = tapKindName(descriptor.kind);
+        if (!lowered.empty() &&
+            lowerAscii(descriptor.sourceId + " " + kind).find(lowered) == std::string::npos) continue;
+        matches.push_back({{"source_id", descriptor.sourceId}, {"kind", kind}});
+    }
+    const auto total = matches.size();
+    const auto begin = std::min(offset, total);
+    const auto end = std::min(total, begin + limit);
+    Json page = Json::array();
+    for (std::size_t i = begin; i < end; ++i) page.push_back(std::move(matches[i]));
+    return {{"branch", branch}, {"revision", revision}, {"entity", "tap"},
+            {"offset", offset}, {"total", total}, {"has_more", end < total},
+            {"matches", std::move(page)}, {"live", tapContextJson(context)}};
 }
 
 } // namespace
@@ -472,6 +856,89 @@ nlohmann::json Session::Impl::dispatch(const nlohmann::json& request,
         return resolveBranch(name, client);
     };
 
+    struct SnapshotChoice {
+        Project project;
+        std::string branch;
+        std::string revision;
+        std::string baseRevision;
+        std::string transactionId;
+        bool preview{false};
+    };
+    const auto chooseSnapshot = [&](const Json& selection) {
+        SnapshotChoice chosen;
+        if (selection.contains("transaction_id")) {
+            if (selection.contains("revision")) paramsFault("preview cannot also specify a committed revision");
+            chosen.branch = stringParam(selection, "branch");
+            chosen.transactionId = stringParam(selection, "transaction_id");
+            chosen.baseRevision = stringParam(selection, "base_revision");
+            if (!canRead(client, chosen.branch)) {
+                domainFault("PERMISSION_DENIED", "client cannot read the preview branch");
+            }
+            const auto transactionIt = transactions.find(chosen.transactionId);
+            if (transactionIt == transactions.end()) domainFault("NOT_FOUND", "staged transaction does not exist");
+            const auto& staged = transactionIt->second;
+            if (staged.clientId != client.clientId && !client.trustedUser) {
+                domainFault("PERMISSION_DENIED", "staged transaction belongs to another client");
+            }
+            if (staged.branch != chosen.branch || staged.baseRevision != chosen.baseRevision) {
+                paramsFault("preview branch/base_revision does not match the staged transaction");
+            }
+            if (repository->head(chosen.branch).headRevision != staged.baseRevision) {
+                const auto currentHead = repository->head(chosen.branch).headRevision;
+                if (staged.mergePreview) transactions.erase(transactionIt);
+                domainFault("STALE_REVISION", "staged preview target head changed",
+                            {{"branch", chosen.branch}, {"base_revision", staged.baseRevision},
+                             {"current_head", currentHead}});
+            }
+            for (const auto& source : staged.sourcePins) {
+                const auto currentHead = repository->head(source.branch).headRevision;
+                if (currentHead != source.revision) {
+                    const auto sourceBranch = source.branch;
+                    const auto sourceRevision = source.revision;
+                    transactions.erase(transactionIt);
+                    domainFault("STALE_REVISION", "staged merge source head changed",
+                                {{"branch", sourceBranch}, {"source_revision", sourceRevision},
+                                 {"current_head", currentHead}});
+                }
+            }
+            chosen.project = staged.candidate;
+            chosen.revision = staged.baseRevision;
+            chosen.preview = true;
+            return chosen;
+        }
+        auto branchName = stringParam(selection, "branch", false, {});
+        if (branchName.empty() && !client.trustedUser) {
+            paramsFault("parameter 'branch' is required for an untrusted client");
+        }
+        chosen.branch = resolveBranch(branchName, client);
+        chosen.revision = stringParam(selection, "revision", false, {});
+        if (!canRead(client, chosen.branch) ||
+            (!chosen.revision.empty() &&
+             !canReadRevisionFromBranch(client, chosen.branch, chosen.revision))) {
+            domainFault("PERMISSION_DENIED", "client cannot read the requested branch or revision");
+        }
+        chosen.project = loadAuthorized(client, chosen.branch, chosen.revision);
+        if (chosen.revision.empty()) chosen.revision = chosen.project.revisionId;
+        return chosen;
+    };
+    const auto requireLiveTapContext = [&](const SnapshotChoice& chosen) {
+        if (!options.liveInspector) domainFault("CAPABILITY_MISSING", "Live tap inspector is unavailable");
+        if (!client.trustedUser && !(client.sharedMonitor && client.audioMediaAllowed)) {
+            domainFault("PERMISSION_DENIED", "Live descriptors require sharedMonitor and an audio media grant");
+        }
+        if (chosen.preview) paramsFault("Live tap descriptors require a committed active graph");
+        if (repository->head(chosen.branch).headRevision != chosen.revision) {
+            domainFault("STALE_REVISION", "Live tap descriptors require the current branch head");
+        }
+        const auto context = options.liveInspector->active_live_tap_context();
+        if (context.graph.compiling || context.graph.activeProjectId != chosen.project.id ||
+            context.graph.activeBranch != chosen.branch ||
+            context.graph.activeRevision != chosen.revision) {
+            domainFault("STALE_REVISION", "Live tap descriptors do not match the requested actual graph");
+        }
+        return context;
+    };
+
     Json response;
     try {
         if (method == "branch") {
@@ -497,8 +964,27 @@ nlohmann::json Session::Impl::dispatch(const nlohmann::json& request,
                     paramsFault("from_revision or source_branch is required for an untrusted client");
                 }
             }
-            if (!canReadRevision(client, fromRevision)) {
+            const bool baseVisible = sourceBranchParam.empty()
+                ? canReadRevision(client, fromRevision)
+                : canReadRevisionFromBranch(client, sourceBranchParam, fromRevision);
+            if (!baseVisible) {
                 domainFault("PERMISSION_DENIED", "client cannot read the requested branch base");
+            }
+            if (!client.trustedUser) {
+                bool readableHead = false;
+                if (!sourceBranchParam.empty()) {
+                    readableHead = repository->head(sourceBranchParam).headRevision == fromRevision;
+                } else {
+                    for (const auto& branch : repository->branches()) {
+                        if (canRead(client, branch.name) && branch.headRevision == fromRevision) {
+                            readableHead = true;
+                            break;
+                        }
+                    }
+                }
+                if (!readableHead && !permitted(client, Permission::rewind)) {
+                    domainFault("PERMISSION_DENIED", "rewind permission is required for a historical branch base");
+                }
             }
             const auto created = repository->createBranch(name, fromRevision, author(client));
             branchOwners[name] = isPrivate ? client.clientId : std::string{};
@@ -536,7 +1022,9 @@ nlohmann::json Session::Impl::dispatch(const nlohmann::json& request,
             }
             auto candidate = *applied.candidate;
             if (const auto compileError = compile(candidate)) {
-                const bool unresolved = compileError->find("asset loading failed") != std::string::npos;
+                const bool unresolved =
+                    compileError->find("asset loading failed") != std::string::npos ||
+                    compileError->starts_with("unsupported_device_algorithm_version:");
                 domainFault(unresolved ? "UNRESOLVED_DEPENDENCY" : "INVALID_EDIT",
                             "candidate failed engine compilation: " + *compileError,
                             {{"base_revision", baseRevision}});
@@ -593,25 +1081,61 @@ nlohmann::json Session::Impl::dispatch(const nlohmann::json& request,
             if (staged.branch != branch) paramsFault("transaction branch does not match request branch");
             const auto head = repository->head(branch);
             if (expectedHead != head.headRevision || staged.baseRevision != expectedHead) {
+                const auto baseRevision = staged.baseRevision;
+                if (staged.mergePreview) transactions.erase(transactionIt);
                 domainFault("STALE_REVISION", "branch head changed since the edit was staged",
                             {{"branch", branch}, {"current_head", head.headRevision},
-                             {"expected_head", expectedHead}, {"base_revision", staged.baseRevision}});
+                             {"expected_head", expectedHead}, {"base_revision", baseRevision}});
+            }
+            for (const auto& source : staged.sourcePins) {
+                const auto sourceHead = repository->head(source.branch).headRevision;
+                if (sourceHead != source.revision) {
+                    const auto staleBranch = source.branch;
+                    const auto staleRevision = source.revision;
+                    transactions.erase(transactionIt);
+                    domainFault("STALE_REVISION", "source branch head changed since merge preview",
+                                {{"branch", staleBranch}, {"expected_revision", staleRevision},
+                                 {"current_head", sourceHead}});
+                }
             }
             std::string conflictTarget;
             if (!generationsMatch(staged, &conflictTarget)) {
                 std::uint64_t generation = 0;
                 const auto found = generations.find({branch, conflictTarget});
                 if (found != generations.end()) generation = found->second;
+                if (staged.mergePreview) transactions.erase(transactionIt);
                 domainFault("HUMAN_OVERRIDE", "a human gesture superseded this staged parameter edit",
                             {{"targets", Json::array({{{"target", conflictTarget}, {"generation", generation}}})}});
             }
             auto candidate = staged.candidate;
             auto before = staged.before;
             const auto changes = history::diff(before, candidate);
+            if (staged.mergePreview) {
+                for (const auto& [token, gesture] : gestures) {
+                    (void)token;
+                    if (gesture.branch != branch) continue;
+                    const auto changedTarget = std::find_if(changes.begin(), changes.end(),
+                        [&](const history::Change& change) {
+                            return change.selector.entity == history::ChangeEntity::device &&
+                                   change.selector.id == gesture.target.deviceId &&
+                                   (change.selector.field != "parameters" ||
+                                    change.selector.key.empty() ||
+                                    change.selector.key == gesture.target.key);
+                        });
+                    if (changedTarget != changes.end()) {
+                        const auto target = gesture.formattedTarget;
+                        const auto generation = gesture.generation;
+                        transactions.erase(transactionIt);
+                        domainFault("HUMAN_OVERRIDE", "merge preview conflicts with an active human gesture",
+                                    {{"targets", Json::array({{{"target", target}, {"generation", generation}}})}});
+                    }
+                }
+            }
             const auto changedJson = changeArray(changes);
             const auto tracks = serializeAffected(before, candidate, changes);
             auto result = commitCandidate(client, branch, expectedHead, std::move(candidate),
-                                          before, staged.label);
+                                          before, staged.label, staged.additionalParents,
+                                          true, staged.mergePreview);
             if (!result.ok) {
                 Json data{{"branch", result.branch}, {"current_head", result.revisionId}};
                 if (!result.target.empty()) {
@@ -620,12 +1144,174 @@ nlohmann::json Session::Impl::dispatch(const nlohmann::json& request,
                 domainFault(result.code.empty() ? "INVALID_EDIT" : result.code,
                             result.message, std::move(data));
             }
+            const bool mergePreview = staged.mergePreview;
+            const auto mergeBase = staged.baseRevision;
+            Json sourcePins = Json::array();
+            for (const auto& source : staged.sourcePins) {
+                sourcePins.push_back({{"source_branch", source.branch},
+                                      {"source_revision", source.revision}});
+            }
             transactions.erase(transactionIt);
+            Json commitData{{"transaction_id", transactionId}, {"branch", branch},
+                            {"revision", result.revisionId}, {"changes", changedJson},
+                            {"affected_tracks", tracks}, {"warnings", Json::array()}};
+            if (mergePreview) {
+                commitData["merge"] = true;
+                commitData["base_revision"] = mergeBase;
+                commitData["sources"] = std::move(sourcePins);
+            }
+            response = successResponse(id, std::move(commitData));
+        } else if (method == "merge" && params.contains("sources")) {
+            if (!client.trustedUser) domainFault("PERMISSION_DENIED", "staged multi-source merge is trusted-Studio only");
+            if (!boolParam(params, "preview", false)) paramsFault("multi-source merge requires preview:true");
+            const auto targetBranch = stringParam(params, "target_branch");
+            const auto expectedHead = stringParam(params, "expected_head");
+            const auto sourceItems = params.find("sources");
+            if (sourceItems == params.end() || !sourceItems->is_array() ||
+                sourceItems->empty() || sourceItems->size() > 2) {
+                paramsFault("sources must contain one or two contributions");
+            }
+            const auto targetHead = repository->head(targetBranch).headRevision;
+            if (expectedHead != targetHead) {
+                domainFault("STALE_REVISION", "target branch head changed before merge preview",
+                            {{"branch", targetBranch}, {"current_head", targetHead},
+                             {"expected_head", expectedHead}});
+            }
+            auto current = repository->loadRevision(targetHead);
+            std::vector<history::MergeContribution> contributions;
+            std::vector<SourcePin> sourcePins;
+            std::vector<std::string> additionalParents;
+            Json sourceMetadata = Json::array();
+            std::set<std::string, std::less<>> seenBranches;
+            std::size_t selectorCount = 0;
+            for (const auto& source : *sourceItems) {
+                if (!source.is_object()) paramsFault("each merge source must be an object");
+                const auto sourceBranch = stringParam(source, "source_branch");
+                const auto sourceRevision = stringParam(source, "source_revision");
+                if (sourceBranch == targetBranch || !seenBranches.insert(sourceBranch).second) {
+                    paramsFault("merge sources must be distinct from the target and each other");
+                }
+                if (!canRead(client, sourceBranch) || !canRead(client, targetBranch) ||
+                    !canReadRevisionFromBranch(client, sourceBranch, sourceRevision)) {
+                    domainFault("PERMISSION_DENIED", "client cannot read one of the selected merge sources");
+                }
+                const auto sourceHead = repository->head(sourceBranch).headRevision;
+                if (sourceHead != sourceRevision) {
+                    domainFault("STALE_REVISION", "source revision must pin the selected branch head",
+                                {{"branch", sourceBranch}, {"expected_revision", sourceRevision},
+                                 {"current_head", sourceHead}});
+                }
+                auto baseRevision = stringParam(source, "base_revision", false, {});
+                if (baseRevision.empty()) {
+                    const auto ancestor = commonAncestor(*repository, targetHead, sourceRevision);
+                    if (!ancestor) domainFault("CONFLICT", "merge sources have no common ancestor");
+                    baseRevision = *ancestor;
+                } else if (!revisionAncestor(*repository, targetHead, baseRevision) ||
+                           !revisionAncestor(*repository, sourceRevision, baseRevision)) {
+                    paramsFault("base_revision must be an ancestor of both selected revisions");
+                }
+                if (!canReadRevisionFromBranch(client, targetBranch, baseRevision) ||
+                    !canReadRevisionFromBranch(client, sourceBranch, baseRevision)) {
+                    domainFault("PERMISSION_DENIED", "client cannot read a selected merge base");
+                }
+                const auto selections = parseSelections(source);
+                if (selections.empty()) paramsFault("each source requires explicit non-empty selections");
+                selectorCount += selections.size();
+                if (selectorCount > 512) paramsFault("merge proposal exceeds 512 explicit selectors");
+                auto base = repository->loadRevision(baseRevision);
+                auto candidate = repository->loadRevision(sourceRevision);
+                contributions.push_back({std::move(base), std::move(candidate), selections});
+                sourcePins.push_back({sourceBranch, sourceRevision});
+                additionalParents.push_back(sourceRevision);
+                Json selectionsJson = Json::array();
+                for (const auto& selection : selections) {
+                    selectionsJson.push_back({{"selector", history::selectorToJson(selection.selector)},
+                                              {"decision", selection.decision == history::SelectionDecision::takeCandidate
+                                                  ? "takeCandidate" : "keepCurrent"}});
+                }
+                sourceMetadata.push_back({{"source_branch", sourceBranch},
+                                          {"source_revision", sourceRevision},
+                                          {"base_revision", baseRevision},
+                                          {"selections", std::move(selectionsJson)}});
+            }
+            auto merged = history::mergeContributions(current, contributions);
+            if (!merged.ok()) {
+                domainFault("CONFLICT", "multi-source merge has conflicts or invalid dependencies",
+                            mergeFailureData(merged));
+            }
+            const auto changes = history::diff(current, merged.project);
+            if (changes.empty()) domainFault("NO_CHANGES", "multi-source merge preview has no selected changes");
+            if (changes.size() > 4096) paramsFault("merge preview exceeds the bounded change limit");
+            std::vector<std::pair<std::string, std::uint64_t>> capturedGenerations;
+            std::set<std::string, std::less<>> capturedTargets;
+            std::set<std::string, std::less<>> dependencyDevices;
+            for (const auto& change : changes) {
+                if (change.selector.entity != history::ChangeEntity::device) continue;
+                if (change.selector.field == "parameters" && !change.selector.key.empty()) {
+                    ParameterAddress target{change.selector.id, change.selector.key};
+                    auto captured = generationFor(targetBranch, target);
+                    if (capturedTargets.insert(captured.first).second) {
+                        capturedGenerations.push_back(std::move(captured));
+                    }
+                } else if (!change.selector.id.empty()) {
+                    dependencyDevices.insert(change.selector.id);
+                }
+            }
+            if (dependencyDevices.size() > 1024) {
+                paramsFault("merge preview exceeds the bounded gesture dependency limit");
+            }
+            for (const auto& [key, generation] : generations) {
+                if (key.first != targetBranch) continue;
+                for (const auto& deviceId : dependencyDevices) {
+                    const auto prefix = deviceId + "/";
+                    if (std::string_view(key.second).starts_with(prefix) &&
+                        capturedTargets.insert(key.second).second) {
+                        capturedGenerations.emplace_back(key.second, generation);
+                    }
+                }
+            }
+            const auto transactionId = newId("tx");
+            const auto changedJson = changeArray(changes);
+            const auto tracks = serializeAffected(current, merged.project, changes);
+            StagedTransaction staged;
+            staged.id = transactionId;
+            staged.clientId = client.clientId;
+            staged.branch = targetBranch;
+            staged.baseRevision = targetHead;
+            staged.label = "Collaboration multi-source merge";
+            staged.before = current;
+            staged.candidate = std::move(merged.project);
+            staged.generations = std::move(capturedGenerations);
+            staged.additionalParents = std::move(additionalParents);
+            staged.sourcePins = std::move(sourcePins);
+            staged.dependencyDevices.assign(dependencyDevices.begin(), dependencyDevices.end());
+            staged.mergePreview = true;
+            staged.changes = changedJson;
+            transactions.emplace(transactionId, std::move(staged));
             response = successResponse(id, {
-                {"transaction_id", transactionId}, {"branch", branch},
-                {"revision", result.revisionId}, {"changes", changedJson},
+                {"transaction_id", transactionId}, {"branch", targetBranch},
+                {"base_revision", targetHead}, {"preview", true}, {"merge", true},
+                {"sources", std::move(sourceMetadata)}, {"changes", changedJson},
                 {"affected_tracks", tracks}, {"warnings", Json::array()},
             });
+        } else if (method == "discard") {
+            const auto branch = stringParam(params, "branch");
+            const auto transactionId = stringParam(params, "transaction_id");
+            const auto transactionIt = transactions.find(transactionId);
+            if (transactionIt == transactions.end()) domainFault("NOT_FOUND", "staged transaction does not exist");
+            const auto stagedBranch = transactionIt->second.branch;
+            const auto baseRevision = transactionIt->second.baseRevision;
+            if (transactionIt->second.clientId != client.clientId && !client.trustedUser) {
+                domainFault("PERMISSION_DENIED", "staged transaction belongs to another client");
+            }
+            if (stagedBranch != branch) paramsFault("transaction branch does not match request branch");
+            if (params.contains("base_revision") &&
+                stringParam(params, "base_revision") != baseRevision) {
+                paramsFault("base_revision does not match the staged transaction");
+            }
+            transactions.erase(transactionIt);
+            response = successResponse(id, {{"transaction_id", transactionId}, {"branch", branch},
+                                            {"base_revision", baseRevision}, {"discarded", true}});
         } else if (method == "merge") {
             const auto sourceBranch = stringParam(params, "source_branch");
             const auto sourceRevision = stringParam(params, "source_revision");
@@ -634,8 +1320,7 @@ nlohmann::json Session::Impl::dispatch(const nlohmann::json& request,
                 domainFault("PERMISSION_DENIED", "client cannot read one of the merge branches");
             }
             if (!canMerge(client, targetBranch)) domainFault("PERMISSION_DENIED", "client cannot merge into the target branch");
-            if (!canReadRevision(client, sourceRevision) ||
-                !revisionAncestor(*repository, repository->head(sourceBranch).headRevision, sourceRevision)) {
+            if (!canReadRevisionFromBranch(client, sourceBranch, sourceRevision)) {
                 domainFault("PERMISSION_DENIED", "source_revision is not visible on the selected source branch");
             }
             const auto expectedHead = stringParam(params, "expected_head");
@@ -654,7 +1339,8 @@ nlohmann::json Session::Impl::dispatch(const nlohmann::json& request,
                        !revisionAncestor(*repository, sourceRevision, baseRevision)) {
                 paramsFault("base_revision must be a common ancestor of target and source revisions");
             }
-            if (!canReadRevision(client, baseRevision)) {
+            if (!canReadRevisionFromBranch(client, targetBranch, baseRevision) ||
+                !canReadRevisionFromBranch(client, sourceBranch, baseRevision)) {
                 domainFault("PERMISSION_DENIED", "client cannot read the merge base");
             }
             const auto base = repository->loadRevision(baseRevision);
@@ -729,15 +1415,43 @@ nlohmann::json Session::Impl::dispatch(const nlohmann::json& request,
                 {"has_more", revisions.size() > end}, {"revisions", std::move(items)},
             });
         } else if (method == "inspect") {
-            const auto branch = requestedBranch("branch");
-            const auto revision = stringParam(params, "revision", false, {});
-            if (!canRead(client, branch) ||
-                (!revision.empty() && !canReadRevision(client, revision))) {
-                domainFault("PERMISSION_DENIED", "client cannot read the requested branch or revision");
+            const auto chosen = chooseSnapshot(params);
+            const auto object = stringParam(params, "object", false, "summary");
+            Json result;
+            if (object == "tap" || object == "taps") {
+                const auto context = requireLiveTapContext(chosen);
+                const auto descriptors = options.liveInspector->live_probe_descriptors();
+                if (descriptors.size() > 16'384) domainFault("RESOURCE_LIMIT", "Live probe descriptor list exceeds its bound");
+                result = inspectLiveTapDescriptors(context, descriptors, params,
+                                                   chosen.branch, chosen.revision);
+            } else {
+                result = inspectSnapshot(chosen.project, params, chosen.branch, chosen.revision);
             }
-            const auto project = loadAuthorized(client, branch, revision);
-            response = successResponse(id, inspectSnapshot(project, params, branch,
-                revision.empty() ? project.revisionId : revision));
+            if (chosen.preview) {
+                result["preview"] = true;
+                result["base_revision"] = chosen.baseRevision;
+                result["transaction_id"] = chosen.transactionId;
+            }
+            response = successResponse(id, std::move(result));
+        } else if (method == "find") {
+            const auto chosen = chooseSnapshot(params);
+            const auto entity = stringParam(params, "entity", false, {});
+            Json result;
+            if (entity == "tap" || entity == "taps" || entity == "probe") {
+                const auto context = requireLiveTapContext(chosen);
+                const auto descriptors = options.liveInspector->live_probe_descriptors();
+                if (descriptors.size() > 16'384) domainFault("RESOURCE_LIMIT", "Live probe descriptor list exceeds its bound");
+                result = findLiveTapDescriptors(context, descriptors, params,
+                                                chosen.branch, chosen.revision);
+            } else {
+                result = findSnapshot(chosen.project, params, chosen.branch, chosen.revision);
+            }
+            if (chosen.preview) {
+                result["preview"] = true;
+                result["base_revision"] = chosen.baseRevision;
+                result["transaction_id"] = chosen.transactionId;
+            }
+            response = successResponse(id, std::move(result));
         } else if (method == "branches") {
             Json entries = Json::array();
             for (const auto& branch : repository->branches()) {
@@ -753,7 +1467,8 @@ nlohmann::json Session::Impl::dispatch(const nlohmann::json& request,
             const auto baseRevision = stringParam(params, "base_revision");
             const auto candidateRevision = stringParam(params, "candidate_revision");
             if (!canRead(client, branch)) domainFault("PERMISSION_DENIED", "client cannot read this branch");
-            if (!canReadRevision(client, baseRevision) || !canReadRevision(client, candidateRevision)) {
+            if (!canReadRevisionFromBranch(client, branch, baseRevision) ||
+                !canReadRevisionFromBranch(client, branch, candidateRevision)) {
                 domainFault("PERMISSION_DENIED", "client cannot read one of the diff revisions");
             }
             const auto offset = sizeParam(params, "offset", 0, 1'000'000);
@@ -781,29 +1496,418 @@ nlohmann::json Session::Impl::dispatch(const nlohmann::json& request,
             if (!result.ok) domainFault(result.code, result.message,
                 {{"branch", result.branch}, {"revision", result.revisionId}});
             response = successResponse(id, {{"branch", result.branch}, {"revision", result.revisionId}});
-        } else if (method == "listen" || method == "observe" ||
+        } else if (method == "tap.start") {
+            if (!options.liveInspector) domainFault("CAPABILITY_MISSING", "Live tap inspector is unavailable");
+            if (!client.trustedUser && !(client.sharedMonitor && client.audioMediaAllowed)) {
+                domainFault("PERMISSION_DENIED", "Live tap requires sharedMonitor and an audio media grant");
+            }
+            for (auto it = tapCaptures.begin(); it != tapCaptures.end();) {
+                if ((it->second.cancelRequested || it->second.ownerReleased) &&
+                    (it->second.terminalReleased ||
+                     options.liveInspector->release_live_tap_capture(it->second.liveCaptureId))) {
+                    it = tapCaptures.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            const auto branch = stringParam(params, "branch");
+            const auto revision = stringParam(params, "revision");
+            const auto sourceId = stringParam(params, "source_id");
+            const auto duration = sizeParam(params, "duration_ms", 1000, 5000);
+            if (duration == 0) paramsFault("duration_ms must be between 1 and 5000");
+            if (!canReadRevisionFromBranch(client, branch, revision)) {
+                domainFault("PERMISSION_DENIED", "client cannot monitor this branch revision");
+            }
+            const auto metadata = repository->projectMetadata();
+            const auto currentHead = repository->head(branch).headRevision;
+            if (revision != currentHead) {
+                domainFault("STALE_REVISION", "Live tap requires the exact current branch revision",
+                            {{"branch", branch}, {"requested_revision", revision},
+                             {"current_head", currentHead}});
+            }
+            const auto liveContext = options.liveInspector->active_live_tap_context();
+            const auto& graph = liveContext.graph;
+            if (graph.compiling || graph.request != graph.activeRequest ||
+                graph.activeProjectId != metadata.projectId || graph.activeBranch != branch ||
+                graph.activeRevision != revision || graph.requestedProjectId != metadata.projectId ||
+                graph.requestedBranch != branch || graph.requestedRevision != revision) {
+                domainFault("STALE_REVISION", "Live graph is not on the requested project revision");
+            }
+            const auto descriptors = options.liveInspector->live_probe_descriptors();
+            if (descriptors.size() > 16'384) {
+                domainFault("RESOURCE_LIMIT", "Live probe descriptor list exceeds its bound");
+            }
+            const bool sourcePredeclared = std::any_of(
+                descriptors.begin(), descriptors.end(), [&](const LiveProbeDescriptor& descriptor) {
+                    return descriptor.sourceId == sourceId;
+                });
+            const auto expectedSetupRequest = graph.request + (sourcePredeclared ? 0U : 1U);
+            LiveTapCaptureRequest captureRequest;
+            captureRequest.sourceId = sourceId;
+            captureRequest.expectedProjectId = metadata.projectId;
+            captureRequest.expectedBranch = branch;
+            captureRequest.expectedRevision = revision;
+            captureRequest.durationMs = static_cast<std::uint32_t>(duration);
+            std::uint64_t liveCaptureId = 0;
+            if (!options.liveInspector->begin_live_tap_capture(captureRequest, liveCaptureId)) {
+                domainFault("BUSY", "Live rejected the bounded tap capture request");
+            }
+            LiveTapCapturePage page;
+            const bool pageAvailable =
+                options.liveInspector->read_live_tap_capture(liveCaptureId, 0, 1, page);
+            const auto setupGraph = options.liveInspector->active_live_tap_context().graph;
+            if (!pageAvailable || page.status.projectId != metadata.projectId ||
+                page.status.branch != branch || page.status.revision != revision ||
+                page.status.sourceId != sourceId || setupGraph.request != expectedSetupRequest ||
+                setupGraph.requestedProjectId != metadata.projectId ||
+                setupGraph.requestedBranch != branch || setupGraph.requestedRevision != revision ||
+                setupGraph.activeProjectId != metadata.projectId ||
+                setupGraph.activeBranch != branch || setupGraph.activeRevision != revision ||
+                (setupGraph.activeRequest != graph.activeRequest &&
+                 setupGraph.activeRequest != expectedSetupRequest)) {
+                options.liveInspector->cancel_live_tap_capture(liveCaptureId);
+                TapCapture cleanup{newId("tap-cleanup"), client.clientId, metadata.projectId,
+                                   repository->root().lexically_normal().generic_string(),
+                                   branch, revision, sourceId, liveCaptureId};
+                cleanup.cancelRequested = true;
+                cleanup.cancelAccepted = true;
+                cleanup.ownerReleased = true;
+                if (!options.liveInspector->release_live_tap_capture(liveCaptureId)) {
+                    tapCaptures.emplace(cleanup.id, std::move(cleanup));
+                }
+                domainFault("STALE_REVISION", "Live graph does not match the authorized tap target");
+            }
+            const auto tapId = newId("tap");
+            TapCapture capture{tapId, client.clientId, metadata.projectId,
+                               repository->root().lexically_normal().generic_string(),
+                               branch, revision, sourceId, liveCaptureId};
+            capture.setupRequest = setupGraph.request;
+            capture.setupActiveRequest = graph.activeRequest;
+            capture.lastStatusPage = tapPageJson(tapId, 0, page);
+            if (!page.samples.empty()) capture.initialPage = capture.lastStatusPage;
+            tapCaptures.emplace(tapId, std::move(capture));
+            response = successResponse(id, {
+                {"tap_id", tapId}, {"state", tapStateName(page.status.state)},
+                {"project_id", page.status.projectId}, {"branch", page.status.branch},
+                {"revision", page.status.revision}, {"source_id", page.status.sourceId},
+            });
+        } else if (method == "tap.poll") {
+            if (!options.liveInspector) domainFault("CAPABILITY_MISSING", "Live tap inspector is unavailable");
+            const auto tapId = stringParam(params, "tap_id");
+            const auto found = tapCaptures.find(tapId);
+            if (found == tapCaptures.end() || found->second.clientId != client.clientId) {
+                domainFault("NOT_FOUND", "Live tap capture is unavailable");
+            }
+            if (found->second.ownerReleased) {
+                if (options.liveInspector->release_live_tap_capture(found->second.liveCaptureId)) {
+                    tapCaptures.erase(found);
+                }
+                domainFault("NOT_FOUND", "Live tap capture is unavailable");
+            }
+            const auto capture = found->second;
+            const auto stopCapture = [&] {
+                found->second.cancelRequested = true;
+                found->second.cancelAccepted =
+                    options.liveInspector->cancel_live_tap_capture(capture.liveCaptureId);
+                found->second.ownerReleased = true;
+                found->second.initialPage.reset();
+                if (options.liveInspector->release_live_tap_capture(capture.liveCaptureId)) {
+                    tapCaptures.erase(found);
+                }
+            };
+            if (!client.trustedUser && !(client.sharedMonitor && client.audioMediaAllowed)) {
+                stopCapture();
+                domainFault("PERMISSION_DENIED", "Live tap authorization was revoked");
+            }
+            const auto offset = sizeParam(params, "offset", 0, 262144);
+            const auto limit = sizeParam(params, "limit", 1024, 4096);
+            if (limit == 0) paramsFault("limit must be between 1 and 4096");
+            if (capture.cancelRequested) {
+                Json result = capture.lastStatusPage.value_or(Json::object());
+                if (!result.is_object()) result = Json::object();
+                const auto capturedFrames = result.value("captured_frames", std::uint64_t{0});
+                bool released = capture.terminalReleased;
+                if (!released) {
+                    released = options.liveInspector->release_live_tap_capture(capture.liveCaptureId);
+                    if (released) found->second.terminalReleased = true;
+                }
+                result["tap_id"] = tapId;
+                result["state"] = released
+                    ? (capture.cancelAccepted ? "cancelled" : "complete")
+                    : "cancelling";
+                result["done"] = released;
+                result["samples"] = Json::array();
+                result["offset"] = capturedFrames;
+                result["next_offset"] = capturedFrames;
+                result["captured_frames"] = capturedFrames;
+                result["active_overrides"] = Json::array();
+                result["active_overrides_truncated"] = false;
+                if (released) tapCaptures.erase(found);
+                else found->second.lastStatusPage = result;
+                response = successResponse(id, std::move(result));
+            } else {
+                const auto currentProject = repository->projectMetadata().projectId;
+                const auto currentRoot = repository->root().lexically_normal().generic_string();
+                const auto currentHead = repository->head(capture.branch).headRevision;
+                if (currentProject != capture.projectId || currentRoot != capture.projectRoot ||
+                    currentHead != capture.revision ||
+                    !canReadRevisionFromBranch(client, capture.branch, capture.revision)) {
+                    stopCapture();
+                    domainFault("STALE_REVISION", "Live tap target or authorization changed");
+                }
+                LiveTapCapturePage statusPage;
+                if (!options.liveInspector->read_live_tap_capture(
+                        capture.liveCaptureId, 0, 1, statusPage)) {
+                    stopCapture();
+                    domainFault("STALE_REVISION", "Live tap capture is no longer available");
+                }
+                if (statusPage.status.projectId != capture.projectId ||
+                    statusPage.status.branch != capture.branch ||
+                    statusPage.status.revision != capture.revision ||
+                    statusPage.status.sourceId != capture.sourceId) {
+                    stopCapture();
+                    domainFault("STALE_REVISION", "Live graph changed during tap capture");
+                }
+                const auto liveContext = options.liveInspector->active_live_tap_context();
+                const auto& graph = liveContext.graph;
+                const bool graphIdentityMatches =
+                    graph.request == capture.setupRequest &&
+                    graph.requestedProjectId == capture.projectId &&
+                    graph.requestedBranch == capture.branch &&
+                    graph.requestedRevision == capture.revision &&
+                    graph.activeProjectId == capture.projectId &&
+                    graph.activeBranch == capture.branch &&
+                    graph.activeRevision == capture.revision;
+                const bool graphReady = graphIdentityMatches && !graph.compiling &&
+                                        graph.activeRequest == capture.setupRequest;
+                const bool setupPreparing = graphIdentityMatches &&
+                    statusPage.status.state == LiveTapCaptureState::preparing &&
+                    graph.activeRequest == capture.setupActiveRequest;
+                const bool terminalPage =
+                    statusPage.status.state == LiveTapCaptureState::complete ||
+                    statusPage.status.state == LiveTapCaptureState::cancelled ||
+                    statusPage.status.state == LiveTapCaptureState::failed;
+                const bool setupTerminal = graphIdentityMatches && terminalPage &&
+                    (graph.activeRequest == capture.setupActiveRequest ||
+                     graph.activeRequest == capture.setupRequest);
+                if (!graphReady && !setupPreparing && !setupTerminal) {
+                    stopCapture();
+                    domainFault("STALE_REVISION", "Live tap setup or graph target changed");
+                }
+                if (setupPreparing && !graphReady && !setupTerminal) {
+                    statusPage.samples.clear();
+                    statusPage.nextOffset = offset;
+                    auto result = tapPageJson(tapId, offset, statusPage);
+                    result["done"] = false;
+                    result["next_offset"] = offset;
+                    result["samples"] = Json::array();
+                    found->second.lastStatusPage = result;
+                    response = successResponse(id, std::move(result));
+                } else {
+                    LiveTapCapturePage page;
+                    if (offset == 0 && limit == 1) {
+                        page = std::move(statusPage);
+                    } else if (!options.liveInspector->read_live_tap_capture(
+                                   capture.liveCaptureId, offset,
+                                   static_cast<std::uint32_t>(limit), page)) {
+                        stopCapture();
+                        domainFault("STALE_REVISION", "Live tap capture is no longer available");
+                    }
+                    if (page.status.projectId != capture.projectId ||
+                        page.status.branch != capture.branch ||
+                        page.status.revision != capture.revision ||
+                        page.status.sourceId != capture.sourceId) {
+                        stopCapture();
+                        domainFault("STALE_REVISION", "Live graph changed during tap capture");
+                    }
+                    const bool done = page.status.state == LiveTapCaptureState::complete ||
+                                      page.status.state == LiveTapCaptureState::cancelled ||
+                                      page.status.state == LiveTapCaptureState::failed;
+                    auto result = tapPageJson(tapId, offset, page);
+                    if (offset == 0 && page.samples.empty() && found->second.initialPage) {
+                        Json firstPage = std::move(*found->second.initialPage);
+                        found->second.initialPage.reset();
+                        const auto freshStatus = tapPageJson(tapId, 0, page);
+                        for (const auto* key : {
+                                 "state", "done", "project_id", "branch", "revision", "source_id",
+                                 "kind", "sample_rate", "first_timeline_frame",
+                                 "first_monotonic_frame", "last_timeline_frame",
+                                 "last_monotonic_frame", "loop_pass_start", "loop_pass_end",
+                                 "requested_frames", "captured_frames", "lost_frames",
+                                 "dropped_frames", "truncated", "end_reason", "active_overrides",
+                                 "active_overrides_truncated"}) {
+                            firstPage[key] = freshStatus.at(key);
+                        }
+                        firstPage["offset"] = 0;
+                        firstPage["next_offset"] = 1;
+                        firstPage["samples"] = result.at("samples");
+                        result = std::move(firstPage);
+                    } else if (offset == 0) {
+                        found->second.initialPage.reset();
+                    }
+                    const auto nextOffset = result.value("next_offset", page.nextOffset);
+                    const auto capturedFrames = page.status.capturedFrames;
+                    found->second.lastStatusPage = result;
+                    if (done && nextOffset >= capturedFrames &&
+                        options.liveInspector->release_live_tap_capture(capture.liveCaptureId)) {
+                        tapCaptures.erase(found);
+                    }
+                    response = successResponse(id, std::move(result));
+                }
+            }
+        } else if (method == "tap.cancel") {
+            if (!options.liveInspector) domainFault("CAPABILITY_MISSING", "Live tap inspector is unavailable");
+            const auto tapId = stringParam(params, "tap_id");
+            const auto found = tapCaptures.find(tapId);
+            if (found == tapCaptures.end() || found->second.clientId != client.clientId) {
+                domainFault("NOT_FOUND", "Live tap capture is unavailable");
+            }
+            if (found->second.ownerReleased) {
+                if (found->second.terminalReleased ||
+                    options.liveInspector->release_live_tap_capture(found->second.liveCaptureId)) {
+                    tapCaptures.erase(found);
+                }
+                domainFault("NOT_FOUND", "Live tap capture is unavailable");
+            }
+            auto& capture = found->second;
+            if (!capture.terminalReleased) {
+                capture.cancelRequested = true;
+                capture.initialPage.reset();
+                const auto liveId = capture.liveCaptureId;
+                capture.cancelAccepted = options.liveInspector->cancel_live_tap_capture(liveId);
+                if (options.liveInspector->release_live_tap_capture(liveId)) {
+                    capture.terminalReleased = true;
+                }
+            }
+            response = successResponse(id, {
+                {"tap_id", tapId}, {"cancelled", capture.cancelAccepted},
+                {"state", capture.cancelAccepted ? "cancelled" : "complete"},
+            });
+        } else if (method == "compare") {
+            if (!permitted(client, Permission::observe)) {
+                domainFault("PERMISSION_DENIED", "client cannot compare project observations");
+            }
+            if (!options.observations) domainFault("CAPABILITY_MISSING", "no observation job provider is installed");
+            if (boolParam(params, "audition_group", false) && !client.trustedUser) {
+                domainFault("PERMISSION_DENIED", "only trusted Studio can request an audition group");
+            }
+            const auto members = params.find("members");
+            if (members == params.end() || !members->is_array() ||
+                members->size() < 2 || members->size() > 3) {
+                paramsFault("compare members must contain two or three snapshot references");
+            }
+            Json normalized = params;
+            Json normalizedMembers = Json::array();
+            std::vector<Project> snapshots;
+            snapshots.reserve(members->size());
+            std::optional<std::uint32_t> commonRate;
+            for (const auto& member : *members) {
+                if (!member.is_object()) paramsFault("each compare member must be an object");
+                for (const auto key : {"member_id", "preview", "committed", "project", "project_json", "path"}) {
+                    if (member.contains(key)) paramsFault("compare member contains a server-owned or forbidden field");
+                }
+                const auto chosen = chooseSnapshot(member);
+                if (commonRate && *commonRate != chosen.project.sampleRate) {
+                    paramsFault("compare members must use one common native sample rate");
+                }
+                commonRate = chosen.project.sampleRate;
+                const auto memberId = newId("member");
+                Json normalizedMember{{"member_id", memberId}, {"branch", chosen.branch},
+                                      {"revision", chosen.revision}, {"preview", chosen.preview},
+                                      {"committed", !chosen.preview}};
+                if (chosen.preview) {
+                    normalizedMember["base_revision"] = chosen.baseRevision;
+                    normalizedMember["transaction_id"] = chosen.transactionId;
+                }
+                normalizedMembers.push_back(std::move(normalizedMember));
+                snapshots.push_back(chosen.project);
+            }
+            normalized["members"] = std::move(normalizedMembers);
+            auto result = options.observations->submitGroup(
+                "compare", normalized,
+                std::span<const Project>(snapshots.data(), snapshots.size()),
+                repository->root(), client);
+            response = successResponse(id, std::move(result));
+        } else if (method == "render" || method == "execute") {
+            if (!options.observations) domainFault("CAPABILITY_MISSING", "no authorized job provider is installed");
+            const bool hasAuthority = client.jobAuthority && !client.jobAuthority->revoked();
+            if (!hasAuthority) domainFault("PERMISSION_DENIED", "a current trusted job authority is required");
+            if (method == "render") {
+                if (!permitted(client, Permission::render) || !client.jobAuthority->exportAllowed()) {
+                    domainFault("PERMISSION_DENIED", "client lacks render permission or export grant");
+                }
+                const auto chosen = chooseSnapshot(params);
+                if (chosen.preview) paramsFault("render requires a committed snapshot");
+                Json normalized = params;
+                normalized["branch"] = chosen.branch;
+                normalized["revision"] = chosen.revision;
+                auto result = options.observations->submit(
+                    method, normalized, chosen.project, repository->root(), client);
+                response = successResponse(id, std::move(result));
+            } else {
+                if (!permitted(client, Permission::execute) || !client.jobAuthority->scriptAllowed()) {
+                    domainFault("PERMISSION_DENIED", "client lacks execute permission or script grant");
+                }
+                const auto branch = stringParam(params, "branch");
+                if (!canWrite(client, branch)) {
+                    domainFault("PERMISSION_DENIED", "client cannot propose operations for this branch");
+                }
+                const auto baseRevision = stringParam(params, "base_revision");
+                const auto currentHead = repository->head(branch).headRevision;
+                if (baseRevision != currentHead) {
+                    domainFault("STALE_REVISION", "execute base_revision must pin the current branch head",
+                                {{"branch", branch}, {"base_revision", baseRevision},
+                                 {"current_head", currentHead}});
+                }
+                const auto snapshot = repository->loadRevision(baseRevision);
+                auto result = options.observations->submit(
+                    method, params, snapshot, repository->root(), client);
+                response = successResponse(id, std::move(result));
+            }
+        } else if (method == "media.chunk") {
+            if (!options.observations) domainFault("CAPABILITY_MISSING", "no observation job provider is installed");
+            const bool actionGrant = client.jobAuthority && !client.jobAuthority->revoked() &&
+                ((permitted(client, Permission::render) && client.jobAuthority->exportAllowed()) ||
+                 (permitted(client, Permission::execute) && client.jobAuthority->scriptAllowed()));
+            if (!permitted(client, Permission::observe) && !actionGrant) {
+                domainFault("PERMISSION_DENIED", "client has no authorized media job scope");
+            }
+            Project jobScope;
+            jobScope.id = repository->projectMetadata().projectId;
+            auto result = options.observations->submit(
+                method, params, jobScope, repository->root(), client);
+            response = successResponse(id, std::move(result));
+        } else if (method == "listen" || method == "observe" || method == "analyze" ||
                    method == "observation.status" || method == "observation.cancel" ||
                    method == "observation.get") {
-            if (!permitted(client, Permission::observe)) domainFault("PERMISSION_DENIED", "client cannot request observations");
+            const bool controls = method == "observation.status" ||
+                                  method == "observation.cancel" ||
+                                  method == "observation.get";
+            const bool authorityControl = client.jobAuthority && !client.jobAuthority->revoked() &&
+                ((permitted(client, Permission::render) && client.jobAuthority->exportAllowed()) ||
+                 (permitted(client, Permission::execute) && client.jobAuthority->scriptAllowed()));
+            if (!permitted(client, Permission::observe) && !(controls && authorityControl)) {
+                domainFault("PERMISSION_DENIED", "client cannot request or control this observation job");
+            }
             if (!options.observations) domainFault("CAPABILITY_MISSING", "no observation job provider is installed");
             nlohmann::json result;
-            if (method == "observation.status" || method == "observation.cancel" ||
-                method == "observation.get") {
-                // Job controls are scoped by the provider's owner ID plus project identity/root,
-                // not by a branch the caller must resubmit.
+            if (controls) {
+                // Owner + project/root scope is checked by the provider; no branch is resubmitted.
                 Project jobScope;
                 jobScope.id = repository->projectMetadata().projectId;
                 result = options.observations->submit(method, params, jobScope, repository->root(), client);
             } else {
-                const auto branch = requestedBranch("branch");
-                const auto revision = stringParam(params, "revision", false, {});
-                if (!canRead(client, branch) ||
-                    (!revision.empty() && !canReadRevision(client, revision))) {
-                    domainFault("PERMISSION_DENIED", "client cannot observe this branch or revision");
+                if (method == "analyze" && params.contains("transaction_id")) {
+                    paramsFault("analyze uses committed snapshots; use a compare preview member");
                 }
-                const auto snapshot = loadAuthorized(client, branch, revision);
-                // The provider receives a detached authorized snapshot and root; it must not re-enter Session.
-                result = options.observations->submit(method, params, snapshot, repository->root(), client);
+                const auto chosen = chooseSnapshot(params);
+                if (chosen.preview) paramsFault("offline analysis does not accept staged previews");
+                Json normalized = params;
+                normalized["branch"] = chosen.branch;
+                normalized["revision"] = chosen.revision;
+                // Provider receives only the exact detached authorized snapshot; it must not re-enter Session.
+                result = options.observations->submit(
+                    method, normalized, chosen.project, repository->root(), client);
             }
             response = successResponse(id, std::move(result));
         } else {

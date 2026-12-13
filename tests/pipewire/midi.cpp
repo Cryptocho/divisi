@@ -58,6 +58,20 @@ bool reject_first_note(void* userdata, const divisi::MidiInputEvent& event) noex
     return capture_event(&target.capture, event);
 }
 
+struct RejectWatermarkCapture {
+    EventCapture capture;
+    std::atomic<std::uint64_t> watermark_rejections{};
+};
+
+bool reject_watermark(void* userdata, const divisi::MidiInputEvent& event) noexcept {
+    auto& target = *static_cast<RejectWatermarkCapture*>(userdata);
+    if (event.kind == divisi::MidiInputKind::watermark) {
+        target.watermark_rejections.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    return capture_event(&target.capture, event);
+}
+
 bool ignore_event(void*, const divisi::MidiInputEvent&) noexcept {
     return true;
 }
@@ -150,6 +164,31 @@ TEST_CASE("PipeWireMidi: rejects the reserved Live keyboard source slot") {
     CHECK_FALSE(input.start(config, ignore_event, nullptr));
     CHECK(input.state() == divisi::MidiInputState::error);
     CHECK(input.last_error() == "invalid MIDI input callback or reserved source slot");
+}
+
+TEST_CASE("PipeWireMidi: missing source startup does not fabricate capture boundaries") {
+    const char* private_server = std::getenv("DIVISI_PRIVATE_PIPEWIRE");
+    REQUIRE(private_server != nullptr);
+    REQUIRE(std::strcmp(private_server, "1") == 0);
+
+    EventCapture capture;
+    divisi::MidiInput input;
+    const divisi::MidiInputConfig config{
+        .source_id = "divisi-test-missing-midi-source",
+        .source_slot = 0,
+    };
+    (void)input.start(config, capture_event, &capture);
+    const auto stats = input.stats();
+    CHECK(stats.rejected_events == 0);
+    CHECK(stats.input_overflows == 0);
+    CHECK(stats.capture_loss_events == 0);
+    CHECK(stats.source_terminated_events == 0);
+    const auto events = captured_events(capture);
+    CHECK(std::none_of(events.begin(), events.end(), [](const auto& event) {
+        return event.kind == divisi::MidiInputKind::captureLoss ||
+               event.kind == divisi::MidiInputKind::sourceTerminated;
+    }));
+    input.stop();
 }
 
 TEST_CASE("PipeWireMidi: private software source preserves channel, packet offsets and safety") {
@@ -491,4 +530,41 @@ TEST_CASE("PipeWireMidi: source removal emits loss, panic, terminal boundary and
     CHECK(input.stats().source_terminated_events == 1);
     input.stop();
     CHECK(input.stats().source_terminated_events == 1);
+}
+
+TEST_CASE("PipeWireMidi: rejected watermarks do not count as input data overflows") {
+    const char* private_server = std::getenv("DIVISI_PRIVATE_PIPEWIRE");
+    REQUIRE(private_server != nullptr);
+    REQUIRE(std::strcmp(private_server, "1") == 0);
+    const char* sender_path = std::getenv("DIVISI_PRIVATE_MIDI_SENDER");
+    REQUIRE(sender_path != nullptr);
+    REQUIRE(sender_path[0] != '\0');
+
+    ChildProcess sender;
+    REQUIRE(start_midi_sender(sender, sender_path));
+    std::vector<divisi::MidiInputSource> sources;
+    REQUIRE(wait_for_midi_source(sources));
+    const auto source = std::find_if(sources.begin(), sources.end(), [](const auto& item) {
+        return item.name == "divisi-test-midi-source";
+    });
+    REQUIRE(source != sources.end());
+
+    RejectWatermarkCapture capture;
+    divisi::MidiInput input;
+    const divisi::MidiInputConfig config{
+        .source_id = source->name,
+        .source_slot = 12,
+    };
+    REQUIRE_MESSAGE(input.start(config, reject_watermark, &capture), input.last_error());
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (std::chrono::steady_clock::now() < deadline &&
+           capture.watermark_rejections.load(std::memory_order_acquire) == 0)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    CHECK(capture.watermark_rejections.load(std::memory_order_acquire) > 0);
+    CHECK(input.stats().rejected_events > 0);
+    CHECK(input.stats().input_overflows == 0);
+    CHECK(input.stats().capture_loss_events == 0);
+    input.stop();
+    CHECK(input.stats().input_overflows == 0);
+    sender.stop();
 }

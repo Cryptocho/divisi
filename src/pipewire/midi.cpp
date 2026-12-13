@@ -96,6 +96,7 @@ struct MidiInput::Impl {
     std::atomic<bool> stopping{};
     std::atomic<bool> terminal_sent{};
     std::atomic<bool> ever_streamed{};
+    std::atomic<bool> processed_cycle{};
     std::atomic<std::uint32_t> process_active{};
 
     LossSummary cycle_loss{};
@@ -196,7 +197,7 @@ struct MidiInput::Impl {
                     first_sequence, last_sequence);
     }
 
-    bool deliver(const MidiInputEvent& event, bool safety_event = false) noexcept {
+    bool deliver(const MidiInputEvent& event) noexcept {
         if (callback == nullptr)
             return false;
         const bool accepted = callback(callback_context, event);
@@ -204,8 +205,6 @@ struct MidiInput::Impl {
             event_count.fetch_add(1, std::memory_order_relaxed);
         } else {
             rejected_events.fetch_add(1, std::memory_order_relaxed);
-            if (safety_event)
-                input_overflows.fetch_add(1, std::memory_order_relaxed);
         }
         return accepted;
     }
@@ -254,7 +253,7 @@ struct MidiInput::Impl {
         event.lossReason = loss.reason;
         capture_loss_events.fetch_add(1, std::memory_order_relaxed);
         (void)cycle_duration;
-        (void)deliver(event, true);
+        (void)deliver(event);
     }
 
     void emit_source_terminated(MidiSourceTerminationReason reason,
@@ -267,7 +266,7 @@ struct MidiInput::Impl {
                                 cycle_start, offset, rate, clock_id);
         event.terminationReason = reason;
         source_terminated_events.fetch_add(1, std::memory_order_relaxed);
-        (void)deliver(event, true);
+        (void)deliver(event);
     }
 
 
@@ -276,7 +275,7 @@ struct MidiInput::Impl {
                        std::uint32_t clock_id) noexcept {
         const auto event = make_event(MidiInputKind::allNotesOff, channel, 123, 0,
                                       cycle_start, offset, rate, clock_id);
-        (void)deliver(event, true);
+        (void)deliver(event);
     }
 
     void panic_all_channels(std::uint64_t cycle_start, std::uint32_t offset,
@@ -290,11 +289,13 @@ struct MidiInput::Impl {
             std::min<std::uint64_t>(cycle_duration, std::numeric_limits<std::uint32_t>::max()));
         const auto event = make_event(MidiInputKind::watermark, 0, 0, 0,
                                       cycle_start, offset, rate, clock_id);
-        (void)deliver(event, true);
+        (void)deliver(event);
     }
 
     void emit_terminal(MidiSourceTerminationReason reason) noexcept {
-        if (callback == nullptr || terminal_sent.exchange(true, std::memory_order_acq_rel))
+        if (reason == MidiSourceTerminationReason::startFailure || callback == nullptr ||
+            !processed_cycle.load(std::memory_order_acquire) ||
+            terminal_sent.exchange(true, std::memory_order_acq_rel))
             return;
         wait_for_process_idle();
         const auto cycle_start = last_cycle_start.load(std::memory_order_relaxed);
@@ -319,7 +320,7 @@ struct MidiInput::Impl {
         for (std::uint8_t channel = 0; channel < 16; ++channel) {
             const auto event = make_event(MidiInputKind::allNotesOff, channel, 123, 0,
                                           end_frame, 0, rate, clock_id);
-            (void)deliver(event, true);
+            (void)deliver(event);
         }
         emit_source_terminated(reason, cycle_start, duration, rate, clock_id);
         emit_watermark(cycle_start, duration, rate, clock_id);
@@ -725,7 +726,7 @@ struct MidiInput::Impl {
             self.current_state.store(MidiInputState::error, std::memory_order_release);
             const bool was_stopping = self.stopping.exchange(true, std::memory_order_acq_rel);
             self.set_error("PipeWire negotiated a non-control MIDI format");
-            if (!was_stopping)
+            if (!was_stopping && self.ever_streamed.load(std::memory_order_acquire))
                 self.emit_terminal(MidiSourceTerminationReason::streamError);
         }
     }
@@ -801,6 +802,7 @@ struct MidiInput::Impl {
         self.last_cycle_start.store(cycle_start, std::memory_order_relaxed);
         self.last_cycle_duration.store(cycle_duration, std::memory_order_relaxed);
         self.last_source_clock_id.store(clock_id, std::memory_order_relaxed);
+        self.processed_cycle.store(true, std::memory_order_release);
         pw_buffer = pw_stream_dequeue_buffer(self.stream);
         if (pw_buffer == nullptr) {
             self.unavailable_buffers.fetch_add(1, std::memory_order_relaxed);
@@ -906,6 +908,7 @@ struct MidiInput::Impl {
         stopping.store(false, std::memory_order_relaxed);
         terminal_sent.store(false, std::memory_order_relaxed);
         ever_streamed.store(false, std::memory_order_relaxed);
+        processed_cycle.store(false, std::memory_order_relaxed);
         cycle_loss = {};
         active_cycle_start = 0;
         active_cycle_duration = 0;

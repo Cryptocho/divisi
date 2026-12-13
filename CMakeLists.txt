@@ -39,6 +39,9 @@ divisi_library(sampler src/sampler/sampler.cpp src/sampler/kit.cpp)
 
 divisi_library(audition src/audition/audition.cpp)
 
+divisi_library(script src/script/script.cpp)
+target_link_libraries(divisi_script PUBLIC nlohmann_json::nlohmann_json)
+
 divisi_library(engine src/engine/engine.cpp)
 target_link_libraries(divisi_engine PUBLIC divisi::model PRIVATE divisi::synth divisi::effects)
 
@@ -101,7 +104,7 @@ endif()
 
 set(divisi_production_targets
     divisi_model divisi_synth divisi_effects divisi_engine divisi_demo divisi_media
-    divisi_audition
+    divisi_audition divisi_script
     divisi_sampler divisi_pipewire divisi_commands divisi_journal divisi_history divisi_analysis divisi_live
     divisi_session divisi_observation divisi_gateway divisi_cli_options divisi-cli)
 if(DIVISI_BUILD_DESKTOP)
@@ -133,6 +136,7 @@ if(BUILD_TESTING)
         tests/live.cpp
         tests/analysis.cpp
         tests/audition.cpp
+        tests/script.cpp
         tests/session.cpp
         tests/observation.cpp
         tests/gateway.cpp
@@ -144,7 +148,7 @@ if(BUILD_TESTING)
         divisi::demo divisi::media divisi::pipewire divisi_cli_options Threads::Threads
         divisi::commands divisi::journal divisi::history divisi::live
         divisi::session divisi::observation divisi::gateway
-        divisi::audition
+        divisi::audition divisi::script
         divisi::analysis divisi::sampler
         LibArchive::LibArchive OpenSSL::Crypto ${divisi_sqlite_target}
     )

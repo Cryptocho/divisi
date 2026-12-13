@@ -1,11 +1,16 @@
 from __future__ import annotations
 
 import copy
-from fractions import Fraction
+import io
+import os
 import sys
+import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 EXAMPLES = ROOT / "examples"
@@ -308,6 +313,137 @@ class DropPlanningTests(unittest.TestCase):
         with self.assertRaises(drop.DropExampleError):
             drop._require_private_branch("")
 
+
+
+SYNTHETIC_GRANT = "synthetic-grant-never-print-this"
+
+
+class RecordingGateway:
+    instances: list["RecordingGateway"] = []
+
+    def __init__(self, **options: Any):
+        self.options = options
+        self.calls: list[tuple[Any, ...]] = []
+        self.__class__.instances.append(self)
+
+    def __enter__(self) -> "RecordingGateway":
+        return self
+
+    def __exit__(self, *args: Any) -> bool:
+        return False
+
+    def inspect(self, **kwargs: Any) -> dict[str, Any]:
+        self.calls.append(("inspect", kwargs))
+        if kwargs["object"] == "summary":
+            return {"branch": "main", "revision": "revision-fresh"}
+        return {"branch": "main", "revision": "revision-fresh", "data": starter_project()}
+
+    def branch(self, name: str, *, from_revision: str, private: bool) -> dict[str, Any]:
+        self.calls.append(("branch", name, from_revision, private))
+        return {"branch": name, "private": private, "head_revision": f"head-{name}"}
+
+    def edit(self, branch: str, expected_head: str, operations: Any,
+             *, label: str) -> dict[str, Any]:
+        self.calls.append(("edit", branch, expected_head, list(operations), label))
+        return {"branch": branch, "base_revision": expected_head,
+                "transaction_id": f"transaction-{branch}"}
+
+    def commit(self, branch: str, transaction_id: str, expected_head: str) -> dict[str, Any]:
+        self.calls.append(("commit", branch, transaction_id, expected_head))
+        return {"branch": branch, "revision": f"revision-{branch}"}
+
+
+class LeakingErrorGateway(RecordingGateway):
+    def inspect(self, **kwargs: Any) -> dict[str, Any]:
+        self.calls.append(("inspect", kwargs))
+        raise drop.DivisiError(
+            f"gateway-echo:{SYNTHETIC_GRANT}", data={"grant": SYNTHETIC_GRANT})
+
+
+class DropCliAuthTests(unittest.TestCase):
+    def _grant_file(self, directory: str, *, mode: int = 0o600) -> Path:
+        path = Path(directory) / "studio.grant"
+        path.write_text(SYNTHETIC_GRANT, encoding="utf-8")
+        os.chmod(path, mode)
+        return path
+
+    def test_opt_in_grant_flows_to_sdk_and_writes_only_private_candidates(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            grant_path = self._grant_file(directory)
+            stdout, stderr = io.StringIO(), io.StringIO()
+            from divisi.sdk import read_grant_file as sdk_read_grant_file
+            self.assertIs(drop.read_grant_file, sdk_read_grant_file)
+            with patch.object(drop, "read_grant_file", wraps=drop.read_grant_file) as reader, \
+                    patch.object(drop, "DivisiClient", RecordingGateway), \
+                    redirect_stdout(stdout), redirect_stderr(stderr):
+                result = drop.main([
+                    "--client-identity", "studio-drop-example",
+                    "--grant-file", str(grant_path), "--with-ab", "--prefix", "harbor",
+                ])
+            reader.assert_called_once_with(str(grant_path))
+            self.assertEqual(result, 0)
+            client = RecordingGateway.instances[-1]
+            self.assertEqual(client.options["client_identity"], "studio-drop-example")
+            self.assertEqual(client.options["grant"], SYNTHETIC_GRANT)
+            self.assertEqual(client.options["capabilities"], {
+                "audio": False, "image": False,
+                "structured_data": True, "local_file_refs": False,
+            })
+            self.assertNotIn(SYNTHETIC_GRANT, stdout.getvalue() + stderr.getvalue())
+            self.assertTrue(all(SYNTHETIC_GRANT not in repr(call) for call in client.calls))
+
+            branches = [call for call in client.calls if call[0] == "branch"]
+            self.assertEqual([call[1] for call in branches],
+                             ["drop-harbor-base", "drop-harbor-A", "drop-harbor-B"])
+            self.assertTrue(all(call[3] is True for call in branches))
+            inspections = [call for call in client.calls if call[0] == "inspect"]
+            self.assertTrue(inspections)
+            self.assertTrue(all(call[1]["branch"] == "main" for call in inspections))
+            writes = [call for call in client.calls if call[0] in {"edit", "commit"}]
+            self.assertTrue(writes)
+            self.assertTrue(all(call[1] != "main" for call in writes))
+            self.assertFalse(any(call[0] in {"media", "execute", "merge"}
+                                 for call in client.calls))
+
+    def test_legacy_mode_keeps_empty_grant_and_prefix_independent_identity(self) -> None:
+        RecordingGateway.instances.clear()
+        stdout = io.StringIO()
+        with patch.object(drop, "DivisiClient", RecordingGateway), redirect_stdout(stdout):
+            result = drop.main(["--prefix", "harbor"])
+        self.assertEqual(result, 0)
+        client = RecordingGateway.instances[-1]
+        self.assertEqual(client.options["grant"], "")
+        self.assertRegex(client.options["client_identity"], r"^production-drop-[0-9a-f]{12}$")
+        self.assertNotEqual(client.options["client_identity"], "production-drop-harbor")
+        self.assertIn("drop-harbor-base", stdout.getvalue())
+
+    def test_auth_fails_closed_and_gateway_errors_cannot_echo_grants(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            unsafe_path = self._grant_file(directory, mode=0o644)
+            for argv in (
+                ["--client-identity", "studio-drop-example"],
+                ["--grant-file", str(unsafe_path)],
+                ["--client-identity", "studio-drop-example", "--grant-file", str(unsafe_path)],
+                ["--grant", SYNTHETIC_GRANT],
+            ):
+                with self.subTest(argv=argv):
+                    stderr = io.StringIO()
+                    with patch.object(drop, "DivisiClient") as client, redirect_stderr(stderr):
+                        result = drop.main(argv)
+                    self.assertEqual(result, 2)
+                    client.assert_not_called()
+                    self.assertNotIn(SYNTHETIC_GRANT, stderr.getvalue())
+
+            safe_path = self._grant_file(directory)
+            stderr = io.StringIO()
+            with patch.object(drop, "DivisiClient", LeakingErrorGateway), redirect_stderr(stderr):
+                result = drop.main([
+                    "--client-identity", "studio-drop-example",
+                    "--grant-file", str(safe_path),
+                ])
+            self.assertEqual(result, 3)
+            self.assertNotIn(SYNTHETIC_GRANT, stderr.getvalue())
+            self.assertNotIn("gateway-echo", stderr.getvalue())
 
 
 def starter_project() -> dict[str, Any]:

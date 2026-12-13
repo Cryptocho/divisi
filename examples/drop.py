@@ -28,7 +28,7 @@ _PYTHON = _REPOSITORY / "python"
 if str(_PYTHON) not in sys.path:
     sys.path.insert(0, str(_PYTHON))
 
-from divisi.sdk import DivisiClient, DivisiError  # noqa: E402
+from divisi.sdk import DivisiClient, DivisiError, read_grant_file  # noqa: E402
 
 
 MAIN_BRANCH = "main"
@@ -747,16 +747,34 @@ def _inspect_start(client: DivisiClient, token: str) -> tuple[DropContext, Mappi
     return _verify_clean_project(project, revision, token), project
 
 
-def run(*, socket_path: str | None, with_ab: bool, prefix: str | None = None) -> int:
+def _client_auth(client_identity: str | None, grant_file: str | None) -> tuple[str, str]:
+    if client_identity is None and grant_file is None:
+        # Legacy socket mode is intentionally ungranted; this identity is
+        # random and independent of the recipe's --prefix branch names.
+        return f"production-drop-{uuid.uuid4().hex[:12]}", ""
+    if client_identity is None or grant_file is None:
+        raise DropExampleError("--client-identity 与 --grant-file 必须同时提供，或同时省略。")
+    if not client_identity.strip():
+        raise DropExampleError("--client-identity 不能为空。")
+    try:
+        grant = read_grant_file(grant_file)
+    except (OSError, ValueError):
+        raise DropExampleError("授权文件不可读或不符合 owner-only 权限要求；未连接 Gateway。") from None
+    return client_identity, grant
+
+
+def run(*, socket_path: str | None, with_ab: bool, prefix: str | None = None,
+        client_identity: str | None = None, grant_file: str | None = None) -> int:
     token = prefix or uuid.uuid4().hex[:10]
     if not token.replace("-", "").isalnum():
         raise DropExampleError("--prefix 只允许字母、数字与连字符。")
-    identity = f"production-drop-{token}"
-    # No grant is read or requested; no audio/image/monitor observation is used.
+    identity, grant = _client_auth(client_identity, grant_file)
+    # Explicit empty grant is deliberate when the paired opt-in flags are absent.
+    # This recipe never requests audio/image or reads hidden credential sources.
     with DivisiClient(
         socket_path=socket_path,
         client_identity=identity,
-        grant="",
+        grant=grant,
         capabilities={"audio": False, "image": False,
                       "structured_data": True, "local_file_refs": False},
         timeout=30.0,
@@ -793,30 +811,52 @@ def run(*, socket_path: str | None, with_ab: bool, prefix: str | None = None) ->
     return 0
 
 
+class _SafeArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:
+        raise DropExampleError("命令行参数无效；为保护凭据，不显示原始参数。")
+
+
 def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        description="从 GUI 新建且仅装入内置 Drop 鼓架的工程，生成私有可编辑 Drop 候选。")
+    help_text = """Studio setup and least privilege:
+  In Studio, create a fresh 48 kHz / 120 BPM / 4/4 project and add only the
+  built-in Drop drum kit. Leave the project empty (no clips or notes).
+  Issue the host grant to the exact --client-identity name. Allow only reading
+  main and creating private branches; do not allow main writes, merges, media,
+  or execution. This example reads main and writes only private base/A/B branches.
+  It never imports media, requests audio/images, executes project code, or merges.
+  Supply --client-identity and an owner-only --grant-file together; inline grants
+  are not accepted. Without both, an independent random identity and explicit
+  empty grant are used for intentional legacy --socket mode. --prefix affects
+  only project/branch names, never the client identity."""
+    parser = _SafeArgumentParser(
+        description="从 Studio 新建且仅装入内置 Drop 鼓架的工程，生成私有可编辑 Drop 候选。",
+        epilog=help_text,
+        formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--socket", help="本机 Divisi Gateway 绝对 Unix socket；默认读取 DIVISI_SOCKET。")
+    parser.add_argument("--client-identity", metavar="NAME",
+                        help="与 Studio 发放的 grant 绑定的身份名；必须与 --grant-file 配对。")
+    parser.add_argument("--grant-file", metavar="PATH",
+                        help="owner-only UTF-8 grant 文件；由 SDK 安全读取，不接受内联 token。")
     parser.add_argument("--with-ab", action="store_true",
                         help="在共同基线之外创建私有 A（上层 Saw）与 B（Filter）子候选。")
-    parser.add_argument("--prefix", help="测试/复现用唯一 ID 前缀；只能含字母、数字、连字符。")
+    parser.add_argument("--prefix", help="项目/分支复现用 ID 前缀；只能含字母、数字、连字符，与身份无关。")
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    args = _parser().parse_args(argv)
     try:
-        return run(socket_path=args.socket, with_ab=args.with_ab, prefix=args.prefix)
+        args = _parser().parse_args(argv)
+        return run(socket_path=args.socket, with_ab=args.with_ab, prefix=args.prefix,
+                   client_identity=args.client_identity, grant_file=args.grant_file)
     except DropExampleError as exc:
         print(f"安全中止：{exc}", file=sys.stderr)
         return 2
-    except DivisiError as exc:
-        code = f" [{exc.code}]" if exc.code is not None else ""
-        print(f"Gateway 请求失败{code}：{exc}", file=sys.stderr)
+    except DivisiError:
+        print("Gateway 请求失败；为避免回显敏感信息，原始错误已隐藏。", file=sys.stderr)
         print("未向 main 写入；如已创建私有分支，请在 Studio 中人工检查。", file=sys.stderr)
         return 3
-    except (OSError, ValueError) as exc:
-        print(f"无法连接或请求参数无效：{exc}", file=sys.stderr)
+    except (OSError, ValueError):
+        print("本地授权文件、连接或请求参数无效；原始错误已隐藏。", file=sys.stderr)
         print("请确认 GUI 工程服务正在运行，并检查 DIVISI_SOCKET / --socket。", file=sys.stderr)
         return 4
 

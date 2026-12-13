@@ -13,6 +13,7 @@ Rectangle {
     property bool flat: false
     property bool solid: false
     property bool alignLeft: false
+    property bool takeFocusOnPress: true
     property int pixels: 13
     property int glyphSize: 17
     readonly property bool hovered: mouse.containsMouse
@@ -57,7 +58,7 @@ Rectangle {
         anchors.fill: parent
         hoverEnabled: true
         cursorShape: Qt.PointingHandCursor
-        onPressed: root.forceActiveFocus(Qt.MouseFocusReason)
+        onPressed: if (root.takeFocusOnPress) root.forceActiveFocus(Qt.MouseFocusReason)
         onClicked: root.clicked()
     }
     ToolTip.visible: hovered && !mouse.pressed && hint !== ''

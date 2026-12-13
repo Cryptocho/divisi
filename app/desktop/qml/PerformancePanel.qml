@@ -259,6 +259,7 @@ Item {
                 Pad {
                     id: captureToggle
                     objectName: 'performance.keyboard.capture'
+                    takeFocusOnPress: false
                     anchors.verticalCenter: parent.verticalCenter
                     label: keyboard.captureEnabled ? '键盘输入已启用' : '电脑键盘输入'
                     icon: 'keys'; checked: keyboard.keyboardActive; accent: root.accent

@@ -37,6 +37,7 @@ struct RecordingLiveSink final : divisi::LiveSink {
     std::vector<std::string> masterTrackIds;
     std::vector<std::vector<std::pair<std::string, std::uint32_t>>> deviceAlgorithmVersions;
     bool acceptPublications{true};
+    bool throwOnPublication{false};
     bool publish_committed_snapshot(divisi::LiveCommittedSnapshot snapshot) override {
         publications.emplace_back(snapshot.branch, snapshot.revision);
         projectIds.push_back(snapshot.project ? snapshot.project->id : std::string{});
@@ -55,6 +56,7 @@ struct RecordingLiveSink final : divisi::LiveSink {
             }
         }
         deviceAlgorithmVersions.push_back(std::move(versions));
+        if (throwOnPublication) throw std::runtime_error("test Live sink exception");
         return acceptPublications;
     }
     bool parameter_gesture_begin(const divisi::LiveParameterGesture&) noexcept override { return true; }
@@ -1934,6 +1936,245 @@ TEST_CASE("P2 audio clip import preserves source frames, clones history/assets, 
     CHECK(undone.clips.empty());
     CHECK(undone.assets.empty());
     CHECK(undone.tracks.size() == 1); // the Master is retained; imported audio track is one undo
+}
+
+TEST_CASE("Session defers Live until trusted handoff and reopens a cloned preferred branch") {
+    ScratchRepository sourceScratch("session-deferred-source");
+    ScratchRepository cloneScratch("session-deferred-clone");
+    RecordingLiveSink sourceLive;
+    auto sourceOptions = testOptions();
+    sourceOptions.live = &sourceLive;
+    sourceOptions.deferInitialLivePublication = true;
+    sourceOptions.preferredBranch = "ignored-on-create";
+    sourceOptions.preferredProjectId = "divisi.m1.demo";
+    auto source = divisi::Session::createDemo(sourceScratch.root, sourceOptions);
+    const auto trusted = divisi::ClientContext::trustedStudio();
+    const auto projectId = source->state(trusted).projectId;
+    CHECK(source->state(trusted).activeBranch == "main");
+    CHECK(sourceLive.publications.empty());
+
+    const auto base = source->state(trusted).headRevision;
+    const auto branchCreated = rpc(*source, "branch", {
+        {"name", "drop-base"}, {"source_branch", "main"}, {"from_revision", base},
+        {"idempotency_key", "deferred-drop-base-branch"},
+    }, trusted, "deferred-drop-base-branch");
+    REQUIRE(branchCreated.contains("result"));
+    REQUIRE(source->selectBranch("drop-base", trusted).ok);
+    const auto selectedRevision = commitEdit(*source, trusted, "drop-base", base,
+        Json::array({{{"op", "parameter.set"},
+            {"target", "demo.chord_bus.filter/cutoff"}, {"value", 6'400.0}, {"unit", "Hz"}}}),
+        "deferred-drop-base-edit");
+    CHECK(source->state(trusted).activeBranch == "drop-base");
+    CHECK(sourceLive.publications.empty());
+
+    const auto saved = source->saveAs(cloneScratch.root, trusted, true);
+    REQUIRE(saved.ok);
+    CHECK(saved.branch == "drop-base");
+    CHECK(saved.revisionId == selectedRevision);
+    CHECK(source->branches(trusted).size() == 2);
+    CHECK(sourceLive.publications.empty());
+    source.reset();
+
+    RecordingLiveSink reopenedLive;
+    auto reopenOptions = testOptions();
+    reopenOptions.live = &reopenedLive;
+    reopenOptions.deferInitialLivePublication = true;
+    reopenOptions.preferredBranch = "drop-base";
+    reopenOptions.preferredProjectId = projectId;
+    auto reopened = divisi::Session::open(cloneScratch.root, reopenOptions);
+    const auto reopenedState = reopened->state(trusted);
+    CHECK(reopenedState.projectId == projectId);
+    CHECK(reopenedState.activeBranch == "drop-base");
+    CHECK(reopenedState.headRevision == selectedRevision);
+    CHECK(reopenedLive.publications.empty());
+    const auto copiedBranches = reopened->branches(trusted);
+    CHECK(copiedBranches.size() == 2);
+    CHECK(std::any_of(copiedBranches.begin(), copiedBranches.end(),
+        [](const auto& branch) { return branch.name == "main"; }));
+    CHECK(std::any_of(copiedBranches.begin(), copiedBranches.end(),
+        [](const auto& branch) { return branch.name == "drop-base"; }));
+
+    const auto selectedProject = reopened->snapshot(trusted);
+    const auto mainProject = reopened->snapshot(trusted, "main");
+    const auto* selectedCutoff = divisi::findParameter(
+        selectedProject, {"demo.chord_bus.filter", "cutoff"});
+    const auto* mainCutoff = divisi::findParameter(
+        mainProject, {"demo.chord_bus.filter", "cutoff"});
+    REQUIRE(selectedCutoff != nullptr);
+    REQUIRE(mainCutoff != nullptr);
+    CHECK(*selectedCutoff == doctest::Approx(6'400.0));
+    CHECK(*mainCutoff != doctest::Approx(6'400.0));
+
+    divisi::ClientContext untrusted;
+    untrusted.clientId = "untrusted-handoff";
+    CHECK(reopened->activateDeferredLivePublication(untrusted).code == "PERMISSION_DENIED");
+    CHECK(reopenedLive.publications.empty());
+    const auto activated = reopened->activateDeferredLivePublication(trusted);
+    REQUIRE(activated.ok);
+    CHECK(activated.branch == "drop-base");
+    CHECK(activated.revisionId == selectedRevision);
+    REQUIRE(reopenedLive.publications.size() == 1);
+    CHECK(reopenedLive.publications.front().first == "drop-base");
+    CHECK(reopenedLive.publications.front().second == selectedRevision);
+    CHECK(reopenedLive.projectIds.front() == projectId);
+    CHECK(reopened->activateDeferredLivePublication(trusted).ok);
+    CHECK(reopenedLive.publications.size() == 1);
+    reopened.reset();
+
+    RecordingLiveSink mismatchedProjectLive;
+    auto mismatchedProjectOptions = testOptions();
+    mismatchedProjectOptions.live = &mismatchedProjectLive;
+    mismatchedProjectOptions.deferInitialLivePublication = true;
+    mismatchedProjectOptions.preferredBranch = "drop-base";
+    mismatchedProjectOptions.preferredProjectId = "stale-project-id";
+    auto mismatchedProject = divisi::Session::open(cloneScratch.root, mismatchedProjectOptions);
+    CHECK(mismatchedProject->state(trusted).activeBranch == "main");
+    CHECK(mismatchedProjectLive.publications.empty());
+    mismatchedProject.reset();
+
+    RecordingLiveSink missingBranchLive;
+    auto missingBranchOptions = testOptions();
+    missingBranchOptions.live = &missingBranchLive;
+    missingBranchOptions.deferInitialLivePublication = true;
+    missingBranchOptions.preferredBranch = "missing-candidate";
+    missingBranchOptions.preferredProjectId = projectId;
+    auto missingBranch = divisi::Session::open(cloneScratch.root, missingBranchOptions);
+    CHECK(missingBranch->state(trusted).activeBranch == "main");
+    CHECK(missingBranchLive.publications.empty());
+    missingBranch.reset();
+
+    ScratchRepository newScratch("session-new-deferred");
+    RecordingLiveSink newLive;
+    auto newOptions = testOptions();
+    newOptions.live = &newLive;
+    newOptions.deferInitialLivePublication = true;
+    newOptions.preferredBranch = "drop-base";
+    newOptions.preferredProjectId = projectId;
+    auto created = divisi::Session::createNew(
+        newScratch.root, divisi::make_demo_project(), newOptions);
+    CHECK(created->state(trusted).activeBranch == "main");
+    CHECK(newLive.publications.empty());
+    const auto newActivation = created->activateDeferredLivePublication(trusted);
+    REQUIRE(newActivation.ok);
+    CHECK(newActivation.branch == "main");
+    CHECK(newLive.publications.size() == 1);
+
+    RecordingLiveSink defaultLive;
+    auto defaultOptions = testOptions();
+    defaultOptions.live = &defaultLive;
+    auto defaultOpen = divisi::Session::open(cloneScratch.root, defaultOptions);
+    REQUIRE(defaultLive.publications.size() == 1);
+    CHECK(defaultLive.publications.front().first == "main");
+}
+
+TEST_CASE("Session activation failures stay deferred, preserve causes, and recover after reentrant observers") {
+    ScratchRepository scratch("session-deferred-recovery");
+    RecordingLiveSink live;
+    live.acceptPublications = false;
+    auto options = testOptions();
+    options.live = &live;
+    options.deferInitialLivePublication = true;
+    auto session = divisi::Session::createDemo(scratch.root, options);
+    const auto trusted = divisi::ClientContext::trustedStudio();
+    const auto initialRevision = session->state(trusted).headRevision;
+    bool reentered = false;
+    std::string reentrantRevision;
+    const auto reentrantObserver = session->subscribe([&](const divisi::SessionEvent& event) {
+        if (reentered || event.kind != divisi::SessionEventKind::requestFailed ||
+            event.code != "LIVE_PUBLISH_REJECTED") return;
+        reentered = true;
+        reentrantRevision = commitEdit(*session, trusted, "main", initialRevision,
+            Json::array({{{"op", "parameter.set"},
+                {"target", "demo.chord_bus.filter/cutoff"}, {"value", 5'600.0}, {"unit", "Hz"}}}),
+            "activation-reentrant-edit");
+    });
+    const auto throwingObserver = session->subscribe([](const divisi::SessionEvent& event) {
+        if (event.kind == divisi::SessionEventKind::requestFailed &&
+            event.code == "LIVE_PUBLISH_REJECTED") {
+            throw std::runtime_error("test observer exception");
+        }
+    });
+
+    const auto rejected = session->activateDeferredLivePublication(trusted);
+    CHECK_FALSE(rejected.ok);
+    CHECK(rejected.code == "LIVE_PUBLISH_REJECTED");
+    CHECK_FALSE(rejected.message.empty());
+    CHECK(rejected.revisionId == initialRevision);
+    CHECK(reentered);
+    CHECK_FALSE(reentrantRevision.empty());
+    CHECK(session->state(trusted).headRevision == reentrantRevision);
+    REQUIRE(live.publications.size() == 1);
+
+    live.throwOnPublication = true;
+    const auto threw = session->activateDeferredLivePublication(trusted);
+    CHECK_FALSE(threw.ok);
+    CHECK(threw.code == "LIVE_PUBLISH_FAILED");
+    CHECK(threw.message == "test Live sink exception");
+    CHECK(session->state(trusted).headRevision == reentrantRevision);
+    CHECK(live.publications.size() == 2);
+
+    live.throwOnPublication = false;
+    live.acceptPublications = true;
+    const auto recovered = session->activateDeferredLivePublication(trusted);
+    REQUIRE(recovered.ok);
+    CHECK(recovered.branch == "main");
+    CHECK(recovered.revisionId == reentrantRevision);
+    REQUIRE(live.publications.size() == 3);
+    CHECK(live.publications.back().second == reentrantRevision);
+    session->unsubscribe(reentrantObserver);
+    session->unsubscribe(throwingObserver);
+}
+
+TEST_CASE("Session missing-asset activation reports repairable error and offline sessions remain editable") {
+    ScratchRepository scratch("session-deferred-missing-asset");
+    auto source = writeTestWav(scratch.root.parent_path(),
+        scratch.root.filename().string() + "-source", 44'100, 44'100);
+    RecordingLiveSink live;
+    auto options = testOptions();
+    options.live = &live;
+    options.deferInitialLivePublication = true;
+    auto session = divisi::Session::createNew(scratch.root, divisi::Project{}, options);
+    const auto trusted = divisi::ClientContext::trustedStudio();
+    divisi::AudioClipImportRequest request;
+    request.sourcePath = source.path;
+    request.branch = "main";
+    request.expectedHead = session->state(trusted).headRevision;
+    request.start = divisi::MusicalTime{1, 1};
+    const auto imported = session->importAudioClip(trusted, request);
+    REQUIRE(imported.ok);
+    const auto importedHead = session->state(trusted).headRevision;
+    const auto managedAsset = session->assetRoot() / imported.contentHash;
+    REQUIRE(std::filesystem::exists(managedAsset));
+    CHECK(live.publications.empty());
+    REQUIRE(std::filesystem::remove(managedAsset));
+
+    const auto missing = session->activateDeferredLivePublication(trusted);
+    CHECK_FALSE(missing.ok);
+    CHECK(missing.code == "ASSET_LOAD_FAILED");
+    CHECK_FALSE(missing.message.empty());
+    CHECK(session->state(trusted).headRevision == importedHead);
+    CHECK(session->snapshot(trusted).clips.size() == 1);
+    CHECK(live.publications.empty());
+    std::filesystem::copy_file(source.path, managedAsset,
+        std::filesystem::copy_options::overwrite_existing);
+    const auto resolved = session->activateDeferredLivePublication(trusted);
+    REQUIRE(resolved.ok);
+    CHECK(resolved.revisionId == importedHead);
+    CHECK(live.publications.size() == 1);
+
+    ScratchRepository offlineScratch("session-offline-deferred");
+    auto offlineOptions = testOptions();
+    offlineOptions.deferInitialLivePublication = true;
+    auto offline = divisi::Session::createNew(
+        offlineScratch.root, divisi::make_demo_project(), offlineOptions);
+    const auto offlineBase = offline->state(trusted).headRevision;
+    CHECK(offline->activateDeferredLivePublication(trusted).code == "CAPABILITY_MISSING");
+    const auto edited = commitEdit(*offline, trusted, "main", offlineBase,
+        Json::array({{{"op", "parameter.set"},
+            {"target", "demo.chord_bus.filter/cutoff"}, {"value", 7'200.0}, {"unit", "Hz"}}}),
+        "offline-edit-without-live");
+    CHECK(offline->state(trusted).headRevision == edited);
+    CHECK(edited != offlineBase);
 }
 
 TEST_CASE("P2 asset status survives reopen; missing same-hash relink and confirmed replacement are safe") {

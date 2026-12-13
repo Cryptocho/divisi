@@ -121,10 +121,19 @@ ObservationProvider::auditionGroup(std::string_view jobId, const ClientContext& 
 
 Session::Impl::Impl(Repository repo, SessionOptions sessionOptions)
     : repository(std::make_unique<Repository>(std::move(repo))),
-      options(std::move(sessionOptions)), ownerThread(std::this_thread::get_id()) {
+      options(std::move(sessionOptions)),
+      initialLivePublicationActivated(!options.deferInitialLivePublication),
+      ownerThread(std::this_thread::get_id()) {
     const auto metadata = repository->projectMetadata();
     activeBranch = metadata.defaultBranch.empty() ? "main" : metadata.defaultBranch;
-    for (const auto& branch : repository->branches()) {
+    const auto branches = repository->branches();
+    if (!options.preferredBranch.empty() && !options.preferredProjectId.empty() &&
+        options.preferredProjectId == metadata.projectId) {
+        const auto preferred = std::find_if(branches.begin(), branches.end(),
+            [&](const BranchInfo& branch) { return branch.name == options.preferredBranch; });
+        if (preferred != branches.end()) activeBranch = preferred->name;
+    }
+    for (const auto& branch : branches) {
         std::vector<RevisionInfo> ancestry;
         auto current = branch.headRevision;
         while (!current.empty()) {
@@ -408,28 +417,62 @@ void Session::Impl::notifyPending() {
     }
 }
 
-void Session::Impl::publish(std::string_view branch, std::string_view revision,
-                            const Project& project) {
-    if (!options.live || branch != activeBranch) return;
+bool Session::Impl::publish(std::string_view branch, std::string_view revision,
+                            const Project& project, bool allowDeferredActivation,
+                            std::string* failureCode, std::string* failureMessage) {
+    const auto fail = [&](std::string code, std::string message) {
+        if (failureCode) *failureCode = code;
+        if (failureMessage) *failureMessage = message;
+        try {
+            queueEvent({SessionEventKind::requestFailed, {}, std::string(branch),
+                        std::string(revision), {}, {}, 0, std::move(code), std::move(message)});
+        } catch (...) {
+            // Reporting failure must not turn an already durable edit into an exception.
+        }
+        return false;
+    };
+    if (!options.live) {
+        return allowDeferredActivation
+            ? fail("CAPABILITY_MISSING", "no Live sink is installed") : true;
+    }
+    if (branch != activeBranch) {
+        return allowDeferredActivation
+            ? fail("STALE", "active branch changed before Live handoff") : true;
+    }
+    if (options.deferInitialLivePublication && !initialLivePublicationActivated &&
+        !allowDeferredActivation) return true;
+
     std::string assetError;
-    const auto decoded = loadAssets(project, &assetError);
+    std::shared_ptr<const DecodedAssets> decoded;
+    try {
+        decoded = loadAssets(project, &assetError);
+    } catch (const std::exception& error) {
+        return fail("ASSET_LOAD_FAILED", error.what());
+    } catch (...) {
+        return fail("ASSET_LOAD_FAILED", "asset loading failed with an unknown exception");
+    }
     if (!decoded) {
-        queueEvent({SessionEventKind::requestFailed, {}, std::string(branch),
-                    std::string(revision), {}, {}, 0, "ASSET_LOAD_FAILED", assetError});
-        return;
+        return fail("ASSET_LOAD_FAILED", assetError.empty()
+            ? "project assets could not be resolved" : std::move(assetError));
     }
-    auto immutable = std::make_shared<const Project>(project);
-    LiveCommittedSnapshot snapshot;
-    snapshot.project = std::move(immutable);
-    snapshot.branch = std::string(branch);
-    snapshot.revision = std::string(revision);
-    snapshot.compileOptions.assets = make_audio_asset_views(*decoded);
-    snapshot.compileOptions.assetOwner = decoded;
-    if (!options.live->publish_committed_snapshot(std::move(snapshot))) {
-        queueEvent({SessionEventKind::requestFailed, {}, std::string(branch),
-                    std::string(revision), {}, {}, 0, "LIVE_PUBLISH_REJECTED",
-                    "Live sink rejected the committed snapshot; durable history is unchanged"});
+    try {
+        auto immutable = std::make_shared<const Project>(project);
+        LiveCommittedSnapshot snapshot;
+        snapshot.project = std::move(immutable);
+        snapshot.branch = std::string(branch);
+        snapshot.revision = std::string(revision);
+        snapshot.compileOptions.assets = make_audio_asset_views(*decoded);
+        snapshot.compileOptions.assetOwner = decoded;
+        if (!options.live->publish_committed_snapshot(std::move(snapshot))) {
+            return fail("LIVE_PUBLISH_REJECTED",
+                "Live sink rejected the committed snapshot; durable history is unchanged");
+        }
+    } catch (const std::exception& error) {
+        return fail("LIVE_PUBLISH_FAILED", error.what());
+    } catch (...) {
+        return fail("LIVE_PUBLISH_FAILED", "Live sink failed with an unknown exception");
     }
+    return true;
 }
 
 std::pair<std::string, std::uint64_t> Session::Impl::generationFor(
@@ -578,6 +621,8 @@ SessionResult Session::Impl::commitCandidate(const ClientContext& client,
 std::unique_ptr<Session> Session::createNew(const std::filesystem::path& root,
                                             Project initialProject,
                                             SessionOptions options) {
+    options.preferredBranch.clear();
+    options.preferredProjectId.clear();
     if (initialProject.id.empty()) initialProject.id = freshProjectId();
     if (initialProject.name.empty()) initialProject.name = "Untitled";
     initialProject.revisionId.clear();
@@ -671,6 +716,89 @@ std::filesystem::path Session::projectRoot() const {
 std::filesystem::path Session::assetRoot() const {
     impl_->requireOwnerThread();
     return impl_->repository->root() / "assets";
+}
+
+SessionResult Session::activateDeferredLivePublication(const ClientContext& client) {
+    impl_->requireOwnerThread();
+    if (!client.trustedUser) {
+        return failure("PERMISSION_DENIED", "only trusted Studio may activate the Live graph");
+    }
+    if (!impl_->options.live) {
+        return failure("CAPABILITY_MISSING", "no Live sink is installed");
+    }
+    if (impl_->initialLivePublicationAttemptInProgress &&
+        !impl_->initialLivePublicationActivated) {
+        return failure("ACTIVATION_IN_PROGRESS", "Live handoff activation is already in progress");
+    }
+
+    const auto branch = impl_->activeBranch;
+    std::string revision;
+    const auto resultFor = [&](SessionResult result) {
+        result.branch = branch;
+        result.revisionId = revision;
+        return result;
+    };
+    const auto success = [&] {
+        SessionResult result;
+        result.ok = true;
+        return resultFor(std::move(result));
+    };
+    const auto alreadyActivated = !impl_->options.deferInitialLivePublication ||
+                                 impl_->initialLivePublicationActivated;
+    if (alreadyActivated) {
+        try {
+            revision = impl_->repository->head(branch).headRevision;
+            return success();
+        } catch (const std::exception& error) {
+            return resultFor(failure("BRANCH_READ_FAILED", error.what()));
+        } catch (...) {
+            return resultFor(failure("BRANCH_READ_FAILED", "could not read the active branch head"));
+        }
+    }
+
+    impl_->initialLivePublicationAttemptInProgress = true;
+    struct AttemptReset {
+        Impl& impl;
+        ~AttemptReset() { impl.initialLivePublicationAttemptInProgress = false; }
+    } reset{*impl_};
+    const auto notifySafely = [&]() noexcept {
+        try {
+            impl_->notifyPending();
+        } catch (...) {
+            // Observer delivery cannot change the Live handoff result.
+        }
+    };
+    try {
+        const auto head = impl_->repository->head(branch);
+        revision = head.headRevision;
+        const auto project = impl_->repository->loadRevision(revision);
+        const auto validation = validate(project);
+        if (!validation.ok()) {
+            return resultFor(failure("INVALID_PROJECT",
+                "current branch head failed project validation"));
+        }
+        std::string publishErrorCode;
+        std::string publishErrorMessage;
+        const bool accepted = impl_->publish(branch, revision, project, true,
+                                              &publishErrorCode, &publishErrorMessage);
+        if (!accepted) {
+            auto result = failure(
+                publishErrorCode.empty() ? "LIVE_PUBLISH_REJECTED" : publishErrorCode,
+                publishErrorMessage.empty()
+                    ? "Live sink did not accept the selected branch head"
+                    : std::move(publishErrorMessage));
+            notifySafely();
+            return resultFor(std::move(result));
+        }
+        impl_->initialLivePublicationActivated = true;
+        notifySafely();
+        return success();
+    } catch (const std::exception& error) {
+        return resultFor(failure("ACTIVATION_FAILED", error.what()));
+    } catch (...) {
+        return resultFor(failure("ACTIVATION_FAILED",
+            "Live handoff activation failed with an unknown exception"));
+    }
 }
 
 bool Session::hasLiveTapInspector() const noexcept {

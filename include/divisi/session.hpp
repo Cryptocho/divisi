@@ -250,6 +250,11 @@ struct SessionOptions {
     /// Optional compiler hook for test/integration injection. Returning an error
     /// rejects candidate before any staged or durable state changes; absent uses Engine::compile.
     std::function<std::optional<std::string>(const Project&)> compileCandidate;
+    /// Host handoff controls. Preferences are honored only by open() when both
+    /// project ID and existing branch match; deferred publication never changes history.
+    bool deferInitialLivePublication{false};
+    std::string preferredBranch;
+    std::string preferredProjectId;
 };
 
 
@@ -286,6 +291,9 @@ public:
     [[nodiscard]] SessionState state(const ClientContext& client) const;
     [[nodiscard]] std::filesystem::path projectRoot() const;
     [[nodiscard]] std::filesystem::path assetRoot() const;
+    /// Publish the active branch's current head after a trusted host handoff.
+    /// This is an owner-thread C++ operation, not a JSON-RPC method.
+    [[nodiscard]] SessionResult activateDeferredLivePublication(const ClientContext& client);
     /// True when the optional typed Live inspector is installed for this Session.
     [[nodiscard]] bool hasLiveTapInspector() const noexcept;
     /// Host-only typed accessor; untrusted callers receive a FORBIDDEN error.

@@ -81,6 +81,8 @@ struct Session::Impl {
 
     std::unique_ptr<Repository> repository;
     SessionOptions options;
+    bool initialLivePublicationActivated{true};
+    bool initialLivePublicationAttemptInProgress{false};
     std::thread::id ownerThread;
     std::string activeBranch{"main"};
     std::uint64_t nextId{1};
@@ -142,8 +144,10 @@ struct Session::Impl {
                                         std::string* conflictTarget = nullptr) const;
     void queueEvent(SessionEvent event);
     void notifyPending();
-    void publish(std::string_view branch, std::string_view revision,
-                 const Project& project);
+    bool publish(std::string_view branch, std::string_view revision,
+                 const Project& project, bool allowDeferredActivation = false,
+                 std::string* failureCode = nullptr,
+                 std::string* failureMessage = nullptr);
     [[nodiscard]] nlohmann::json dispatch(const nlohmann::json& request,
                                           const ClientContext& client);
     [[nodiscard]] SessionResult undoOrRedo(const ClientContext& client,

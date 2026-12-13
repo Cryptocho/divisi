@@ -11,6 +11,7 @@
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonValue>
+#include <QJsonDocument>
 #include <QMetaObject>
 #include <QRunnable>
 #include <QThread>
@@ -367,12 +368,121 @@ RevisionInventory inventoryRevisions(SnapshotReader& reader,
     return result;
 }
 
-QString assetDisplayName(const Asset& asset) {
-    const QString uri = qString(asset.uri);
-    QString name = QFileInfo(uri).fileName();
-    if (name.isEmpty() || name == QString::fromStdString(asset.contentHash))
-        name = qString(asset.id);
-    return name.isEmpty() ? QStringLiteral("未命名素材") : name;
+QString extensionText(const JsonExtensions& extensions, std::string_view key) {
+    const auto found = extensions.rawValues.find(key);
+    if (found == extensions.rawValues.end()) return {};
+    const QByteArray wrapped = QByteArrayLiteral("[") +
+        QByteArray::fromStdString(found->second) + QByteArrayLiteral("]");
+    const QJsonDocument document = QJsonDocument::fromJson(wrapped);
+    if (!document.isArray() || document.array().size() != 1) return {};
+    return document.array().first().toString().trimmed();
+}
+
+QString extensionLabel(const JsonExtensions& extensions) {
+    for (const std::string_view key : {"name", "label", "title"}) {
+        const QString value = extensionText(extensions, key);
+        const qsizetype separator = std::max(value.lastIndexOf(QLatin1Char('/')),
+                                             value.lastIndexOf(QLatin1Char('\\')));
+        const QString label = separator >= 0 ? value.mid(separator + 1).trimmed() : value;
+        if (!label.isEmpty()) return label;
+    }
+    return {};
+}
+
+QString shortEntityId(const std::string& id) {
+    const QString value = qString(id);
+    return value.size() > 16 ? value.left(16) : value;
+}
+
+QString trackKindLabel(TrackKind kind) {
+    switch (kind) {
+    case TrackKind::instrument: return QStringLiteral("乐器轨");
+    case TrackKind::audio: return QStringLiteral("音频轨");
+    case TrackKind::bus: return QStringLiteral("总线");
+    case TrackKind::master: return QStringLiteral("母带轨");
+    case TrackKind::reference: return QStringLiteral("参考轨");
+    }
+    return QStringLiteral("轨道");
+}
+
+QString deviceLabel(const Device& device) {
+    QString label = extensionLabel(device.extensions);
+    if (label.isEmpty()) {
+        if (device.kind == "synth") label = QStringLiteral("合成器");
+        else if (device.kind == "sampler") label = QStringLiteral("采样器");
+        else if (device.kind == "drums") label = QStringLiteral("鼓机");
+        else label = qString(device.kind);
+    }
+    return label + QStringLiteral(" · ") + shortEntityId(device.id);
+}
+
+QString midiKeyLabel(std::uint8_t key) {
+    static const QStringList notes{
+        QStringLiteral("C"), QStringLiteral("C♯"), QStringLiteral("D"),
+        QStringLiteral("D♯"), QStringLiteral("E"), QStringLiteral("F"),
+        QStringLiteral("F♯"), QStringLiteral("G"), QStringLiteral("G♯"),
+        QStringLiteral("A"), QStringLiteral("A♯"), QStringLiteral("B"),
+    };
+    return QStringLiteral("MIDI %1 (%2)")
+        .arg(notes.at(key % 12))
+        .arg(static_cast<unsigned int>(key));
+}
+
+void appendUnique(QStringList& values, const QString& value) {
+    if (!value.isEmpty() && !values.contains(value)) values.append(value);
+}
+
+std::map<std::string, QStringList, std::less<>> assetBindingNames(const Project& project) {
+    std::map<std::string, QStringList, std::less<>> namesByAsset;
+    std::map<std::string, QString, std::less<>> trackLabels;
+    std::map<std::string, QStringList, std::less<>> tracksByDevice;
+    for (const Track& track : project.tracks) {
+        QString name = qString(track.name).trimmed();
+        if (name.isEmpty()) name = QStringLiteral("未命名轨道 · ") + shortEntityId(track.id);
+        const QString label = trackKindLabel(track.kind) + QStringLiteral(" · ") + name;
+        trackLabels.emplace(track.id, label);
+        for (const std::string& deviceId : track.deviceIds)
+            appendUnique(tracksByDevice[deviceId], label);
+    }
+
+    for (const Clip& clip : project.clips) {
+        if (clip.assetId.empty()) continue;
+        QString label = extensionLabel(clip.extensions);
+        if (label.isEmpty()) label = QStringLiteral("音频片段 · ") + shortEntityId(clip.id);
+        const auto track = trackLabels.find(clip.trackId);
+        const QString owner = track == trackLabels.end()
+            ? QStringLiteral("轨道 · ") + shortEntityId(clip.trackId)
+            : track->second;
+        appendUnique(namesByAsset[clip.assetId], owner + QStringLiteral(" · ") + label);
+    }
+
+    for (const Device& device : project.devices) {
+        const QString deviceName = deviceLabel(device);
+        QStringList owners = tracksByDevice[device.id];
+        if (owners.isEmpty()) owners.append(QStringLiteral("设备 · ") + deviceName);
+        std::set<std::string, std::less<>> padAssetIds;
+        for (const SamplePad& pad : device.pads) {
+            if (pad.assetId.empty()) continue;
+            padAssetIds.insert(pad.assetId);
+            QString padName = extensionLabel(pad.extensions);
+            if (padName.isEmpty()) padName = QStringLiteral("采样垫");
+            const QString binding = padName + QStringLiteral(" · ") + midiKeyLabel(pad.key);
+            for (const QString& owner : owners)
+                appendUnique(namesByAsset[pad.assetId],
+                             owner + QStringLiteral(" · ") + deviceName + QStringLiteral(" · ") + binding);
+        }
+        for (std::size_t index = 0; index < device.assetIds.size(); ++index) {
+            const std::string& assetId = device.assetIds[index];
+            if (padAssetIds.contains(assetId) && device.kind != "synth") continue;
+            const QString slot = device.kind == "synth"
+                ? QStringLiteral("波表槽 %1").arg(index + 1)
+                : QStringLiteral("设备素材 %1").arg(index + 1);
+            for (const QString& owner : owners)
+                appendUnique(namesByAsset[assetId],
+                             owner + QStringLiteral(" · ") + deviceName + QStringLiteral(" · ") + slot);
+        }
+    }
+    return namesByAsset;
 }
 
 QJsonArray inventoryAssets(SnapshotReader& reader, const std::vector<std::string>& revisions,
@@ -381,6 +491,7 @@ QJsonArray inventoryAssets(SnapshotReader& reader, const std::vector<std::string
     for (const std::string& revision : revisions) {
         if (stopToken.stop_requested()) throw std::runtime_error("asset inventory was invalidated");
         const Project project = reader.loadRevision(revision);
+        const auto bindingsByAsset = assetBindingNames(project);
         for (const Asset& asset : project.assets) {
             std::string hash = canonicalHash(asset.contentHash);
             const bool trustedHash = validHash(hash);
@@ -396,12 +507,20 @@ QJsonArray inventoryAssets(SnapshotReader& reader, const std::vector<std::string
                 choice.insert(QStringLiteral("referenceCount"), 0);
             }
             const QString assetId = qString(asset.id);
-            const QString name = assetDisplayName(asset);
+            QStringList bindingNames;
+            if (const auto found = bindingsByAsset.find(asset.id); found != bindingsByAsset.end())
+                bindingNames = found->second;
+            if (bindingNames.isEmpty()) {
+                QString name = extensionLabel(asset.extensions);
+                if (name.isEmpty()) name = QStringLiteral("未绑定素材");
+                bindingNames.append(name + QStringLiteral(" · ") + assetId);
+            }
             QJsonArray ids = choice.value(QStringLiteral("assetIds")).toArray();
             QJsonArray names = choice.value(QStringLiteral("names")).toArray();
             QJsonArray mediaTypes = choice.value(QStringLiteral("mediaTypes")).toArray();
             if (!ids.contains(assetId)) ids.append(assetId);
-            if (!names.contains(name)) names.append(name);
+            for (const QString& name : bindingNames)
+                if (!names.contains(name)) names.append(name);
             const QString mediaType = qString(asset.mediaType);
             if (!mediaTypes.contains(mediaType)) mediaTypes.append(mediaType);
             choice.insert(QStringLiteral("assetIds"), ids);
@@ -417,8 +536,12 @@ QJsonArray inventoryAssets(SnapshotReader& reader, const std::vector<std::string
         QStringList displayNames;
         for (const QJsonValue name : choice.value(QStringLiteral("names")).toArray())
             displayNames.append(name.toString());
+        std::sort(displayNames.begin(), displayNames.end());
+        QStringList summary = displayNames.mid(0, 3);
+        if (displayNames.size() > summary.size())
+            summary.append(QStringLiteral("另有 %1 处历史绑定").arg(displayNames.size() - summary.size()));
         QJsonObject summarized = choice;
-        summarized.insert(QStringLiteral("name"), displayNames.join(QStringLiteral(" · ")));
+        summarized.insert(QStringLiteral("name"), summary.join(QStringLiteral(" · ")));
         assets.append(summarized);
     }
     return assets;
@@ -990,6 +1113,7 @@ void DeliveryController::createPackScoped(const QString& destination,
                         {QStringLiteral("contentHash"), qString(hash)},
                         {QStringLiteral("name"), choice.value(QStringLiteral("name")).toString()},
                         {QStringLiteral("assetIds"), choice.value(QStringLiteral("assetIds")).toArray()},
+                        {QStringLiteral("bindings"), choice.value(QStringLiteral("names")).toArray()},
                     });
                 }
                 QJsonArray excludedHashesReport;

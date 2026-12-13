@@ -1,4 +1,4 @@
-set(divisi_qt_components Core Gui Qml Quick QuickControls2 QuickDialogs2 QuickShapes Svg)
+set(divisi_qt_components Core Gui Qml Quick QuickControls2 QuickDialogs2 QuickLayouts QuickShapes Svg)
 if(DIVISI_DEV_BRIDGE)
     list(APPEND divisi_qt_components Network Test)
 endif()
@@ -24,7 +24,7 @@ add_executable(divisi
 set_target_properties(divisi PROPERTIES AUTOMOC ON)
 target_link_libraries(divisi PRIVATE
     Qt6::Core Qt6::Gui Qt6::Qml Qt6::Quick Qt6::QuickControls2
-    Qt6::QuickDialogs2 Qt6::QuickShapes Qt6::Svg divisi_desktop_timeline
+    Qt6::QuickDialogs2 Qt6::QuickLayouts Qt6::QuickShapes Qt6::Svg divisi_desktop_timeline
     divisi::commands divisi::delivery divisi::demo divisi::effects divisi::gateway
     divisi::journal divisi::live divisi::media divisi::observation divisi::pipewire
     divisi::sampler divisi::session divisi::synth divisi::take
@@ -37,7 +37,16 @@ qt_add_resources(divisi studio_surface
     FILES
         app/desktop/qml/Main.qml
         app/desktop/qml/Entry.qml
+        app/desktop/qml/AudioEditor.qml
+        app/desktop/qml/AudioWaveform.qml
+        app/desktop/qml/AutomationCurve.qml
+        app/desktop/qml/AutomationPanel.qml
+        app/desktop/qml/AutomationPoint.qml
         app/desktop/qml/Collaboration.qml
+        app/desktop/qml/DeliveryArtifactOption.qml
+        app/desktop/qml/DeliveryAssetChoice.qml
+        app/desktop/qml/DeliveryPanel.qml
+        app/desktop/qml/DeviceChain.qml
         app/desktop/qml/DeviceRack.qml
         app/desktop/qml/DisplayMenu.qml
         app/desktop/qml/DockPopup.qml
@@ -47,10 +56,27 @@ qt_add_resources(divisi studio_surface
         app/desktop/qml/Ink.qml
         app/desktop/qml/Knob.qml
         app/desktop/qml/LibraryPane.qml
+        app/desktop/qml/LfoCurveEditor.qml
         app/desktop/qml/Mixer.qml
+        app/desktop/qml/ModulationLink.qml
         app/desktop/qml/Pad.qml
         app/desktop/qml/PeakMeter.qml
+        app/desktop/qml/PerformanceKeyboard.qml
+        app/desktop/qml/PerformancePanel.qml
         app/desktop/qml/PhraseInspector.qml
+        app/desktop/qml/PresetShelf.qml
+        app/desktop/qml/ProductionDock.qml
+        app/desktop/qml/RoutePicker.qml
+        app/desktop/qml/RouteSend.qml
+        app/desktop/qml/RoutingPanel.qml
+        app/desktop/qml/SampleField.qml
+        app/desktop/qml/SampleWave.qml
+        app/desktop/qml/SamplerPanel.qml
+        app/desktop/qml/SourceActions.qml
+        app/desktop/qml/SynthMatrix.qml
+        app/desktop/qml/SynthPanel.qml
+        app/desktop/qml/SynthPlot.qml
+        app/desktop/qml/SynthWavetable.qml
         app/desktop/qml/TrackHeaders.qml
         app/desktop/qml/Transport.qml
         app/desktop/qml/Style.js

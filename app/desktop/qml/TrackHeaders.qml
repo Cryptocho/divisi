@@ -14,6 +14,8 @@ Rectangle {
     signal scroll(real value)
     signal addTrack(string kind)
     signal removeTrack(string id)
+    signal route(string id)
+    signal newPhrase(string id)
     color: S.panel
     function setFields(id, fields) { studio.dispatchOperation('track.update', {track_id: id, fields: fields}) }
     function focusTrack(index) {
@@ -33,6 +35,7 @@ Rectangle {
             font.pixelSize: 12; color: root.activeFocus ? S.amber : S.sub
         }
         Pad {
+            objectName: 'tracks.add'
             anchors.right: parent.right; anchors.rightMargin: 7; anchors.verticalCenter: parent.verticalCenter
             icon: 'plus'; height: Math.min(25, parent.height); width: 26; hint: '添加轨道'
             onClicked: createMenu.open()
@@ -41,16 +44,18 @@ Rectangle {
     DockPopup {
         id: createMenu
         x: root.width - width; y: root.headerHeight
-        width: 142; height: choices.height + 12; padding: 6
+        width: 163; height: choices.height + 12; padding: 6; margins: 6
         background: Rectangle { color: S.panel; border.color: S.line; radius: 5 }
         Column {
             id: choices
             Repeater {
-                model: ['instrument', 'bus', 'reference', 'audio']
+                model: ['synth','sampler','drums','instrument','audio','bus','reference']
                 delegate: Pad {
                     required property string modelData
-                    width: 130; height: 31; alignLeft: true; flat: true
-                    icon: S.instrumentIcon(modelData); label: S.kinds[modelData] + '轨道'
+                    objectName: 'tracks.create:' + modelData
+                    width: 151; height: 31; alignLeft: true; flat: true
+                    icon: S.instrument(modelData) ? 'keys' : S.instrumentIcon(modelData)
+                    label: (modelData === 'instrument' ? '空白乐器' : S.kinds[modelData] || S.deviceName(modelData)) + '轨道'
                     onClicked: { createMenu.close(); root.addTrack(modelData) }
                 }
             }
@@ -59,9 +64,11 @@ Rectangle {
     DockPopup {
         id: options
         property string trackId
-        x: 13; width: 184; height: 128; padding: 9
+        readonly property var current: S.byId(root.tracks,trackId)
+        x: 13; width: 184; height: menuItems.height + 18; padding: 9; margins: 6
         background: Rectangle { color: S.panel; border.color: S.line; radius: 5 }
         Column {
+            id: menuItems
             spacing: 6
             Ink { text: '轨道颜色'; color: S.sub; font.pixelSize: 12 }
             Grid {
@@ -70,12 +77,25 @@ Rectangle {
                     model: S.colors
                     delegate: Rectangle {
                         required property string modelData
+                        objectName: 'track.color:' + modelData
                         color: modelData; width: 24; height: 21; radius: 3
                         border.color: S.ink; border.width: choose.hovered ? 1 : 0
                         HoverHandler { id: choose; cursorShape: Qt.PointingHandCursor }
                         TapHandler { onTapped: { root.setFields(options.trackId, {color: parent.modelData}); options.close() } }
                     }
                 }
+            }
+            Pad {
+                objectName: 'track.phrase'
+                width: 164; alignLeft: true; flat: true; icon: 'piano'; label: '新建四小节乐句'
+                visible: options.current?.kind === 'instrument'
+                onClicked: { options.close(); root.newPhrase(options.trackId) }
+            }
+            Pad {
+                objectName: 'track.route'
+                width: 164; alignLeft: true; flat: true; icon: 'route'; label: '路由与发送'
+                visible: options.current?.kind !== 'reference'
+                onClicked: { options.close(); root.route(options.trackId) }
             }
             Pad {
                 width: 164; alignLeft: true; flat: true; icon: 'delete'; tint: S.red; label: '移除轨道…'
@@ -140,6 +160,7 @@ Rectangle {
                     }
                     Entry {
                         id: name
+                        objectName: 'track.name:' + row.modelData.id
                         x: 51; y: Math.max(0, (row.middle - height) / 2); width: row.width - x - (type.visible ? 66 : 22)
                         value: row.modelData.name; display: S.title(value)
                         tint: row.current ? S.ink : '#d5d8df'; pixels: root.rowHeight >= 53 ? 14 : 13

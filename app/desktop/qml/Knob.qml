@@ -9,29 +9,32 @@ Item {
     required property var spec
     required property color accent
     property bool selected: false
-    readonly property string address: device.id + '/' + spec.key
-    readonly property real baseValue: device.parameters[spec.key] ?? spec.defaultValue
-    readonly property bool pitched: spec.key === 'cutoff'
-    readonly property bool logarithmic: spec.min > 0 && (pitched || spec.mapping === 'logarithmic')
-    readonly property bool stepped: ['discrete','toggle'].includes(spec.value_type || spec.valueType)
-                                    || spec.unit === 'enum' || spec.unit === 'voices' || spec.unit === 'bool'
+    readonly property string address: device?.id && spec?.key ? device.id + '/' + spec.key : ''
+    readonly property bool writable: !!address && !!studio && !spec?.read_only && !spec?.readOnly
+    readonly property real baseValue: S.parameterBase(device?.parameters,spec) ?? 0
+    readonly property bool pitched: spec?.key === 'cutoff'
+    readonly property bool logarithmic: spec?.min > 0 && (pitched || spec.mapping === 'logarithmic')
+    readonly property bool stepped: ['discrete','toggle'].includes(spec?.value_type || spec?.valueType)
+                                    || ['enum','voices','bool'].includes(spec?.unit)
+    opacity: address ? 1 : 0
     readonly property real value: dragging || pending ? preview : baseValue
     readonly property real fraction: fractionOf(value)
-    readonly property string caption: (spec.name || spec.key).replace(/^Envelope /, 'Env ').replace(/^Oscillator /, 'Osc ')
+    readonly property string caption: (spec?.name || spec?.key || '').replace(/^Envelope /, 'Env ').replace(/^Oscillator /, 'Osc ')
                                       .replace(/ waveform$/, ' 波形').replace('Pitch envelope', 'Pitch Env').replace('Sub octave offset', 'Sub Octave')
-    readonly property var displayNames: device.kind === 'filter' && spec.key === 'mode' ? ['低通 12', '高通', '带通', '陷波', '低通 24']
-                                      : device.kind === 'synth' && spec.key.endsWith('waveform') ? ['正弦波', '三角波', '锯齿波', '方波', '噪声']
-                                      : spec.value_type === 'toggle' ? ['关', '开'] : []
+    readonly property var displayNames: device?.kind === 'filter' && spec?.key === 'mode' ? ['低通 12', '高通', '带通', '陷波', '低通 24']
+                                      : device?.kind === 'synth' && spec?.key?.endsWith('waveform') ? ['正弦波', '三角波', '锯齿波', '方波', '噪声']
+                                      : spec?.value_type === 'toggle' ? ['关', '开'] : []
     property real preview: 0
     property bool dragging: false
     property bool pending: false
     signal inspected()
-    activeFocusOnTab: !spec.readOnly
+    activeFocusOnTab: writable
     objectName: 'dial:' + address
     Accessible.role: Accessible.Dial
-    Accessible.name: caption + ' ' + S.fmt(value, spec.unit)
+    Accessible.name: caption + ' ' + S.fmt(value, spec?.unit)
 
     function fractionOf(v) {
+        if (!spec || spec.max <= spec.min || !Number.isFinite(v)) return 0
         return S.clamp(logarithmic ? Math.log(v / spec.min) / Math.log(spec.max / spec.min)
                                   : (v - spec.min) / (spec.max - spec.min), 0, 1)
     }
@@ -39,7 +42,7 @@ Item {
         return S.clamp(stepped ? Math.round(v) : v, spec.min, spec.max)
     }
     function begin() {
-        if (spec.readOnly || dragging) return
+        if (!writable || dragging) return
         forceActiveFocus()
         inspected()
         preview = value
@@ -48,7 +51,7 @@ Item {
         studio.beginParameterGesture(device.id, spec.key, preview)
     }
     function moveTo(v) {
-        if (!dragging || !Number.isFinite(v)) return
+        if (!dragging || !writable || !Number.isFinite(v)) return
         preview = rounded(v)
         studio.previewParameterGesture(preview)
     }
@@ -56,6 +59,7 @@ Item {
         if (!dragging) return
         pending = !cancelled && preview !== baseValue
         dragging = false
+        if (!studio) return
         if (cancelled || !pending) studio.cancelParameterGesture()
         else studio.endParameterGesture()
         if (pending) settle.restart()
@@ -71,7 +75,7 @@ Item {
     Keys.onReturnPressed: number.edit()
     Keys.onEnterPressed: number.edit()
     onBaseValueChanged: if (!dragging) pending = false
-    onAddressChanged: if (dragging) finish(true)
+    onAddressChanged: { pending = false; if (dragging) finish(true) }
     onVisibleChanged: if (!visible) finish(true)
     onActiveFocusChanged: if (!activeFocus && dragging) finish(true)
     Component.onDestruction: if (dragging && studio) finish(true)
@@ -150,7 +154,7 @@ Item {
         id: mouse
         anchors.fill: parent
         anchors.bottomMargin: number.height
-        enabled: !root.spec.readOnly
+        enabled: root.writable
         cursorShape: Qt.SizeVerCursor
         hoverEnabled: true
         preventStealing: true
@@ -198,13 +202,13 @@ Item {
         width: parent.width - 4
         anchors.horizontalCenter: parent.horizontalCenter
         anchors.bottom: parent.bottom
-        readonly property real factor: root.spec.unit === '%' ? 100 : 1
+        readonly property real factor: root.spec?.unit === '%' ? 100 : 1
         value: String(root.value * factor)
-        display: root.displayNames[root.value] ?? S.fmt(root.value, root.spec.unit === 'enum' ? '' : root.spec.unit)
+        display: root.displayNames[root.value] ?? S.fmt(root.value, root.spec?.unit === 'enum' ? '' : root.spec?.unit)
         numeric: true; singleClick: true; pixels: 12
         tint: root.selected || root.dragging ? root.accent : S.ink
         base: root.selected || root.activeFocus ? S.recess : 'transparent'
-        enabled: !root.spec.readOnly
+        enabled: root.writable
         hint: '输入基础值，回车提交'
         onCommit: text => root.setValue(Number(text) / factor)
     }

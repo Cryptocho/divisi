@@ -9,10 +9,12 @@ Rectangle {
     required property var tracks
     required property var trackColors
     required property var track
-    required property real snap
+    required property var actions
     property int rowHeight: 30
     signal openClip(string id)
-    signal insertedDevice(string id)
+    signal selectDevice(string id)
+    readonly property var assets: (studio.project.assets || []).filter(a => (a.id + a.uri + actions.assetName(a)).toLowerCase().includes(query))
+    readonly property var trackDevices: (track?.device_ids || []).map(id => S.byId(studio.project.devices,id)).filter(Boolean)
     readonly property string query: search.text.toLowerCase().trim()
     readonly property var clips: studio.project.clips || []
     readonly property var patterns: (studio.project.patterns || []).map(p => {
@@ -24,22 +26,6 @@ Rectangle {
     readonly property var catalog: Object.keys(studio.deviceCatalog).filter(kind =>
         (kind + S.deviceName(kind)).toLowerCase().includes(query)).sort()
     function focusSearch() { search.forceActiveFocus(); search.selectAll() }
-    function insert(p) {
-        const grid = snap || 1 / 960
-        const tick = Math.round(Math.round(studio.playheadQuarterNotes / grid) * grid * 960)
-        studio.dispatchOperation('clip.create', {clip: {
-            id: 'clip.' + Date.now(), track_id: track.id, pattern_id: p.id,
-            start: {numerator: tick, denominator: 960},
-            length: S.time(p.duration) > 0 ? p.duration : p.matches[0]?.length || {numerator:4, denominator:1}
-        }})
-    }
-    function addDevice(kind) {
-        const id = 'device.' + Date.now()
-        const device = {id:id, kind:kind, track_id:track.id}
-        if (kind === 'synth') device.index = 0
-        studio.dispatchOperation('device.create', {device:device})
-        insertedDevice(id)
-    }
     color: '#1d2127'
     clip: true
     Rectangle {
@@ -61,13 +47,69 @@ Rectangle {
             flat: true; icon: 'close'; glyphSize: 14; onClicked: search.clear()
         }
     }
+    Row {
+        id: quick
+        x: 8; y: 45; spacing: 3
+        Pad {
+            objectName: 'source.import'; icon: 'wave'; label: root.width > 225 ? '导入音频' : '导入'
+            width: Math.max(68,root.width - 17 - (root.width > 225 ? 149 : 90))
+            hint: '导入音频片段    Ctrl+I'; onClicked: root.actions.present('audio')
+        }
+        Pad {
+            objectName: 'source.reference'; icon: 'scope'; label: root.width > 225 ? '参考' : ''
+            hint: '导入独立参考曲'; width: root.width > 225 ? 71 : 42
+            onClicked: root.actions.present('reference')
+        }
+        Pad {
+            objectName: 'source.kit'; icon: 'grid'; label: root.width > 225 ? '鼓组' : ''
+            hint: '安装鼓组'; width: root.width > 225 ? 71 : 42
+            onClicked: root.actions.installKit()
+        }
+    }
     Flickable {
-        y: 45; width: parent.width; height: parent.height - y
+        y: quick.y + quick.height + 7; width: parent.width; height: Math.max(0,parent.height - y)
         contentHeight: lists.height + 8; boundsBehavior: Flickable.StopAtBounds; clip: true
         ScrollBar.vertical: ScrollBar { width: 6 }
         Column {
             id: lists
             width: parent.width
+            Section { id: media; label: '工程音源'; count: root.assets.length; visible: count > 0 }
+            Repeater {
+                model: media.expanded ? root.assets : []
+                delegate: Rectangle {
+                    id: source
+                    required property var modelData
+                    readonly property string name: root.actions.assetName(modelData)
+                    readonly property var existing: root.clips.find(c => c.asset_id === modelData.id)
+                    readonly property string lengthText: modelData.sample_rate ? (modelData.frames/modelData.sample_rate).toFixed(2) + ' s' : ''
+                    width: lists.width; height: root.rowHeight; color: assetOver.hovered ? S.light : 'transparent'
+                    HoverHandler { id: assetOver }
+                    Glyph { x: 14; width: 16; icon: 'wave'; tint: S.mint; anchors.verticalCenter: parent.verticalCenter }
+                    Ink {
+                        x: 38; height: parent.height; width: parent.width - (duration.visible ? 130 : 73)
+                        text: source.name; font.pixelSize: 12; color: root.studio.selectedClipId === source.existing?.id ? S.amber : S.ink
+                    }
+                    Ink {
+                        id: duration
+                        x: parent.width - 96; width: 58; height: parent.height; visible: source.width >= 259
+                        text: source.lengthText; font.pixelSize: 10; numeric: true; color: S.sub; horizontalAlignment: Text.AlignRight
+                    }
+                    MouseArea {
+                        objectName: 'source.asset:' + source.modelData.id
+                        width: parent.width - 34; height: parent.height; cursorShape: Qt.PointingHandCursor
+                        onClicked: { if (source.existing) root.openClip(source.existing.id); else root.actions.insertAsset(source.modelData) }
+                    }
+                    Pad {
+                        objectName: 'source.insert:' + source.modelData.id
+                        anchors.right: parent.right; anchors.rightMargin: 5; anchors.verticalCenter: parent.verticalCenter
+                        icon: 'plus'; flat: true; width: 25; height: 24; glyphSize: 14
+                        hint: '在播放头处插入音频片段'
+                        onClicked: root.actions.insertAsset(source.modelData)
+                    }
+                    ToolTip.visible: assetOver.hovered && assetOver.point.position.x < width - 34; ToolTip.delay: 550
+                    ToolTip.text: name + '    ' + lengthText + '    ' + modelData.sample_rate + ' Hz\n' + modelData.uri
+                }
+            }
             Section { id: phrases; label: '工程乐句'; count: root.patterns.length }
             Repeater {
                 model: phrases.expanded ? root.patterns : []
@@ -101,9 +143,9 @@ Rectangle {
                     Pad {
                         anchors.right: parent.right; anchors.rightMargin: 5; anchors.verticalCenter: parent.verticalCenter
                         icon: 'plus'; flat: true; width: 25; height: 24; glyphSize: 14
-                        enabled: !!root.track && ['instrument','reference'].includes(root.track.kind)
+                        enabled: root.track?.kind === 'instrument'
                         hint: '在当前轨播放头处插入共享引用'
-                        onClicked: root.insert(pattern.modelData)
+                        onClicked: root.actions.insertPattern(pattern.modelData)
                     }
                     ToolTip.visible: over.hovered && over.point.position.x < width - 34
                     ToolTip.text: modelData.name + '    ·    引用 ' + modelData.matches.length
@@ -116,7 +158,9 @@ Rectangle {
                 delegate: Rectangle {
                     id: plugin
                     required property string modelData
-                    readonly property bool synth: modelData === 'synth'
+                    readonly property bool synth: S.instrument(modelData)
+                    readonly property var existing: root.trackDevices.find(d => d.kind === modelData)
+                    readonly property bool needsTrack: synth && (root.track?.kind !== 'instrument' || root.trackDevices.some(d => S.instrument(d.kind)))
                     width: lists.width; height: root.rowHeight
                     color: deviceHover.hovered ? S.light : 'transparent'
                     Glyph {
@@ -135,13 +179,21 @@ Rectangle {
                         horizontalAlignment: Text.AlignRight; color: S.dim
                     }
                     HoverHandler { id: deviceHover }
+                    MouseArea {
+                        enabled: !!plugin.existing; width: parent.width - 34; height: parent.height
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: root.selectDevice(plugin.existing.id)
+                    }
                     Pad {
                         anchors.right: parent.right; anchors.rightMargin: 5; anchors.verticalCenter: parent.verticalCenter
                         icon: 'plus'; flat: true; width: 25; height: 24; glyphSize: 14
-                        enabled: !!root.track && (!plugin.synth || (['instrument','reference'].includes(root.track.kind)
-                            && !root.track.device_ids.some(id => S.byId(root.studio.project.devices,id)?.kind === 'synth')))
-                        hint: '添加到当前轨道'
-                        onClicked: root.addDevice(plugin.modelData)
+                        objectName: 'source.device:' + plugin.modelData
+                        enabled: plugin.synth || !!root.track
+                        hint: plugin.needsTrack ? '新建' + S.deviceName(plugin.modelData) + '轨道' : '添加到当前轨道'
+                        onClicked: {
+                            if (plugin.needsTrack) root.actions.newTrack(plugin.modelData)
+                            else root.actions.addDevice(plugin.modelData)
+                        }
                     }
                 }
             }

@@ -7,11 +7,19 @@ Rectangle {
     id: root
     required property var studio
     property bool compact: width < 1280
-    readonly property bool narrow: width < 950
+    readonly property bool narrow: width < 1010
+    readonly property bool recording: (studio.midiTakes || []).some(t => ['starting','recording','stopping'].includes(t.status))
+    readonly property bool audio: !!studio.capabilities?.audio
+    readonly property var armed: S.byId(studio.project.tracks,studio.armedMidiTrackId)
     readonly property real bpm: studio.project.tempo_map?.[0]?.bpm || 0
     readonly property bool available: !!studio.project.id && !studio.loading
     signal fileAction(string action)
-    signal toggleStudio()
+    function record() {
+        if (!available) return
+        if (recording) { studio.stopMidiTake(); return }
+        fileAction('performance')
+        if (audio && armed) studio.beginMidiTake()
+    }
     color: S.panel
     function togglePlay() { if (studio.playing) studio.pause(); else studio.play() }
     function loop() {
@@ -30,6 +38,7 @@ Rectangle {
         }
         Pad {
             id: menu
+            objectName: 'project.menu'
             icon: 'menu'; hint: '工程菜单'; checked: fileMenu.visible
             flat: true; onClicked: fileMenu.open()
         }
@@ -37,16 +46,20 @@ Rectangle {
     DockPopup {
         id: fileMenu
         x: logo.x + menu.x; y: logo.y + logo.height + 6
-        width: 208; height: fileOptions.height + 12; padding: 6
+        width: 238; height: fileOptions.height + 12; padding: 6; margins: 6
         background: Rectangle { color: S.panel; border.color: S.line; radius: 5 }
         Column {
             id: fileOptions
             spacing: 2
             Repeater {
                 model: [ ['new', '新建工程', 'Ctrl+N'], ['open', '打开工程…', 'Ctrl+O'], ['save', '保存', 'Ctrl+S'],
+                         ['saveAs','工程另存为…','Ctrl+Shift+S'], ['audio','导入音频…','Ctrl+I'],
+                         ['reference','导入参考曲…',''], ['kit','安装鼓组…',''], ['repair','修复工程素材…',''],
+                         ['delivery','导出与交付','F10'],
                          ['demo', '打开示例工程', ''] ]
                 delegate: Pad {
                     required property var modelData
+                    objectName: 'project.' + modelData[0]
                     width: fileMenu.availableWidth; height: 32; alignLeft: true; flat: true
                     label: modelData[1]; tint: S.ink
                     onClicked: { fileMenu.close(); root.fileAction(modelData[0]) }
@@ -62,9 +75,13 @@ Rectangle {
         id: project
         x: logo.x + logo.width + 10
         width: tray.x - x - 12; height: 42; anchors.verticalCenter: parent.verticalCenter
-        Ink {
-            width: parent.width; height: 22; font.pixelSize: 14; font.weight: Font.DemiBold
-            text: (root.studio.dirty ? '• ' : '') + (root.studio.projectName || 'Divisi')
+        Entry {
+            objectName: 'project.name'
+            width: parent.width; height: 22; pixels: 14
+            value: root.studio.projectName || 'Divisi'
+            display: (root.studio.dirty ? '• ' : '') + value
+            hint: '双击修改工程名称'
+            onCommit: text => { if (text.trim()) root.studio.dispatchOperation('project.update',{fields:{name:text.trim()}}) }
         }
         Row {
             y: 23; height: 17; spacing: 5
@@ -95,9 +112,23 @@ Rectangle {
             hint: '停止    Shift+Space'; onClicked: root.studio.stop()
         }
         Pad {
+            icon: 'record'; width: root.narrow ? 29 : 38; height: 38
+            objectName: 'transport.record'
+            checked: root.recording; tint: S.red; solid: true; accent: S.red
+            hint: (checked ? '结束录音' : root.audio && root.armed ? '录制 MIDI · ' + root.armed.name : '打开演奏面板，选择 MIDI 录音轨道') + '    R'
+            onClicked: root.record()
+        }
+        Pad {
             icon: 'loop'; checked: root.studio.loopEnabled; width: root.narrow ? 30 : 38; height: 38
             objectName: 'transport.loop'
             hint: '循环    L'; onClicked: root.loop()
+        }
+        Pad {
+            icon: 'metronome'; width: root.narrow ? 29 : 38; height: 38
+            objectName: 'transport.metronome'
+            checked: root.studio.metronomeEnabled
+            hint: root.audio ? '节拍器' : '打开演奏面板查看音频设备'
+            onClicked: { if (root.audio) root.studio.setMetronomeEnabled(!checked); else root.fileAction('performance') }
         }
         Rectangle {
             color: '#111519'; radius: 4; width: root.narrow ? 126 : root.compact ? 144 : 166; height: 38; border.color: S.edge
@@ -111,17 +142,18 @@ Rectangle {
             }
         }
         Rectangle {
-            color: S.recess; radius: 4; width: root.narrow ? 86 : root.compact ? 96 : 115; height: 38
+            color: S.recess; radius: 4; width: root.width < 820 ? 60 : root.narrow ? 86 : root.compact ? 96 : 115; height: 38
             Entry {
-                x: 3; width: parent.width - 37; height: parent.height
+                x: 3; width: parent.width - (root.width < 820 ? 6 : 37); height: parent.height
                 numeric: true; pixels: root.narrow ? 13 : 15; value: String(root.bpm); display: root.bpm ? root.bpm.toFixed(1) : '—'
                 objectName: 'transport.bpm'
                 hint: '双击设置全曲速度'
                 onCommit: text => root.studio.dispatchOperation('tempo.set', {bpm: Number(text)})
             }
-            Ink { x: parent.width - 34; height: parent.height; text: 'BPM'; color: S.dim; font.pixelSize: 11 }
+            Ink { visible: root.width >= 820; x: parent.width - 34; height: parent.height; text: 'BPM'; color: S.dim; font.pixelSize: 11 }
         }
         Ink {
+            visible: root.width >= 860
             height: 38; width: root.narrow ? 30 : 42; text: '4/4'; horizontalAlignment: Text.AlignHCenter; numeric: true
             font.pixelSize: 14; color: S.sub
         }
@@ -130,6 +162,7 @@ Rectangle {
         anchors.right: parent.right; anchors.rightMargin: 13; anchors.verticalCenter: parent.verticalCenter
         spacing: root.compact ? 5 : 9
         Item {
+            visible: root.width >= 785
             width: root.narrow ? 54 : root.compact ? 84 : Math.min(180, Math.floor(root.width * 0.09)); height: 36
             Ink { text: root.narrow ? 'M' : 'MASTER'; font.pixelSize: 10; font.letterSpacing: 0.75; color: S.sub }
             Ink {

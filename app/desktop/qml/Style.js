@@ -21,7 +21,8 @@ const kinds = { instrument: '乐器', audio: '音频', bus: '总线', master: '�
 const deviceTypes = { synth: '合成器', envelope: '包络跟随器', gain: '增益', filter: '滤波器',
                       saturation: '饱和', reverb: '混响', compressor: '压缩', limiter: '限幅',
                       equalizer: '均衡器', stereo_width: '立体声宽度',
-                      sampler: '采样器', drums: '鼓架', delay: '延迟', eq: '均衡器', lfo: '低频振荡器' }
+                      sampler: '采样器', drums: '鼓架', delay: '延迟', eq: '均衡器', lfo: '低频振荡器', macro: '宏控制器' }
+function instrument(kind) { return ['synth', 'sampler', 'drums'].includes(kind) }
 function deviceName(kind) { return deviceTypes[kind] || kind }
 function title(name) { return String(name || '').split(' · ')[0] }
 function trackColor(track, index) {
@@ -37,9 +38,14 @@ function bars(q) {
 }
 function db(peak) { return peak > 0.000001 ? (20 * Math.log10(peak)).toFixed(1) : '−∞' }
 const units = { normalized:'', linear:'', octave:'oct', octaves:'oct', semitones:'st', cents:'ct', voices:'声部', enum:'', bool:'' }
-function sourceValue(sources,id) {
+// Sparse patches inherit a stored parent only until the child is explicitly authored.
+function parameterBase(values,spec) {
+    if (!spec) return undefined
+    return values?.[spec.key] ?? (spec.legacy_parent_key ? values?.[spec.legacy_parent_key] : undefined) ?? spec.defaultValue
+}
+function sourceValue(sources,id,port) {
     if (typeof sources === 'number') return sources
-    return sources?.find?.(s => s.source_device_id === id)?.value
+    return sources?.find?.(s => s.source_device_id === id && (!port || (s.source_port || 'out') === port))?.value
 }
 function fmt(v, unit) {
     if (v === undefined || v === null || !Number.isFinite(v)) return '—'

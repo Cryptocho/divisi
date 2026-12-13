@@ -8,6 +8,7 @@ Flickable {
     required property var studio
     required property var tracks
     required property var trackColors
+    signal route(string trackId)
     property real densityScale: 1
     readonly property int minimumStrip: Math.max(106, Math.round(114 * densityScale))
     readonly property int page: Math.max(1, Math.min(tracks.length, Math.floor(width / (minimumStrip + 1))))
@@ -58,10 +59,14 @@ Flickable {
                     font.pixelSize: 12; color: channel.accent
                     TapHandler { onTapped: root.studio.selectTrack(channel.modelData.id) }
                 }
-                Ink {
-                    x: 6; width: parent.width - 12; y: 30; height: 20; color: S.sub; font.pixelSize: 11
-                    visible: channel.height > 225
-                    text: '→  ' + (S.title(channel.output?.name) || (channel.modelData.kind === 'reference' ? '参考监听' : 'Master'))
+                Pad {
+                    objectName: 'mixer.route:' + channel.modelData.id
+                    x: 4; width: parent.width - 8; y: 30; height: 20; pixels: 11
+                    visible: channel.height > 225; flat: true; alignLeft: true
+                    icon: 'route'; glyphSize: 13
+                    label: S.title(channel.output?.name) || (channel.modelData.kind === 'reference' ? '参考监听' : 'Master')
+                    hint: '路由与发送    ' + label; enabled: channel.modelData.kind !== 'reference'
+                    onClicked: root.route(channel.modelData.id)
                 }
                 Row {
                     id: controls

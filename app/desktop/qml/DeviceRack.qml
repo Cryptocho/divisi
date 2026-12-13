@@ -14,6 +14,9 @@ Rectangle {
     readonly property var devices: (track?.device_ids || []).map(id => S.byId(studio.project.devices, id)).filter(Boolean)
     readonly property var device: S.byId(devices, selectedId) || devices.find(d => d.kind === 'filter') || devices[0]
     readonly property bool isFilter: device?.kind === 'filter'
+    readonly property bool dedicated: S.instrument(device?.kind) || device?.kind === 'lfo'
+    readonly property bool collapsible: dedicated && width < 1020
+    property bool showInspector: false
     readonly property var specs: (studio.deviceCatalog[device?.kind] || []).filter(p => !p.read_only && !p.readOnly)
     readonly property var spec: specs[selectedParam] || specs[0]
     readonly property string address: spec && device ? device.id + '/' + spec.key : ''
@@ -21,16 +24,29 @@ Rectangle {
     readonly property var links: (studio.project.modulations || []).filter(m => m.target.device_id + '/' + m.target.key === address)
     readonly property bool automated: (studio.project.automation || []).some(a => a.target.device_id + '/' + a.target.key === address)
     readonly property var activeDial: knobs.count ? knobs.itemAt(Math.min(selectedParam, knobs.count - 1)) : null
+    readonly property var baseValue: activeDial?.value ?? readout.base ?? S.parameterBase(device?.parameters,spec)
     readonly property bool tight: height < 180
     readonly property int chainWidth: width < 1100 ? 156 : Math.min(280, Math.round(width * 0.15))
     readonly property int modWidth: width < 1200 ? 235 : Math.min(418, Math.round(width * 0.22))
     readonly property int heading: tight ? 27 : Math.round(34 * densityScale)
     signal navigate(string trackId, string deviceId)
+    signal addKind(string kind)
+    signal requestRemoval(string id, string kind)
+    signal openEditor(string editor)
+    function inspect(key) {
+        const idx = specs.findIndex(p => p.key === key)
+        if (idx >= 0) selectedParam = idx
+    }
+    function fraction(value) {
+        if (!spec || !Number.isFinite(value) || spec.max <= spec.min) return 0
+        if (activeDial) return activeDial.fractionOf(value)
+        return S.clamp((value - spec.min) / (spec.max - spec.min),0,1)
+    }
     color: S.panel
     clip: true
     // Project the parameter's reachable target range, not a measured peak or RMS.
     function modulationRange() {
-        let low = automated && !activeDial?.dragging ? readout.automation : activeDial?.value
+        let low = automated && !activeDial?.dragging && Number.isFinite(readout.automation) ? readout.automation : baseValue
         if (!Number.isFinite(low) || !spec || !links.length) return ''
         let high = low
         for (const m of links) {
@@ -52,7 +68,7 @@ Rectangle {
         const idx = specs.findIndex(p => p.key === key)
         if (idx < 0) return device?.parameters[key] ?? fallback
         const dial = knobs.count > idx ? knobs.itemAt(idx) as Knob : null
-        return dial?.value ?? device?.parameters[key] ?? specs[idx].defaultValue
+        return dial?.value ?? S.parameterBase(device?.parameters,specs[idx])
     }
     onDeviceChanged: if (device?.id !== oldDevice) {
         oldDevice = device?.id || ''
@@ -60,53 +76,36 @@ Rectangle {
         if (dials) dials.contentX = 0
     }
     property string oldDevice: ''
-    Rectangle {
+    DeviceChain {
         id: chain
-        width: root.chainWidth
-        height: parent.height
-        color: '#1e2228'
-        Row {
-            x: 12; height: root.heading; spacing: 8
-            Glyph { icon: 'route'; tint: root.trackColor; anchors.verticalCenter: parent.verticalCenter }
-            Ink { text: '设备链'; height: parent.height; color: S.sub; font.pixelSize: 12 }
-            Ink { text: S.pad(root.devices.length); color: S.dim; height: parent.height; numeric: true; font.pixelSize: 11 }
-        }
-        ListView {
-            x: 7; y: root.heading
-            width: parent.width - 14; height: parent.height - y - 4
-            clip: true; spacing: 3
-            model: root.devices
-            ScrollBar.vertical: ScrollBar { width: 6 }
-            delegate: Pad {
-                required property var modelData
-                required property int index
-                width: ListView.view.width
-                height: root.tight ? 29 : Math.round(35 * root.densityScale)
-                checked: root.device?.id === modelData.id
-                alignLeft: true; flat: true
-                accent: root.trackColor
-                label: S.pad(index + 1) + '   ' + S.deviceName(modelData.kind)
-                hint: modelData.id
-                onClicked: root.choose(modelData.id)
-                Glyph {
-                    visible: parent.checked
-                    anchors.right: parent.right; anchors.rightMargin: 7
-                    anchors.verticalCenter: parent.verticalCenter
-                    icon: 'right'; width: 14; tint: root.trackColor
-                }
-            }
-        }
+        width: root.chainWidth; height: parent.height; heading: root.heading
+        studio: root.studio; track: root.track; devices: root.devices; device: root.device
+        accent: root.trackColor; densityScale: root.densityScale
+        onChoose: id => root.choose(id)
+        onAddKind: kind => root.addKind(kind)
+        onRequestRemoval: (id,kind) => root.requestRemoval(id,kind)
+        presetsAvailable: !!root.spec
+        onShowPresets: shelf.open()
+        onRouting: root.openEditor('routing')
+    }
+    PresetShelf {
+        id: shelf
+        studio: root.studio; device: root.device
+        accent: root.trackColor; densityScale: root.densityScale
     }
     Ink {
-        visible: !root.device
-        anchors.centerIn: parent
-        text: root.track ? '当前轨道没有设备' : '选择轨道以编辑设备'
-        color: S.sub
+        visible: !root.track
+        anchors.centerIn: parent; color: S.sub; text: '选择轨道以编辑设备'
+    }
+    Pad {
+        visible: !root.device && !!root.track
+        anchors.centerIn: parent; icon: 'plus'; label: '添加设备'
+        onClicked: chain.openCatalog()
     }
     Item {
         id: editor
         visible: !!root.device
-        x: chain.width + 1; width: parent.width - x - root.modWidth - 1
+        x: chain.width + 1; width: parent.width - x - (modulation.visible ? root.modWidth + 1 : 0)
         readonly property bool stacked: height >= 398 && (plot.visible || envelope.visible)
         height: parent.height
         Ink {
@@ -115,17 +114,26 @@ Rectangle {
             font.pixelSize: 13; font.weight: Font.DemiBold
         }
         Ink {
-            height: root.heading; width: Math.max(0, parent.width - 200 - flip.width)
-            anchors.right: flip.left; anchors.rightMargin: 12
+            height: root.heading; width: Math.max(0, parent.width - 200 - flip.width - reveal.width)
+            anchors.right: reveal.left; anchors.rightMargin: 12
             text: root.device?.id || ''; numeric: true; font.pixelSize: 11; color: S.dim
             horizontalAlignment: Text.AlignRight
+        }
+        Pad {
+            id: reveal
+            anchors.right: flip.left
+            y: (root.heading - height)/2; height: 25
+            width: visible ? 32 : 0; visible: root.collapsible
+            objectName: 'device.inspector'
+            flat: true; icon: 'scope'; checked: root.showInspector; hint: '参数监视'
+            onClicked: root.showInspector = !root.showInspector
         }
         Row {
             id: flip
             anchors.right: parent.right
             width: visible ? implicitWidth : 0
             y: Math.floor((root.heading - height) / 2); spacing: 2
-            visible: dials.contentWidth > dials.width
+            visible: !root.dedicated && dials.contentWidth > dials.width
             Pad {
                 width: 26; height: 24; icon: 'left'; hint: '上一组参数'; flat: true
                 enabled: dials.contentX > 0
@@ -138,6 +146,45 @@ Rectangle {
             }
         }
         Rectangle { y: root.heading - 1; width: parent.width; height: 1; color: S.line }
+        Flickable {
+            id: panelViewport
+            visible: root.dedicated
+            y: root.heading; width: editor.width; height: Math.max(0,editor.height - y)
+            contentWidth: Math.max(590,width); contentHeight: Math.max(205,height)
+            clip: true; boundsBehavior: Flickable.StopAtBounds
+            interactive: contentWidth > width || contentHeight > height
+            ScrollBar.horizontal: ScrollBar { height: 8; policy: panelViewport.contentWidth > panelViewport.width ? ScrollBar.AlwaysOn : ScrollBar.AlwaysOff }
+            ScrollBar.vertical: ScrollBar { width: 8 }
+            Loader {
+                width: panelViewport.contentWidth; height: panelViewport.contentHeight
+                active: panelViewport.visible
+                sourceComponent: !root.dedicated ? null : root.device?.kind === 'synth' ? synthPanel : root.device?.kind === 'lfo' ? lfoPanel : samplerPanel
+            }
+            Component {
+                id: synthPanel
+                SynthPanel {
+                    studio: root.studio; track: root.track; device: root.device
+                    accent: root.trackColor; densityScale: root.densityScale
+                    onInspect: key => root.inspect(key)
+                }
+            }
+            Component {
+                id: samplerPanel
+                SamplerPanel {
+                    studio: root.studio; track: root.track; device: root.device
+                    accent: root.trackColor; densityScale: root.densityScale
+                    onInspect: key => root.inspect(key)
+                }
+            }
+            Component {
+                id: lfoPanel
+                LfoCurveEditor {
+                    studio: root.studio; track: root.track; device: root.device
+                    accent: root.trackColor; densityScale: root.densityScale
+                    onInspect: key => root.inspect(key)
+                }
+            }
+        }
         FilterResponse {
             id: plot
             visible: root.isFilter && editor.width >= 540
@@ -159,6 +206,7 @@ Rectangle {
         }
         Flickable {
             id: dials
+            visible: !root.dedicated
             x: (plot.visible || envelope.visible) && !editor.stacked ? plot.x + plot.width + 6 : 8
             y: editor.stacked ? plot.y + plot.height + 6 : root.heading
             width: parent.width - x - 8; height: parent.height - y
@@ -176,7 +224,7 @@ Rectangle {
                 rowSpacing: 12
                 Repeater {
                     id: knobs
-                    model: root.specs.length
+                    model: root.visible && !root.dedicated ? root.specs.length : 0
                     delegate: Knob {
                         required property int index
                         width: Math.max(81, Math.min(Math.round(136 * root.densityScale), Math.floor(dials.width / dials.columns)))
@@ -200,7 +248,7 @@ Rectangle {
     }
     Rectangle {
         id: modulation
-        visible: !!root.spec
+        visible: !!root.spec && (!root.collapsible || root.showInspector)
         anchors.right: parent.right
         width: root.modWidth; height: parent.height
         color: '#1d2127'
@@ -208,7 +256,14 @@ Rectangle {
             x: 12; height: root.heading; spacing: 8
             Glyph { icon: 'scope'; tint: S.mint; anchors.verticalCenter: parent.verticalCenter }
             Ink { height: parent.height; text: '参数监视'; font.pixelSize: 12 }
-            Ink { height: parent.height; width: modulation.width - 118; text: root.spec?.name || ''; color: S.amber; font.pixelSize: 12 }
+            Ink { height: parent.height; width: modulation.width - 148; text: root.spec?.name || ''; color: S.amber; font.pixelSize: 12 }
+            Pad {
+                objectName: 'device.automation'
+                width: 24; height: 23; glyphSize: 15; anchors.verticalCenter: parent.verticalCenter
+                flat: true; icon: 'pen'; hint: '编辑此参数的自动化'
+                enabled: !!root.spec?.automatable
+                onClicked: root.openEditor('automation')
+            }
         }
         Rectangle { y: root.heading - 1; width: parent.width; height: 1; color: S.line }
         Column {
@@ -221,15 +276,14 @@ Rectangle {
                     required property int index
                     required property string modelData
                     width: readings.width; height: root.tight ? 20 : 25
-                    readonly property var value: index === 0 ? root.activeDial?.value : index === 1 ? root.readout.automation : root.readout.effective
+                    readonly property var value: index === 0 ? root.baseValue : index === 1 ? root.readout.automation : root.readout.effective
                     readonly property color ink: index === 0 ? S.amber : index === 1 ? S.sub : S.mint
                     Ink { height: parent.height; text: reading.modelData; color: S.sub; font.pixelSize: 12 }
                     Rectangle {
                         x: 47; width: parent.width - 154; height: 4; radius: 2
                         color: S.edge; anchors.verticalCenter: parent.verticalCenter
                         Rectangle {
-                            width: parent.width * (root.activeDial && Number.isFinite(reading.value)
-                                && (reading.index !== 1 || root.automated) ? root.activeDial.fractionOf(reading.value) : 0)
+                            width: parent.width * (reading.index !== 1 || root.automated ? root.fraction(reading.value) : 0)
                             height: parent.height; radius: 2; color: reading.ink
                         }
                     }
@@ -275,6 +329,7 @@ Rectangle {
                 Ink {
                     x: 8; width: parent.width - 99; height: parent.height / 2
                     text: (link.side ? S.title(link.side.name) + '  ›  ' : '') + S.deviceName(link.source?.kind || '')
+                        + (link.modelData.source_port && link.modelData.source_port !== 'out' ? ' · ' + link.modelData.source_port : '')
                     color: S.mint; font.pixelSize: 12
                 }
                 Ink {
@@ -284,7 +339,7 @@ Rectangle {
                 }
                 Ink {
                     x: 8; y: parent.height / 2; height: y; width: parent.width - 32
-                    readonly property var env: S.sourceValue(root.readout.source, link.modelData.source_device_id)
+                    readonly property var env: S.sourceValue(root.readout.source,link.modelData.source_device_id,link.modelData.source_port || 'out')
                     readonly property real depth: Number.isFinite(env) ? (link.modelData.bipolar ? 2 * env - 1 : env) * link.modelData.amount : 0
                     text: '调制源  ' + S.fmt(env, '') + (Number.isFinite(env)
                         ? '    ' + S.fmt(depth, link.modelData.mapping.startsWith('octave') ? 'oct' : root.spec?.unit)
@@ -293,7 +348,7 @@ Rectangle {
                 }
                 Glyph { x: parent.width - 20; y: parent.height - 19; icon: 'right'; width: 14 }
                 HoverHandler { id: hover; cursorShape: Qt.PointingHandCursor }
-                TapHandler { onTapped: if (link.host) root.navigate(link.host.id, link.source.id) }
+                TapHandler { onTapped: if (link.host && link.source) root.navigate(link.host.id, link.source.id) }
                 ToolTip.visible: hover.hovered
                 ToolTip.text: '追踪来源  ' + link.modelData.source_device_id
             }
@@ -316,7 +371,7 @@ Rectangle {
                 hint: modelData.name
                 onClicked: {
                     root.selectedParam = index
-                    knobs.itemAt(index)?.forceActiveFocus()
+                    if (!root.dedicated) knobs.itemAt(index)?.forceActiveFocus()
                 }
                 Ink {
                     x: 6; width: parent.width - 115; height: parent.height

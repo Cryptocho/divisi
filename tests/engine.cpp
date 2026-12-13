@@ -86,6 +86,22 @@ using namespace divisi;
     return project;
 }
 
+[[nodiscard]] Project makeSmallFxTransferProject(double cutoff = 1'200.0) {
+    Project project = makeSynthProject(120.0, {});
+    project.tracks[1].deviceIds = {"test.synth", "test.envelope", "test.filter"};
+    Device envelope;
+    envelope.id = "test.envelope";
+    envelope.kind = "envelope";
+    envelope.parameters = {{"attack_ms", 2.0}, {"release_ms", 150.0}};
+    Device filter;
+    filter.id = "test.filter";
+    filter.kind = "filter";
+    filter.parameters = {{"cutoff", cutoff}, {"resonance", 0.9}, {"depth_octaves", 0.0}};
+    project.devices.push_back(std::move(envelope));
+    project.devices.push_back(std::move(filter));
+    return project;
+}
+
 [[nodiscard]] Project makeLegacySparseSynthProject() {
     Project project;
     project.id = "diag.legacy.p1";
@@ -1616,6 +1632,344 @@ TEST_CASE("unsupported algorithm diagnostics remain bounded valid UTF-8 for long
     CHECK(error.find("requested=2 supported=1") != std::string::npos);
     CHECK(error.size() < 2'048);
     CHECK_NOTHROW(nlohmann::json(error).dump());
+}
+
+TEST_CASE("live performance transfer preserves polyphonic voice sustain and retries across unrelated mono topology") {
+    Project sourceProject = makeSynthProject(120.0, {});
+    Track sourceMonoTrack;
+    sourceMonoTrack.id = "source.mono.track";
+    sourceMonoTrack.kind = TrackKind::instrument;
+    sourceMonoTrack.order = 1;
+    sourceMonoTrack.outputId = "test.master";
+    sourceMonoTrack.deviceIds = {"source.mono.synth"};
+    sourceProject.tracks.push_back(sourceMonoTrack);
+    Device sourceMono = makeSynth("source.mono.synth", 9876);
+    sourceMono.parameters["play_mode"] = 1.0;
+    sourceProject.devices.push_back(sourceMono);
+
+    // The unrelated monophonic node is replaced, not transferred, in the candidate.
+    Project candidateProject = makeSynthProject(120.0, {});
+    Track candidateMonoTrack;
+    candidateMonoTrack.id = "candidate.mono.track";
+    candidateMonoTrack.kind = TrackKind::instrument;
+    candidateMonoTrack.order = 1;
+    candidateMonoTrack.outputId = "test.master";
+    candidateMonoTrack.deviceIds = {"candidate.mono.synth"};
+    candidateProject.tracks.push_back(candidateMonoTrack);
+    Device candidateMono = makeSynth("candidate.mono.synth", 2468);
+    candidateMono.parameters["play_mode"] = 1.0;
+    candidateProject.devices.push_back(candidateMono);
+
+    EngineConfig config;
+    config.maxFrames = 64;
+    auto source = Engine::compile(sourceProject, config);
+    REQUIRE(source);
+    const EnginePerformanceStateMetadata sourceMetadata = source->performance_state_metadata();
+    CHECK(sourceMetadata.graphIdentity != 0);
+    CHECK(sourceMetadata.trackIds.size() == sourceProject.tracks.size());
+    CHECK(sourceMetadata.trackKinds.size() == sourceMetadata.trackIds.size());
+
+    // With no live state, an unrelated idle mono instrument does not block adoption.
+    auto idleCandidate = Engine::compile(candidateProject, config);
+    REQUIRE(idleCandidate);
+    REQUIRE(idleCandidate->prepare_live_performance_state_transfer_from(sourceMetadata));
+    CHECK(idleCandidate->can_apply_live_performance_state_transfer_from(*source));
+    CHECK(idleCandidate->apply_live_performance_state_transfer_from(*source));
+    CHECK(idleCandidate->can_apply_live_performance_state_transfer_from(*source));
+    CHECK(idleCandidate->apply_live_performance_state_transfer_from(*source)); // same-frame retry
+
+    auto candidate = Engine::compile(candidateProject, config);
+    REQUIRE(candidate);
+    REQUIRE(candidate->seek(64));
+    REQUIRE(candidate->prepare_live_performance_state_transfer_from(sourceMetadata));
+    const TrackHandle sourceTrack = source->find_track("test.voice");
+    const TrackHandle candidateTrack = candidate->find_track("test.voice");
+    REQUIRE(sourceTrack);
+    REQUIRE(candidateTrack);
+
+    const std::array<PerformanceEvent, 2> startEvents{{
+        {0, sourceTrack, 0, 0, PerformanceEventKind::sustain, 3, 0, 0.0F, 1.0F},
+        {0, sourceTrack, 77, 1, PerformanceEventKind::noteOn, 3, 60, 0.9F, 0.0F},
+    }};
+    std::array<float, 64> left{}, right{};
+    REQUIRE(source->render(left.data(), right.data(), 32, startEvents));
+    const PerformanceEvent noteOff{
+        0, sourceTrack, 77, 2, PerformanceEventKind::noteOff, 3, 60, 0.0F, 0.0F};
+    REQUIRE(source->render(left.data(), right.data(), 32,
+                           std::span<const PerformanceEvent>(&noteOff, 1)));
+    CHECK(source->frame_position() == 64);
+
+    const std::uint64_t candidateTimeline = candidate->frame_position();
+    const std::uint64_t candidateMonotonic = candidate->monotonic_frame_position();
+    REQUIRE(candidate->can_apply_live_performance_state_transfer_from(*source));
+    REQUIRE(candidate->apply_live_performance_state_transfer_from(*source));
+    CHECK(candidate->frame_position() == candidateTimeline);
+    CHECK(candidate->monotonic_frame_position() == candidateMonotonic);
+    CHECK(candidate->apply_live_performance_state_transfer_from(*source)); // must not duplicate
+
+    std::array<float, 64> sourceLeft{}, sourceRight{}, candidateLeft{}, candidateRight{};
+    REQUIRE(source->render(sourceLeft.data(), sourceRight.data(), 64));
+    REQUIRE(candidate->render(candidateLeft.data(), candidateRight.data(), 64));
+    for (std::size_t index = 0; index < sourceLeft.size(); ++index) {
+        CHECK(candidateLeft[index] == doctest::Approx(sourceLeft[index]).epsilon(1.0e-7));
+        CHECK(candidateRight[index] == doctest::Approx(sourceRight[index]).epsilon(1.0e-7));
+    }
+    CHECK_FALSE(candidate->can_apply_live_performance_state_transfer_from(*source));
+    CHECK_FALSE(candidate->apply_live_performance_state_transfer_from(*source));
+
+    const PerformanceEvent sourcePedalUp{
+        0, sourceTrack, 0, 3, PerformanceEventKind::sustain, 3, 0, 0.0F, 0.0F};
+    const PerformanceEvent candidatePedalUp{
+        0, candidateTrack, 0, 3, PerformanceEventKind::sustain, 3, 0, 0.0F, 0.0F};
+    REQUIRE(source->render(sourceLeft.data(), sourceRight.data(), 64,
+                           std::span<const PerformanceEvent>(&sourcePedalUp, 1)));
+    REQUIRE(candidate->render(candidateLeft.data(), candidateRight.data(), 64,
+                              std::span<const PerformanceEvent>(&candidatePedalUp, 1)));
+    for (std::size_t index = 0; index < sourceLeft.size(); ++index) {
+        CHECK(candidateLeft[index] == doctest::Approx(sourceLeft[index]).epsilon(1.0e-7));
+        CHECK(candidateRight[index] == doctest::Approx(sourceRight[index]).epsilon(1.0e-7));
+    }
+}
+
+TEST_CASE("isolated live Synth voices copy matching track-local Envelope and Filter state") {
+    Project sourceProject = makeSmallFxTransferProject();
+    Project candidateProject = sourceProject;
+    Track unrelatedTrack;
+    unrelatedTrack.id = "unrelated.silent.track";
+    unrelatedTrack.kind = TrackKind::instrument;
+    unrelatedTrack.order = 2;
+    unrelatedTrack.outputId = "test.master";
+    unrelatedTrack.deviceIds = {"unrelated.silent.synth"};
+    candidateProject.tracks.push_back(unrelatedTrack);
+    candidateProject.devices.push_back(makeSynth("unrelated.silent.synth", 8791));
+
+    EngineConfig config;
+    config.maxFrames = 64;
+    auto source = Engine::compile(sourceProject, config);
+    auto candidate = Engine::compile(candidateProject, config);
+    REQUIRE(source);
+    REQUIRE(candidate);
+    const EnginePerformanceStateMetadata metadata = source->performance_state_metadata();
+    REQUIRE(candidate->seek(64));
+    REQUIRE(candidate->prepare_live_performance_state_transfer_from(metadata));
+    const TrackHandle sourceTrack = source->find_track("test.voice");
+    REQUIRE(sourceTrack);
+    const PerformanceEvent noteOn{
+        0, sourceTrack, 341, 0, PerformanceEventKind::noteOn, 0, 60, 0.9F, 0.0F};
+    std::array<float, 64> sourceLeft{}, sourceRight{}, candidateLeft{}, candidateRight{};
+    REQUIRE(source->render(sourceLeft.data(), sourceRight.data(), 64,
+                           std::span<const PerformanceEvent>(&noteOn, 1)));
+    CHECK(source->frame_position() == 64);
+    REQUIRE(candidate->can_apply_live_performance_state_transfer_from(*source));
+    REQUIRE(candidate->apply_live_performance_state_transfer_from(*source));
+    CHECK(candidate->frame_position() == 64);
+
+    REQUIRE(source->render(sourceLeft.data(), sourceRight.data(), 64));
+    REQUIRE(candidate->render(candidateLeft.data(), candidateRight.data(), 64));
+    for (std::size_t index = 0; index < sourceLeft.size(); ++index) {
+        CHECK(candidateLeft[index] == doctest::Approx(sourceLeft[index]).epsilon(1.0e-5));
+        CHECK(candidateRight[index] == doctest::Approx(sourceRight[index]).epsilon(1.0e-5));
+    }
+}
+
+TEST_CASE("small-FX state copy preserves candidate Filter control values") {
+    Project project = makeSmallFxTransferProject();
+    EngineConfig config;
+    config.maxFrames = 64;
+    auto source = Engine::compile(project, config);
+    auto candidate = Engine::compile(project, config);
+    REQUIRE(source);
+    REQUIRE(candidate);
+    const EnginePerformanceStateMetadata metadata = source->performance_state_metadata();
+    REQUIRE(candidate->seek(64));
+    REQUIRE(candidate->prepare_live_performance_state_transfer_from(metadata));
+    const ParameterHandle cutoff = candidate->find_parameter("test.filter", "cutoff");
+    REQUIRE(cutoff);
+    REQUIRE(candidate->enqueue_base_parameter(cutoff, 0, 5'000.0));
+
+    const TrackHandle sourceTrack = source->find_track("test.voice");
+    REQUIRE(sourceTrack);
+    const PerformanceEvent noteOn{
+        0, sourceTrack, 343, 0, PerformanceEventKind::noteOn, 0, 60, 0.9F, 0.0F};
+    std::array<float, 64> left{}, right{};
+    REQUIRE(source->render(left.data(), right.data(), 64,
+                           std::span<const PerformanceEvent>(&noteOn, 1)));
+    REQUIRE(source->render(left.data(), right.data(), 1));
+    REQUIRE(candidate->render(left.data(), right.data(), 1));
+    CHECK(source->frame_position() == candidate->frame_position());
+
+    REQUIRE(candidate->can_apply_live_performance_state_transfer_from(*source));
+    REQUIRE(candidate->apply_live_performance_state_transfer_from(*source));
+    CHECK(candidate->parameter_base_value(cutoff) == doctest::Approx(5'000.0));
+    CHECK(candidate->parameter_target(cutoff) == doctest::Approx(5'000.0));
+}
+
+TEST_CASE("live small-FX transfer rejects changed filter config or unproven chain input") {
+    Project sourceProject = makeSmallFxTransferProject();
+    EngineConfig config;
+    config.maxFrames = 64;
+    auto source = Engine::compile(sourceProject, config);
+    REQUIRE(source);
+    const EnginePerformanceStateMetadata metadata = source->performance_state_metadata();
+    const TrackHandle sourceTrack = source->find_track("test.voice");
+    REQUIRE(sourceTrack);
+    const PerformanceEvent noteOn{
+        0, sourceTrack, 342, 0, PerformanceEventKind::noteOn, 0, 60, 0.9F, 0.0F};
+    std::array<float, 64> left{}, right{};
+    REQUIRE(source->render(left.data(), right.data(), 64,
+                           std::span<const PerformanceEvent>(&noteOn, 1)));
+
+    Project changedFilter = sourceProject;
+    for (Device& device : changedFilter.devices)
+        if (device.id == "test.filter") device.parameters["cutoff"] = 5'000.0;
+    Project changedInput = sourceProject;
+    Track inputTrack;
+    inputTrack.id = "incoming.track";
+    inputTrack.kind = TrackKind::instrument;
+    inputTrack.order = 1;
+    inputTrack.outputId = "test.master";
+    inputTrack.deviceIds = {"incoming.synth"};
+    changedInput.tracks.push_back(inputTrack);
+    changedInput.devices.push_back(makeSynth("incoming.synth", 9911));
+    for (Device& device : changedInput.devices)
+        if (device.id == "test.filter") device.sidechainTrackId = inputTrack.id;
+
+    for (const Project* candidateProject : {&changedFilter, &changedInput}) {
+        auto candidate = Engine::compile(*candidateProject, config);
+        REQUIRE(candidate);
+        REQUIRE(candidate->seek(64));
+        REQUIRE(candidate->prepare_live_performance_state_transfer_from(metadata));
+        const std::uint64_t timelineBefore = candidate->frame_position();
+        CHECK_FALSE(candidate->can_apply_live_performance_state_transfer_from(*source));
+        CHECK_FALSE(candidate->apply_live_performance_state_transfer_from(*source));
+        CHECK(candidate->frame_position() == timelineBefore);
+    }
+}
+
+TEST_CASE("live transfer defers held mono and legato voices, then adopts after release") {
+    for (const double playMode : {1.0, 2.0}) {
+        Project project = makeSynthProject(120.0, {});
+        project.devices.front().parameters["play_mode"] = playMode;
+        EngineConfig config;
+        config.maxFrames = 16;
+        auto source = Engine::compile(project, config);
+        auto candidate = Engine::compile(project, config);
+        auto baseline = Engine::compile(project, config);
+        REQUIRE(source);
+        REQUIRE(candidate);
+        REQUIRE(baseline);
+        const EnginePerformanceStateMetadata metadata = source->performance_state_metadata();
+        REQUIRE(candidate->seek(16));
+        REQUIRE(baseline->seek(16));
+        REQUIRE(candidate->prepare_live_performance_state_transfer_from(metadata));
+        const TrackHandle sourceTrack = source->find_track("test.voice");
+        REQUIRE(sourceTrack);
+        const PerformanceEvent noteOn{
+            0, sourceTrack, 123, 0, PerformanceEventKind::noteOn, 0, 60, 0.9F, 0.0F};
+        std::array<float, 16> sourceLeft{}, sourceRight{}, candidateLeft{}, candidateRight{};
+        REQUIRE(source->render(sourceLeft.data(), sourceRight.data(), 16,
+                               std::span<const PerformanceEvent>(&noteOn, 1)));
+
+        const std::uint64_t timelineBefore = candidate->frame_position();
+        const std::uint64_t monotonicBefore = candidate->monotonic_frame_position();
+        CHECK_FALSE(candidate->can_apply_live_performance_state_transfer_from(*source));
+        CHECK_FALSE(candidate->apply_live_performance_state_transfer_from(*source));
+        CHECK(candidate->frame_position() == timelineBefore);
+        CHECK(candidate->monotonic_frame_position() == monotonicBefore);
+        REQUIRE(candidate->render(candidateLeft.data(), candidateRight.data(), 16));
+        REQUIRE(baseline->render(sourceLeft.data(), sourceRight.data(), 16));
+        for (std::size_t index = 0; index < candidateLeft.size(); ++index) {
+            CHECK(candidateLeft[index] == sourceLeft[index]);
+            CHECK(candidateRight[index] == sourceRight[index]);
+        }
+
+        const PerformanceEvent noteOff{
+            0, sourceTrack, 123, 1, PerformanceEventKind::noteOff, 0, 60, 0.0F, 0.0F};
+        REQUIRE(source->render(sourceLeft.data(), sourceRight.data(), 1,
+                               std::span<const PerformanceEvent>(&noteOff, 1)));
+        CHECK(candidate->can_apply_live_performance_state_transfer_from(*source));
+        CHECK(candidate->apply_live_performance_state_transfer_from(*source));
+    }
+}
+
+TEST_CASE("track-scoped live release preserves arrangement voices and unrelated track sustain") {
+    Project project = makeSynthProject(120.0,
+        {makeNote("release.arrangement", MusicalTime{0, 1}, MusicalTime{8, 1}, 60)});
+    Track otherTrack;
+    otherTrack.id = "other.live.track";
+    otherTrack.kind = TrackKind::instrument;
+    otherTrack.order = 1;
+    otherTrack.outputId = "test.master";
+    otherTrack.deviceIds = {"other.live.synth"};
+    project.tracks.push_back(otherTrack);
+    project.devices.push_back(makeSynth("other.live.synth", 2468));
+
+    constexpr std::array<std::string_view, 3> probeIds{
+        "test.synth/voice/0/out", "test.synth/voice/1/out", "other.live.synth/voice/0/out"};
+    EngineCompileOptions options;
+    options.probeSources = probeIds;
+    EngineConfig config;
+    config.maxFrames = 16;
+    auto engine = Engine::compile(project, config, options);
+    REQUIRE(engine);
+    std::array<ProbeHandle, probeIds.size()> handles{};
+    for (std::size_t index = 0; index < probeIds.size(); ++index) {
+        handles[index] = engine->find_probe(probeIds[index]);
+        REQUIRE(handles[index]);
+        REQUIRE(engine->subscribe_probe(handles[index]));
+    }
+    const TrackHandle testTrack = engine->find_track("test.voice");
+    const TrackHandle other = engine->find_track(otherTrack.id);
+    REQUIRE(testTrack);
+    REQUIRE(other);
+
+    const std::array<PerformanceEvent, 4> startEvents{{
+        {0, testTrack, 0, 0, PerformanceEventKind::sustain, 1, 0, 0.0F, 1.0F},
+        {0, other, 0, 1, PerformanceEventKind::sustain, 2, 0, 0.0F, 1.0F},
+        {0, testTrack, 101, 2, PerformanceEventKind::noteOn, 1, 64, 0.9F, 0.0F},
+        {0, other, 202, 3, PerformanceEventKind::noteOn, 2, 67, 0.8F, 0.0F},
+    }};
+    std::array<float, 16> left{}, right{};
+    REQUIRE(engine->render(left.data(), right.data(), 16, startEvents));
+    constexpr std::uint64_t kLiveTokenBit = 1ULL << 63U;
+    auto samples = [&](std::size_t index) { return engine->probe_buffer(handles[index]).samples.back(); };
+    CHECK(samples(0).active);
+    CHECK((samples(0).voiceToken & kLiveTokenBit) == 0);
+    CHECK(samples(1).active);
+    CHECK((samples(1).voiceToken & kLiveTokenBit) != 0);
+    CHECK(samples(2).active);
+    CHECK((samples(2).voiceToken & kLiveTokenBit) != 0);
+
+    const PerformanceEvent testNoteOff{
+        0, testTrack, 101, 4, PerformanceEventKind::noteOff, 1, 64, 0.0F, 0.0F};
+    REQUIRE(engine->render(left.data(), right.data(), 16,
+                           std::span<const PerformanceEvent>(&testNoteOff, 1)));
+    CHECK(samples(1).active); // held by this track's sustain
+    const std::uint64_t timelineBefore = engine->frame_position();
+    const std::uint64_t monotonicBefore = engine->monotonic_frame_position();
+    REQUIRE(engine->release_live_performance_for_track(testTrack));
+    CHECK(engine->frame_position() == timelineBefore);
+    CHECK(engine->monotonic_frame_position() == monotonicBefore);
+    CHECK_FALSE(engine->release_live_performance_for_track(TrackHandle{}));
+
+    REQUIRE(engine->render(left.data(), right.data(), 16));
+    CHECK(samples(0).active); // arrangement token remains
+    CHECK((samples(0).voiceToken & kLiveTokenBit) == 0);
+    CHECK_FALSE(samples(1).active); // only the selected track's live voice was released
+    CHECK(samples(2).active);
+    CHECK((samples(2).voiceToken & kLiveTokenBit) != 0);
+
+    const PerformanceEvent otherNoteOff{
+        0, other, 202, 5, PerformanceEventKind::noteOff, 2, 67, 0.0F, 0.0F};
+    REQUIRE(engine->render(left.data(), right.data(), 1,
+                           std::span<const PerformanceEvent>(&otherNoteOff, 1)));
+    CHECK(samples(2).active); // the other track's sustain was not lifted
+    const PerformanceEvent otherPedalUp{
+        0, other, 0, 6, PerformanceEventKind::sustain, 2, 0, 0.0F, 0.0F};
+    REQUIRE(engine->render(left.data(), right.data(), 1,
+                           std::span<const PerformanceEvent>(&otherPedalUp, 1)));
+    CHECK_FALSE(samples(2).active);
+    CHECK(samples(0).active);
 }
 
 TEST_CASE("scheduled sampler ignores note-expression events and preserves independent pad bus output") {

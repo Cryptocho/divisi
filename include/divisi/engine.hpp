@@ -4,10 +4,12 @@
 #include <divisi/types.hpp>
 
 #include <cstdint>
+#include <cstddef>
 #include <memory>
 #include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace divisi {
 
@@ -177,6 +179,37 @@ struct EngineScheduleView {
     std::span<const TempoPoint> tempoMap{};
     std::span<const TimeSignaturePoint> timeSignatures{};
 };
+/// Immutable, value-owned topology/configuration snapshot for control-thread
+/// compatibility planning. It contains no PCM pointers or mutable voice state.
+struct EnginePerformanceStateAssetMetadata {
+    std::string id;
+    std::string contentHash;
+    std::uint32_t sampleRate{};
+    std::uint64_t frames{};
+};
+struct EnginePerformanceStateDeviceMetadata {
+    std::size_t trackIndex{};
+    std::size_t deviceIndex{};
+    Device model;
+    std::vector<EnginePerformanceStateAssetMetadata> assets;
+};
+struct EnginePerformanceStateTrackMetadata {
+    Track model;
+    bool hasSmallStateEffect{};
+    bool hasUnsupportedStatefulEffect{};
+    bool smallStateTransferEligible{};
+};
+struct EnginePerformanceStateMetadata {
+    std::uint64_t graphIdentity{};
+    std::uint32_t sampleRate{};
+    std::uint64_t seed{};
+    std::vector<std::string> trackIds; // Runtime track order; device trackIndex refers here.
+    std::vector<TrackKind> trackKinds; // Parallel to trackIds; used to reject identity/type changes.
+    std::vector<EnginePerformanceStateTrackMetadata> tracks;
+    std::vector<TempoPoint> tempoMap;
+    std::vector<TimeSignaturePoint> timeSignatureMap;
+    std::vector<EnginePerformanceStateDeviceMetadata> devices; // Runtime device order.
+};
 
 /// Compiled, isolated execution state. Construction/compile, seek and graph
 /// preparation are control-thread operations. render() is bounded, planar and
@@ -231,6 +264,9 @@ public:
     [[nodiscard]] std::uint64_t frame_at(const MusicalTime& time) const;
     /// Resolve stable track ID to an instance-local handle off the audio callback.
     [[nodiscard]] TrackHandle find_track(std::string_view trackId) const noexcept;
+    /// Release only high-bit live-performance voices and sustain on this track.
+    /// Call at a graph-adoption boundary; does not render or advance either clock.
+    [[nodiscard]] bool release_live_performance_for_track(TrackHandle track) noexcept;
     [[nodiscard]] DeviceHandle find_device(std::string_view deviceId) const noexcept;
     [[nodiscard]] std::string_view device_id(DeviceHandle handle) const noexcept;
     /// Drain one preallocated callback-to-control diagnostic record.
@@ -240,6 +276,22 @@ public:
     [[nodiscard]] std::uint64_t dropped_performance_starts() const noexcept;
     /// Canonical expanded arrangement schedule and its timing maps, valid for Engine lifetime.
     [[nodiscard]] EngineScheduleView schedule() const noexcept;
+    /// Control-thread immutable compatibility snapshot; contains no PCM pointers or mutable DSP state.
+    [[nodiscard]] EnginePerformanceStateMetadata performance_state_metadata() const;
+    /// Prepare a candidate-side per-track/device transfer plan from pinned value metadata.
+    /// Control-thread only; may allocate. Does not inspect a mutable source Engine.
+    [[nodiscard]] bool prepare_live_performance_state_transfer_from(
+        const EnginePerformanceStateMetadata& source);
+    /// Read-only block-boundary preflight. False means the candidate is untouched;
+    /// an idle mono/legato node does not block unrelated voices.
+    [[nodiscard]] bool can_apply_live_performance_state_transfer_from(
+        const Engine& source) const noexcept;
+    /// Apply a prepared transfer at the block boundary while `source` is quiescent.
+    /// Copies high-bit live Synth voices/tokens/sustain and only proven-identical,
+    /// isolated track-local Envelope/Filter state. Arrangement preroll, other FX,
+    /// target parameters and clocks stay unchanged. Same source/frame retry is a no-op.
+    [[nodiscard]] bool apply_live_performance_state_transfer_from(
+        const Engine& source) noexcept;
 
     /// Resolve stable device ID + local parameter key outside the callback.
     [[nodiscard]] ParameterHandle find_parameter(std::string_view deviceId,

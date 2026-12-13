@@ -37,6 +37,9 @@ constexpr std::size_t kMaxLivePerformanceVoices = 4096;
 constexpr std::size_t kMaxProbeSources = 512;
 constexpr std::size_t kMaxProbeBufferBytes = 32U * 1024U * 1024U;
 constexpr std::uint64_t kArrangementTokenMask = ~kPerformanceTokenBit;
+constexpr std::uint8_t kTransferTrackHasSmallState = 1U << 0U;
+constexpr std::uint8_t kTransferTrackHasUnsupportedState = 1U << 1U;
+constexpr std::uint8_t kTransferTrackSmallStateEligible = 1U << 2U;
 
 struct GraphLifecycleCounters {
     std::mutex mutex;
@@ -48,11 +51,11 @@ struct GraphLifecycleCounters {
     return counters;
 }
 
-void recordGraphCreated() {
+[[nodiscard]] std::uint64_t recordGraphCreated() {
     GraphLifecycleCounters& counters = graphLifecycleCounters();
     const std::lock_guard lock(counters.mutex);
     ++counters.snapshot.liveGraphs;
-    ++counters.snapshot.totalCreated;
+    return ++counters.snapshot.totalCreated;
 }
 
 void recordGraphDestroyed() noexcept {
@@ -486,6 +489,56 @@ struct LivePerformanceVoice {
 [[nodiscard]] bool isFinite(double value) noexcept { return std::isfinite(value); }
 
 
+[[nodiscard]] bool sameTrackModel(const Track& left, const Track& right) noexcept {
+    if (left.id != right.id || left.name != right.name || left.kind != right.kind ||
+        left.order != right.order || left.enabled != right.enabled ||
+        left.muted != right.muted || left.solo != right.solo ||
+        left.outputId != right.outputId || left.deviceIds != right.deviceIds ||
+        left.extensions.rawValues != right.extensions.rawValues ||
+        left.faderDb != right.faderDb || left.pan != right.pan || left.color != right.color ||
+        left.sends.size() != right.sends.size()) return false;
+    for (std::size_t index = 0; index < left.sends.size(); ++index) {
+        const Send& a = left.sends[index];
+        const Send& b = right.sends[index];
+        if (a.id != b.id || a.targetTrackId != b.targetTrackId ||
+            a.gain != b.gain || a.preFader != b.preFader || a.sidechain != b.sidechain ||
+            a.extensions.rawValues != b.extensions.rawValues) return false;
+    }
+    return true;
+}
+
+[[nodiscard]] bool sameDeviceModel(const Device& left, const Device& right) noexcept {
+    return left.id == right.id && left.kind == right.kind &&
+           left.algorithmVersion == right.algorithmVersion && left.seed == right.seed &&
+           left.parameters == right.parameters && left.assetIds == right.assetIds &&
+           left.extensions.rawValues == right.extensions.rawValues &&
+           left.sidechainTrackId == right.sidechainTrackId &&
+           left.sidechainPreFader == right.sidechainPreFader &&
+           left.pads.empty() && right.pads.empty();
+}
+
+[[nodiscard]] bool sameTempoMap(const std::vector<TempoPoint>& left,
+                                const std::vector<TempoPoint>& right) noexcept {
+    if (left.size() != right.size()) return false;
+    for (std::size_t index = 0; index < left.size(); ++index) {
+        if (!(left[index].at == right[index].at) || left[index].bpm != right[index].bpm ||
+            left[index].extensions.rawValues != right[index].extensions.rawValues) return false;
+    }
+    return true;
+}
+
+[[nodiscard]] bool sameTimeSignatureMap(const std::vector<TimeSignaturePoint>& left,
+                                        const std::vector<TimeSignaturePoint>& right) noexcept {
+    if (left.size() != right.size()) return false;
+    for (std::size_t index = 0; index < left.size(); ++index) {
+        if (!(left[index].at == right[index].at) ||
+            left[index].numerator != right[index].numerator ||
+            left[index].denominator != right[index].denominator ||
+            left[index].extensions.rawValues != right[index].extensions.rawValues) return false;
+    }
+    return true;
+}
+
 [[nodiscard]] std::uint64_t makeToken(std::string_view clipId, std::string_view noteId,
                                       std::uint64_t iteration) noexcept {
     std::uint64_t hash = 14695981039346656037ULL;
@@ -500,8 +553,34 @@ struct LivePerformanceVoice {
 } // namespace
 
 struct Engine::Impl {
+    struct LiveTransferDevicePair {
+        std::size_t source{kInvalid};
+        std::size_t target{kInvalid};
+    };
+    struct LiveTransferTrackPlan {
+        std::size_t sourceTrack{kInvalid};
+        std::size_t targetTrack{kInvalid};
+        std::uint8_t sourceFlags{};
+        bool smallStateCompatible{};
+        bool hasUntransferableInstrument{};
+        std::size_t sourceSmallStateDeviceCount{};
+        std::vector<std::size_t> sourceSynthDevices;
+        std::vector<LiveTransferDevicePair> smallStatePairs;
+    };
+    struct LiveTransferPlan {
+        std::uint64_t sourceGraphIdentity{};
+        std::uint32_t sourceSampleRate{};
+        std::uint64_t sourceSeed{};
+        std::uint64_t appliedSourceFrame{};
+        bool prepared{};
+        bool applied{};
+        std::vector<std::size_t> sourceTrackToTarget;
+        std::vector<std::size_t> sourceDeviceToTarget;
+        std::vector<LiveTransferTrackPlan> tracks;
+    };
     Impl();
     ~Impl();
+    std::uint64_t graphIdentity{};
     EngineConfig config;
     Project project;
     EngineCompileOptions options;
@@ -513,6 +592,7 @@ struct Engine::Impl {
     std::unique_ptr<TempoConverter> tempo;
     std::vector<RuntimeTrack> tracks;
     std::vector<RuntimeDevice> devices;
+    std::vector<std::uint8_t> trackTransferFlags;
     std::vector<RuntimeParameter> parameters;
     std::vector<ModulationRuntime> modulations;
     std::vector<RuntimeClip> clips;
@@ -546,6 +626,7 @@ struct Engine::Impl {
     std::vector<LiveEvent> pendingControls;
     std::vector<QueuedPerformanceEvent> performanceEvents;
     std::vector<LivePerformanceVoice> livePerformanceVoices;
+    LiveTransferPlan liveTransferPlan;
     std::atomic<std::uint64_t> droppedPerformanceStarts{};
     std::size_t performanceEventCount{};
     std::size_t performanceEventCursor{};
@@ -599,6 +680,7 @@ struct Engine::Impl {
     [[nodiscard]] bool sortGraph(std::string& error);
     [[nodiscard]] bool buildTaps(std::string& error);
     [[nodiscard]] bool buildProbes(std::string& error);
+    void buildTransferEligibility();
     [[nodiscard]] bool resolveProbeSource(std::string_view sourceId,
                                           ProbeSourceResolution& result) const noexcept;
     void processSample(Stereo& output, std::uint32_t blockOffset, bool monitorOnly) noexcept;
@@ -618,6 +700,12 @@ struct Engine::Impl {
     void releasePerformanceVoice(std::size_t index) noexcept;
     void releasePerformanceToken(std::size_t track, std::uint64_t token,
                                 std::uint8_t channel) noexcept;
+    [[nodiscard]] bool releaseLivePerformanceForTrack(std::size_t track) noexcept;
+    [[nodiscard]] EnginePerformanceStateMetadata performanceStateMetadata() const;
+    [[nodiscard]] bool prepareLivePerformanceTransferFrom(
+        const EnginePerformanceStateMetadata& source);
+    [[nodiscard]] bool canApplyLivePerformanceTransferFrom(const Impl& source) const noexcept;
+    [[nodiscard]] bool applyLivePerformanceTransferFrom(const Impl& source) noexcept;
     void replayLivePerformanceVoices() noexcept;
     bool performanceCompactionPending{};
     void compactPerformanceVoices() noexcept;
@@ -643,7 +731,7 @@ struct Engine::Impl {
     void pushFault(std::size_t deviceIndex, std::uint8_t code) noexcept;
 };
 
-Engine::Impl::Impl() { recordGraphCreated(); }
+Engine::Impl::Impl() : graphIdentity(recordGraphCreated()) {}
 Engine::Impl::~Impl() { recordGraphDestroyed(); }
 
 std::unique_ptr<Engine::Impl> Engine::Impl::create(const Project& source, EngineConfig requested,
@@ -732,12 +820,422 @@ std::unique_ptr<Engine::Impl> Engine::Impl::create(const Project& source, Engine
     }
 }
 
+EnginePerformanceStateMetadata Engine::Impl::performanceStateMetadata() const {
+    EnginePerformanceStateMetadata metadata;
+    metadata.graphIdentity = graphIdentity;
+    metadata.sampleRate = static_cast<std::uint32_t>(std::llround(config.sampleRate));
+    metadata.seed = config.seed;
+    metadata.trackIds.reserve(tracks.size());
+    metadata.trackKinds.reserve(tracks.size());
+    metadata.tracks.reserve(tracks.size());
+    metadata.tempoMap = project.tempoMap;
+    metadata.timeSignatureMap = project.timeSignatureMap;
+    for (std::size_t trackIndex = 0; trackIndex < tracks.size(); ++trackIndex) {
+        const RuntimeTrack& track = tracks[trackIndex];
+        metadata.trackIds.push_back(track.model.id);
+        metadata.trackKinds.push_back(track.model.kind);
+        const std::uint8_t flags = trackIndex < trackTransferFlags.size()
+            ? trackTransferFlags[trackIndex] : 0;
+        metadata.tracks.push_back({
+            track.model,
+            (flags & kTransferTrackHasSmallState) != 0,
+            (flags & kTransferTrackHasUnsupportedState) != 0,
+            (flags & kTransferTrackSmallStateEligible) != 0,
+        });
+    }
+    metadata.devices.reserve(devices.size());
+    for (std::size_t deviceIndex = 0; deviceIndex < devices.size(); ++deviceIndex) {
+        const RuntimeDevice& runtime = devices[deviceIndex];
+        const auto model = std::find_if(project.devices.begin(), project.devices.end(),
+            [&](const Device& device) { return device.id == runtime.id; });
+        if (model == project.devices.end()) continue;
+        EnginePerformanceStateDeviceMetadata deviceMetadata;
+        deviceMetadata.trackIndex = runtime.track;
+        deviceMetadata.deviceIndex = deviceIndex;
+        deviceMetadata.model = *model;
+        deviceMetadata.assets.reserve(model->assetIds.size());
+        for (const std::string& assetId : model->assetIds) {
+            const auto assetModel = std::find_if(project.assets.begin(), project.assets.end(),
+                [&](const Asset& candidate) { return candidate.id == assetId; });
+            const auto assetView = assets.find(assetId);
+            if (assetModel == project.assets.end() || assetView == assets.end()) continue;
+            deviceMetadata.assets.push_back({assetId, assetModel->contentHash,
+                                             assetView->second.sampleRate, assetView->second.frames});
+        }
+        metadata.devices.push_back(std::move(deviceMetadata));
+    }
+    return metadata;
+}
+
+bool Engine::Impl::prepareLivePerformanceTransferFrom(
+    const EnginePerformanceStateMetadata& source) {
+    liveTransferPlan = LiveTransferPlan{};
+    LiveTransferPlan plan;
+    if (source.graphIdentity == 0 || source.sampleRate !=
+        static_cast<std::uint32_t>(std::llround(config.sampleRate)) ||
+        source.trackIds.size() != source.trackKinds.size() ||
+        source.trackIds.size() != source.tracks.size()) return false;
+    plan.sourceGraphIdentity = source.graphIdentity;
+    plan.sourceSampleRate = source.sampleRate;
+    plan.sourceSeed = source.seed;
+    plan.sourceTrackToTarget.assign(source.trackIds.size(), kInvalid);
+    plan.sourceDeviceToTarget.assign(source.devices.size(), kInvalid);
+    plan.tracks.resize(source.trackIds.size());
+    std::vector<std::uint8_t> seenDevices(source.devices.size(), 0);
+    const bool sameTempo = sameTempoMap(source.tempoMap, project.tempoMap) &&
+                           sameTimeSignatureMap(source.timeSignatureMap, project.timeSignatureMap);
+
+    for (std::size_t sourceTrack = 0; sourceTrack < source.trackIds.size(); ++sourceTrack) {
+        const EnginePerformanceStateTrackMetadata& sourceTrackMetadata = source.tracks[sourceTrack];
+        if (sourceTrackMetadata.model.id != source.trackIds[sourceTrack] ||
+            sourceTrackMetadata.model.kind != source.trackKinds[sourceTrack]) return false;
+        LiveTransferTrackPlan& trackPlan = plan.tracks[sourceTrack];
+        trackPlan.sourceTrack = sourceTrack;
+        trackPlan.sourceFlags = static_cast<std::uint8_t>(
+            (sourceTrackMetadata.hasSmallStateEffect ? kTransferTrackHasSmallState : 0U) |
+            (sourceTrackMetadata.hasUnsupportedStatefulEffect ? kTransferTrackHasUnsupportedState : 0U));
+        for (std::size_t targetTrack = 0; targetTrack < tracks.size(); ++targetTrack) {
+            if (tracks[targetTrack].model.id == source.trackIds[sourceTrack] &&
+                tracks[targetTrack].model.kind == source.trackKinds[sourceTrack]) {
+                plan.sourceTrackToTarget[sourceTrack] = targetTrack;
+                trackPlan.targetTrack = targetTrack;
+                const std::uint8_t targetFlags = trackTransferFlags[targetTrack];
+                const bool targetHasSmall = (targetFlags & kTransferTrackHasSmallState) != 0;
+                const bool targetHasUnsupported =
+                    (targetFlags & kTransferTrackHasUnsupportedState) != 0;
+                const bool targetEligible =
+                    (targetFlags & kTransferTrackSmallStateEligible) != 0;
+                const bool sourceEligible = sourceTrackMetadata.smallStateTransferEligible &&
+                    sourceTrackMetadata.hasSmallStateEffect &&
+                    !sourceTrackMetadata.hasUnsupportedStatefulEffect;
+                const bool compatible = sameTempo && sourceEligible && targetEligible &&
+                    targetHasSmall && !targetHasUnsupported &&
+                    sameTrackModel(sourceTrackMetadata.model, tracks[targetTrack].model);
+                trackPlan.smallStateCompatible = compatible;
+                if (targetHasUnsupported) trackPlan.sourceFlags |= kTransferTrackHasUnsupportedState;
+                if (targetHasSmall) trackPlan.sourceFlags |= kTransferTrackHasSmallState;
+                break;
+            }
+        }
+    }
+
+    auto assetsMatch = [&](const EnginePerformanceStateDeviceMetadata& sourceDevice,
+                           const Device& targetModel) {
+        if (sourceDevice.assets.size() != sourceDevice.model.assetIds.size()) return false;
+        for (std::size_t assetIndex = 0; assetIndex < sourceDevice.model.assetIds.size(); ++assetIndex) {
+            const std::string& assetId = sourceDevice.model.assetIds[assetIndex];
+            const EnginePerformanceStateAssetMetadata& sourceAsset = sourceDevice.assets[assetIndex];
+            const auto targetAssetModel = std::find_if(project.assets.begin(), project.assets.end(),
+                [&](const Asset& asset) { return asset.id == assetId; });
+            const auto targetAssetView = assets.find(assetId);
+            if (sourceAsset.id != assetId || sourceAsset.contentHash.empty() ||
+                targetAssetModel == project.assets.end() || targetAssetModel->contentHash.empty() ||
+                targetAssetView == assets.end() ||
+                targetAssetModel->contentHash != sourceAsset.contentHash ||
+                targetAssetView->second.sampleRate != sourceAsset.sampleRate ||
+                targetAssetView->second.frames != sourceAsset.frames) return false;
+        }
+        return targetModel.assetIds == sourceDevice.model.assetIds;
+    };
+
+    for (const EnginePerformanceStateDeviceMetadata& sourceDevice : source.devices) {
+        if (sourceDevice.deviceIndex >= plan.sourceDeviceToTarget.size() ||
+            sourceDevice.trackIndex >= plan.sourceTrackToTarget.size() ||
+            seenDevices[sourceDevice.deviceIndex] != 0) return false;
+        seenDevices[sourceDevice.deviceIndex] = 1;
+        LiveTransferTrackPlan& trackPlan = plan.tracks[sourceDevice.trackIndex];
+        const bool synth = sourceDevice.model.kind == "synth";
+        const bool smallState = sourceDevice.model.kind == "filter" ||
+                                sourceDevice.model.kind == "envelope";
+        if (synth) trackPlan.sourceSynthDevices.push_back(sourceDevice.deviceIndex);
+        if (smallState) ++trackPlan.sourceSmallStateDeviceCount;
+        else if (sourceDevice.model.kind == "sampler" || sourceDevice.model.kind == "drums")
+            trackPlan.hasUntransferableInstrument = true;
+
+        if (!synth && !(smallState && trackPlan.smallStateCompatible)) continue;
+        const std::size_t targetTrack = plan.sourceTrackToTarget[sourceDevice.trackIndex];
+        if (targetTrack == kInvalid) continue;
+        std::size_t targetDeviceIndex = kInvalid;
+        for (std::size_t index = 0; index < devices.size(); ++index) {
+            if (devices[index].id == sourceDevice.model.id && devices[index].track == targetTrack &&
+                ((synth && devices[index].kind == RuntimeKind::synth) ||
+                 (sourceDevice.model.kind == "filter" && devices[index].kind == RuntimeKind::filter) ||
+                 (sourceDevice.model.kind == "envelope" && devices[index].kind == RuntimeKind::envelope))) {
+                targetDeviceIndex = index;
+                break;
+            }
+        }
+        if (targetDeviceIndex == kInvalid) continue;
+        const auto targetModel = std::find_if(project.devices.begin(), project.devices.end(),
+            [&](const Device& device) { return device.id == sourceDevice.model.id; });
+        if (targetModel == project.devices.end() ||
+            !sameDeviceModel(sourceDevice.model, *targetModel) ||
+            !assetsMatch(sourceDevice, *targetModel)) continue;
+        if (synth && sourceDevice.model.seed == 0 && source.seed != config.seed) continue;
+        if (synth) {
+            plan.sourceDeviceToTarget[sourceDevice.deviceIndex] = targetDeviceIndex;
+        } else {
+            trackPlan.smallStatePairs.push_back({sourceDevice.deviceIndex, targetDeviceIndex});
+        }
+    }
+    if (std::any_of(seenDevices.begin(), seenDevices.end(),
+                    [](std::uint8_t seen) { return seen == 0; })) return false;
+    for (std::size_t trackIndex = 0; trackIndex < plan.tracks.size(); ++trackIndex) {
+        LiveTransferTrackPlan& trackPlan = plan.tracks[trackIndex];
+        if (trackPlan.smallStateCompatible &&
+            trackPlan.smallStatePairs.size() != trackPlan.sourceSmallStateDeviceCount) {
+            trackPlan.smallStateCompatible = false;
+            trackPlan.smallStatePairs.clear();
+        }
+    }
+    plan.prepared = true;
+    liveTransferPlan = std::move(plan);
+    return true;
+}
+bool Engine::Impl::canApplyLivePerformanceTransferFrom(const Impl& source) const noexcept {
+    const LiveTransferPlan& plan = liveTransferPlan;
+    if (&source == this || !plan.prepared || source.graphIdentity != plan.sourceGraphIdentity ||
+        static_cast<std::uint32_t>(std::llround(source.config.sampleRate)) != plan.sourceSampleRate ||
+        source.config.seed != plan.sourceSeed ||
+        plan.sourceTrackToTarget.size() != source.tracks.size() ||
+        plan.sourceDeviceToTarget.size() != source.devices.size() ||
+        plan.tracks.size() != source.tracks.size()) return false;
+    const std::uint64_t sourceFrame = source.publishedMonotonic.load(std::memory_order_acquire);
+    if (plan.applied) return sourceFrame == plan.appliedSourceFrame;
+
+    for (const LivePerformanceVoice& voice : livePerformanceVoices)
+        if (voice.active) return false;
+    for (const RuntimeTrack& track : tracks)
+        if (std::any_of(track.performanceSustain.begin(), track.performanceSustain.end(),
+                        [](bool down) { return down; })) return false;
+
+    std::size_t activeTokenCount = 0;
+    for (const LivePerformanceVoice& voice : source.livePerformanceVoices) {
+        if (!voice.active) continue;
+        ++activeTokenCount;
+        if (voice.track >= plan.tracks.size() ||
+            plan.sourceTrackToTarget[voice.track] == kInvalid) return false;
+        const LiveTransferTrackPlan& trackPlan = plan.tracks[voice.track];
+        if (trackPlan.hasUntransferableInstrument ||
+            (trackPlan.sourceFlags & kTransferTrackHasUnsupportedState) != 0 ||
+            ((trackPlan.sourceFlags & kTransferTrackHasSmallState) != 0 &&
+             !trackPlan.smallStateCompatible)) return false;
+        for (const std::size_t sourceDevice : trackPlan.sourceSynthDevices)
+            if (sourceDevice >= plan.sourceDeviceToTarget.size() ||
+                plan.sourceDeviceToTarget[sourceDevice] == kInvalid) return false;
+    }
+    if (activeTokenCount > livePerformanceVoices.capacity()) return false;
+
+    auto trackHasActiveToken = [&](std::size_t trackIndex) noexcept {
+        return std::any_of(source.livePerformanceVoices.begin(), source.livePerformanceVoices.end(),
+            [trackIndex](const LivePerformanceVoice& voice) {
+                return voice.active && voice.track == trackIndex;
+            });
+    };
+
+    for (const LiveTransferTrackPlan& trackPlan : plan.tracks) {
+        const std::size_t sourceTrackIndex = trackPlan.sourceTrack;
+        if (sourceTrackIndex >= source.tracks.size()) return false;
+        const RuntimeTrack& sourceTrack = source.tracks[sourceTrackIndex];
+        const bool sustainDown = std::any_of(sourceTrack.performanceSustain.begin(),
+            sourceTrack.performanceSustain.end(), [](bool down) { return down; });
+        const bool hasActiveToken = trackHasActiveToken(sourceTrackIndex);
+        if (!sustainDown && !hasActiveToken) continue;
+        if (trackPlan.targetTrack == kInvalid || trackPlan.hasUntransferableInstrument ||
+            (trackPlan.sourceFlags & kTransferTrackHasUnsupportedState) != 0 ||
+            ((trackPlan.sourceFlags & kTransferTrackHasSmallState) != 0 &&
+             !trackPlan.smallStateCompatible)) return false;
+        for (const std::size_t sourceDevice : trackPlan.sourceSynthDevices)
+            if (sourceDevice >= plan.sourceDeviceToTarget.size() ||
+                plan.sourceDeviceToTarget[sourceDevice] == kInvalid) return false;
+    }
+
+    for (const LiveTransferTrackPlan& trackPlan : plan.tracks) {
+        if (trackPlan.targetTrack == kInvalid) continue; // Unmapped release-only tails may be discarded.
+        const std::size_t sourceTrackIndex = trackPlan.sourceTrack;
+        if (sourceTrackIndex >= source.tracks.size()) return false;
+        const RuntimeTrack& sourceTrack = source.tracks[sourceTrackIndex];
+        const bool sustainDown = std::any_of(sourceTrack.performanceSustain.begin(),
+            sourceTrack.performanceSustain.end(), [](bool down) { return down; });
+        const bool hasActiveToken = trackHasActiveToken(sourceTrackIndex);
+        bool hasPerformanceVoice = false;
+        for (const std::size_t sourceDeviceIndex : trackPlan.sourceSynthDevices) {
+            if (sourceDeviceIndex >= source.devices.size()) return false;
+            const RuntimeDevice& sourceDevice = source.devices[sourceDeviceIndex];
+            const auto* sourceSynth = std::get_if<Synthesizer>(&sourceDevice.state);
+            if (sourceSynth == nullptr) return false;
+            bool deviceHasPerformanceVoice = false;
+            for (std::size_t voiceIndex = 0; voiceIndex < sourceSynth->maxVoices(); ++voiceIndex) {
+                const SynthVoiceInfo voice = sourceSynth->inspectVoice(voiceIndex);
+                if (voice.active && (voice.token & kPerformanceTokenBit) != 0) {
+                    deviceHasPerformanceVoice = true;
+                    break;
+                }
+            }
+            if (!deviceHasPerformanceVoice) continue;
+            hasPerformanceVoice = true;
+            const std::size_t targetDeviceIndex = plan.sourceDeviceToTarget[sourceDeviceIndex];
+            if (targetDeviceIndex == kInvalid) {
+                if (hasActiveToken || sustainDown) return false;
+                continue;
+            }
+            if (targetDeviceIndex >= devices.size()) return false;
+            const RuntimeDevice& targetDevice = devices[targetDeviceIndex];
+            const auto* targetSynth = std::get_if<Synthesizer>(&targetDevice.state);
+            if (targetSynth == nullptr || sourceDevice.kind != RuntimeKind::synth ||
+                targetDevice.kind != RuntimeKind::synth) return false;
+            if (!targetSynth->can_copy_performance_voices_from(
+                    *sourceSynth, kPerformanceTokenBit, kPerformanceTokenBit)) {
+                const SynthParameters sourceParameters = sourceSynth->parameters();
+                const SynthParameters targetParameters = targetSynth->parameters();
+                const bool compatiblePolyphonicTail =
+                    sourceParameters.playMode == SynthPlayMode::polyphonic &&
+                    targetParameters.playMode == SynthPlayMode::polyphonic;
+                if (hasActiveToken || sustainDown || compatiblePolyphonicTail) return false;
+                // Released-only mono/legato tails cannot be cloned; they do not pin adoption.
+            }
+        }
+
+        const bool hasLiveState = sustainDown || hasActiveToken || hasPerformanceVoice;
+        if (!hasLiveState) continue;
+        if ((trackPlan.sourceFlags & kTransferTrackHasUnsupportedState) != 0) return false;
+        if ((trackPlan.sourceFlags & kTransferTrackHasSmallState) == 0) continue;
+        if (!trackPlan.smallStateCompatible ||
+            trackPlan.smallStatePairs.size() != trackPlan.sourceSmallStateDeviceCount) return false;
+        if (timelineFrame != source.timelineFrame || loopActive || source.loopActive ||
+            monitorClockActive || source.monitorClockActive || stopped || source.stopped ||
+            currentBpm != source.currentBpm ||
+            currentQuarterPosition != source.currentQuarterPosition) return false;
+        for (const LiveTransferDevicePair& pair : trackPlan.smallStatePairs) {
+            if (pair.source >= source.devices.size() || pair.target >= devices.size()) return false;
+            const RuntimeDevice& sourceDevice = source.devices[pair.source];
+            const RuntimeDevice& targetDevice = devices[pair.target];
+            if (sourceDevice.kind != targetDevice.kind ||
+                (sourceDevice.kind != RuntimeKind::filter &&
+                 sourceDevice.kind != RuntimeKind::envelope)) return false;
+            if (sourceDevice.kind == RuntimeKind::filter &&
+                (std::get_if<Filter>(&sourceDevice.state) == nullptr ||
+                 std::get_if<Filter>(&targetDevice.state) == nullptr)) return false;
+            if (sourceDevice.kind == RuntimeKind::envelope &&
+                (std::get_if<EnvelopeFollower>(&sourceDevice.state) == nullptr ||
+                 std::get_if<EnvelopeFollower>(&targetDevice.state) == nullptr)) return false;
+        }
+    }
+    return true;
+}
+
+bool Engine::Impl::applyLivePerformanceTransferFrom(const Impl& source) noexcept {
+    if (!canApplyLivePerformanceTransferFrom(source)) return false;
+    LiveTransferPlan& plan = liveTransferPlan;
+    if (plan.applied) return true;
+    const std::uint64_t sourceFrame = source.publishedMonotonic.load(std::memory_order_acquire);
+
+    auto trackHasActiveToken = [&](std::size_t trackIndex) noexcept {
+        return std::any_of(source.livePerformanceVoices.begin(), source.livePerformanceVoices.end(),
+            [trackIndex](const LivePerformanceVoice& voice) {
+                return voice.active && voice.track == trackIndex;
+            });
+    };
+    for (const LiveTransferTrackPlan& trackPlan : plan.tracks) {
+        if (trackPlan.targetTrack == kInvalid) continue;
+        const std::size_t sourceTrackIndex = trackPlan.sourceTrack;
+        const RuntimeTrack& sourceTrack = source.tracks[sourceTrackIndex];
+        const bool sustainDown = std::any_of(sourceTrack.performanceSustain.begin(),
+            sourceTrack.performanceSustain.end(), [](bool down) { return down; });
+        const bool hasActiveToken = trackHasActiveToken(sourceTrackIndex);
+        bool hasPerformanceVoice = false;
+        for (const std::size_t sourceDeviceIndex : trackPlan.sourceSynthDevices) {
+            const RuntimeDevice& sourceDevice = source.devices[sourceDeviceIndex];
+            const auto* sourceSynth = std::get_if<Synthesizer>(&sourceDevice.state);
+            if (sourceSynth == nullptr) continue;
+            bool deviceHasPerformanceVoice = false;
+            for (std::size_t voiceIndex = 0; voiceIndex < sourceSynth->maxVoices(); ++voiceIndex) {
+                const SynthVoiceInfo voice = sourceSynth->inspectVoice(voiceIndex);
+                if (voice.active && (voice.token & kPerformanceTokenBit) != 0) {
+                    deviceHasPerformanceVoice = true;
+                    break;
+                }
+            }
+            if (!deviceHasPerformanceVoice) continue;
+            hasPerformanceVoice = true;
+            const std::size_t targetDeviceIndex = plan.sourceDeviceToTarget[sourceDeviceIndex];
+            if (targetDeviceIndex == kInvalid) continue;
+            const auto* sourceSynthNode = std::get_if<Synthesizer>(&sourceDevice.state);
+            auto* targetSynthNode = std::get_if<Synthesizer>(&devices[targetDeviceIndex].state);
+            if (sourceSynthNode != nullptr && targetSynthNode != nullptr)
+                (void)targetSynthNode->copy_performance_voices_from(
+                    *sourceSynthNode, kPerformanceTokenBit, kPerformanceTokenBit);
+        }
+
+        const bool hasLiveState = sustainDown || hasActiveToken || hasPerformanceVoice;
+        if (!hasLiveState || !trackPlan.smallStateCompatible) continue;
+        for (const LiveTransferDevicePair& pair : trackPlan.smallStatePairs) {
+            const RuntimeDevice& sourceDevice = source.devices[pair.source];
+            RuntimeDevice& targetDevice = devices[pair.target];
+            if (sourceDevice.kind == RuntimeKind::filter) {
+                const auto* sourceFilter = std::get_if<Filter>(&sourceDevice.state);
+                auto* targetFilter = std::get_if<Filter>(&targetDevice.state);
+                if (sourceFilter == nullptr || targetFilter == nullptr) continue;
+                targetFilter->copy_state_from(*sourceFilter);
+                for (const std::uint32_t parameterIndex : targetDevice.parameters) {
+                    if (parameterIndex >= parameters.size()) continue;
+                    const RuntimeParameter& parameter = parameters[parameterIndex];
+                    if (parameter.kind != ParamKind::effect || parameter.readOnly) continue;
+                    const double value = isFinite(parameter.lastApplied)
+                        ? parameter.lastApplied
+                        : (isFinite(parameter.smoothedValue) ? parameter.smoothedValue
+                                                            : parameter.initialValue);
+                    (void)targetFilter->set_parameter(parameter.effectParameter,
+                                                       static_cast<float>(value));
+                }
+            } else if (sourceDevice.kind == RuntimeKind::envelope) {
+                const auto* sourceEnvelope = std::get_if<EnvelopeFollower>(&sourceDevice.state);
+                auto* targetEnvelope = std::get_if<EnvelopeFollower>(&targetDevice.state);
+                if (sourceEnvelope == nullptr || targetEnvelope == nullptr) continue;
+                targetEnvelope->copy_state_from(*sourceEnvelope);
+                for (const std::uint32_t parameterIndex : targetDevice.parameters) {
+                    if (parameterIndex >= parameters.size()) continue;
+                    const RuntimeParameter& parameter = parameters[parameterIndex];
+                    if (parameter.kind != ParamKind::effect || parameter.readOnly) continue;
+                    const double value = isFinite(parameter.lastApplied)
+                        ? parameter.lastApplied
+                        : (isFinite(parameter.smoothedValue) ? parameter.smoothedValue
+                                                            : parameter.initialValue);
+                    (void)targetEnvelope->set_parameter(parameter.effectParameter,
+                                                         static_cast<float>(value));
+                }
+            }
+        }
+    }
+
+    for (std::size_t sourceTrackIndex = 0; sourceTrackIndex < plan.sourceTrackToTarget.size();
+         ++sourceTrackIndex) {
+        const std::size_t targetTrackIndex = plan.sourceTrackToTarget[sourceTrackIndex];
+        if (targetTrackIndex == kInvalid) continue;
+        tracks[targetTrackIndex].performanceSustain =
+            source.tracks[sourceTrackIndex].performanceSustain;
+    }
+    livePerformanceVoices.clear();
+    for (const LivePerformanceVoice& voice : source.livePerformanceVoices) {
+        if (!voice.active) continue;
+        const std::size_t targetTrack = plan.sourceTrackToTarget[voice.track];
+        livePerformanceVoices.push_back({targetTrack, voice.token, voice.channel, voice.pitch,
+                                         voice.velocity, voice.releasePending, true});
+    }
+    performanceCompactionPending = false;
+    plan.applied = true;
+    plan.appliedSourceFrame = sourceFrame;
+    return true;
+}
+
+
 bool Engine::Impl::build(std::string& error) {
     if (!buildDevices(error) || !buildParameters(error) || !buildRoutes(error) ||
         !buildEventsAndClips(error) || !buildAutomationAndModulation(error) ||
         !sortGraph(error) || !buildTaps(error) || !buildProbes(error)) {
         return false;
     }
+    buildTransferEligibility();
     for (std::size_t index = 0; index < parameters.size(); ++index) {
         RuntimeParameter& parameter = parameters[index];
         parameter.sampleDriven = !parameter.automation.empty() || !parameter.modulations.empty() ||
@@ -1831,6 +2329,93 @@ bool Engine::Impl::sortGraph(std::string& error) {
     }
     return true;
 }
+void Engine::Impl::buildTransferEligibility() {
+    trackTransferFlags.assign(tracks.size(), 0);
+    std::vector<std::uint8_t> hasScheduledInput(tracks.size(), 0);
+    std::vector<std::uint8_t> hasParameterLane(tracks.size(), 0);
+    for (const ScheduledEvent& event : events)
+        if (event.track < hasScheduledInput.size()) hasScheduledInput[event.track] = 1;
+    for (const RuntimeClip& clip : clips)
+        if (clip.track < hasScheduledInput.size()) hasScheduledInput[clip.track] = 1;
+    for (const RuntimeParameter& parameter : parameters) {
+        if ((!parameter.automation.empty() || !parameter.modulations.empty()) &&
+            parameter.device < devices.size() && devices[parameter.device].track < hasParameterLane.size())
+            hasParameterLane[devices[parameter.device].track] = 1;
+    }
+    for (const ModulationRuntime& modulation : modulations) {
+        if (modulation.sourceDevice < devices.size())
+            hasParameterLane[devices[modulation.sourceDevice].track] = 1;
+        if (modulation.targetParameter < parameters.size()) {
+            const std::size_t device = parameters[modulation.targetParameter].device;
+            if (device < devices.size()) hasParameterLane[devices[device].track] = 1;
+        }
+    }
+
+    for (std::size_t trackIndex = 0; trackIndex < tracks.size(); ++trackIndex) {
+        const RuntimeTrack& track = tracks[trackIndex];
+        bool hasSynth = false;
+        bool hasSmallState = false;
+        bool hasUnsupportedState = false;
+        bool sawStateEffect = false;
+        bool orderedChain = true;
+        for (const std::size_t deviceIndex : track.devices) {
+            if (deviceIndex >= devices.size()) {
+                orderedChain = false;
+                continue;
+            }
+            const RuntimeDevice& device = devices[deviceIndex];
+            if (device.kind == RuntimeKind::synth) {
+                hasSynth = true;
+                if (sawStateEffect) orderedChain = false;
+            } else if (device.kind == RuntimeKind::envelope || device.kind == RuntimeKind::filter) {
+                hasSmallState = true;
+                sawStateEffect = true;
+            } else {
+                hasUnsupportedState = true;
+                sawStateEffect = true;
+            }
+            if (device.hasSidechain || device.sidechainTrack != kInvalid)
+                hasUnsupportedState = true;
+        }
+
+        bool hasExternalRoute = false;
+        bool hasSidechainDependency = false;
+        for (std::size_t otherTrack = 0; otherTrack < tracks.size(); ++otherTrack) {
+            for (const Route& route : tracks[otherTrack].sends) {
+                if (route.target == trackIndex) hasExternalRoute = true;
+                if (route.sidechain && (route.source == trackIndex || route.target == trackIndex))
+                    hasSidechainDependency = true;
+            }
+            if (otherTrack != trackIndex && tracks[otherTrack].outputTrack == trackIndex)
+                hasExternalRoute = true;
+        }
+        for (const RuntimeDevice& device : devices) {
+            if (device.sidechainTrack == trackIndex) hasSidechainDependency = true;
+            for (std::size_t lane = 1; lane < device.laneTargetTracks.size(); ++lane)
+                if (device.laneTargetTracks[lane] == trackIndex) hasExternalRoute = true;
+        }
+
+        const bool directMaster = track.outputTrack == masterTrack && track.sends.empty() &&
+                                  masterTrack < tracks.size() &&
+                                  tracks[masterTrack].devices.empty();
+        if (!directMaster || hasExternalRoute || hasSidechainDependency ||
+            hasParameterLane[trackIndex] != 0)
+            hasUnsupportedState = hasUnsupportedState || hasSmallState;
+
+        std::uint8_t flags = 0;
+        if (hasSmallState) flags |= kTransferTrackHasSmallState;
+        if (hasUnsupportedState || !directMaster || hasSidechainDependency)
+            flags |= kTransferTrackHasUnsupportedState;
+
+        const bool eligible = track.model.kind == TrackKind::instrument && hasSynth &&
+            hasSmallState && !hasUnsupportedState && orderedChain && directMaster &&
+            !hasExternalRoute && !hasSidechainDependency &&
+            hasScheduledInput[trackIndex] == 0 && hasParameterLane[trackIndex] == 0;
+        if (eligible) flags |= kTransferTrackSmallStateEligible;
+        trackTransferFlags[trackIndex] = flags;
+    }
+}
+
 
 bool Engine::Impl::buildTaps(std::string& error) {
     (void)error;
@@ -2614,6 +3199,18 @@ void Engine::Impl::releasePerformanceVoice(std::size_t index) noexcept {
     livePerformanceVoices[index].active = false;
     performanceCompactionPending = true;
 }
+bool Engine::Impl::releaseLivePerformanceForTrack(std::size_t trackIndex) noexcept {
+    if (trackIndex >= tracks.size()) return false;
+    RuntimeTrack& track = tracks[trackIndex];
+    track.performanceSustain.fill(false);
+    for (std::size_t index = 0; index < livePerformanceVoices.size(); ++index) {
+        const LivePerformanceVoice& voice = livePerformanceVoices[index];
+        if (voice.active && voice.track == trackIndex) releasePerformanceVoice(index);
+    }
+    if (performanceCompactionPending) compactPerformanceVoices();
+    return true;
+}
+
 
 
 void Engine::Impl::releasePerformanceToken(std::size_t track, std::uint64_t token,
@@ -3393,12 +3990,32 @@ TrackHandle Engine::find_track(std::string_view trackId) const noexcept {
     }
     return {};
 }
+bool Engine::release_live_performance_for_track(TrackHandle track) noexcept {
+    if (!impl_ || !track || track.value >= impl_->tracks.size()) return false;
+    return impl_->releaseLivePerformanceForTrack(track.value);
+}
 
 EngineScheduleView Engine::schedule() const noexcept {
     if (!impl_) return {};
     return {std::span<const ScheduledNote>(impl_->scheduledNotes),
             std::span<const TempoPoint>(impl_->project.tempoMap),
             std::span<const TimeSignaturePoint>(impl_->project.timeSignatureMap)};
+}
+EnginePerformanceStateMetadata Engine::performance_state_metadata() const {
+    return impl_ ? impl_->performanceStateMetadata() : EnginePerformanceStateMetadata{};
+}
+
+bool Engine::prepare_live_performance_state_transfer_from(
+    const EnginePerformanceStateMetadata& source) {
+    return impl_ && impl_->prepareLivePerformanceTransferFrom(source);
+}
+
+bool Engine::can_apply_live_performance_state_transfer_from(const Engine& source) const noexcept {
+    return impl_ && source.impl_ && impl_->canApplyLivePerformanceTransferFrom(*source.impl_);
+}
+
+bool Engine::apply_live_performance_state_transfer_from(const Engine& source) noexcept {
+    return impl_ && source.impl_ && impl_->applyLivePerformanceTransferFrom(*source.impl_);
 }
 DeviceHandle Engine::find_device(std::string_view deviceId) const noexcept {
     if (!impl_) return {};

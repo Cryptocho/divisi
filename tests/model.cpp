@@ -42,17 +42,24 @@ divisi::Project sampleProject() {
     audio.order = 2;
     audio.outputId = "track.master";
 
+    Track drumBus;
+    drumBus.id = "track.drum_bus";
+    drumBus.name = "Drum Bus";
+    drumBus.kind = TrackKind::bus;
+    drumBus.order = 3;
+    drumBus.outputId = "track.master";
+
     Track master;
     master.id = "track.master";
     master.name = "Master";
     master.kind = TrackKind::master;
-    master.order = 3;
+    master.order = 4;
     master.outputId = "output.main";
-    project.tracks = {kick, lead, audio, master};
+    project.tracks = {kick, lead, audio, drumBus, master};
 
     Device kickDevice;
     kickDevice.id = "device.kick";
-    kickDevice.kind = "synth";
+    kickDevice.kind = "drums";
     kickDevice.parameters = {{"gain", 0.75}};
     Device leadDevice;
     leadDevice.id = "device.lead";
@@ -68,6 +75,7 @@ divisi::Project sampleProject() {
     note.length = MusicalTime{7, 4};
     note.pitch = 64;
     note.velocity = 0.83;
+    note.channel = 9;
     note.pitchExpression.push_back({MusicalTime{1, 2}, 0.25, {}});
     note.extensions.rawValues["future_note"] = R"({"curve":[1,2,3]})";
 
@@ -96,6 +104,38 @@ divisi::Project sampleProject() {
     asset.frames = 48000;
     project.assets.push_back(asset);
     project.devices.front().assetIds.push_back("asset.kick");
+    SamplePad kickPad;
+    kickPad.id = "pad.kick";
+    kickPad.key = 36;
+    kickPad.assetId = "asset.kick";
+    kickPad.startFrame = 0;
+    kickPad.endFrame = 24000;
+    kickPad.rootKey = 36;
+    kickPad.tuningCents = 2.5;
+    kickPad.gain = 0.8;
+    kickPad.fadeInFrames = 32;
+    kickPad.fadeOutFrames = 64;
+    kickPad.attackMs = 1.0;
+    kickPad.decayMs = 40.0;
+    kickPad.sustain = 0.7;
+    kickPad.releaseMs = 80.0;
+    kickPad.pitchEnvSemitones = 3.0;
+    kickPad.pitchEnvDecayMs = 25.0;
+    kickPad.chokeGroup = "kick";
+    kickPad.outputTrackId = "track.drum_bus";
+    SamplePad snarePad;
+    snarePad.id = "pad.snare";
+    snarePad.key = 38;
+    snarePad.assetId = "asset.kick";
+    snarePad.startFrame = 24000;
+    snarePad.endFrame = 48000;
+    snarePad.rootKey = 38;
+    snarePad.loop = true;
+    snarePad.loopStartFrame = 25000;
+    snarePad.loopEndFrame = 47000;
+    snarePad.chokeGroup = "snare";
+    project.devices.front().pads = {kickPad, snarePad};
+    normalizeDeviceAssetIds(project.devices.front());
 
     Clip audioClip;
     audioClip.id = "clip.audio";
@@ -117,7 +157,8 @@ divisi::Project sampleProject() {
 
     Modulation modulation;
     modulation.id = "mod.kick.cutoff";
-    modulation.sourceDeviceId = "device.kick";
+    modulation.sourceDeviceId = "device.lead";
+    modulation.sourcePort = "macro1";
     modulation.target = {"device.lead", "cutoff"};
     modulation.amount = -3.0;
     modulation.mapping = "octaves";
@@ -179,12 +220,84 @@ TEST_CASE("Project validation covers typed IDs, routing, assets, and parameter a
     }));
 }
 
+TEST_CASE("SamplePad validation and asset dependency normalization use stable IDs") {
+    using namespace divisi;
+    auto project = sampleProject();
+    auto* drums = findDevice(project, "device.kick");
+    REQUIRE(drums != nullptr);
+    CHECK(deviceAssetIdsNormalized(*drums));
+
+    auto duplicateKey = sampleProject();
+    findDevice(duplicateKey, "device.kick")->pads[1].key = 36;
+    const auto duplicateKeyResult = validate(duplicateKey);
+    CHECK(std::any_of(duplicateKeyResult.issues.begin(), duplicateKeyResult.issues.end(), [](const ValidationIssue& issue) {
+        return issue.code == "duplicate_pad_key";
+    }));
+
+    auto invalidFrames = sampleProject();
+    findDevice(invalidFrames, "device.kick")->pads[0].endFrame = 48001;
+    const auto invalidFramesResult = validate(invalidFrames);
+    CHECK(std::any_of(invalidFramesResult.issues.begin(), invalidFramesResult.issues.end(), [](const ValidationIssue& issue) {
+        return issue.code == "sample_frame_out_of_asset";
+    }));
+
+    auto invalidOutput = sampleProject();
+    findDevice(invalidOutput, "device.kick")->pads[0].outputTrackId = "track.lead";
+    const auto invalidOutputResult = validate(invalidOutput);
+    CHECK(std::any_of(invalidOutputResult.issues.begin(), invalidOutputResult.issues.end(), [](const ValidationIssue& issue) {
+        return issue.code == "invalid_pad_output";
+    }));
+    auto duplicateId = sampleProject();
+    findDevice(duplicateId, "device.kick")->pads[0].id = "note.lead.0";
+    const auto duplicateIdResult = validate(duplicateId);
+    CHECK(std::any_of(duplicateIdResult.issues.begin(), duplicateIdResult.issues.end(), [](const ValidationIssue& issue) {
+        return issue.code == "duplicate_id";
+    }));
+
+    auto invalidMidi = sampleProject();
+    invalidMidi.patterns[0].notes[0].channel = 16;
+    const auto invalidMidiResult = validate(invalidMidi);
+    CHECK(std::any_of(invalidMidiResult.issues.begin(), invalidMidiResult.issues.end(), [](const ValidationIssue& issue) {
+        return issue.code == "invalid_midi_channel";
+    }));
+
+    auto invalidPort = sampleProject();
+    invalidPort.modulations[0].sourcePort = "bad/port";
+    const auto invalidPortResult = validate(invalidPort);
+    CHECK(std::any_of(invalidPortResult.issues.begin(), invalidPortResult.issues.end(), [](const ValidationIssue& issue) {
+        return issue.code == "invalid_source_port";
+    }));
+
+
+    Device device;
+    device.assetIds = {"wave.z", "wave.a", "wave.z"};
+    SamplePad padA;
+    padA.assetId = "pad.z";
+    SamplePad padB;
+    padB.assetId = "pad.a";
+    device.pads = {padA, padB};
+    normalizeDeviceAssetIds(device);
+    CHECK(deviceAssetIdsNormalized(device));
+    CHECK((device.assetIds == std::vector<Id>{"wave.z", "wave.a", "pad.a", "pad.z"}));
+}
+
 TEST_CASE("Project JSON codec is deterministic and preserves unknown fields") {
     using namespace divisi;
     const Project project = sampleProject();
     CHECK(validate(project).ok());
 
     const auto encoded = encodeProject(project);
+    const auto json = toJson(project);
+    const auto kickJson = std::find_if(json.at("devices").begin(), json.at("devices").end(), [](const nlohmann::json& item) {
+        return item.at("id") == "device.kick";
+    });
+    REQUIRE(kickJson != json.at("devices").end());
+    REQUIRE(kickJson->contains("pads"));
+    CHECK(kickJson->at("pads").size() == 2);
+    CHECK(kickJson->at("pads")[0].at("id") == "pad.kick");
+    CHECK(kickJson->at("pads")[1].at("id") == "pad.snare");
+    CHECK(json.at("patterns")[0].at("notes")[0].at("channel") == 9);
+    CHECK(json.at("modulations")[0].at("source_port") == "macro1");
     auto reordered = project;
     std::reverse(reordered.tracks.begin(), reordered.tracks.end());
     std::reverse(reordered.devices.begin(), reordered.devices.end());
@@ -194,6 +307,15 @@ TEST_CASE("Project JSON codec is deterministic and preserves unknown fields") {
     std::reverse(reordered.modulations.begin(), reordered.modulations.end());
     std::reverse(reordered.assets.begin(), reordered.assets.end());
     CHECK(encodeProject(reordered) == encoded);
+    auto reorderedPads = project;
+    auto* reorderedDrums = findDevice(reorderedPads, "device.kick");
+    std::reverse(reorderedDrums->pads.begin(), reorderedDrums->pads.end());
+    const auto reorderedPadsJson = toJson(reorderedPads);
+    const auto reorderedKickJson = std::find_if(reorderedPadsJson.at("devices").begin(), reorderedPadsJson.at("devices").end(), [](const nlohmann::json& item) {
+        return item.at("id") == "device.kick";
+    });
+    REQUIRE(reorderedKickJson != reorderedPadsJson.at("devices").end());
+    CHECK(reorderedKickJson->at("pads")[0].at("id") == "pad.snare");
     CHECK(encoded == encodeProject(project));
     const auto decoded = decodeProject(encoded);
     CHECK(decoded.id == project.id);
@@ -202,6 +324,14 @@ TEST_CASE("Project JSON codec is deterministic and preserves unknown fields") {
     CHECK(decodedLead->faderDb == doctest::Approx(-2.5));
     CHECK(decodedLead->pan == doctest::Approx(0.25));
     CHECK(decoded.devices[1].sidechainTrackId == "track.kick");
+    const auto* decodedDrums = findDevice(decoded, "device.kick");
+    REQUIRE(decodedDrums != nullptr);
+    REQUIRE(decodedDrums->pads.size() == 2);
+    CHECK(decodedDrums->pads[0].id == "pad.kick");
+    CHECK(decodedDrums->pads[1].id == "pad.snare");
+    CHECK(decodedDrums->assetIds == std::vector<Id>{"asset.kick"});
+    CHECK(decoded.patterns[0].notes[0].channel == 9);
+    CHECK(decoded.modulations[0].sourcePort == "macro1");
     CHECK((decoded.patterns[0].loopDuration == MusicalTime{4, 1}));
     const auto* decodedAudio = findClip(decoded, "clip.audio");
     REQUIRE(decodedAudio != nullptr);
@@ -209,6 +339,38 @@ TEST_CASE("Project JSON codec is deterministic and preserves unknown fields") {
     CHECK(decodedAudio->absoluteFrameAnchor == 512);
     CHECK(decoded.extensions.rawValues.at("future_project") == R"({"features":["a","b"],"version":9})");
     CHECK(toJson(decoded) == toJson(project));
+}
+
+TEST_CASE("P1 JSON omits empty pads, default MIDI channels, and default output ports") {
+    using namespace divisi;
+    Project project;
+    project.id = "legacy.p1";
+    Device synth;
+    synth.id = "device.synth";
+    synth.kind = "synth";
+    project.devices.push_back(synth);
+
+    Note note;
+    note.id = "note.legacy";
+    Pattern pattern;
+    pattern.id = "pattern.legacy";
+    pattern.notes.push_back(note);
+    project.patterns.push_back(pattern);
+
+    Modulation modulation;
+    modulation.id = "mod.legacy";
+    modulation.sourceDeviceId = synth.id;
+    modulation.target = {synth.id, "gain"};
+    project.modulations.push_back(modulation);
+
+    const auto json = toJson(project);
+    CHECK_FALSE(json.at("devices")[0].contains("pads"));
+    CHECK_FALSE(json.at("patterns")[0].at("notes")[0].contains("channel"));
+    CHECK_FALSE(json.at("modulations")[0].contains("source_port"));
+    const auto decoded = fromJson(json);
+    CHECK(decoded.devices[0].pads.empty());
+    CHECK(decoded.patterns[0].notes[0].channel == 0);
+    CHECK(decoded.modulations[0].sourcePort == "out");
 }
 
 TEST_CASE("Project JSON codec rejects malformed or unsupported schemas") {

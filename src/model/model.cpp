@@ -312,8 +312,51 @@ ValidationResult validate(const Project& project) {
             if (key.empty() || key.find('/') != std::string::npos) issue(result, path + ".parameters." + key, "invalid_parameter_key", "parameter key must be non-empty and slash-free");
             if (!finite(value)) issue(result, path + ".parameters." + key, "non_finite", "parameter value must be finite");
         }
-        for (const auto& assetId : device.assetIds) {
-            if (!assetIds.contains(assetId)) issue(result, path + ".assetIds", "missing_asset", "device references an unknown asset: " + assetId);
+        if (!deviceAssetIdsNormalized(device)) issue(result, path + ".assetIds", "device_asset_ids_not_normalized", "device asset IDs must be unique and include every pad asset");
+        std::unordered_set<std::string> seenAssets;
+        for (std::size_t j = 0; j < device.assetIds.size(); ++j) {
+            const auto& assetId = device.assetIds[j];
+            if (!validId(assetId)) issue(result, path + ".assetIds[" + std::to_string(j) + "]", "invalid_asset_id", "asset ID must be non-empty and slash-free");
+            if (!seenAssets.insert(assetId).second) issue(result, path + ".assetIds[" + std::to_string(j) + "]", "duplicate_asset_reference", "device asset references must be deduplicated");
+            if (!assetIds.contains(assetId)) issue(result, path + ".assetIds[" + std::to_string(j) + "]", "missing_asset", "device references an unknown asset: " + assetId);
+        }
+        std::unordered_set<std::uint8_t> padKeys;
+        for (std::size_t j = 0; j < device.pads.size(); ++j) {
+            const auto& pad = device.pads[j];
+            const std::string padPath = path + ".pads[" + std::to_string(j) + "]";
+            checkId(result, ids, pad.id, padPath + ".id");
+            if (pad.key > 127) issue(result, padPath + ".key", "invalid_midi_key", "pad key must be in [0,127]");
+            if (!padKeys.insert(pad.key).second) issue(result, padPath + ".key", "duplicate_pad_key", "MIDI keys must be unique within a device");
+            if (pad.rootKey > 127) issue(result, padPath + ".rootKey", "invalid_root_key", "root key must be in [0,127]");
+            if (!validId(pad.assetId)) issue(result, padPath + ".assetId", "invalid_asset_id", "pad asset ID must be non-empty and slash-free");
+            if (!assetIds.contains(pad.assetId)) issue(result, padPath + ".assetId", "missing_asset", "pad references an unknown asset");
+            const auto asset = std::find_if(project.assets.begin(), project.assets.end(), [&](const Asset& item) { return item.id == pad.assetId; });
+            if (asset != project.assets.end()) {
+                if (!asset->frames) issue(result, padPath + ".assetId", "missing_asset_frames", "sample pad asset must declare its original frame count");
+                if (pad.endFrame > asset->frames) issue(result, padPath + ".endFrame", "sample_frame_out_of_asset", "pad end frame exceeds asset frames");
+            }
+            if (pad.endFrame <= pad.startFrame) issue(result, padPath + ".endFrame", "invalid_sample_range", "pad sample range must be non-empty [startFrame,endFrame)");
+            const std::uint64_t sliceFrames = pad.endFrame > pad.startFrame ? pad.endFrame - pad.startFrame : 0;
+            if (pad.loop && (pad.loopStartFrame < pad.startFrame || pad.loopEndFrame > pad.endFrame || pad.loopStartFrame >= pad.loopEndFrame)) {
+                issue(result, padPath + ".loopStartFrame", "invalid_loop_range", "loop range must be a non-empty subrange of the sample slice");
+            }
+            if (pad.fadeInFrames > sliceFrames || pad.fadeOutFrames > sliceFrames) issue(result, padPath, "invalid_fade_range", "pad fades cannot exceed the sample slice");
+            if (!finite(pad.tuningCents)) issue(result, padPath + ".tuningCents", "non_finite", "pad tuning must be finite");
+            if (!finite(pad.gain) || pad.gain < 0.0) issue(result, padPath + ".gain", "invalid_gain", "pad gain must be finite and non-negative");
+            if (!finite(pad.attackMs) || pad.attackMs < 0.0 || !finite(pad.decayMs) || pad.decayMs < 0.0 ||
+                !finite(pad.releaseMs) || pad.releaseMs < 0.0 || !finite(pad.pitchEnvDecayMs) || pad.pitchEnvDecayMs < 0.0) {
+                issue(result, padPath, "invalid_envelope", "pad envelope times must be finite and non-negative");
+            }
+            if (!finite(pad.sustain) || pad.sustain < 0.0 || pad.sustain > 1.0) issue(result, padPath + ".sustain", "invalid_envelope", "pad sustain must be finite and in [0,1]");
+            if (!finite(pad.pitchEnvSemitones)) issue(result, padPath + ".pitchEnvSemitones", "non_finite", "pitch envelope amount must be finite");
+            if (!pad.outputTrackId.empty()) {
+                const auto output = trackKinds.find(pad.outputTrackId);
+                if (output == trackKinds.end()) issue(result, padPath + ".outputTrackId", "missing_output_track", "pad output track does not exist");
+                else if (output->second != TrackKind::bus) issue(result, padPath + ".outputTrackId", "invalid_pad_output", "pad output must name a bus track");
+                const auto owner = deviceOwners.find(device.id);
+                if (owner != deviceOwners.end() && owner->second == pad.outputTrackId) issue(result, padPath + ".outputTrackId", "pad_output_cycle", "pad cannot output to its owning track");
+            }
+            checkExtensions(result, pad.extensions, padPath + ".$extensions");
         }
         if (!device.sidechainTrackId.empty() && !trackIds.contains(device.sidechainTrackId)) {
             issue(result, path + ".sidechainTrackId", "missing_track", "sidechain source track does not exist");
@@ -343,6 +386,7 @@ ValidationResult validate(const Project& project) {
             if (!finite(note.cents)) issue(result, notePath + ".cents", "non_finite", "note cents must be finite");
             if (!finite(note.velocity) || note.velocity < 0.0 || note.velocity > 1.0) issue(result, notePath + ".velocity", "invalid_velocity", "velocity must be finite and in [0,1]");
             if (note.pitch > 127) issue(result, notePath + ".pitch", "invalid_pitch", "MIDI pitch must be in [0,127]");
+            if (note.channel > 15) issue(result, notePath + ".channel", "invalid_midi_channel", "MIDI channel must be in [0,15]");
             const auto checkExpression = [&](const std::vector<ExpressionPoint>& points, std::string_view key) {
                 MusicalTime prev{-1, 1};
                 for (std::size_t k = 0; k < points.size(); ++k) {
@@ -439,6 +483,9 @@ ValidationResult validate(const Project& project) {
         const std::string path = "modulations[" + std::to_string(i) + "]";
         checkId(result, ids, modulation.id, path + ".id");
         if (!deviceIds.contains(modulation.sourceDeviceId)) issue(result, path + ".sourceDeviceId", "missing_device", "modulation source device does not exist");
+        if (modulation.sourcePort.empty() || modulation.sourcePort.find('/') != std::string::npos) {
+            issue(result, path + ".sourcePort", "invalid_source_port", "source port must be non-empty and slash-free");
+        }
         checkAddress(result, modulation.target, path + ".target");
         if (!deviceIds.contains(modulation.target.deviceId)) issue(result, path + ".target.deviceId", "missing_device", "modulation target device does not exist");
         if (!finite(modulation.amount)) issue(result, path + ".amount", "non_finite", "modulation amount must be finite");
@@ -515,6 +562,38 @@ Clip* findClip(Project& project, std::string_view id) noexcept {
 const Clip* findClip(const Project& project, std::string_view id) noexcept {
     const auto it = std::find_if(project.clips.begin(), project.clips.end(), [id](const Clip& item) { return item.id == id; });
     return it == project.clips.end() ? nullptr : &*it;
+}
+void normalizeDeviceAssetIds(Device& device) {
+    std::vector<Id> normalized;
+    normalized.reserve(device.assetIds.size() + device.pads.size());
+    std::unordered_set<Id> seen;
+    seen.reserve(device.assetIds.size() + device.pads.size());
+    for (const auto& id : device.assetIds) {
+        if (seen.insert(id).second) normalized.push_back(id);
+    }
+    std::set<Id> padAssetIds;
+    for (const auto& pad : device.pads) {
+        if (!pad.assetId.empty()) padAssetIds.insert(pad.assetId);
+    }
+    for (const auto& id : padAssetIds) {
+        if (seen.insert(id).second) normalized.push_back(id);
+    }
+    device.assetIds = std::move(normalized);
+}
+
+bool deviceAssetIdsNormalized(const Device& device) noexcept {
+    for (std::size_t i = 0; i < device.assetIds.size(); ++i) {
+        for (std::size_t j = 0; j < i; ++j) {
+            if (device.assetIds[i] == device.assetIds[j]) return false;
+        }
+    }
+    for (const auto& pad : device.pads) {
+        if (pad.assetId.empty() ||
+            std::find(device.assetIds.begin(), device.assetIds.end(), pad.assetId) == device.assetIds.end()) {
+            return false;
+        }
+    }
+    return true;
 }
 
 } // namespace divisi

@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <string>
+#include <utility>
 
 namespace {
 
@@ -93,6 +94,78 @@ Project projectFixture() {
 
     return project;
 }
+
+Asset sampleAsset(std::string id, std::string hash, std::string uri, std::uint64_t frames = 1000) {
+    Asset asset;
+    asset.id = std::move(id);
+    asset.contentHash = std::move(hash);
+    asset.mediaType = "audio/wav";
+    asset.uri = std::move(uri);
+    asset.sampleRate = 44100;
+    asset.channels = 1;
+    asset.frames = frames;
+    return asset;
+}
+
+Project samplerFixture() {
+    Project project = projectFixture();
+    project.assets = {sampleAsset("asset.kick", "hash:kick", "samples/kick.wav"),
+                      sampleAsset("asset.snare", "hash:snare", "samples/snare.wav")};
+    Device sampler;
+    sampler.id = "device.sampler";
+    sampler.kind = "sampler";
+    sampler.assetIds = {"asset.kick", "asset.snare"};
+
+    SamplePad kick;
+    kick.id = "pad.kick";
+    kick.key = 36;
+    kick.rootKey = 36;
+    kick.assetId = "asset.kick";
+    kick.startFrame = 0;
+    kick.endFrame = 500;
+    kick.outputTrackId = "track.bus";
+
+    SamplePad snare;
+    snare.id = "pad.snare";
+    snare.key = 38;
+    snare.rootKey = 38;
+    snare.assetId = "asset.snare";
+    snare.startFrame = 100;
+    snare.endFrame = 700;
+
+    sampler.pads = {kick, snare};
+    project.devices.push_back(sampler);
+    findTrack(project, "track.kick")->deviceIds.push_back("device.sampler");
+    return project;
+}
+
+SamplePad* findPad(Project& project, const std::string& deviceId, const std::string& padId) {
+    Device* device = findDevice(project, deviceId);
+    if (!device) return nullptr;
+    const auto found = std::find_if(device->pads.begin(), device->pads.end(),
+                                    [&](const SamplePad& pad) { return pad.id == padId; });
+    return found == device->pads.end() ? nullptr : &*found;
+}
+const SamplePad* findPad(const Project& project, const std::string& deviceId, const std::string& padId) {
+    const Device* device = findDevice(project, deviceId);
+    if (!device) return nullptr;
+    const auto found = std::find_if(device->pads.begin(), device->pads.end(),
+                                    [&](const SamplePad& pad) { return pad.id == padId; });
+    return found == device->pads.end() ? nullptr : &*found;
+}
+
+const Asset* assetById(const Project& project, const std::string& id) {
+    const auto found = std::find_if(project.assets.begin(), project.assets.end(),
+                                    [&](const Asset& asset) { return asset.id == id; });
+    return found == project.assets.end() ? nullptr : &*found;
+}
+
+bool deviceContainsAsset(const Project& project, const std::string& deviceId, const std::string& assetId) {
+    const Device* device = findDevice(project, deviceId);
+    return device && std::find(device->assetIds.begin(), device->assetIds.end(), assetId) != device->assetIds.end();
+}
+
+
 
 const Change* findChange(const std::vector<Change>& changes, ChangeEntity entity,
                          const std::string& id, const std::string& field,
@@ -323,4 +396,156 @@ TEST_CASE("partial device deletion cannot leave routing or modulation references
     CHECK_FALSE(partial.ok());
     REQUIRE(!partial.errors.empty());
     CHECK(findDevice(partial.project, "device.env") != nullptr);
+}
+
+TEST_CASE("P2 stable diff covers pads, bindings, MIDI channel, modulation source port, and old JSON") {
+    Project base = samplerFixture();
+    base.modulations.push_back({"mod.port", "device.env", {"device.filter", "cutoff_hz"},
+                                -1.0, true, "octave", {}});
+    const auto oldJson = divisi::toJson(base);
+    CHECK_FALSE(oldJson.at("patterns").front().at("notes").front().contains("channel"));
+    CHECK_FALSE(oldJson.at("modulations").front().contains("source_port"));
+    Project oldRoundTrip = divisi::fromJson(oldJson);
+    CHECK(findPattern(oldRoundTrip, "pattern.shared")->notes.front().channel == 0);
+    CHECK(oldRoundTrip.modulations.front().sourcePort == "out");
+    CHECK(diff(base, oldRoundTrip).empty());
+
+    Project candidate = base;
+    findPad(candidate, "device.sampler", "pad.kick")->gain = 0.5;
+    findPad(candidate, "device.sampler", "pad.kick")->outputTrackId.clear();
+    std::reverse(findDevice(candidate, "device.sampler")->pads.begin(),
+                 findDevice(candidate, "device.sampler")->pads.end());
+    findPattern(candidate, "pattern.shared")->notes.front().channel = 7;
+    candidate.modulations.front().sourcePort = "kick-envelope";
+    std::reverse(findDevice(candidate, "device.sampler")->assetIds.begin(),
+                 findDevice(candidate, "device.sampler")->assetIds.end());
+
+    const auto changes = diff(base, candidate);
+    const Change* padGain = findChange(changes, ChangeEntity::pad, "pad.kick", "gain");
+    REQUIRE(padGain != nullptr);
+    CHECK(padGain->selector.parentId == "device.sampler");
+    REQUIRE(findChange(changes, ChangeEntity::pad, "pad.kick", "output_track_id") != nullptr);
+    REQUIRE(findChange(changes, ChangeEntity::device, "device.sampler", "pads/order") != nullptr);
+    REQUIRE(findChange(changes, ChangeEntity::device, "device.sampler", "asset_ids/order") != nullptr);
+    REQUIRE(findChange(changes, ChangeEntity::note, "note.main", "channel") != nullptr);
+    REQUIRE(findChange(changes, ChangeEntity::modulation, "mod.port", "source_port") != nullptr);
+
+    const auto encoded = divisi::toJson(candidate);
+    CHECK(encoded.at("patterns").front().at("notes").front().at("channel") == 7);
+    CHECK(encoded.at("modulations").front().at("source_port") == "kick-envelope");
+}
+
+TEST_CASE("P2 pad edits and exclusive outputs merge by pad ID, retaining order") {
+    const Project base = samplerFixture();
+    Project ours = base;
+    findPad(ours, "device.sampler", "pad.snare")->gain = 0.65;
+
+    Project candidate = base;
+    findPad(candidate, "device.sampler", "pad.kick")->gain = 0.45;
+    findPad(candidate, "device.sampler", "pad.kick")->outputTrackId.clear();
+    std::reverse(findDevice(candidate, "device.sampler")->pads.begin(),
+                 findDevice(candidate, "device.sampler")->pads.end());
+
+    const auto result = merge(base, ours, candidate);
+    REQUIRE(result.ok());
+    CHECK(findPad(result.project, "device.sampler", "pad.kick")->gain == doctest::Approx(0.45));
+    CHECK(findPad(result.project, "device.sampler", "pad.kick")->outputTrackId.empty());
+    CHECK(findPad(result.project, "device.sampler", "pad.snare")->gain == doctest::Approx(0.65));
+    const auto& pads = findDevice(result.project, "device.sampler")->pads;
+    REQUIRE(pads.size() == 2);
+    CHECK(pads[0].id == "pad.snare");
+    CHECK(pads[1].id == "pad.kick");
+}
+
+TEST_CASE("P2 selecting a pad asset reference imports its binding and protects resolved asset values") {
+    const Project base = samplerFixture();
+    Project candidate = base;
+    candidate.assets.push_back(sampleAsset("asset.new", "hash:new", "samples/new.wav", 1200));
+    findDevice(candidate, "device.sampler")->assetIds.push_back("asset.new");
+    findPad(candidate, "device.sampler", "pad.kick")->assetId = "asset.new";
+
+    Project ours = base;
+    findPad(ours, "device.sampler", "pad.snare")->gain = 0.7;
+    const ChangeSelector assetRef{ChangeEntity::pad, "pad.kick", "asset_id", {}, "device.sampler",
+                                  std::nullopt, std::nullopt};
+    const auto imported = selectiveMerge(base, ours, candidate,
+                                         {{assetRef, SelectionDecision::takeCandidate}});
+    REQUIRE(imported.ok());
+    CHECK(findPad(imported.project, "device.sampler", "pad.kick")->assetId == "asset.new");
+    CHECK(findPad(imported.project, "device.sampler", "pad.snare")->gain == doctest::Approx(0.7));
+    REQUIRE(assetById(imported.project, "asset.new") != nullptr);
+    CHECK(deviceContainsAsset(imported.project, "device.sampler", "asset.new"));
+
+    Project sameResolved = base;
+    sameResolved.assets.push_back(sampleAsset("asset.new", "hash:new", "different/location.wav", 1200));
+    findDevice(sameResolved, "device.sampler")->assetIds.push_back("asset.new");
+    const auto same = selectiveMerge(base, sameResolved, candidate,
+                                     {{assetRef, SelectionDecision::takeCandidate}});
+    REQUIRE(same.ok());
+    CHECK(findPad(same.project, "device.sampler", "pad.kick")->assetId == "asset.new");
+    CHECK(assetById(same.project, "asset.new")->uri == "different/location.wav");
+
+    Project differentResolved = base;
+    differentResolved.assets.push_back(sampleAsset("asset.new", "hash:other", "samples/other.wav", 1200));
+    findDevice(differentResolved, "device.sampler")->assetIds.push_back("asset.new");
+    const auto mismatch = selectiveMerge(base, differentResolved, candidate,
+                                         {{assetRef, SelectionDecision::takeCandidate}});
+    CHECK_FALSE(mismatch.ok());
+    REQUIRE(!mismatch.conflicts.empty());
+    CHECK(mismatch.conflicts.front().reason == "asset_resolution_conflict");
+    CHECK(findPad(mismatch.project, "device.sampler", "pad.kick")->assetId == "asset.kick");
+}
+
+TEST_CASE("P2 blocking a referenced asset or bus deletion, and selecting dependents together") {
+    const Project base = samplerFixture();
+    Project removeAsset = base;
+    auto* sampler = findDevice(removeAsset, "device.sampler");
+    sampler->pads.erase(std::remove_if(sampler->pads.begin(), sampler->pads.end(),
+                                       [](const SamplePad& pad) { return pad.id == "pad.kick"; }),
+                        sampler->pads.end());
+    sampler->assetIds.erase(std::remove(sampler->assetIds.begin(), sampler->assetIds.end(), "asset.kick"),
+                            sampler->assetIds.end());
+    removeAsset.assets.erase(std::remove_if(removeAsset.assets.begin(), removeAsset.assets.end(),
+                                             [](const Asset& asset) { return asset.id == "asset.kick"; }),
+                             removeAsset.assets.end());
+    const ChangeSelector padDelete{ChangeEntity::pad, "pad.kick", "$entity", {}, "device.sampler",
+                                   std::nullopt, std::nullopt};
+    const ChangeSelector bindingDelete{ChangeEntity::device, "device.sampler", "asset_ids", "asset.kick", {},
+                                       std::nullopt, std::nullopt};
+    const ChangeSelector assetDelete{ChangeEntity::asset, "asset.kick", "$entity", {}, {}, std::nullopt, std::nullopt};
+
+    const auto blockedAsset = selectiveMerge(base, base, removeAsset,
+                                             {{assetDelete, SelectionDecision::takeCandidate}});
+    CHECK_FALSE(blockedAsset.ok());
+    REQUIRE(!blockedAsset.errors.empty());
+    CHECK(assetById(blockedAsset.project, "asset.kick") != nullptr);
+
+    const auto removedTogether = selectiveMerge(base, base, removeAsset,
+        {{padDelete, SelectionDecision::takeCandidate},
+         {bindingDelete, SelectionDecision::takeCandidate},
+         {assetDelete, SelectionDecision::takeCandidate}});
+    REQUIRE(removedTogether.ok());
+    CHECK(assetById(removedTogether.project, "asset.kick") == nullptr);
+    CHECK(findPad(removedTogether.project, "device.sampler", "pad.kick") == nullptr);
+
+    Project removeBus = base;
+    removeBus.tracks.erase(std::remove_if(removeBus.tracks.begin(), removeBus.tracks.end(),
+                                          [](const Track& track) { return track.id == "track.bus"; }),
+                           removeBus.tracks.end());
+    findPad(removeBus, "device.sampler", "pad.kick")->outputTrackId.clear();
+    const ChangeSelector busDelete{ChangeEntity::track, "track.bus", "$entity", {}, {}, std::nullopt, std::nullopt};
+    const ChangeSelector padOutput{ChangeEntity::pad, "pad.kick", "output_track_id", {}, "device.sampler",
+                                   std::nullopt, std::nullopt};
+    const auto blockedBus = selectiveMerge(base, base, removeBus,
+                                           {{busDelete, SelectionDecision::takeCandidate}});
+    CHECK_FALSE(blockedBus.ok());
+    REQUIRE(!blockedBus.errors.empty());
+    CHECK(findTrack(blockedBus.project, "track.bus") != nullptr);
+
+    const auto removeBusTogether = selectiveMerge(base, base, removeBus,
+        {{busDelete, SelectionDecision::takeCandidate},
+         {padOutput, SelectionDecision::takeCandidate}});
+    REQUIRE(removeBusTogether.ok());
+    CHECK(findTrack(removeBusTogether.project, "track.bus") == nullptr);
+    CHECK(findPad(removeBusTogether.project, "device.sampler", "pad.kick")->outputTrackId.empty());
 }

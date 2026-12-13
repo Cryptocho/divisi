@@ -8,6 +8,7 @@
 #include <string_view>
 #include <system_error>
 #include <utility>
+#include <tuple>
 
 namespace divisi::history {
 namespace {
@@ -79,10 +80,15 @@ std::set<std::string, std::less<>> knownFields(ChangeEntity entity) {
         return {"id", "target_track_id", "gain", "pre_fader", "sidechain"};
     case ChangeEntity::device:
         return {"id", "kind", "algorithm_version", "seed", "parameters", "asset_ids",
-                "sidechain_track_id", "sidechain_pre_fader"};
+                "sidechain_track_id", "sidechain_pre_fader", "pads"};
+    case ChangeEntity::pad:
+        return {"id", "key", "asset_id", "start_frame", "end_frame", "root_key", "tuning_cents",
+                "gain", "loop_start_frame", "loop_end_frame", "loop", "fade_in_frames",
+                "fade_out_frames", "attack_ms", "decay_ms", "sustain", "release_ms",
+                "pitch_env_semitones", "pitch_env_decay_ms", "choke_group", "output_track_id"};
     case ChangeEntity::pattern: return {"id", "name", "loop_duration", "notes"};
     case ChangeEntity::note:
-        return {"id", "start", "length", "pitch", "cents", "velocity", "pitch_expression",
+        return {"id", "start", "length", "pitch", "channel", "cents", "velocity", "pitch_expression",
                 "pressure_expression", "timbre_expression"};
     case ChangeEntity::clip:
         return {"id", "track_id", "start", "length", "timebase", "pattern_id", "asset_id",
@@ -90,7 +96,7 @@ std::set<std::string, std::less<>> knownFields(ChangeEntity entity) {
                 "absolute_frame_anchor", "absolute_duration_frames"};
     case ChangeEntity::automation: return {"id", "target", "interpolation", "points"};
     case ChangeEntity::modulation:
-        return {"id", "source_device_id", "target", "amount", "bipolar", "mapping"};
+        return {"id", "source_device_id", "source_port", "target", "amount", "bipolar", "mapping"};
     case ChangeEntity::asset:
         return {"id", "content_hash", "media_type", "uri", "sample_rate", "channels", "frames"};
     }
@@ -136,6 +142,32 @@ void diffMapField(std::vector<Change>& changes, ChangeEntity entity, const std::
                   right == rhs.end() ? nullptr : &right->second);
     }
 }
+void diffStableIds(std::vector<Change>& changes, ChangeEntity entity, const std::string& id,
+                   const std::string& parent, const std::string& field,
+                   const Json& before, const Json& after) {
+    std::set<std::string, std::less<>> lhs;
+    std::set<std::string, std::less<>> rhs;
+    if (before.is_array()) for (const auto& value : before) lhs.insert(value.get<std::string>());
+    if (after.is_array()) for (const auto& value : after) rhs.insert(value.get<std::string>());
+    std::set<std::string, std::less<>> keys = lhs;
+    keys.insert(rhs.begin(), rhs.end());
+    const Json present = true;
+    for (const auto& key : keys) {
+        addChange(changes, selector(entity, id, field, key, parent),
+                  lhs.contains(key) ? &present : nullptr,
+                  rhs.contains(key) ? &present : nullptr);
+    }
+}
+Json padOrder(const Json& pads) {
+    Json order = Json::array();
+    if (pads.is_array()) for (const auto& pad : pads) order.push_back(pad.at("id"));
+    return order;
+}
+Json stableIdOrder(const Json& ids) {
+    return ids.is_array() ? ids : Json::array();
+}
+
+
 
 std::vector<MusicalTime> automationSupport(const Json& beforePoints, const Json& afterPoints,
                                            const std::string& pointKey) {
@@ -201,6 +233,7 @@ void diffObject(std::vector<Change>& changes, ChangeEntity entity, const std::st
              field == "automation" || field == "modulations" || field == "assets")) continue;
 
         if ((entity == ChangeEntity::track && field == "sends") ||
+            (entity == ChangeEntity::device && field == "pads") ||
             (entity == ChangeEntity::pattern && field == "notes") ||
             (entity == ChangeEntity::automation && field == "points") ||
             ((entity == ChangeEntity::note) && (field == "pitch_expression" || field == "pressure_expression" || field == "timbre_expression"))) continue;
@@ -209,6 +242,9 @@ void diffObject(std::vector<Change>& changes, ChangeEntity entity, const std::st
         if (!left && !right) continue;
         if (entity == ChangeEntity::device && field == "parameters") {
             diffMapField(changes, entity, id, parent, field, left ? *left : Json::object(), right ? *right : Json::object());
+        } else if (entity == ChangeEntity::device && field == "asset_ids") {
+            diffStableIds(changes, entity, id, parent, field,
+                          left ? *left : Json::array(), right ? *right : Json::array());
         } else if ((entity == ChangeEntity::automation || entity == ChangeEntity::modulation) && field == "target") {
             const Json empty = Json::object();
             const Json& l = left ? *left : empty;
@@ -237,6 +273,20 @@ void diffObject(std::vector<Change>& changes, ChangeEntity entity, const std::st
         diffCollection(changes, ChangeEntity::send, id,
                        memberOrNull(before, "sends") ? before.at("sends") : empty,
                        memberOrNull(after, "sends") ? after.at("sends") : empty);
+    } else if (entity == ChangeEntity::device) {
+        const Json empty = Json::array();
+        const Json& beforePads = memberOrNull(before, "pads") ? before.at("pads") : empty;
+        const Json& afterPads = memberOrNull(after, "pads") ? after.at("pads") : empty;
+        diffCollection(changes, ChangeEntity::pad, id, beforePads, afterPads);
+        const Json beforeOrder = padOrder(beforePads);
+        const Json afterOrder = padOrder(afterPads);
+        addChange(changes, selector(ChangeEntity::device, id, "pads/order"), &beforeOrder, &afterOrder);
+        const Json beforeAssets = memberOrNull(before, "asset_ids") ? before.at("asset_ids") : empty;
+        const Json afterAssets = memberOrNull(after, "asset_ids") ? after.at("asset_ids") : empty;
+        const Json beforeAssetOrder = stableIdOrder(beforeAssets);
+        const Json afterAssetOrder = stableIdOrder(afterAssets);
+        addChange(changes, selector(ChangeEntity::device, id, "asset_ids/order"),
+                  &beforeAssetOrder, &afterAssetOrder);
     } else if (entity == ChangeEntity::pattern) {
         const Json empty = Json::array();
         diffCollection(changes, ChangeEntity::note, id,
@@ -382,9 +432,12 @@ Json* findArray(Json& root, const ChangeSelector& address) {
     if (address.entity == ChangeEntity::timeSignaturePoint) return &root["time_signature_map"];
     const auto name = collectionName(address.entity);
     if (!name.empty()) return &root[name];
-    if (address.entity == ChangeEntity::send || address.entity == ChangeEntity::note) {
-        const char* parentsName = address.entity == ChangeEntity::send ? "tracks" : "patterns";
-        const char* childrenName = address.entity == ChangeEntity::send ? "sends" : "notes";
+    if (address.entity == ChangeEntity::send || address.entity == ChangeEntity::note ||
+        address.entity == ChangeEntity::pad) {
+        const char* parentsName = address.entity == ChangeEntity::send ? "tracks" :
+                                  address.entity == ChangeEntity::note ? "patterns" : "devices";
+        const char* childrenName = address.entity == ChangeEntity::send ? "sends" :
+                                   address.entity == ChangeEntity::note ? "notes" : "pads";
         auto& parents = root[parentsName];
         auto parent = std::find_if(parents.begin(), parents.end(), [&](const Json& item) {
             return item.value("id", std::string{}) == address.parentId;
@@ -405,6 +458,7 @@ std::string collectionIdentity(const Json& item, const ChangeSelector& address) 
 
 void sortCollection(Json& array, ChangeEntity entity) {
     if (!array.is_array()) return;
+    if (entity == ChangeEntity::pad) return; // Device pad order is explicit and ID-addressed.
     if (entity == ChangeEntity::tempoPoint || entity == ChangeEntity::timeSignaturePoint) {
         std::sort(array.begin(), array.end(), [](const Json& a, const Json& b) {
             return jsonTime(a.at("at")).value() < jsonTime(b.at("at")).value();
@@ -501,6 +555,49 @@ void applyChange(Json& root, const Change& change) {
         else object->erase(address.key);
         return;
     }
+    if (address.field == "asset_ids") {
+        Json& bindings = (*object)["asset_ids"];
+        if (!bindings.is_array()) bindings = Json::array();
+        std::vector<std::string> ids;
+        for (const auto& value : bindings) {
+            const std::string id = value.get<std::string>();
+            if (std::find(ids.begin(), ids.end(), id) == ids.end()) ids.push_back(id);
+        }
+        const auto found = std::find(ids.begin(), ids.end(), address.key);
+        if (change.after && change.after->get<bool>()) {
+            if (found == ids.end()) ids.push_back(address.key);
+        } else if (found != ids.end()) {
+            ids.erase(found);
+        }
+        bindings = Json::array();
+        for (const auto& id : ids) bindings.push_back(id);
+        return;
+    }
+    if (address.entity == ChangeEntity::device &&
+        (address.field == "pads/order" || address.field == "asset_ids/order")) {
+        if (!change.after || !change.after->is_array()) throw std::runtime_error("stable-ID order selector requires an ID array");
+        const char* field = address.field == "pads/order" ? "pads" : "asset_ids";
+        if (!object->contains(field) || !object->at(field).is_array()) (*object)[field] = Json::array();
+        Json& items = (*object)[field];
+        ObjectMap byStableId;
+        if (address.field == "pads/order") byStableId = byId(items);
+        else for (const auto& item : items) byStableId.emplace(item.get<std::string>(), item);
+        std::set<std::string, std::less<>> orderedIds;
+        Json ordered = Json::array();
+        for (const auto& value : *change.after) {
+            const std::string id = value.get<std::string>();
+            if (!orderedIds.insert(id).second) throw std::runtime_error("stable-ID order contains a duplicate ID: " + id);
+            const auto found = byStableId.find(id);
+            if (found == byStableId.end()) throw std::runtime_error("stable-ID order depends on missing ID: " + id);
+            ordered.push_back(found->second);
+        }
+        for (const auto& item : items) {
+            const std::string id = address.field == "pads/order" ? itemId(item) : item.get<std::string>();
+            if (orderedIds.insert(id).second) ordered.push_back(item);
+        }
+        *object->find(field) = std::move(ordered);
+        return;
+    }
     if (address.field == "parameters") {
         if (!object->contains("parameters") || !object->at("parameters").is_object()) (*object)["parameters"] = Json::object();
         if (change.after) (*object)["parameters"][address.key] = *change.after;
@@ -530,6 +627,32 @@ bool patternContentEqual(const Project& left, const Project& right, const std::s
     const auto rightPattern = rightPatterns.find(id);
     return leftPattern != leftPatterns.end() && rightPattern != rightPatterns.end() &&
            leftPattern->second == rightPattern->second;
+}
+const Asset* findAssetById(const Project& project, const std::string& id) {
+    const auto found = std::find_if(project.assets.begin(), project.assets.end(),
+                                    [&](const Asset& asset) { return asset.id == id; });
+    return found == project.assets.end() ? nullptr : &*found;
+}
+
+bool sameAssetObject(const Asset& left, const Asset& right) {
+    return left.id == right.id && left.contentHash == right.contentHash &&
+           left.mediaType == right.mediaType && left.uri == right.uri &&
+           left.sampleRate == right.sampleRate && left.channels == right.channels &&
+           left.frames == right.frames && left.extensions.rawValues == right.extensions.rawValues;
+}
+
+bool sameResolvedAsset(const Asset& left, const Asset& right) {
+    if (left.contentHash != right.contentHash) return false;
+    if (!left.contentHash.empty()) return true;
+    return left.uri == right.uri && left.mediaType == right.mediaType &&
+           left.sampleRate == right.sampleRate && left.channels == right.channels &&
+           left.frames == right.frames;
+}
+
+bool deviceHasAsset(const Project& project, const std::string& deviceId,
+                    const std::string& assetId) {
+    const Device* device = findDevice(project, deviceId);
+    return device && std::find(device->assetIds.begin(), device->assetIds.end(), assetId) != device->assetIds.end();
 }
 
 
@@ -589,6 +712,7 @@ std::string entityName(ChangeEntity entity) {
     case ChangeEntity::automation: return "automation";
     case ChangeEntity::modulation: return "modulation";
     case ChangeEntity::asset: return "asset";
+    case ChangeEntity::pad: return "pad";
     }
     throw std::invalid_argument("unknown history entity");
 }
@@ -597,7 +721,7 @@ ChangeEntity parseEntityName(const std::string& name) {
     for (const auto entity : {ChangeEntity::project, ChangeEntity::tempoPoint, ChangeEntity::timeSignaturePoint,
                               ChangeEntity::output, ChangeEntity::track, ChangeEntity::send, ChangeEntity::device,
                               ChangeEntity::pattern, ChangeEntity::note, ChangeEntity::clip, ChangeEntity::automation,
-                              ChangeEntity::modulation, ChangeEntity::asset}) {
+                              ChangeEntity::modulation, ChangeEntity::asset, ChangeEntity::pad}) {
         if (entityName(entity) == name) return entity;
     }
     throw std::invalid_argument("unknown history entity name: " + name);
@@ -802,6 +926,230 @@ MergeResult merge(const Project& base, const Project& current, const Project& ca
             }
         }
     }
+    const auto candidateChangeIndex = [&](ChangeEntity entity, const std::string& id,
+                                          const std::string& field, const std::string& key = {},
+                                          const std::string& parentId = {}) {
+        for (std::size_t index = 0; index < result.candidateChanges.size(); ++index) {
+            const auto& item = result.candidateChanges[index];
+            if (item.selector.entity == entity && item.selector.id == id &&
+                item.selector.field == field && item.selector.key == key &&
+                item.selector.parentId == parentId) return index;
+        }
+        return result.candidateChanges.size();
+    };
+    for (std::size_t i = 0; i < result.candidateChanges.size(); ++i) {
+        const auto& change = result.candidateChanges[i];
+        SelectionDecision decision = SelectionDecision::takeCandidate;
+        bool explicitChoice = false;
+        const bool selected = selectionDecision(options, change.selector, decision, explicitChoice);
+        if (!selected || (explicitChoice && decision == SelectionDecision::keepCurrent)) continue;
+
+        if (change.selector.entity == ChangeEntity::pad && change.selector.field == "$entity" && change.after) {
+            const auto order = candidateChangeIndex(ChangeEntity::device, change.selector.parentId, "pads/order");
+            if (order < result.candidateChanges.size()) forcedDependency[order] = true;
+        } else if (change.selector.entity == ChangeEntity::device && change.selector.field == "pads/order" &&
+                   change.after && change.after->is_array()) {
+            const Device* currentDevice = findDevice(current, change.selector.id);
+            for (const auto& value : *change.after) {
+                const std::string padId = value.get<std::string>();
+                const bool exists = currentDevice &&
+                    std::any_of(currentDevice->pads.begin(), currentDevice->pads.end(),
+                                [&](const SamplePad& pad) { return pad.id == padId; });
+                if (exists) continue;
+                const auto padIndex = candidateChangeIndex(ChangeEntity::pad, padId, "$entity", {}, change.selector.id);
+                if (padIndex == result.candidateChanges.size()) {
+                    result.errors.push_back({change.selector, "pad_order_missing_dependency",
+                                             "selected pad order requires candidate pad " + padId});
+                    continue;
+                }
+                SelectionDecision padDecision = SelectionDecision::takeCandidate;
+                bool padExplicit = false;
+                const bool padSelected = selectionDecision(options, result.candidateChanges[padIndex].selector,
+                                                           padDecision, padExplicit);
+                if (padExplicit && padDecision == SelectionDecision::keepCurrent) {
+                    result.conflicts.push_back({change.selector, change.before, std::nullopt, change.after,
+                                                "pad_order_dependency_conflict"});
+                } else if (padSelected || !padExplicit) {
+                    forcedDependency[padIndex] = true;
+                }
+            }
+        } else if (change.selector.entity == ChangeEntity::device &&
+                   change.selector.field == "asset_ids" && change.after && change.after->get<bool>()) {
+            const auto order = candidateChangeIndex(ChangeEntity::device, change.selector.id, "asset_ids/order");
+            if (order < result.candidateChanges.size()) forcedDependency[order] = true;
+        } else if (change.selector.entity == ChangeEntity::device &&
+                   change.selector.field == "asset_ids/order" && change.after && change.after->is_array()) {
+            const Device* currentDevice = findDevice(current, change.selector.id);
+            for (const auto& value : *change.after) {
+                const std::string assetId = value.get<std::string>();
+                const bool exists = currentDevice &&
+                    std::find(currentDevice->assetIds.begin(), currentDevice->assetIds.end(), assetId) != currentDevice->assetIds.end();
+                if (exists) continue;
+                const auto binding = candidateChangeIndex(ChangeEntity::device, change.selector.id,
+                                                           "asset_ids", assetId);
+                if (binding == result.candidateChanges.size()) {
+                    result.errors.push_back({change.selector, "asset_order_missing_dependency",
+                                             "selected asset order requires candidate binding " + assetId});
+                    continue;
+                }
+                SelectionDecision bindingDecision = SelectionDecision::takeCandidate;
+                bool bindingExplicit = false;
+                const bool bindingSelected = selectionDecision(options, result.candidateChanges[binding].selector,
+                                                               bindingDecision, bindingExplicit);
+                if (bindingExplicit && bindingDecision == SelectionDecision::keepCurrent) {
+                    result.conflicts.push_back({change.selector, change.before, std::nullopt, change.after,
+                                                "asset_order_dependency_conflict"});
+                } else if (bindingSelected || !bindingExplicit) {
+                    forcedDependency[binding] = true;
+                }
+            }
+        }
+    }
+    struct AssetUse {
+        std::string assetId;
+        std::string deviceId;
+        bool needsDeviceBinding{false};
+        ChangeSelector source;
+    };
+    std::vector<AssetUse> assetUses;
+    std::set<std::tuple<std::string, std::string, bool>> seenAssetUses;
+    const auto addAssetUse = [&](std::string assetId, std::string deviceId, bool needsBinding,
+                                 const ChangeSelector& source) {
+        if (assetId.empty()) return;
+        const auto useKey = std::make_tuple(selectorKey(source), assetId, needsBinding);
+        if (seenAssetUses.insert(useKey).second) {
+            assetUses.push_back({std::move(assetId), std::move(deviceId), needsBinding, source});
+        }
+    };
+    for (std::size_t i = 0; i < result.candidateChanges.size(); ++i) {
+        const auto& change = result.candidateChanges[i];
+        SelectionDecision decision = SelectionDecision::takeCandidate;
+        bool explicitChoice = false;
+        const bool selected = selectionDecision(options, change.selector, decision, explicitChoice);
+        if ((!selected && !forcedDependency[i]) ||
+            (explicitChoice && decision == SelectionDecision::keepCurrent)) continue;
+        const auto& address = change.selector;
+        if (address.entity == ChangeEntity::pad) {
+            if (address.field == "$entity" && change.after && change.after->is_object()) {
+                addAssetUse(change.after->value("asset_id", std::string{}), address.parentId, true, address);
+            } else if (address.field == "asset_id" && change.after && change.after->is_string()) {
+                addAssetUse(change.after->get<std::string>(), address.parentId, true, address);
+            }
+        } else if (address.entity == ChangeEntity::clip && address.field == "$entity" &&
+                   change.after && change.after->is_object()) {
+            addAssetUse(change.after->value("asset_id", std::string{}), {}, false, address);
+        } else if (address.entity == ChangeEntity::clip && address.field == "asset_id" &&
+                   change.after && change.after->is_string()) {
+            addAssetUse(change.after->get<std::string>(), {}, false, address);
+        } else if (address.entity == ChangeEntity::device && address.field == "asset_ids" &&
+                   change.after && change.after->is_boolean() && change.after->get<bool>()) {
+            addAssetUse(address.key, address.id, false, address);
+        } else if (address.entity == ChangeEntity::device && address.field == "$entity" &&
+                   change.after && change.after->is_object()) {
+            const std::string deviceId = address.id;
+            if (change.after->contains("asset_ids") && change.after->at("asset_ids").is_array()) {
+                for (const auto& assetId : change.after->at("asset_ids")) {
+                    addAssetUse(assetId.get<std::string>(), deviceId, false, address);
+                }
+            }
+            if (change.after->contains("pads") && change.after->at("pads").is_array()) {
+                for (const auto& pad : change.after->at("pads")) {
+                    addAssetUse(pad.value("asset_id", std::string{}), deviceId, false, address);
+                }
+            }
+        } else if (address.entity == ChangeEntity::asset && change.after) {
+            addAssetUse(address.id, {}, false, address);
+        }
+    }
+
+    for (const auto& use : assetUses) {
+        const Asset* candidateAsset = findAssetById(candidate, use.assetId);
+        if (!candidateAsset) {
+            result.errors.push_back({use.source, "missing_candidate_asset",
+                                     "candidate reference requires asset " + use.assetId});
+            continue;
+        }
+        const Asset* currentAsset = findAssetById(current, use.assetId);
+        const Asset* baseAsset = findAssetById(base, use.assetId);
+        if (!currentAsset) {
+            if (baseAsset) {
+                result.conflicts.push_back({use.source, use.assetId, std::nullopt, use.assetId,
+                                            "asset_deleted_on_current"});
+                continue;
+            }
+            const auto addition = candidateChangeIndex(ChangeEntity::asset, use.assetId, "$entity");
+            if (addition == result.candidateChanges.size()) {
+                result.errors.push_back({use.source, "missing_asset_dependency",
+                                         "asset " + use.assetId + " is absent from current and has no candidate addition"});
+                continue;
+            }
+            SelectionDecision assetDecision = SelectionDecision::takeCandidate;
+            bool assetExplicit = false;
+            selectionDecision(options, result.candidateChanges[addition].selector, assetDecision, assetExplicit);
+            if (assetExplicit && assetDecision == SelectionDecision::keepCurrent) {
+                result.conflicts.push_back({use.source, std::nullopt, std::nullopt, use.assetId,
+                                            "asset_dependency_kept_current"});
+                continue;
+            }
+            forcedDependency[addition] = true;
+        } else if (!sameResolvedAsset(*currentAsset, *candidateAsset)) {
+            const bool currentIsBase = baseAsset && sameAssetObject(*currentAsset, *baseAsset);
+            if (currentIsBase) {
+                bool foundCandidateAssetChange = false;
+                bool blocked = false;
+                for (std::size_t i = 0; i < result.candidateChanges.size(); ++i) {
+                    const auto& assetChange = result.candidateChanges[i];
+                    if (assetChange.selector.entity != ChangeEntity::asset ||
+                        assetChange.selector.id != use.assetId) continue;
+                    foundCandidateAssetChange = true;
+                    SelectionDecision assetDecision = SelectionDecision::takeCandidate;
+                    bool assetExplicit = false;
+                    selectionDecision(options, assetChange.selector, assetDecision, assetExplicit);
+                    if (assetExplicit && assetDecision == SelectionDecision::keepCurrent) {
+                        blocked = true;
+                        break;
+                    }
+                    forcedDependency[i] = true;
+                }
+                if (!foundCandidateAssetChange || blocked) {
+                    result.conflicts.push_back({use.source, use.assetId, use.assetId, use.assetId,
+                                                "asset_resolution_conflict"});
+                    continue;
+                }
+            } else {
+                result.conflicts.push_back({use.source, use.assetId, use.assetId, use.assetId,
+                                            "asset_resolution_conflict"});
+                continue;
+            }
+        }
+
+        if (use.needsDeviceBinding && !deviceHasAsset(current, use.deviceId, use.assetId)) {
+            const auto binding = candidateChangeIndex(ChangeEntity::device, use.deviceId,
+                                                       "asset_ids", use.assetId);
+            if (binding == result.candidateChanges.size() ||
+                !result.candidateChanges[binding].after ||
+                !result.candidateChanges[binding].after->is_boolean() ||
+                !result.candidateChanges[binding].after->get<bool>()) {
+                result.conflicts.push_back({use.source, std::nullopt, std::nullopt, use.assetId,
+                                            "asset_binding_missing"});
+                continue;
+            }
+            SelectionDecision bindingDecision = SelectionDecision::takeCandidate;
+            bool bindingExplicit = false;
+            selectionDecision(options, result.candidateChanges[binding].selector,
+                              bindingDecision, bindingExplicit);
+            if (bindingExplicit && bindingDecision == SelectionDecision::keepCurrent) {
+                result.conflicts.push_back({use.source, std::nullopt, std::nullopt, use.assetId,
+                                            "asset_binding_kept_current"});
+                continue;
+            }
+            forcedDependency[binding] = true;
+            const auto assetOrder = candidateChangeIndex(ChangeEntity::device, use.deviceId, "asset_ids/order");
+            if (assetOrder < result.candidateChanges.size()) forcedDependency[assetOrder] = true;
+        }
+    }
+    if (!result.errors.empty()) return result;
+
     std::vector<const Change*> toApply;
     std::vector<bool> explicitChoices;
     std::vector<SelectionDecision> decisions;
@@ -818,6 +1166,8 @@ MergeResult merge(const Project& base, const Project& current, const Project& ca
     }
 
     Json merged = divisi::toJson(current);
+    std::vector<const Change*> deferredOrders;
+
     for (std::size_t i = 0; i < toApply.size(); ++i) {
         const Change& change = *toApply[i];
         bool alreadyConflicted = false;
@@ -834,12 +1184,23 @@ MergeResult merge(const Project& base, const Project& current, const Project& ca
                 break;
             }
         }
+        if (conflictingCurrent && change.selector.entity == ChangeEntity::asset) {
+            const Asset* currentAsset = findAssetById(current, change.selector.id);
+            const Asset* candidateAsset = findAssetById(candidate, change.selector.id);
+            if (currentAsset && candidateAsset && sameResolvedAsset(*currentAsset, *candidateAsset)) continue;
+        }
+
         if (conflictingCurrent && !(explicitChoices[i] && decisions[i] == SelectionDecision::takeCandidate)) {
             result.conflicts.push_back({change.selector, change.before, conflictingCurrent->after,
                                         change.after, isDeletion(change) ? "delete_modified_object" : "overlapping_edit"});
             continue;
         }
         if (conflictingCurrent && sameOutcome(change, *conflictingCurrent)) continue;
+        if (change.selector.entity == ChangeEntity::device &&
+            (change.selector.field == "pads/order" || change.selector.field == "asset_ids/order")) {
+            deferredOrders.push_back(&change);
+            continue;
+        }
 
         try {
             applyChange(merged, change);
@@ -851,6 +1212,18 @@ MergeResult merge(const Project& base, const Project& current, const Project& ca
             return result;
         }
     }
+    for (const Change* orderChange : deferredOrders) {
+        try {
+            applyChange(merged, *orderChange);
+            result.applied.push_back(orderChange->selector);
+        } catch (const std::exception& error) {
+            result.errors.push_back({orderChange->selector, "pad_order_dependency_error", error.what()});
+            result.project = current;
+            result.applied.clear();
+            return result;
+        }
+    }
+
 
     try {
         Project applied = divisi::fromJson(merged);

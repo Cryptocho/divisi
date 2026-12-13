@@ -27,11 +27,13 @@ enum class ChangeEntity {
     automation,
     modulation,
     asset,
+    pad,
 };
-
 /// Machine-readable address for a logical change. `id` is the stable object ID
 /// (or canonical rational time for tempo/signature points); `parentId` scopes
-/// nested objects such as notes and sends. `key` addresses map/curve entries.
+/// nested objects such as notes, sends, and device-owned pads. `key` addresses
+/// map/curve entries. Pad and asset-binding orders use the stable-ID fields
+/// `pads/order` and `asset_ids/order`; neither order is identified by an index.
 /// Automation point changes carry their affected half-open interval so clients
 /// can select and display interval conflicts without relying on array indices.
 struct ChangeSelector {

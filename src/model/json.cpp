@@ -86,6 +86,11 @@ void mergeExtensions(Json& object, const JsonExtensions& extensions) {
         object[key] = std::move(value);
     }
 }
+void rejectExtensionCollision(const JsonExtensions& extensions, std::string_view key) {
+    if (extensions.rawValues.contains(key)) {
+        throw ModelError("extension property collides with known property: " + std::string(key));
+    }
+}
 
 Json musicalTimeJson(const MusicalTime& time) {
     return Json{{"denominator", time.denominator}, {"numerator", time.numerator}};
@@ -218,11 +223,62 @@ Track readTrack(const Json& value, std::string_view path) {
     result.extensions = readExtensions(value, {"id", "name", "kind", "order", "enabled", "muted", "solo", "output_id", "device_ids", "sends", "fader_db", "pan", "color"}, path);
     return result;
 }
+Json toJson(const SamplePad& value) {
+    Json out{{"asset_id", value.assetId}, {"attack_ms", value.attackMs}, {"choke_group", value.chokeGroup},
+             {"decay_ms", value.decayMs}, {"end_frame", value.endFrame}, {"fade_in_frames", value.fadeInFrames},
+             {"fade_out_frames", value.fadeOutFrames}, {"gain", value.gain}, {"id", value.id},
+             {"key", static_cast<unsigned int>(value.key)}, {"loop", value.loop},
+             {"loop_end_frame", value.loopEndFrame}, {"loop_start_frame", value.loopStartFrame},
+             {"output_track_id", value.outputTrackId}, {"pitch_env_decay_ms", value.pitchEnvDecayMs},
+             {"pitch_env_semitones", value.pitchEnvSemitones}, {"release_ms", value.releaseMs},
+             {"root_key", static_cast<unsigned int>(value.rootKey)}, {"start_frame", value.startFrame},
+             {"sustain", value.sustain}, {"tuning_cents", value.tuningCents}};
+    mergeExtensions(out, value.extensions);
+    return out;
+}
+SamplePad readSamplePad(const Json& value, std::string_view path) {
+    requireObject(value, path);
+    SamplePad result;
+    result.id = required<Id>(value, "id", path);
+    const auto key = required<unsigned int>(value, "key", path);
+    const auto rootKey = required<unsigned int>(value, "root_key", path);
+    if (key > std::numeric_limits<std::uint8_t>::max() || rootKey > std::numeric_limits<std::uint8_t>::max()) {
+        throw ModelError("invalid MIDI key at " + std::string(path));
+    }
+    result.key = static_cast<std::uint8_t>(key);
+    result.rootKey = static_cast<std::uint8_t>(rootKey);
+    result.assetId = required<Id>(value, "asset_id", path);
+    result.startFrame = required<std::uint64_t>(value, "start_frame", path);
+    result.endFrame = required<std::uint64_t>(value, "end_frame", path);
+    result.tuningCents = withDefault<double>(value, "tuning_cents", 0.0, path);
+    result.gain = withDefault<double>(value, "gain", 1.0, path);
+    result.loopStartFrame = withDefault<std::uint64_t>(value, "loop_start_frame", 0, path);
+    result.loopEndFrame = withDefault<std::uint64_t>(value, "loop_end_frame", 0, path);
+    result.loop = withDefault<bool>(value, "loop", false, path);
+    result.fadeInFrames = withDefault<std::uint64_t>(value, "fade_in_frames", 0, path);
+    result.fadeOutFrames = withDefault<std::uint64_t>(value, "fade_out_frames", 0, path);
+    result.attackMs = withDefault<double>(value, "attack_ms", 0.0, path);
+    result.decayMs = withDefault<double>(value, "decay_ms", 0.0, path);
+    result.sustain = withDefault<double>(value, "sustain", 1.0, path);
+    result.releaseMs = withDefault<double>(value, "release_ms", 0.0, path);
+    result.pitchEnvSemitones = withDefault<double>(value, "pitch_env_semitones", 0.0, path);
+    result.pitchEnvDecayMs = withDefault<double>(value, "pitch_env_decay_ms", 0.0, path);
+    result.chokeGroup = withDefault<std::string>(value, "choke_group", {}, path);
+    result.outputTrackId = withDefault<Id>(value, "output_track_id", {}, path);
+    result.extensions = readExtensions(value, {"id", "key", "asset_id", "start_frame", "end_frame", "root_key", "tuning_cents", "gain", "loop_start_frame", "loop_end_frame", "loop", "fade_in_frames", "fade_out_frames", "attack_ms", "decay_ms", "sustain", "release_ms", "pitch_env_semitones", "pitch_env_decay_ms", "choke_group", "output_track_id"}, path);
+    return result;
+}
 
 Json toJson(const Device& value) {
     Json out{{"algorithm_version", value.algorithmVersion}, {"asset_ids", value.assetIds}, {"id", value.id},
              {"kind", value.kind}, {"parameters", value.parameters}, {"seed", value.seed},
              {"sidechain_pre_fader", value.sidechainPreFader}, {"sidechain_track_id", value.sidechainTrackId}};
+    rejectExtensionCollision(value.extensions, "pads");
+    if (!value.pads.empty()) {
+        Json pads = Json::array();
+        for (const auto& pad : value.pads) pads.push_back(toJson(pad)); // vector order is explicit pad reorder state
+        out["pads"] = std::move(pads);
+    }
     mergeExtensions(out, value.extensions);
     return out;
 }
@@ -237,7 +293,11 @@ Device readDevice(const Json& value, std::string_view path) {
     if (value.contains("asset_ids")) result.assetIds = required<std::vector<Id>>(value, "asset_ids", path);
     result.sidechainTrackId = withDefault<Id>(value, "sidechain_track_id", {}, path);
     result.sidechainPreFader = withDefault<bool>(value, "sidechain_pre_fader", true, path);
-    result.extensions = readExtensions(value, {"id", "kind", "algorithm_version", "seed", "parameters", "asset_ids", "sidechain_track_id", "sidechain_pre_fader"}, path);
+    if (value.contains("pads")) {
+        requireArray(value.at("pads"), std::string(path) + ".pads");
+        for (std::size_t i = 0; i < value.at("pads").size(); ++i) result.pads.push_back(readSamplePad(value.at("pads")[i], std::string(path) + ".pads[" + std::to_string(i) + "]"));
+    }
+    result.extensions = readExtensions(value, {"id", "kind", "algorithm_version", "seed", "parameters", "asset_ids", "sidechain_track_id", "sidechain_pre_fader", "pads"}, path);
     return result;
 }
 
@@ -279,6 +339,8 @@ Json toJson(const Note& value) {
              {"pitch", static_cast<unsigned int>(value.pitch)}, {"pitch_expression", std::move(pitch)},
              {"pressure_expression", std::move(pressure)}, {"start", musicalTimeJson(value.start)},
              {"timbre_expression", std::move(timbre)}, {"velocity", value.velocity}};
+    rejectExtensionCollision(value.extensions, "channel");
+    if (value.channel != 0) out["channel"] = static_cast<unsigned int>(value.channel);
     mergeExtensions(out, value.extensions);
     return out;
 }
@@ -302,8 +364,11 @@ Note readNote(const Json& value, std::string_view path) {
     result.velocity = required<double>(value, "velocity", path);
     result.pitchExpression = readExpressionArray(value, "pitch_expression", path);
     result.pressureExpression = readExpressionArray(value, "pressure_expression", path);
+    const auto channel = withDefault<unsigned int>(value, "channel", 0U, path);
+    if (channel > std::numeric_limits<std::uint8_t>::max()) throw ModelError("invalid MIDI channel at " + std::string(path));
+    result.channel = static_cast<std::uint8_t>(channel);
     result.timbreExpression = readExpressionArray(value, "timbre_expression", path);
-    result.extensions = readExtensions(value, {"id", "start", "length", "pitch", "cents", "velocity", "pitch_expression", "pressure_expression", "timbre_expression"}, path);
+    result.extensions = readExtensions(value, {"id", "start", "length", "pitch", "cents", "velocity", "pitch_expression", "pressure_expression", "timbre_expression", "channel"}, path);
     return result;
 }
 
@@ -406,6 +471,8 @@ Automation readAutomation(const Json& value, std::string_view path) {
 Json toJson(const Modulation& value) {
     Json out{{"amount", value.amount}, {"bipolar", value.bipolar}, {"id", value.id}, {"mapping", value.mapping},
              {"source_device_id", value.sourceDeviceId}, {"target", toJson(value.target)}};
+    rejectExtensionCollision(value.extensions, "source_port");
+    if (value.sourcePort != "out") out["source_port"] = value.sourcePort;
     mergeExtensions(out, value.extensions);
     return out;
 }
@@ -418,7 +485,8 @@ Modulation readModulation(const Json& value, std::string_view path) {
     result.amount = required<double>(value, "amount", path);
     result.bipolar = withDefault<bool>(value, "bipolar", true, path);
     result.mapping = withDefault<std::string>(value, "mapping", "linear", path);
-    result.extensions = readExtensions(value, {"id", "source_device_id", "target", "amount", "bipolar", "mapping"}, path);
+    result.sourcePort = withDefault<std::string>(value, "source_port", "out", path);
+    result.extensions = readExtensions(value, {"id", "source_device_id", "source_port", "target", "amount", "bipolar", "mapping"}, path);
     return result;
 }
 

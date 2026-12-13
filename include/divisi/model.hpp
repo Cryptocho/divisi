@@ -62,6 +62,33 @@ struct Send {
     JsonExtensions extensions;
     bool sidechain{false}; // detector-only route; never sums into destination audio
 };
+/// Editable sampler/drum slice; all frame positions refer to original PCM and
+/// endFrame/loopEndFrame are exclusive. Empty outputTrackId means device chain.
+struct SamplePad {
+    Id id;
+    std::uint8_t key{60};
+    Id assetId;
+    std::uint64_t startFrame{0};
+    std::uint64_t endFrame{0};
+    std::uint8_t rootKey{60};
+    double tuningCents{0.0};
+    double gain{1.0};
+    std::uint64_t loopStartFrame{0};
+    std::uint64_t loopEndFrame{0};
+    bool loop{false};
+    std::uint64_t fadeInFrames{0};
+    std::uint64_t fadeOutFrames{0};
+    double attackMs{0.0};
+    double decayMs{0.0};
+    double sustain{1.0};
+    double releaseMs{0.0};
+    double pitchEnvSemitones{0.0};
+    double pitchEnvDecayMs{0.0};
+    std::string chokeGroup; // stable shared group label; empty disables choking
+    Id outputTrackId; // optional stable bus Track ID; an exclusive alternate output
+    JsonExtensions extensions;
+};
+
 
 struct Track {
     Id id;
@@ -86,10 +113,13 @@ struct Device {
     std::uint32_t algorithmVersion{1};
     std::uint64_t seed{0};
     std::map<std::string, double, std::less<>> parameters;
-    std::vector<Id> assetIds;
+    std::vector<Id> assetIds; // deduped device dependencies; order can select wavetable tables
     JsonExtensions extensions;
     Id sidechainTrackId; // optional detector source; empty disables device sidechain
     bool sidechainPreFader{true}; // source taken before its track fader when true
+    std::vector<SamplePad> pads; // explicit, user-reorderable pad-slot order
+    // Asset IDs are included in assetIds; an alternate bus receives the pad
+    // output exclusively, never in addition to the owning device chain.
 };
 
 struct NamedOutput {
@@ -116,6 +146,7 @@ struct Note {
     std::vector<ExpressionPoint> pressureExpression;
     std::vector<ExpressionPoint> timbreExpression;
     JsonExtensions extensions;
+    std::uint8_t channel{0}; // MIDI channel 0..15, kept at the tail for aggregate compatibility
 };
 
 struct Pattern {
@@ -180,6 +211,7 @@ struct Modulation {
     bool bipolar{true};
     std::string mapping{"linear"};
     JsonExtensions extensions;
+    std::string sourcePort{"out"}; // slash-free global output port local to sourceDeviceId
 };
 
 /// Metadata only: bytes belong to the media layer. `uri` is project-root
@@ -235,14 +267,20 @@ struct ValidationResult {
 /// device kinds/parameters, port layouts, and executable routing constraints.
 [[nodiscard]] ValidationResult validate(const Project& project);
 
+/// Keeps explicit dependency order (including wavetable indices), removes
+/// duplicates, then appends pad-only assets in stable ID order.
+void normalizeDeviceAssetIds(Device& device);
+/// True when assetIds are unique and contain every non-empty pad.assetId.
+[[nodiscard]] bool deviceAssetIdsNormalized(const Device& device) noexcept;
+
 class ModelError : public std::runtime_error {
 public:
     using std::runtime_error::runtime_error;
 };
 
 /// JSON schema is versioned in Project::schemaVersion. The codec preserves
-/// unknown object properties in JsonExtensions; ID-based arrays are emitted in
-/// stable ID order while time curves retain their musical order.
+/// unknown object properties in JsonExtensions; entity arrays are ID ordered
+/// except user-reorderable Device::pads and timeline-ordered curves.
 [[nodiscard]] nlohmann::json toJson(const Project& project);
 [[nodiscard]] Project fromJson(const nlohmann::json& json);
 [[nodiscard]] std::string encodeProject(const Project& project, int indent = -1);

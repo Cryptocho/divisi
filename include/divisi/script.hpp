@@ -47,6 +47,11 @@ struct ScriptResult {
     explicit operator bool() const noexcept { return ok(); }
 };
 
+/// Deployment preflight only: checks trusted runtime configuration without launching.
+/// It is neither authorization nor a guarantee that namespaces will work; proposal
+/// execution still fails closed.
+[[nodiscard]] bool scriptSandboxConfigured() noexcept;
+
 /// Runs an explicitly authorized pure Python generator in a fail-closed Linux
 /// bubblewrap sandbox. Enabled only when trusted deployment defines
 /// DIVISI_SCRIPT_PYTHON as the absolute interpreter path of a valid uv venv;

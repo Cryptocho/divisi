@@ -847,6 +847,14 @@ struct ChildOutput {
 
 } // namespace
 
+bool scriptSandboxConfigured() noexcept {
+    try {
+        return findSandboxRuntime().has_value();
+    } catch (...) {
+        return false;
+    }
+}
+
 ScriptResult proposeScriptOperations(std::string_view source,
                                      bool explicitlyAuthorized,
                                      const nlohmann::json& context,

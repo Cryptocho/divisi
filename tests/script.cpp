@@ -77,6 +77,29 @@ TEST_CASE("script request validation and pre-cancellation do not depend on isola
     CHECK(cancelled.operations.is_null());
 }
 
+TEST_CASE("script sandbox preflight is deployment-only, not an authorization") {
+#if defined(DIVISI_SCRIPT_PYTHON)
+    const bool sandboxAvailable = scriptSandboxAvailable();
+    const bool configured = scriptSandboxConfigured();
+    if (sandboxAvailable) CHECK(configured);
+    const char* required = std::getenv("DIVISI_REQUIRE_SCRIPT_SANDBOX");
+    if (required != nullptr && std::string_view(required) == "1") CHECK(configured);
+#else
+    CHECK_FALSE(scriptSandboxConfigured());
+#endif
+    const auto denied = proposeScriptOperations(kChineseGenerator, false);
+    CHECK(denied.error == ScriptError::notAuthorized);
+}
+
+#if defined(DIVISI_SCRIPT_TEST_MISSING_RUNTIME)
+TEST_CASE("invalid optional runtime fails preflight without launching") {
+    CHECK_FALSE(scriptSandboxConfigured());
+    const auto unavailable = proposeScriptOperations(kChineseGenerator, true);
+    CHECK(unavailable.error == ScriptError::isolationUnavailable);
+    CHECK(unavailable.operations.is_null());
+}
+#endif
+
 #if defined(DIVISI_SCRIPT_PYTHON)
 TEST_CASE("configured uv venv returns UTF-8 JSON operations") {
     if (!scriptSandboxAvailable()) return;

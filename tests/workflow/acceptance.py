@@ -155,11 +155,6 @@ class Harness:
             directory.chmod(0o700)
         env = os.environ.copy()
         env.update({
-            "HOME": str(home),
-            "XDG_CONFIG_HOME": str(xdg / "config"),
-            "XDG_DATA_HOME": str(xdg / "data"),
-            "XDG_CACHE_HOME": str(xdg / "cache"),
-            "XDG_STATE_HOME": str(xdg / "state"),
             "QT_QPA_PLATFORM": "xcb",
             "QSG_RHI_BACKEND": "opengl",
             "LIBGL_ALWAYS_SOFTWARE": "1",
@@ -170,7 +165,13 @@ class Harness:
         env.pop("QT_QUICK_BACKEND", None)
         env.pop("WAYLAND_DISPLAY", None)
         command = [
-            str(PIPEWIRE_RUNNER), "xvfb-run", "-a", "-s", f"-screen 0 {self.xvfb_screen}",
+            str(PIPEWIRE_RUNNER), "env",
+            f"HOME={home}",
+            f"XDG_CONFIG_HOME={xdg / 'config'}",
+            f"XDG_DATA_HOME={xdg / 'data'}",
+            f"XDG_CACHE_HOME={xdg / 'cache'}",
+            f"XDG_STATE_HOME={xdg / 'state'}",
+            "xvfb-run", "-a", "-s", f"-screen 0 {self.xvfb_screen}",
             str(BINARY), "--demo", "--socket", str(self.gateway_dir),
             "--debug-socket", str(self.debug_socket),
         ]

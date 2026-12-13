@@ -22,11 +22,6 @@ chmod 700 "$manual" "$manual/home" "$manual/xdg" "$manual/xdg/config" \
     "$manual/xdg/data" "$manual/xdg/cache" "$manual/xdg/state" \
     "$manual/gateway-runtime"
 
-export HOME="$manual/home"
-export XDG_CONFIG_HOME="$manual/xdg/config"
-export XDG_DATA_HOME="$manual/xdg/data"
-export XDG_CACHE_HOME="$manual/xdg/cache"
-export XDG_STATE_HOME="$manual/xdg/state"
 unset QT_QUICK_BACKEND
 export QT_QPA_PLATFORM=xcb
 export QT_SCALE_FACTOR=1
@@ -53,8 +48,12 @@ cleanup_sockets() {
 }
 trap cleanup_sockets EXIT
 
-
 "$root/tests/pipewire/run-private.sh" \
+    env "HOME=$manual/home" \
+        "XDG_CONFIG_HOME=$manual/xdg/config" \
+        "XDG_DATA_HOME=$manual/xdg/data" \
+        "XDG_CACHE_HOME=$manual/xdg/cache" \
+        "XDG_STATE_HOME=$manual/xdg/state" \
     xvfb-run -a -s "-screen 0 $screen" \
     "$binary" --demo --socket "$manual/gateway-runtime" \
     --debug-socket "$manual/debug.sock" "$@"

@@ -12,16 +12,33 @@ command -v pw-cli >/dev/null || { echo "pw-cli is required" >&2; exit 127; }
 if [[ ${DIVISI_PRIVATE_BUS:-0} != 1 ]]; then
     command -v dbus-run-session >/dev/null || { echo "dbus-run-session is required" >&2; exit 127; }
     command -v wireplumber >/dev/null || { echo "wireplumber is required" >&2; exit 127; }
-    exec dbus-run-session -- env DIVISI_PRIVATE_BUS=1 "$0" "$@"
+    tmp=$(mktemp -d "${TMPDIR:-/tmp}/divisi-private-pw.XXXXXX")
+    runtime="$tmp/runtime"
+    home="$tmp/home"
+    mkdir -m 700 "$runtime" "$home" "$tmp/state" "$tmp/config" "$tmp/cache" "$tmp/data"
+    trap 'rm -rf -- "$tmp"' EXIT
+    unset PIPEWIRE_REMOTE PIPEWIRE_CORE PIPEWIRE_CONFIG_DIR PIPEWIRE_CONFIG_PREFIX \
+        PIPEWIRE_CONFIG_NAME WIREPLUMBER_CONFIG_DIR \
+        XDG_CONFIG_HOME XDG_STATE_HOME XDG_CACHE_HOME XDG_DATA_HOME || true
+    export DIVISI_PRIVATE_ROOT="$tmp"
+    export DIVISI_PRIVATE_BUS=1
+    export HOME="$home"
+    export XDG_RUNTIME_DIR="$runtime"
+    export PIPEWIRE_RUNTIME_DIR="$runtime"
+    if dbus-run-session -- "$0" "$@"; then
+        exit 0
+    else
+        exit $?
+    fi
 fi
 
-tmp=$(mktemp -d "${TMPDIR:-/tmp}/divisi-private-pw.XXXXXX")
+tmp=${DIVISI_PRIVATE_ROOT:?missing private runtime root}
 runtime="$tmp/runtime"
+home="$tmp/home"
 state_home="$tmp/state"
 config_home="$tmp/config"
 cache_home="$tmp/cache"
 data_home="$tmp/data"
-mkdir -m 700 "$runtime" "$state_home" "$config_home" "$cache_home" "$data_home"
 config="$tmp/pipewire.conf"
 wireplumber_config="$tmp/wireplumber.conf"
 
@@ -64,14 +81,15 @@ cleanup() {
         kill "$server_pid" 2>/dev/null || true
         wait "$server_pid" 2>/dev/null || true
     fi
-    rm -rf -- "$tmp"
 }
 trap cleanup EXIT INT TERM
 
-# Deliberately clear inherited remotes/configuration that might redirect either
-# process to the user's running graph. Server and child share only this runtime.
+# The outer wrapper gives D-Bus, PipeWire, WirePlumber and the command a private
+# HOME/runtime; this clears any inherited remote/config redirect. Cwd/args stay intact.
 unset PIPEWIRE_REMOTE PIPEWIRE_CORE PIPEWIRE_CONFIG_DIR PIPEWIRE_CONFIG_PREFIX \
-    PIPEWIRE_CONFIG_NAME WIREPLUMBER_CONFIG_DIR || true
+    PIPEWIRE_CONFIG_NAME WIREPLUMBER_CONFIG_DIR \
+    XDG_CONFIG_HOME XDG_STATE_HOME XDG_CACHE_HOME XDG_DATA_HOME || true
+export HOME="$home"
 export XDG_RUNTIME_DIR="$runtime"
 export PIPEWIRE_RUNTIME_DIR="$runtime"
 export PIPEWIRE_REMOTE=pipewire-0

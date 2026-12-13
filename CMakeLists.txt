@@ -44,7 +44,7 @@ target_link_libraries(divisi_demo PUBLIC divisi::model)
 divisi_library(media src/media/media.cpp)
 target_link_libraries(divisi_media PUBLIC divisi::engine PRIVATE PkgConfig::SndFile)
 
-divisi_library(pipewire src/pipewire/pipewire.cpp)
+divisi_library(pipewire src/pipewire/pipewire.cpp src/pipewire/midi.cpp)
 target_link_libraries(divisi_pipewire PRIVATE PkgConfig::PipeWire Threads::Threads)
 
 divisi_library(commands src/commands/commands.cpp)
@@ -117,6 +117,7 @@ if(BUILD_TESTING)
         tests/demo.cpp
         tests/media.cpp
         tests/pipewire.cpp
+        tests/pipewire/midi.cpp
         tests/commands.cpp
         tests/journal.cpp
         tests/history.cpp
@@ -149,10 +150,20 @@ if(BUILD_TESTING)
         -P "${PROJECT_SOURCE_DIR}/cmake/RunSnapshotSmoke.cmake")
     set_tests_properties(cli.snapshot PROPERTIES TIMEOUT 45)
     find_program(DIVISI_BASH NAMES bash REQUIRED)
+    add_executable(divisi-midi-sender tests/pipewire/midi_sender.cpp)
+    target_link_libraries(divisi-midi-sender PRIVATE PkgConfig::PipeWire Threads::Threads)
+    divisi_target_options(divisi-midi-sender)
+    add_dependencies(divisi-tests divisi-midi-sender)
     add_test(NAME pipewire.private COMMAND
         "${DIVISI_BASH}" "${PROJECT_SOURCE_DIR}/tests/pipewire/run-private.sh"
-        "$<TARGET_FILE:divisi-tests>" "--test-case=PipeWire*")
+        "$<TARGET_FILE:divisi-tests>" "--test-case=PipeWire*" "--test-case-exclude=PipeWireMidi*")
     set_tests_properties(pipewire.private PROPERTIES LABELS "pipewire;isolated" TIMEOUT 30)
+    add_test(NAME pipewire.midi.private COMMAND
+        "${CMAKE_COMMAND}" -E env "DIVISI_PRIVATE_MIDI_SENDER=$<TARGET_FILE:divisi-midi-sender>"
+        "${DIVISI_BASH}" "${PROJECT_SOURCE_DIR}/tests/pipewire/run-private.sh"
+        "$<TARGET_FILE:divisi-tests>" "--test-case=PipeWireMidi*")
+    set_tests_properties(pipewire.midi.private PROPERTIES LABELS "pipewire;midi;isolated" TIMEOUT 45
+        FAIL_REGULAR_EXPRESSION "test cases: *0 ")
     add_test(NAME cli.play.private COMMAND
         "${DIVISI_BASH}" "${PROJECT_SOURCE_DIR}/tests/pipewire/run-private.sh"
         "${CMAKE_COMMAND}" "-DDIVISI_CLI=$<TARGET_FILE:divisi-cli>"

@@ -103,8 +103,10 @@ target_link_libraries(divisi_observation_views PUBLIC divisi::analysis divisi::e
     divisi::catalog PkgConfig::Cairo PkgConfig::PangoCairo)
 
 divisi_library(observation src/observation/observation.cpp)
-target_link_libraries(divisi_observation PUBLIC divisi::session PRIVATE
-    divisi::media PkgConfig::PangoCairo Threads::Threads)
+target_link_libraries(divisi_observation PUBLIC divisi::audition divisi::session PRIVATE
+    divisi::analysis divisi::authorized_jobs divisi::engine divisi::media
+    divisi::observation_views OpenSSL::Crypto PkgConfig::Cairo PkgConfig::PangoCairo
+    Threads::Threads)
 
 divisi_library(gateway src/gateway/gateway.cpp)
 target_link_libraries(divisi_gateway PUBLIC divisi::session PRIVATE Threads::Threads)

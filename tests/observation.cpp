@@ -1,6 +1,7 @@
 #include <divisi/demo.hpp>
 #include <divisi/media.hpp>
 #include <openssl/evp.h>
+#include <cairo/cairo.h>
 #include <divisi/observation.hpp>
 
 #include <doctest/doctest.h>
@@ -13,6 +14,8 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <cstdint>
+#include <cstring>
 #include <iomanip>
 #include <memory>
 #include <stdexcept>
@@ -53,9 +56,10 @@ private:
 
 [[nodiscard]] Json waitFor(IndependentObservationProvider& provider, const Json& accepted,
                            const Project& project, const std::filesystem::path& root,
-                           const ClientContext& client) {
+                           const ClientContext& client,
+                           std::chrono::seconds timeout = std::chrono::seconds{10}) {
     const std::string id = accepted.at("observation_id").get<std::string>();
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
     for (;;) {
         const Json status = provider.submit("observation.status", {{"observation_id", id}},
                                             project, root, client);
@@ -90,6 +94,46 @@ private:
         value << std::setw(2) << static_cast<unsigned int>(digest[index]);
     }
     return value.str();
+}
+[[nodiscard]] std::vector<unsigned char> decodeBase64(std::string_view text) {
+    if (text.empty() || text.size() % 4 != 0) throw std::runtime_error("invalid base64 test chunk");
+    std::vector<unsigned char> bytes((text.size() / 4) * 3);
+    const int decoded = EVP_DecodeBlock(bytes.data(),
+        reinterpret_cast<const unsigned char*>(text.data()), static_cast<int>(text.size()));
+    if (decoded < 0) throw std::runtime_error("could not decode base64 test chunk");
+    std::size_t length = static_cast<std::size_t>(decoded);
+    if (text.back() == '=') --length;
+    if (text.size() >= 2 && text[text.size() - 2] == '=') --length;
+    bytes.resize(length);
+    return bytes;
+}
+
+[[nodiscard]] std::vector<unsigned char> fetchArtifact(
+    IndependentObservationProvider& provider, const Json& accepted,
+    const Json& descriptor, const Project& project, const std::filesystem::path& root,
+    const ClientContext& client) {
+    const std::string jobId = accepted.at("job_id").get<std::string>();
+    const std::string artifactId = descriptor.at("artifact_id").get<std::string>();
+    const std::uint64_t total = descriptor.at("bytes").get<std::uint64_t>();
+    std::vector<unsigned char> bytes;
+    bytes.reserve(static_cast<std::size_t>(total));
+    std::uint64_t offset = 0;
+    while (offset < total) {
+        const Json chunk = provider.submit("media.chunk",
+            {{"job_id", jobId}, {"artifact_id", artifactId}, {"offset", offset},
+             {"max_bytes", 512U * 1024U}}, project, root, client);
+        if (chunk.contains("error")) throw std::runtime_error(chunk.dump());
+        REQUIRE(chunk.at("sha256") == descriptor.at("sha256"));
+        const auto decoded = decodeBase64(chunk.at("data_base64").get<std::string>());
+        REQUIRE(decoded.size() == chunk.at("chunk_bytes").get<std::size_t>());
+        bytes.insert(bytes.end(), decoded.begin(), decoded.end());
+        const auto next = chunk.at("next_offset").get<std::uint64_t>();
+        if (next <= offset) throw std::runtime_error("media chunk did not advance");
+        offset = next;
+        if (chunk.at("done").get<bool>()) break;
+    }
+    if (bytes.size() != total) throw std::runtime_error("media chunk stream ended before total_bytes");
+    return bytes;
 }
 } // namespace
 
@@ -166,6 +210,63 @@ TEST_CASE("headless arrangement observation writes an inspectable Cairo PNG") {
     CHECK(result.at("media").at("mime_type") == "image/png");
 }
 
+TEST_CASE("arrangement absolute frame anchors use project rate above the render rate") {
+    TemporaryRepository repository;
+    IndependentObservationProvider provider;
+    Project project;
+    project.id = "absolute-clip-rate";
+    project.name = "Absolute clip rate";
+    project.revisionId = "absolute-clip-rate-r1";
+    project.sampleRate = 192'000;
+    project.tempoMap = {{MusicalTime{0, 1}, 120.0, {}}};
+
+    Track track;
+    track.id = "absolute-track";
+    track.name = "Absolute audio";
+    track.kind = TrackKind::audio;
+    track.color = "#00ff00";
+    project.tracks.push_back(track);
+    Clip clip;
+    clip.id = "two-beat-clip";
+    clip.trackId = track.id;
+    clip.timebase = ClipTimebase::absolute;
+    clip.absoluteFrameAnchor = 192'000; // 2 beats at the project's 192 kHz rate.
+    clip.absoluteDurationFrames = 192'000; // One second / two beats; always positive.
+    project.clips.push_back(clip);
+
+    const ClientContext client = observer("absolute-clip-rate-client");
+    const Json accepted = provider.submit("observe",
+        {{"view", "arrangement"}, {"width", 960}, {"height", 540},
+         {"start_beat", 0.0}, {"duration_beats", 8.0}},
+        project, repository.path(), client);
+    REQUIRE(accepted.value("accepted", false));
+    const Json result = waitFor(provider, accepted, project, repository.path(), client);
+    CHECK(result.at("sample_rate") == 96'000);
+    CHECK(result.at("frame_start") == 0);
+    CHECK(result.at("frame_end") == 384'000);
+
+    const auto imagePath = std::filesystem::path(result.at("media").at("path").get<std::string>());
+    cairo_surface_t* surface = cairo_image_surface_create_from_png(imagePath.c_str());
+    REQUIRE(cairo_surface_status(surface) == CAIRO_STATUS_SUCCESS);
+    CHECK(cairo_image_surface_get_width(surface) == 960);
+    CHECK(cairo_image_surface_get_height(surface) == 540);
+    const auto& transform = result.at("coordinate_transform");
+    const auto& lane = transform.at("lanes").at(0);
+    const double pixelsPerBeat = transform.at("pixels_per_quarter").get<double>();
+    const int sampleX = static_cast<int>(std::lround(transform.at("x_origin").get<double>() +
+                                                     2.0 * pixelsPerBeat + 2.0));
+    const int sampleY = static_cast<int>(std::lround(lane.at("y").get<double>() +
+                                                     (lane.at("height").get<double>() - 22.0) / 2.0 + 11.0));
+    const int stride = cairo_image_surface_get_stride(surface);
+    const unsigned char* pixels = cairo_image_surface_get_data(surface);
+    std::uint32_t pixel = 0;
+    std::memcpy(&pixel, pixels + sampleY * stride + sampleX * 4, sizeof(pixel));
+    CHECK(((pixel >> 8) & 0xff) > 180); // Expected project-rate clip fill at beat 2.
+    CHECK(((pixel >> 16) & 0xff) < 80);
+    CHECK((pixel & 0xff) < 80);
+    cairo_surface_destroy(surface);
+}
+
 TEST_CASE("observation jobs and cached media references are client scoped") {
     TemporaryRepository repository;
     IndependentObservationProvider provider;
@@ -207,9 +308,11 @@ TEST_CASE("listen validates signal taps and safe render controls") {
     const Json invalidPathTap = provider.submit("listen", {{"signal", "tap"}, {"tap_id", "/tmp/x"}},
                                                 project, repository.path(), client);
     CHECK(invalidPathTap.at("error").at("code") == "INVALID_PARAMS");
-    const Json unsupported = provider.submit("analyze", Json::object(), project,
+    const Json missingKey = provider.submit("analyze", Json::object(), project,
                                              repository.path(), client);
-    CHECK(unsupported.at("error").at("code") == "UNSUPPORTED_METHOD");
+    CHECK(missingKey.at("error").at("code") == "INVALID_PARAMS");
+    CHECK(missingKey.at("error").at("message").get<std::string>().find("idempotency_key") !=
+          std::string::npos);
 }
 
 TEST_CASE("bus solo keeps a sidechain-only source active while isolating its audio") {
@@ -426,4 +529,330 @@ TEST_CASE("listen preserves native-rate managed asset source cuts at a different
                      std::abs(static_cast<double>(observed->samples[index].r) - expected[index].r)));
     }
     CHECK(maximumError < 1e-6);
+}
+TEST_CASE("analyze returns same-window PCM metrics and inspectable pathless WAV/PNG chunks") {
+    TemporaryRepository repository;
+    IndependentObservationProvider provider;
+    Project project = make_demo_project(DemoVariant::dry, false);
+    project.revisionId = "analysis-candidate";
+    ClientContext client = observer("analysis-client");
+    client.audioMediaAllowed = true;
+    Json params{
+        {"idempotency_key", "analysis-submit-01"},
+        {"branch", "main"}, {"revision", project.revisionId},
+        {"start_frame", 0}, {"end_frame", 24'000},
+        {"signal", {{"kind", "master"}}},
+        {"sample_rate", 48'000}, {"gain_db", -3.0}, {"format", "float32"},
+        {"outputs", Json::array({"audio", "metrics", "routing", "envelope", "midi", "automation"})},
+        {"views", Json::array({"waveform"})}, {"width", 640}, {"height", 360},
+        {"taps", Json::array({"demo.mid_saw.synth/voice/0/out", "demo.chord_bus.envelope/out"})},
+        {"tap_preview_points", 2},
+    };
+
+    const Json accepted = provider.submit("analyze", params, project, repository.path(), client);
+    REQUIRE(accepted.value("accepted", false));
+    const Json replay = provider.submit("analyze", params, project, repository.path(), client);
+    CHECK(replay.at("job_id") == accepted.at("job_id"));
+    Json changed = params;
+    changed["seed"] = 123;
+    const Json conflict = provider.submit("analyze", changed, project, repository.path(), client);
+    REQUIRE(conflict.contains("error"));
+    CHECK(conflict.at("error").at("code") == "IDEMPOTENCY_KEY_REUSED");
+
+    const Json result = waitFor(provider, accepted, project, repository.path(), client);
+    CHECK(result.at("heard") == false);
+    CHECK(result.at("revision") == project.revisionId);
+    CHECK(result.at("seed") == EngineConfig{}.seed);
+    CHECK(result.at("frame_start") == 0);
+    CHECK(result.at("frame_end") == 24'000);
+    CHECK(result.at("metrics").at("sample_rate") == 48'000);
+    CHECK(result.at("metrics").at("frame_count") == 24'000);
+    CHECK(result.at("metrics").at("peak").get<double>() > 0.0);
+    CHECK(result.at("outputs").at("routing").contains("nodes"));
+    CHECK(result.at("outputs").at("midi").contains("notes"));
+    CHECK(result.at("outputs").at("envelope").at("probes").size() == 1);
+    CHECK(result.at("outputs").at("envelope").at("probes").at(0).at("gain_applied") == false);
+    REQUIRE(result.at("taps").size() == 2);
+    CHECK(result.at("taps").at(0).at("sample_preview").size() == 2);
+    CHECK(result.at("taps").at(0).at("sample_preview").at(0).contains("voice_token"));
+    CHECK(result.at("taps").at(0).at("gain_applied") == false);
+    REQUIRE(result.at("views").size() == 1);
+    REQUIRE(result.at("artifacts").size() == 2);
+    for (const auto& artifact : result.at("artifacts")) {
+        CHECK_FALSE(artifact.contains("path"));
+    }
+    CHECK(result.at("modality_activity").at("audio") == "generated_not_delivered");
+    CHECK(result.at("modality_activity").at("image") == "generated_not_delivered");
+
+    Json audio;
+    Json image;
+    for (const auto& artifact : result.at("artifacts")) {
+        if (artifact.at("mime_type") == "audio/wav") audio = artifact;
+        if (artifact.at("mime_type") == "image/png") image = artifact;
+    }
+    REQUIRE_FALSE(audio.is_null());
+    REQUIRE_FALSE(image.is_null());
+    const auto wavBytes = fetchArtifact(provider, accepted, audio, project, repository.path(), client);
+    REQUIRE(wavBytes.size() > 44);
+    CHECK(std::string(wavBytes.begin(), wavBytes.begin() + 4) == "RIFF");
+    CHECK(std::string(wavBytes.begin() + 8, wavBytes.begin() + 12) == "WAVE");
+    CHECK(sha256Hex(wavBytes) == audio.at("sha256").get<std::string>());
+
+    const auto pngBytes = fetchArtifact(provider, accepted, image, project, repository.path(), client);
+    const std::array<unsigned char, 8> signature{137, 80, 78, 71, 13, 10, 26, 10};
+    REQUIRE(pngBytes.size() > 24);
+    CHECK(std::equal(signature.begin(), signature.end(), pngBytes.begin()));
+    CHECK(sha256Hex(pngBytes) == image.at("sha256").get<std::string>());
+    const ClientContext other = observer("analysis-other-client");
+    const Json denied = provider.submit("media.chunk",
+        {{"job_id", accepted.at("job_id")}, {"artifact_id", audio.at("artifact_id")},
+         {"offset", 0}, {"max_bytes", 1024}}, project, repository.path(), other);
+    REQUIRE(denied.contains("error"));
+    CHECK(denied.at("error").at("code") == "NOT_FOUND");
+}
+
+TEST_CASE("analyze voice probe drains preroll and preserves requested window samples") {
+    TemporaryRepository repository;
+    IndependentObservationProvider provider;
+    Project project = make_demo_project(DemoVariant::dry, false);
+    project.revisionId = "voice-probe-preroll";
+    const ClientContext client = observer("voice-probe-preroll-client");
+    constexpr std::uint64_t startFrame = 1'536'000; // 17:1 at 48 kHz / 120 BPM.
+    constexpr std::uint64_t endFrame = 1'920'000; // 21:1.
+    const std::string probeId = "demo.mid_saw.synth/voice/0/out";
+    const Json params{
+        {"idempotency_key", "voice-probe-preroll-01"},
+        {"branch", "main"}, {"revision", project.revisionId},
+        {"start_frame", startFrame}, {"end_frame", endFrame},
+        {"signal", {{"kind", "probe"}, {"probe_id", probeId}}},
+        {"outputs", Json::array({"metrics"})},
+        {"taps", Json::array({probeId})}, {"tap_preview_points", 256},
+    };
+    const Json accepted = provider.submit("analyze", params, project, repository.path(), client);
+    REQUIRE(accepted.value("accepted", false));
+    const Json result = waitFor(provider, accepted, project, repository.path(), client,
+                                std::chrono::seconds{120});
+    CHECK(result.at("frame_start") == startFrame);
+    CHECK(result.at("frame_end") == endFrame);
+    CHECK(result.at("frame_count") == endFrame - startFrame);
+    REQUIRE(result.at("taps").size() == 1); // Primary probe and taps share one capture.
+    const Json& tap = result.at("taps").at(0);
+    CHECK(tap.at("probe_id") == probeId);
+    CHECK(tap.at("kind") == "stereo");
+    CHECK(tap.at("frame_start") == startFrame);
+    CHECK(tap.at("frame_end") == endFrame);
+    CHECK(tap.at("frame_count") == endFrame - startFrame);
+    CHECK(tap.at("dropped_frames") == 0);
+    REQUIRE(tap.at("sample_preview").size() == 256);
+    const auto& preview = tap.at("sample_preview");
+    CHECK(preview.front().at("timeline_frame") == startFrame);
+    CHECK(preview.front().at("monotonic_frame") == startFrame);
+    CHECK(preview.front().contains("voice_token"));
+    CHECK(preview.back().at("timeline_frame") == endFrame - 1);
+    CHECK(preview.back().at("monotonic_frame") == endFrame - 1);
+    CHECK(std::any_of(preview.begin(), preview.end(),
+        [](const Json& sample) { return sample.value("active", false); }));
+}
+
+TEST_CASE("compare keeps immutable member provenance and exposes audition PCM only through trusted accessor") {
+    TemporaryRepository repository;
+    IndependentObservationProvider provider;
+    Project original = make_demo_project(DemoVariant::dry, false);
+    original.revisionId = "compare-original";
+    Project candidate = original;
+    candidate.revisionId = original.revisionId;
+    const auto midSaw = std::find_if(candidate.tracks.begin(), candidate.tracks.end(),
+        [](const Track& track) { return track.id == kDemoMidSawTrackId; });
+    REQUIRE(midSaw != candidate.tracks.end());
+    midSaw->faderDb -= 3.0;
+    const std::array<Project, 2> snapshots{original, candidate};
+    const ClientContext client = ClientContext::trustedStudio();
+    Json params{
+        {"idempotency_key", "compare-submit-01"},
+        {"seed", 17},
+        {"members", Json::array({
+            Json{{"member_id", "original"}, {"branch", "main"}, {"revision", original.revisionId},
+                 {"preview", false}, {"committed", true}},
+            Json{{"member_id", "candidate"}, {"branch", "review"},
+                 {"revision", original.revisionId}, {"base_revision", original.revisionId},
+                 {"transaction_id", "transaction-compare-1"}, {"preview", true}, {"committed", false}},
+        })},
+        {"start_frame", 0}, {"end_frame", 24'000}, {"signal", {{"kind", "master"}}},
+        {"outputs", Json::array({"metrics"})},
+        {"match", {{"enabled", true}, {"true_peak_ceiling_dbtp", -1.0},
+                   {"silence_gate_lufs", -70.0}, {"minimum_window_ms", 400}}},
+        {"difference", {{"reference_index", 0}, {"candidate_index", 1},
+                        {"reference_start_frame", 0}, {"candidate_start_frame", 0},
+                        {"frame_count", 24'000}, {"candidate_gain", 1.0},
+                        {"sign", "reference_minus_candidate"}}},
+        {"audition_group", true},
+    };
+    const Json accepted = provider.submitGroup("compare", params, snapshots, repository.path(), client);
+    REQUIRE(accepted.value("accepted", false));
+    const Json replay = provider.submitGroup("compare", params, snapshots, repository.path(), client);
+    CHECK(replay.at("job_id") == accepted.at("job_id"));
+    Json changed = params;
+    changed["seed"] = 18;
+    const Json conflict = provider.submitGroup("compare", changed, snapshots, repository.path(), client);
+    REQUIRE(conflict.contains("error"));
+    CHECK(conflict.at("error").at("code") == "IDEMPOTENCY_KEY_REUSED");
+
+    const Json result = waitFor(provider, accepted, original, repository.path(), client);
+    CHECK(result.at("group_id") == accepted.at("group_id"));
+    CHECK(result.at("observation_id") == result.at("job_id"));
+    REQUIRE(result.at("members").size() == 2);
+    CHECK(result.at("seed") == 17);
+    CHECK(result.at("members").at(0).at("member_id") == "original");
+    CHECK(result.at("members").at(0).at("revision") == original.revisionId);
+    CHECK(result.at("members").at(0).at("committed") == true);
+    CHECK(result.at("members").at(0).at("seed") == 17);
+    CHECK(result.at("members").at(1).at("member_id") == "candidate");
+    CHECK(result.at("members").at(1).at("revision") == original.revisionId);
+    CHECK(result.at("members").at(1).at("preview") == true);
+    CHECK(result.at("members").at(1).at("seed") == 17);
+    CHECK(result.at("members").at(1).at("base_revision") == original.revisionId);
+    CHECK(result.at("members").at(1).at("transaction_id") == "transaction-compare-1");
+    CHECK(result.at("members").at(1).at("committed") == false);
+    CHECK(result.at("difference").at("frame_count") == 24'000);
+    CHECK(result.at("difference").at("candidate_gain") == doctest::Approx(1.0));
+    CHECK(result.at("match").at("coefficients").size() == 2);
+    CHECK(result.at("heard") == false);
+
+    const auto audition = provider.auditionGroup(accepted.at("job_id").get<std::string>(),
+                                                 client, repository.path());
+    REQUIRE(audition);
+    CHECK((*audition)->member_count() == 2);
+    CHECK((*audition)->sample_rate() == 48'000);
+    CHECK((*audition)->frame_count() == 24'000);
+    const ClientContext untrusted = observer("compare-untrusted");
+    CHECK_FALSE(provider.auditionGroup(accepted.at("job_id").get<std::string>(),
+                                      untrusted, repository.path()));
+}
+
+TEST_CASE("analyze seed is applied to Engine renders, reproducible, and strictly typed") {
+    TemporaryRepository repository;
+    IndependentObservationProvider provider;
+    Project project = make_demo_project(DemoVariant::dry, false);
+    project.revisionId = "seeded-analysis";
+    const auto snarePattern = std::find_if(project.patterns.begin(), project.patterns.end(),
+        [](const Pattern& pattern) { return pattern.id == "demo.snare.pattern"; });
+    REQUIRE(snarePattern != project.patterns.end());
+    REQUIRE(!snarePattern->notes.empty());
+    snarePattern->notes.front().start = MusicalTime{0, 1};
+    for (Device& device : project.devices) {
+        if (device.kind == "synth") device.seed = 0;
+    }
+    ClientContext client = observer("seed-client");
+    client.audioMediaAllowed = true;
+    const Json baseParams{
+        {"branch", "main"}, {"revision", project.revisionId},
+        {"start_frame", 4'800}, {"end_frame", 16'800},
+        {"signal", {{"kind", "master"}}}, {"sample_rate", 48'000},
+        {"format", "float32"}, {"outputs", Json::array({"audio"})},
+    };
+    std::size_t invalidIndex = 0;
+    auto rejected = [&](const Json& extra) {
+        Json params = baseParams;
+        params["idempotency_key"] = "invalid-seed-" + std::to_string(++invalidIndex);
+        for (auto it = extra.begin(); it != extra.end(); ++it) params[it.key()] = it.value();
+        const Json response = provider.submit("analyze", params, project, repository.path(), client);
+        return response.contains("error") && response.at("error").at("code") == "INVALID_PARAMS";
+    };
+    CHECK(rejected(Json{{"seed", nullptr}}));
+    CHECK(rejected(Json{{"seed", -1}}));
+    CHECK(rejected(Json{{"seed", "1"}}));
+    CHECK(rejected(Json{{"seed", Json::parse("18446744073709551616")}}));
+    CHECK(rejected(Json{{"sample_rate", nullptr}}));
+    CHECK(rejected(Json{{"sample_rate", "48000"}}));
+    CHECK(rejected(Json{{"sample_rate", -1}}));
+    CHECK(rejected(Json{{"sample_rate", 48'000.0}}));
+    CHECK(rejected(Json{{"sample_rate", 4'294'967'296ULL}}));
+
+    auto render = [&](std::uint64_t seed, std::string key) {
+        Json params = baseParams;
+        params["idempotency_key"] = std::move(key);
+        params["seed"] = seed;
+        const Json accepted = provider.submit("analyze", params, project, repository.path(), client);
+        REQUIRE(accepted.value("accepted", false));
+        const Json result = waitFor(provider, accepted, project, repository.path(), client);
+        CHECK(result.at("seed") == seed);
+        CHECK(result.at("pre_roll_frames") == 4'800);
+        REQUIRE(result.at("artifacts").size() == 1);
+        return fetchArtifact(provider, accepted, result.at("artifacts").at(0),
+                             project, repository.path(), client);
+    };
+    const auto zeroSeed = render(0, "seed-zero-a");
+    const auto repeatedZeroSeed = render(0, "seed-zero-b");
+    const auto nonzeroSeed = render(7, "seed-seven");
+    CHECK(zeroSeed == repeatedZeroSeed);
+    CHECK(zeroSeed != nonzeroSeed);
+}
+
+TEST_CASE("realtime pressure bounds active observations and saturated queue recovers after cancellation") {
+    TemporaryRepository repository;
+    ObservationProviderOptions options;
+    options.workerCount = 2;
+    options.maxQueuedJobs = 1;
+    IndependentObservationProvider provider(options);
+    const Project project = make_demo_project(DemoVariant::dry, false);
+    const ClientContext client = observer("pressure-client");
+    const Json longParams{{"start_seconds", 600.0}, {"duration_seconds", 0.01},
+                          {"sample_rate", 96'000}, {"format", "float32"}};
+    const Json first = provider.submit("listen", longParams, project, repository.path(), client);
+    REQUIRE(first.value("accepted", false));
+    const auto firstActiveDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (provider.stats().activeJobs < 1 &&
+           std::chrono::steady_clock::now() < firstActiveDeadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    REQUIRE(provider.stats().activeJobs == 1);
+    const Json second = provider.submit("listen", longParams, project, repository.path(), client);
+    REQUIRE(second.value("accepted", false));
+    const auto activeDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (provider.stats().activeJobs < 2 && std::chrono::steady_clock::now() < activeDeadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    REQUIRE(provider.stats().activeJobs == 2);
+
+    const Json queued = provider.submit("listen", longParams, project, repository.path(), client);
+    REQUIRE(queued.value("accepted", false));
+    CHECK(provider.stats().queuedJobs == 1);
+    const Json saturated = provider.submit("listen", longParams, project, repository.path(), client);
+    REQUIRE(saturated.contains("error"));
+    CHECK(saturated.at("error").at("code") == "BUSY");
+
+    provider.setRealtimePressure(true);
+    const auto pressureDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (provider.stats().pressureWaiters == 0 &&
+           std::chrono::steady_clock::now() < pressureDeadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    const auto pressured = provider.stats();
+    CHECK(pressured.realtimePressure);
+    CHECK(pressured.effectiveConcurrency == 1);
+    CHECK(pressured.pressureWaiters >= 1);
+    CHECK(pressured.pressureWaits >= 1);
+    CHECK(pressured.pressureLimitedJobs >= 1);
+
+    for (const Json* accepted : {&first, &second, &queued}) {
+        const Json cancelled = provider.submit("observation.cancel",
+            {{"observation_id", accepted->at("observation_id")}}, project, repository.path(), client);
+        CHECK(cancelled.value("cancelled", false));
+    }
+    provider.setRealtimePressure(false);
+    const auto recoveryDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while ((provider.stats().activeJobs != 0 || provider.stats().queuedJobs != 0) &&
+           std::chrono::steady_clock::now() < recoveryDeadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    CHECK(provider.stats().activeJobs == 0);
+    CHECK(provider.stats().queuedJobs == 0);
+    CHECK(provider.stats().effectiveConcurrency == 2);
+
+    const Json recovery = provider.submit("listen",
+        {{"duration_seconds", 0.01}, {"sample_rate", 48'000}},
+        project, repository.path(), client);
+    REQUIRE(recovery.value("accepted", false));
+    const Json recovered = waitFor(provider, recovery, project, repository.path(), client);
+    CHECK(recovered.at("frame_count") == 480);
 }

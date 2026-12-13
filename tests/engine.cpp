@@ -828,6 +828,46 @@ TEST_CASE("live parameter overrides release to automation across call order, loo
     CHECK(std::abs(bounded->parameter_target(boundedCutoff) - automationAt(0)) < 0.1);
     CHECK_FALSE(bounded->enqueue_release_override(boundedCutoff, 0));
 }
+TEST_CASE("dense same-frame controls compact once and preserve future order and invalidation") {
+    Project project = makeSynthProject(120.0, {});
+    Device filter;
+    filter.id = "dense.control.filter";
+    filter.kind = "filter";
+    filter.parameters = {{"cutoff", 12'000.0}};
+    project.devices.push_back(filter);
+    project.tracks[1].deviceIds.push_back(filter.id);
+    EngineConfig config;
+    config.maxFrames = 32;
+    config.controlEventCapacity = 4'096;
+    auto engine = Engine::compile(project, config);
+    REQUIRE(engine);
+    const ParameterHandle cutoff = engine->find_parameter(filter.id, "cutoff");
+    REQUIRE(cutoff);
+
+    constexpr std::uint32_t denseCount = 2'648;
+    for (std::uint32_t index = 0; index < denseCount; ++index)
+        REQUIRE(engine->enqueue_parameter(cutoff, 0, 5'000.0 + index));
+    (void)render(*engine, 1, config.maxFrames);
+    CHECK(engine->parameter_target(cutoff) == doctest::Approx(5'000.0 + denseCount - 1));
+
+    // Events are submitted out of frame order. Equal-frame order is FIFO, and
+    // the frame-4 release invalidates the older frame-5 value after compaction.
+    REQUIRE(engine->enqueue_parameter(cutoff, 5, 7'000.0));
+    REQUIRE(engine->enqueue_parameter(cutoff, 3, 16'000.0));
+    REQUIRE(engine->enqueue_parameter(cutoff, 4, 9'000.0));
+    REQUIRE(engine->enqueue_release_override(cutoff, 4));
+    REQUIRE(engine->enqueue_parameter(cutoff, 6, 8'000.0));
+    (void)render(*engine, 2, config.maxFrames);
+    CHECK(engine->parameter_target(cutoff) == doctest::Approx(5'000.0 + denseCount - 1));
+    (void)render(*engine, 1, config.maxFrames);
+    CHECK(engine->parameter_target(cutoff) == doctest::Approx(16'000.0));
+    (void)render(*engine, 1, config.maxFrames);
+    CHECK(engine->parameter_target(cutoff) == doctest::Approx(12'000.0));
+    (void)render(*engine, 1, config.maxFrames);
+    CHECK(engine->parameter_target(cutoff) == doctest::Approx(12'000.0));
+    (void)render(*engine, 1, config.maxFrames);
+    CHECK(engine->parameter_target(cutoff) == doctest::Approx(8'000.0));
+}
 TEST_CASE("cubic automation uses 0-slope smoothstep without changing endpoints or coverage") {
     Project project = makeSynthProject(120.0, {});
     Device filter;

@@ -2488,12 +2488,9 @@ void Engine::Impl::drainControlQueue() noexcept {
 }
 
 void Engine::Impl::applyPendingControls() noexcept {
-    while (pendingControlCount != 0 && pendingControls[0].frame <= monotonicFrame) {
-        const LiveEvent event = pendingControls[0];
-        for (std::size_t index = 1; index < pendingControlCount; ++index) {
-            pendingControls[index - 1] = pendingControls[index];
-        }
-        --pendingControlCount;
+    std::size_t consumed = 0;
+    while (consumed < pendingControlCount && pendingControls[consumed].frame <= monotonicFrame) {
+        const LiveEvent event = pendingControls[consumed++];
         if (event.generation != liveGeneration.load(std::memory_order_relaxed) ||
             event.parameter >= parameters.size()) continue;
         RuntimeParameter& parameter = parameters[event.parameter];
@@ -2542,6 +2539,10 @@ void Engine::Impl::applyPendingControls() noexcept {
             else updateParameter(event.parameter, timelineFrame);
         }
     }
+    if (consumed == 0) return;
+    for (std::size_t index = consumed; index < pendingControlCount; ++index)
+        pendingControls[index - consumed] = pendingControls[index];
+    pendingControlCount -= consumed;
 }
 bool Engine::Impl::preparePerformanceEvents(std::span<const PerformanceEvent> input,
                                            std::uint32_t frames) noexcept {

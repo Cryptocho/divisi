@@ -9,14 +9,77 @@ fi
 command -v pipewire >/dev/null || { echo "pipewire is required" >&2; exit 127; }
 command -v pw-cli >/dev/null || { echo "pw-cli is required" >&2; exit 127; }
 
+dbus_address_path() {
+    local LC_ALL=C path=$1 encoded= byte escaped i
+    for ((i=0; i<${#path}; ++i)); do
+        byte=${path:i:1}
+        case "$byte" in
+            [a-zA-Z0-9_./-]) encoded+="$byte" ;;
+            *) printf -v escaped '%%%02X' "'$byte"; encoded+="$escaped" ;;
+        esac
+    done
+    printf '%s' "$encoded"
+}
+
 if [[ ${DIVISI_PRIVATE_BUS:-0} != 1 ]]; then
     command -v dbus-run-session >/dev/null || { echo "dbus-run-session is required" >&2; exit 127; }
     command -v wireplumber >/dev/null || { echo "wireplumber is required" >&2; exit 127; }
-    tmp=$(mktemp -d "${TMPDIR:-/tmp}/divisi-private-pw.XXXXXX")
+    private_parent=$(CDPATH= cd -- "${TMPDIR:-/tmp}" && pwd -P)
+    tmp=$(mktemp -d "$private_parent/divisi-private-pw.XXXXXX")
     runtime="$tmp/runtime"
     home="$tmp/home"
-    mkdir -m 700 "$runtime" "$home" "$tmp/state" "$tmp/config" "$tmp/cache" "$tmp/data"
-    trap 'rm -rf -- "$tmp"' EXIT
+    state_home="$tmp/state"
+    config_home="$tmp/config"
+    cache_home="$tmp/cache"
+    data_home="$tmp/data"
+    dbus_config="$tmp/dbus-session.conf"
+
+    cleanup_private_root() {
+        local status=$?
+        trap - EXIT INT TERM
+        local preserve=0 targets target
+        if command -v findmnt >/dev/null 2>&1; then
+            if targets=$(findmnt -rn -o TARGET 2>/dev/null) && [[ -n "$targets" ]]; then
+                while IFS= read -r target; do
+                    # findmnt --raw hex-escapes spaces, backslashes and other unsafe bytes.
+                    printf -v target '%b' "$target"
+                    case "$target" in
+                        "$tmp"|"$tmp"/*) preserve=1; break ;;
+                    esac
+                done <<<"$targets"
+            else
+                preserve=1
+            fi
+        else
+            preserve=1
+        fi
+        if ((preserve)); then
+            printf 'preserving private PipeWire root; mount present or inspection unavailable: %s\n' \
+                "$tmp" >&2
+        elif ! rm -rf --one-file-system -- "$tmp"; then
+            printf 'could not remove private PipeWire root: %s\n' "$tmp" >&2
+        fi
+        exit "$status"
+    }
+    trap cleanup_private_root EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+
+    mkdir -m 700 "$runtime" "$home" "$state_home" "$config_home" "$cache_home" "$data_home"
+    bus_path=$(dbus_address_path "$runtime/dbus-session.sock")
+    # Deliberately omit service directories: host portals cannot be auto-activated.
+    cat >"$dbus_config" <<EOF
+<busconfig>
+  <type>session</type>
+  <listen>unix:path=$bus_path</listen>
+  <auth>EXTERNAL</auth>
+  <policy context="default">
+    <allow send_destination="*" eavesdrop="true"/>
+    <allow eavesdrop="true"/>
+    <allow own="*"/>
+  </policy>
+</busconfig>
+EOF
     unset PIPEWIRE_REMOTE PIPEWIRE_CORE PIPEWIRE_CONFIG_DIR PIPEWIRE_CONFIG_PREFIX \
         PIPEWIRE_CONFIG_NAME WIREPLUMBER_CONFIG_DIR \
         XDG_CONFIG_HOME XDG_STATE_HOME XDG_CACHE_HOME XDG_DATA_HOME || true
@@ -25,11 +88,13 @@ if [[ ${DIVISI_PRIVATE_BUS:-0} != 1 ]]; then
     export HOME="$home"
     export XDG_RUNTIME_DIR="$runtime"
     export PIPEWIRE_RUNTIME_DIR="$runtime"
-    if dbus-run-session -- "$0" "$@"; then
-        exit 0
+    export GTK_USE_PORTAL=0
+    if dbus-run-session --config-file="$dbus_config" -- "$0" "$@"; then
+        status=0
     else
-        exit $?
+        status=$?
     fi
+    exit "$status"
 fi
 
 tmp=${DIVISI_PRIVATE_ROOT:?missing private runtime root}
@@ -73,6 +138,8 @@ sed 's/wants = \[ monitor.alsa, monitor.alsa-midi \]/wants = []/' \
     /usr/share/wireplumber/wireplumber.conf > "$wireplumber_config"
 
 cleanup() {
+    local status=$?
+    trap - EXIT INT TERM
     if [[ -n "${wireplumber_pid:-}" ]]; then
         kill "$wireplumber_pid" 2>/dev/null || true
         wait "$wireplumber_pid" 2>/dev/null || true
@@ -81,8 +148,11 @@ cleanup() {
         kill "$server_pid" 2>/dev/null || true
         wait "$server_pid" 2>/dev/null || true
     fi
+    exit "$status"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # The outer wrapper gives D-Bus, PipeWire, WirePlumber and the command a private
 # HOME/runtime; this clears any inherited remote/config redirect. Cwd/args stay intact.

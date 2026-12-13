@@ -22,7 +22,8 @@ chmod 700 "$manual" "$manual/home" "$manual/xdg" "$manual/xdg/config" \
     "$manual/xdg/data" "$manual/xdg/cache" "$manual/xdg/state" \
     "$manual/gateway-runtime"
 
-unset QT_QUICK_BACKEND
+unset DISPLAY WAYLAND_DISPLAY XAUTHORITY QT_QUICK_BACKEND
+unset DIVISI_PRIVATE_BUS DIVISI_PRIVATE_ROOT DIVISI_PRIVATE_PIPEWIRE
 export QT_QPA_PLATFORM=xcb
 export QT_SCALE_FACTOR=1
 export QSG_RHI_BACKEND=opengl

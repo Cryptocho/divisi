@@ -47,6 +47,7 @@ qt_add_resources(divisi studio_surface
         app/desktop/qml/AutomationCurve.qml
         app/desktop/qml/AutomationPanel.qml
         app/desktop/qml/AutomationPoint.qml
+        app/desktop/qml/ChangeLabels.js
         app/desktop/qml/Collaboration.qml
         app/desktop/qml/CompareMember.qml
         app/desktop/qml/ComparePanel.qml
@@ -65,6 +66,7 @@ qt_add_resources(divisi studio_surface
         app/desktop/qml/Knob.qml
         app/desktop/qml/LibraryPane.qml
         app/desktop/qml/LfoCurveEditor.qml
+        app/desktop/qml/MergeTray.qml
         app/desktop/qml/Mixer.qml
         app/desktop/qml/ModulationLink.qml
         app/desktop/qml/Pad.qml

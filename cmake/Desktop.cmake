@@ -48,6 +48,9 @@ qt_add_resources(divisi studio_surface
         app/desktop/qml/AutomationPanel.qml
         app/desktop/qml/AutomationPoint.qml
         app/desktop/qml/Collaboration.qml
+        app/desktop/qml/CompareMember.qml
+        app/desktop/qml/ComparePanel.qml
+        app/desktop/qml/ComparePicker.qml
         app/desktop/qml/DeliveryArtifactOption.qml
         app/desktop/qml/DeliveryAssetChoice.qml
         app/desktop/qml/DeliveryPanel.qml

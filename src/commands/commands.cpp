@@ -1,7 +1,6 @@
 #include <divisi/commands.hpp>
 
-#include <divisi/effects.hpp>
-#include <divisi/synth.hpp>
+#include <divisi/catalog.hpp>
 
 #include <nlohmann/json.hpp>
 
@@ -9,6 +8,7 @@
 #include <cmath>
 #include <cstdint>
 #include <functional>
+#include <iterator>
 #include <initializer_list>
 #include <limits>
 #include <map>
@@ -138,26 +138,40 @@ Json readObject(const Json& root, std::initializer_list<std::string_view> names,
     return root;
 }
 
-const ParamSpec* parameterSpec(std::string_view kind, std::string_view key) {
-    if (kind == "synth") {
-        for (const auto& spec : synthParameterSpecs()) if (spec.key == key) return &spec;
-        return nullptr;
-    }
-    for (const auto& descriptor : effect_catalog()) {
-        if (descriptor.deviceKind != kind) continue;
-        for (const auto& spec : effect_parameters(descriptor.kind)) if (spec.key == key) return &spec;
-    }
-    return nullptr;
-}
 void checkParameterValue(const Device& device, std::string_view key, double value,
                          std::string_view unit, std::string_view path) {
-    const auto* spec = parameterSpec(device.kind, key);
+    const auto* spec = catalog_parameter(device.kind, key);
     if (spec == nullptr) fail(std::string(path), "capability_missing", "parameter is not in the stable device catalog: " + std::string(key));
     if (unit != spec->unit) fail(std::string(path), "invalid_unit", "expected unit '" + spec->unit + "' for " + device.kind + "/" + std::string(key));
     if (spec->readOnly) fail(std::string(path), "read_only_parameter", "parameter is read-only");
     if (value < spec->min || value > spec->max) fail(std::string(path), "out_of_range", "parameter value must be in [" + std::to_string(spec->min) + ", " + std::to_string(spec->max) + "] " + spec->unit);
     if (spec->valueType != ParamValueType::continuous && std::floor(value) != value)
         fail(std::string(path), "out_of_range", "discrete parameter requires an integer catalog value");
+}
+
+void checkAutomationValue(const Device& device, std::string_view key, double value,
+                          std::string_view unit, std::string_view path) {
+    const auto* spec = catalog_parameter(device.kind, key);
+    if (!spec) fail(std::string(path), "capability_missing", "automation target is not in the device catalog");
+    if (!spec->automatable || spec->readOnly) fail(std::string(path), "not_automatable", "parameter does not support automation");
+    checkParameterValue(device, key, value, unit, path);
+}
+
+void materializeParameter(Device& device, const ParamSpec& spec) {
+    device.parameters.try_emplace(spec.key, spec.defaultValue);
+}
+
+void materializeAutomationParameter(Device& device, const ParamSpec& spec) {
+    if (device.parameters.contains(spec.key)) return;
+    double initialValue = spec.defaultValue;
+    if (device.kind == "synth") {
+        const auto parentKey = legacy_synth_parent_key(spec.key);
+        if (!parentKey.empty()) {
+            const auto parent = device.parameters.find(parentKey);
+            if (parent != device.parameters.end()) initialValue = parent->second;
+        }
+    }
+    device.parameters.try_emplace(spec.key, initialValue);
 }
 
 bool hasId(const Project& p, std::string_view id) {
@@ -167,7 +181,10 @@ bool hasId(const Project& p, std::string_view id) {
         if (x.id == id) return true;
         for (const auto& send : x.sends) if (send.id == id) return true;
     }
-    for (const auto& x : p.devices) if (x.id == id) return true;
+    for (const auto& x : p.devices) {
+        if (x.id == id) return true;
+        for (const auto& pad : x.pads) if (pad.id == id) return true;
+    }
     for (const auto& x : p.patterns) {
         if (x.id == id) return true;
         for (const auto& note : x.notes) if (note.id == id) return true;
@@ -256,6 +273,9 @@ Note makeNote(const Project& p, const Json& src, bool allowIdFallback = false) {
     const auto pitch = integer(src, {"pitch"}, "note.pitch");
     if (pitch < 0 || pitch > 127) fail("note.pitch", "out_of_range", "MIDI pitch must be in [0,127]");
     n.pitch = static_cast<std::uint8_t>(pitch);
+    const auto channel = optionalInteger(src, {"channel"}, 0, "note.channel");
+    if (channel < 0 || channel > 15) fail("note.channel", "out_of_range", "MIDI channel must be in [0,15]");
+    n.channel = static_cast<std::uint8_t>(channel);
     n.cents = optionalNumber(src, {"cents"}, 0.0, "note.cents");
     if (src.contains("velocity_midi")) {
         const auto midi = typed<double>(src.at("velocity_midi"), "note.velocity_midi", "MIDI velocity");
@@ -360,6 +380,230 @@ void updateNote(Note& n, const Json& raw) {
         n.velocity = value;
     }
     if (n.velocity < 0.0 || n.velocity > 1.0) fail("fields.velocity", "out_of_range", "normalized velocity must be in [0,1]");
+    if (raw.contains("channel")) {
+        const auto channel = typed<std::int64_t>(raw.at("channel"), "fields.channel", "MIDI channel");
+        if (channel < 0 || channel > 15) fail("fields.channel", "out_of_range", "MIDI channel must be in [0,15]");
+        n.channel = static_cast<std::uint8_t>(channel);
+    }
+}
+
+bool samplerKind(std::string_view kind) noexcept {
+    return kind == "sampler" || kind == "drums";
+}
+
+const Asset* findAsset(const Project& p, std::string_view id) noexcept {
+    const auto it = std::find_if(p.assets.begin(), p.assets.end(), [id](const Asset& item) { return item.id == id; });
+    return it == p.assets.end() ? nullptr : &*it;
+}
+
+const Track* deviceOwnerTrack(const Project& p, const Device& d) noexcept {
+    for (const auto& t : p.tracks)
+        if (std::find(t.deviceIds.begin(), t.deviceIds.end(), d.id) != t.deviceIds.end()) return &t;
+    return nullptr;
+}
+
+void validateSamplePad(const Project& p, const Device& d, const SamplePad& pad,
+                       std::string_view path) {
+    if (!samplerKind(d.kind)) fail(std::string(path), "invalid_device_kind", "pads are supported only by sampler and drums devices");
+    if (pad.key > 127) fail(std::string(path) + ".key", "out_of_range", "pad MIDI key must be in [0,127]");
+    if (pad.rootKey > 127) fail(std::string(path) + ".root_key", "out_of_range", "pad root key must be in [0,127]");
+    if (pad.endFrame <= pad.startFrame) fail(std::string(path) + ".end_frame", "invalid_sample_range", "slice must be a non-empty [start_frame,end_frame) range");
+    const auto* asset = findAsset(p, pad.assetId);
+    if (!asset) fail(std::string(path) + ".asset_id", "invalid_reference", "unknown Project asset ID: " + pad.assetId);
+    if (!asset->frames) fail(std::string(path) + ".asset_id", "invalid_asset", "sampler asset must declare original frame count");
+    if (pad.endFrame > asset->frames) fail(std::string(path) + ".end_frame", "out_of_range", "slice end frame exceeds source asset");
+    if (pad.loop && (pad.loopStartFrame < pad.startFrame || pad.loopEndFrame > pad.endFrame ||
+                     pad.loopStartFrame >= pad.loopEndFrame))
+        fail(std::string(path) + ".loop_start_frame", "invalid_loop_range", "loop must be a non-empty subrange of the pad slice");
+    const auto sliceLength = pad.endFrame - pad.startFrame;
+    if (pad.fadeInFrames > sliceLength || pad.fadeOutFrames > sliceLength)
+        fail(std::string(path), "out_of_range", "fade frame counts cannot exceed the sample slice length");
+    if (!std::isfinite(pad.tuningCents) || !std::isfinite(pad.gain) || pad.gain < 0.0)
+        fail(std::string(path), "invalid_value", "tuning must be finite and gain finite/non-negative");
+    if (!std::isfinite(pad.attackMs) || pad.attackMs < 0.0 ||
+        !std::isfinite(pad.decayMs) || pad.decayMs < 0.0 ||
+        !std::isfinite(pad.releaseMs) || pad.releaseMs < 0.0 ||
+        !std::isfinite(pad.pitchEnvDecayMs) || pad.pitchEnvDecayMs < 0.0 ||
+        !std::isfinite(pad.sustain) || pad.sustain < 0.0 || pad.sustain > 1.0 ||
+        !std::isfinite(pad.pitchEnvSemitones))
+        fail(std::string(path), "invalid_envelope", "pad envelope values are outside their finite domains");
+    if (!pad.outputTrackId.empty()) {
+        const auto* output = findTrack(p, pad.outputTrackId);
+        if (!output || output->kind != TrackKind::bus)
+            fail(std::string(path) + ".output_track_id", "invalid_reference", "pad output must reference an existing bus track");
+        const auto* owner = deviceOwnerTrack(p, d);
+        if (owner && owner->id == output->id)
+            fail(std::string(path) + ".output_track_id", "routing_cycle", "pad cannot route back to its owning track");
+    }
+}
+
+SamplePad makeSamplePad(const Project& p, const Device& d, const Json& body,
+                        std::string_view path, std::string_view fallbackAsset = {}) {
+    if (!body.is_object()) fail(std::string(path), "invalid_type", "pad must be a JSON object");
+    SamplePad pad;
+    pad.id = text(body, {"id"}, std::string(path) + ".id");
+    requireFreshId(p, pad.id, std::string(path) + ".id");
+    const auto key = integer(body, {"key"}, std::string(path) + ".key");
+    if (key < 0 || key > 127) fail(std::string(path) + ".key", "out_of_range", "pad MIDI key must be in [0,127]");
+    pad.key = static_cast<std::uint8_t>(key);
+    pad.assetId = optionalText(body, {"asset_id", "assetId"}, std::string(fallbackAsset), std::string(path) + ".asset_id");
+    if (pad.assetId.empty()) fail(std::string(path) + ".asset_id", "missing_field", "pad must bind an existing Project asset ID");
+    pad.startFrame = typed<std::uint64_t>(required(body, {"start_frame", "startFrame"}, std::string(path) + ".start_frame"), std::string(path) + ".start_frame", "unsigned integer");
+    pad.endFrame = typed<std::uint64_t>(required(body, {"end_frame", "endFrame"}, std::string(path) + ".end_frame"), std::string(path) + ".end_frame", "unsigned integer");
+    const auto rootKey = optionalInteger(body, {"root_key", "rootKey"}, 60, std::string(path) + ".root_key");
+    if (rootKey < 0 || rootKey > 127) fail(std::string(path) + ".root_key", "out_of_range", "pad root key must be in [0,127]");
+    pad.rootKey = static_cast<std::uint8_t>(rootKey);
+    pad.tuningCents = optionalNumber(body, {"tuning_cents", "tuningCents"}, 0.0, std::string(path) + ".tuning_cents");
+    pad.gain = optionalNumber(body, {"gain"}, 1.0, std::string(path) + ".gain");
+    pad.loop = optionalBool(body, {"loop"}, false, std::string(path) + ".loop");
+    pad.loopStartFrame = typed<std::uint64_t>(body.value("loop_start_frame", body.value("loopStartFrame", Json(0))), std::string(path) + ".loop_start_frame", "unsigned integer");
+    pad.loopEndFrame = typed<std::uint64_t>(body.value("loop_end_frame", body.value("loopEndFrame", Json(0))), std::string(path) + ".loop_end_frame", "unsigned integer");
+    if (pad.loop && pad.loopStartFrame == 0 && pad.loopEndFrame == 0) {
+        pad.loopStartFrame = pad.startFrame;
+        pad.loopEndFrame = pad.endFrame;
+    }
+    pad.fadeInFrames = typed<std::uint64_t>(body.value("fade_in_frames", body.value("fadeInFrames", Json(0))), std::string(path) + ".fade_in_frames", "unsigned integer");
+    pad.fadeOutFrames = typed<std::uint64_t>(body.value("fade_out_frames", body.value("fadeOutFrames", Json(0))), std::string(path) + ".fade_out_frames", "unsigned integer");
+    pad.attackMs = optionalNumber(body, {"attack_ms", "attackMs"}, 0.0, std::string(path) + ".attack_ms");
+    pad.decayMs = optionalNumber(body, {"decay_ms", "decayMs"}, 0.0, std::string(path) + ".decay_ms");
+    pad.sustain = optionalNumber(body, {"sustain"}, 1.0, std::string(path) + ".sustain");
+    pad.releaseMs = optionalNumber(body, {"release_ms", "releaseMs"}, 0.0, std::string(path) + ".release_ms");
+    pad.pitchEnvSemitones = optionalNumber(body, {"pitch_env_semitones", "pitchEnvSemitones"}, 0.0, std::string(path) + ".pitch_env_semitones");
+    pad.pitchEnvDecayMs = optionalNumber(body, {"pitch_env_decay_ms", "pitchEnvDecayMs"}, 0.0, std::string(path) + ".pitch_env_decay_ms");
+    pad.chokeGroup = optionalText(body, {"choke_group", "chokeGroup"}, {}, std::string(path) + ".choke_group");
+    pad.outputTrackId = optionalText(body, {"output_track_id", "outputTrackId"}, {}, std::string(path) + ".output_track_id");
+    validateSamplePad(p, d, pad, path);
+    const std::set<std::string, std::less<>> known{
+        "id", "key", "asset_id", "assetId", "start_frame", "startFrame", "end_frame", "endFrame",
+        "root_key", "rootKey", "tuning_cents", "tuningCents", "gain", "loop_start_frame", "loopStartFrame",
+        "loop_end_frame", "loopEndFrame", "loop", "fade_in_frames", "fadeInFrames", "fade_out_frames",
+        "fadeOutFrames", "attack_ms", "attackMs", "decay_ms", "decayMs", "sustain", "release_ms",
+        "releaseMs", "pitch_env_semitones", "pitchEnvSemitones", "pitch_env_decay_ms",
+        "pitchEnvDecayMs", "choke_group", "chokeGroup", "output_track_id", "outputTrackId"};
+    for (auto it = body.begin(); it != body.end(); ++it)
+        if (!known.contains(it.key())) pad.extensions.rawValues.emplace(it.key(), it.value().dump());
+    return pad;
+}
+
+void addDeviceAsset(Device& d, const Project& p, std::string_view assetId, std::string_view path) {
+    if (!findAsset(p, assetId)) fail(std::string(path), "invalid_reference", "unknown Project asset ID: " + std::string(assetId));
+    d.assetIds.emplace_back(assetId);
+    normalizeDeviceAssetIds(d);
+}
+
+std::pair<std::string, std::string> modulationSourceAddress(const Json& object,
+                                                             std::string_view path,
+                                                             std::string_view fallbackDevice = {},
+                                                             std::string_view fallbackPort = "out") {
+    std::string deviceId(fallbackDevice);
+    std::string port(fallbackPort);
+    if (const auto* source = lookup(object, {"source"})) {
+        const auto address = typed<std::string>(*source, std::string(path) + ".source", "deviceID/port address");
+        const auto slash = address.find('/');
+        if (slash == std::string::npos) {
+            deviceId = address;
+            port = optionalText(object, {"source_port", "sourcePort"}, "out", std::string(path) + ".source_port");
+        } else {
+            if (slash == 0 || slash + 1 >= address.size() || address.find('/', slash + 1) != std::string::npos)
+                fail(std::string(path) + ".source", "invalid_address", "source must be exactly deviceID/port");
+            deviceId = address.substr(0, slash);
+            port = address.substr(slash + 1);
+            if (hasAny(object, {"source_port", "sourcePort"})) {
+                const auto explicitPort = text(object, {"source_port", "sourcePort"}, std::string(path) + ".source_port");
+                if (explicitPort != port) fail(std::string(path) + ".source_port", "invalid_address", "source port conflicts with source address");
+            }
+        }
+    } else {
+        if (hasAny(object, {"source_device_id", "sourceDeviceId"}))
+            deviceId = text(object, {"source_device_id", "sourceDeviceId"}, std::string(path) + ".source_device_id");
+        if (hasAny(object, {"source_port", "sourcePort"}))
+            port = text(object, {"source_port", "sourcePort"}, std::string(path) + ".source_port");
+    }
+    if (deviceId.empty() || deviceId.find('/') != std::string::npos)
+        fail(std::string(path) + ".source", "invalid_address", "source device ID must be non-empty and slash-free");
+    if (port.empty() || port.find('/') != std::string::npos)
+        fail(std::string(path) + ".source_port", "invalid_address", "source port must be non-empty and slash-free");
+    return {std::move(deviceId), std::move(port)};
+}
+
+const CatalogModulationSource& requireGlobalModulationSource(const Project& p,
+                                                             std::string_view deviceId,
+                                                             std::string_view port,
+                                                             std::string_view path) {
+    const auto* sourceDevice = findDevice(p, deviceId);
+    if (!sourceDevice) fail(std::string(path), "invalid_reference", "unknown modulation source device: " + std::string(deviceId));
+    const auto* source = catalog_modulation_source(sourceDevice->kind, port);
+    if (!source) fail(std::string(path), "capability_missing", "source port is not a global modulation output for device kind " + sourceDevice->kind);
+    if (source->unit != "normalized")
+        fail(std::string(path), "invalid_unit", "global modulation output ports must be normalized");
+    return *source;
+}
+void requireUniquePadKey(const Device& d, std::uint8_t key,
+                         std::string_view exceptId, std::string_view path) {
+    for (const auto& pad : d.pads)
+        if (pad.id != exceptId && pad.key == key)
+            fail(std::string(path), "duplicate_pad_key", "MIDI key is already assigned in this device");
+}
+
+void updateSamplePad(const Project& p, Device& d, SamplePad& pad,
+                     const Json& raw, std::string_view path) {
+    const Json fields = canonicalFields(raw, {
+        {"assetId", "asset_id"}, {"startFrame", "start_frame"}, {"endFrame", "end_frame"},
+        {"rootKey", "root_key"}, {"tuningCents", "tuning_cents"},
+        {"loopStartFrame", "loop_start_frame"}, {"loopEndFrame", "loop_end_frame"},
+        {"fadeInFrames", "fade_in_frames"}, {"fadeOutFrames", "fade_out_frames"},
+        {"attackMs", "attack_ms"}, {"decayMs", "decay_ms"}, {"releaseMs", "release_ms"},
+        {"pitchEnvSemitones", "pitch_env_semitones"}, {"pitchEnvDecayMs", "pitch_env_decay_ms"},
+        {"chokeGroup", "choke_group"}, {"outputTrackId", "output_track_id"}
+    });
+    if (fields.contains("id")) fail(std::string(path) + ".id", "immutable_id", "pad IDs are stable and cannot be changed");
+    if (fields.contains("key")) {
+        const auto key = typed<std::int64_t>(fields.at("key"), std::string(path) + ".key", "MIDI key");
+        if (key < 0 || key > 127) fail(std::string(path) + ".key", "out_of_range", "pad MIDI key must be in [0,127]");
+        pad.key = static_cast<std::uint8_t>(key);
+    }
+    if (fields.contains("asset_id")) pad.assetId = typed<std::string>(fields.at("asset_id"), std::string(path) + ".asset_id", "asset ID");
+    if (fields.contains("start_frame")) pad.startFrame = typed<std::uint64_t>(fields.at("start_frame"), std::string(path) + ".start_frame", "unsigned integer");
+    if (fields.contains("end_frame")) pad.endFrame = typed<std::uint64_t>(fields.at("end_frame"), std::string(path) + ".end_frame", "unsigned integer");
+    if (fields.contains("root_key")) {
+        const auto key = typed<std::int64_t>(fields.at("root_key"), std::string(path) + ".root_key", "MIDI key");
+        if (key < 0 || key > 127) fail(std::string(path) + ".root_key", "out_of_range", "root key must be in [0,127]");
+        pad.rootKey = static_cast<std::uint8_t>(key);
+    }
+    if (fields.contains("tuning_cents")) pad.tuningCents = typed<double>(fields.at("tuning_cents"), std::string(path) + ".tuning_cents", "number");
+    if (fields.contains("gain")) pad.gain = typed<double>(fields.at("gain"), std::string(path) + ".gain", "number");
+    if (fields.contains("loop_start_frame")) pad.loopStartFrame = typed<std::uint64_t>(fields.at("loop_start_frame"), std::string(path) + ".loop_start_frame", "unsigned integer");
+    if (fields.contains("loop_end_frame")) pad.loopEndFrame = typed<std::uint64_t>(fields.at("loop_end_frame"), std::string(path) + ".loop_end_frame", "unsigned integer");
+    if (fields.contains("loop")) pad.loop = typed<bool>(fields.at("loop"), std::string(path) + ".loop", "boolean");
+    if (pad.loop && pad.loopStartFrame == 0 && pad.loopEndFrame == 0 && pad.startFrame < pad.endFrame) {
+        pad.loopStartFrame = pad.startFrame;
+        pad.loopEndFrame = pad.endFrame;
+    }
+    if (fields.contains("fade_in_frames")) pad.fadeInFrames = typed<std::uint64_t>(fields.at("fade_in_frames"), std::string(path) + ".fade_in_frames", "unsigned integer");
+    if (fields.contains("fade_out_frames")) pad.fadeOutFrames = typed<std::uint64_t>(fields.at("fade_out_frames"), std::string(path) + ".fade_out_frames", "unsigned integer");
+    if (fields.contains("attack_ms")) pad.attackMs = typed<double>(fields.at("attack_ms"), std::string(path) + ".attack_ms", "number");
+    if (fields.contains("decay_ms")) pad.decayMs = typed<double>(fields.at("decay_ms"), std::string(path) + ".decay_ms", "number");
+    if (fields.contains("sustain")) pad.sustain = typed<double>(fields.at("sustain"), std::string(path) + ".sustain", "number");
+    if (fields.contains("release_ms")) pad.releaseMs = typed<double>(fields.at("release_ms"), std::string(path) + ".release_ms", "number");
+    if (fields.contains("pitch_env_semitones")) pad.pitchEnvSemitones = typed<double>(fields.at("pitch_env_semitones"), std::string(path) + ".pitch_env_semitones", "number");
+    if (fields.contains("pitch_env_decay_ms")) pad.pitchEnvDecayMs = typed<double>(fields.at("pitch_env_decay_ms"), std::string(path) + ".pitch_env_decay_ms", "number");
+    if (fields.contains("choke_group")) pad.chokeGroup = typed<std::string>(fields.at("choke_group"), std::string(path) + ".choke_group", "string");
+    if (fields.contains("output_track_id")) {
+        if (fields.at("output_track_id").is_null()) pad.outputTrackId.clear();
+        else pad.outputTrackId = typed<std::string>(fields.at("output_track_id"), std::string(path) + ".output_track_id", "bus track ID or null");
+    }
+    requireUniquePadKey(d, pad.key, pad.id, std::string(path) + ".key");
+    validateSamplePad(p, d, pad, path);
+    const std::set<std::string, std::less<>> knownFields{
+        "id", "key", "asset_id", "start_frame", "end_frame", "root_key", "tuning_cents", "gain",
+        "loop_start_frame", "loop_end_frame", "loop", "fade_in_frames", "fade_out_frames",
+        "attack_ms", "decay_ms", "sustain", "release_ms", "pitch_env_semitones",
+        "pitch_env_decay_ms", "choke_group", "output_track_id"};
+    for (auto field = fields.begin(); field != fields.end(); ++field) {
+        if (knownFields.contains(field.key())) continue;
+        if (field.value().is_null()) pad.extensions.rawValues.erase(field.key());
+        else pad.extensions.rawValues[field.key()] = field.value().dump();
+    }
 }
 
 std::string scopeOf(const Json& op) {
@@ -410,6 +654,17 @@ void validateRouting(const Project& p, std::size_t opIndex, std::vector<Operatio
     for (const auto& t : p.tracks) {
         if (!t.outputId.empty() && findTrack(p, t.outputId)) edges[t.id].push_back(t.outputId);
         for (const auto& send : t.sends) if (findTrack(p, send.targetTrackId)) edges[t.id].push_back(send.targetTrackId);
+        for (const auto& deviceId : t.deviceIds) {
+            const auto* d = findDevice(p, deviceId);
+            if (!d) continue;
+            for (const auto& pad : d->pads)
+                if (!pad.outputTrackId.empty() && findTrack(p, pad.outputTrackId)) edges[t.id].push_back(pad.outputTrackId);
+        }
+    }
+    for (const auto& d : p.devices) {
+        if (d.sidechainTrackId.empty()) continue;
+        const auto* owner = deviceOwnerTrack(p, d);
+        if (owner && findTrack(p, d.sidechainTrackId)) edges[d.sidechainTrackId].push_back(owner->id);
     }
     std::map<std::string, int, std::less<>> color;
     std::function<bool(const std::string&)> visit = [&](const std::string& id) {
@@ -461,6 +716,193 @@ void ensureMaster(Project& p) {
     master.order = 0;
     for (const auto& t : p.tracks) master.order = std::max(master.order, static_cast<std::int32_t>(t.order + (t.order < std::numeric_limits<std::int32_t>::max())));
     p.tracks.push_back(std::move(master));
+}
+
+void applyP2DeviceOperation(Project& p, const Json& op, std::string_view kind) {
+    if (kind == "device.asset.bind") {
+        auto& d = device(p, text(op, {"device_id", "deviceId"}, "device_id"));
+        const auto assetId = text(op, {"asset_id", "assetId"}, "asset_id");
+        if (!findAsset(p, assetId)) fail("asset_id", "invalid_reference", "unknown Project asset ID: " + assetId);
+        if (std::find(d.assetIds.begin(), d.assetIds.end(), assetId) != d.assetIds.end())
+            fail("asset_id", "duplicate_reference", "asset is already bound to this device");
+        const auto index = optionalInteger(op, {"index"}, static_cast<std::int64_t>(d.assetIds.size()), "index");
+        if (index < 0 || static_cast<std::size_t>(index) > d.assetIds.size())
+            fail("index", "out_of_range", "asset binding index is out of range");
+        d.assetIds.insert(d.assetIds.begin() + index, assetId);
+        normalizeDeviceAssetIds(d);
+    } else if (kind == "device.asset.unbind") {
+        auto& d = device(p, text(op, {"device_id", "deviceId"}, "device_id"));
+        const auto assetId = text(op, {"asset_id", "assetId"}, "asset_id");
+        if (std::any_of(d.pads.begin(), d.pads.end(), [&](const SamplePad& pad) { return pad.assetId == assetId; }))
+            fail("asset_id", "dependency_exists", "asset is still used by a sampler/drum pad");
+        const auto found = std::find(d.assetIds.begin(), d.assetIds.end(), assetId);
+        if (found == d.assetIds.end()) fail("asset_id", "invalid_reference", "asset is not bound to this device");
+        d.assetIds.erase(found);
+    } else if (kind == "device.sidechain.set") {
+        auto& d = device(p, text(op, {"device_id", "deviceId"}, "device_id"));
+        const auto& fields = fieldsFor(op);
+        if (hasAny(fields, {"source_track_id", "sourceTrackId", "sidechain_track_id", "sidechainTrackId"})) {
+            const auto* source = lookup(fields, {"source_track_id", "sourceTrackId", "sidechain_track_id", "sidechainTrackId"});
+            if (source->is_null()) d.sidechainTrackId.clear();
+            else {
+                d.sidechainTrackId = typed<std::string>(*source, "fields.source_track_id", "track ID or null");
+                const auto* trackItem = findTrack(p, d.sidechainTrackId);
+                if (!trackItem) fail("fields.source_track_id", "invalid_reference", "unknown sidechain source track: " + d.sidechainTrackId);
+                const auto* owner = deviceOwnerTrack(p, d);
+                if (owner && owner->id == trackItem->id) fail("fields.source_track_id", "invalid_reference", "device cannot sidechain from its own track");
+            }
+        }
+        if (hasAny(fields, {"pre_fader", "preFader"}))
+            d.sidechainPreFader = typed<bool>(required(fields, {"pre_fader", "preFader"}, "fields.pre_fader"), "fields.pre_fader", "boolean");
+    } else if (kind == "device.kind.set") {
+        auto& d = device(p, text(op, {"device_id", "deviceId"}, "device_id"));
+        const auto& fields = fieldsFor(op);
+        const auto newKind = text(fields, {"kind"}, "fields.kind");
+        if (!catalog_device(newKind)) fail("fields.kind", "capability_missing", "unknown device kind");
+        const bool reset = optionalBool(fields, {"reset_parameters"}, false, "fields.reset_parameters");
+        if (!d.pads.empty() && !samplerKind(newKind))
+            fail("fields.kind", "dependency_exists", "remove sampler/drum pads before changing to a non-sampler device kind");
+        std::map<std::string, double, std::less<>> parameters;
+        for (const auto& spec : catalog_parameters(newKind)) parameters.emplace(spec.key, spec.defaultValue);
+        if (!reset) {
+            for (const auto& [key, value] : d.parameters) {
+                const auto* oldSpec = catalog_parameter(d.kind, key);
+                const auto* newSpec = catalog_parameter(newKind, key);
+                if (!newSpec || (oldSpec && oldSpec->unit != newSpec->unit))
+                    fail("fields.kind", "incompatible_parameters", "device kind change requires reset_parameters for key: " + key);
+                if (!std::isfinite(value) || value < newSpec->min || value > newSpec->max)
+                    fail("fields.kind", "incompatible_parameters", "existing value is outside the new device parameter range: " + key);
+                parameters[key] = value;
+            }
+        }
+        for (const auto& modulation : p.modulations) {
+            if (modulation.sourceDeviceId == d.id && !catalog_modulation_source(newKind, modulation.sourcePort))
+                fail("fields.kind", "dependency_exists", "device kind change would invalidate modulation source port: " + modulation.sourcePort);
+            if (modulation.target.deviceId == d.id && !catalog_parameter(newKind, modulation.target.key))
+                fail("fields.kind", "dependency_exists", "device kind change would invalidate modulation target: " + modulation.target.key);
+        }
+        d.kind = newKind;
+        d.parameters = std::move(parameters);
+    } else if (kind == "preset.apply" || kind == "device.preset.apply") {
+        auto& d = device(p, text(op, {"device_id", "deviceId"}, "device_id"));
+        const Json payload = readObject(op, {"preset"}, "preset");
+        std::string presetId;
+        if (const auto* id = lookup(payload, {"preset_id", "id"})) {
+            presetId = typed<std::string>(*id, "preset.preset_id", "stable preset ID");
+            if (presetId.empty()) fail("preset.preset_id", "invalid_value", "preset ID cannot be empty");
+            if (presetId != "default")
+                fail("preset.preset_id", "unsupported_preset", "only the catalog default or inline parameter presets are supported");
+        }
+        if (presetId == "default") {
+            d.parameters.clear();
+            for (const auto& spec : catalog_parameters(d.kind)) d.parameters.emplace(spec.key, spec.defaultValue);
+        }
+        if (const auto* values = lookup(payload, {"parameters"})) {
+            if (!values->is_object()) fail("preset.parameters", "invalid_type", "preset parameters must be an object");
+            const Json units = payload.value("parameter_units", payload.value("units", Json::object()));
+            if (!units.is_object()) fail("preset.parameter_units", "invalid_type", "preset units must be an object");
+            for (auto it = values->begin(); it != values->end(); ++it) {
+                double value = 0.0;
+                std::string unit;
+                if (it.value().is_object()) {
+                    value = number(it.value(), {"value"}, "preset.parameters." + it.key() + ".value");
+                    unit = text(it.value(), {"unit"}, "preset.parameters." + it.key() + ".unit");
+                } else {
+                    value = typed<double>(it.value(), "preset.parameters." + it.key(), "number");
+                    if (!units.contains(it.key())) fail("preset.parameter_units." + it.key(), "missing_field", "unit is required for each preset parameter");
+                    unit = typed<std::string>(units.at(it.key()), "preset.parameter_units." + it.key(), "string");
+                }
+                checkParameterValue(d, it.key(), value, unit, "preset.parameters." + it.key());
+                d.parameters[it.key()] = value;
+            }
+        } else if (presetId != "default") {
+            fail("preset.parameters", "missing_field", "preset.apply requires editable parameters or preset_id=default");
+        }
+        if (const auto* assets = lookup(payload, {"asset_ids", "assetIds"})) {
+            const auto ids = typed<std::vector<Id>>(*assets, "preset.asset_ids", "array of asset IDs");
+            const bool replace = optionalBool(payload, {"replace_assets"}, false, "preset.replace_assets");
+            if (replace) {
+                d.assetIds.clear();
+                for (const auto& assetId : ids) {
+                    if (!findAsset(p, assetId)) fail("preset.asset_ids", "invalid_reference", "unknown Project asset ID: " + assetId);
+                    d.assetIds.push_back(assetId);
+                }
+                normalizeDeviceAssetIds(d);
+            } else for (const auto& assetId : ids) addDeviceAsset(d, p, assetId, "preset.asset_ids");
+        }
+    } else if (kind == "pad.create" || kind == "pad.add" || kind == "pad.slice") {
+        const auto deviceId = text(op, {"device_id", "deviceId"}, "device_id");
+        auto& d = device(p, deviceId);
+        if (!samplerKind(d.kind)) fail("device_id", "invalid_device_kind", "pads can be created only on sampler or drums devices");
+        if (kind == "pad.slice") {
+            const auto assetId = text(op, {"asset_id", "assetId"}, "asset_id");
+            const auto* slices = lookup(op, {"slices"});
+            if (!slices || !slices->is_array() || slices->empty()) fail("slices", "invalid_value", "pad.slice requires a non-empty slice array");
+            std::vector<SamplePad> added;
+            std::set<std::string> ids;
+            std::set<std::uint8_t> keys;
+            for (std::size_t i = 0; i < slices->size(); ++i) {
+                const auto path = "slices[" + std::to_string(i) + "]";
+                SamplePad pad = makeSamplePad(p, d, (*slices)[i], path, assetId);
+                if (!ids.insert(pad.id).second) fail(path + ".id", "duplicate_id", "slice IDs must be unique in a batch");
+                requireUniquePadKey(d, pad.key, {}, path + ".key");
+                if (!keys.insert(pad.key).second) fail(path + ".key", "duplicate_pad_key", "slice keys must be unique in a batch");
+                added.push_back(std::move(pad));
+            }
+            d.pads.insert(d.pads.end(), std::make_move_iterator(added.begin()), std::make_move_iterator(added.end()));
+        } else {
+            const Json body = readObject(op, {"pad"}, "pad");
+            SamplePad pad = makeSamplePad(p, d, body, "pad");
+            requireUniquePadKey(d, pad.key, {}, "pad.key");
+            d.pads.push_back(std::move(pad));
+        }
+        normalizeDeviceAssetIds(d);
+    } else if (kind == "pad.update" || kind == "pad.set" || kind == "pad.output.set") {
+        auto& d = device(p, text(op, {"device_id", "deviceId"}, "device_id"));
+        if (!samplerKind(d.kind)) fail("device_id", "invalid_device_kind", "pad edits require sampler or drums device");
+        const auto id = text(op, {"pad_id", "padId"}, "pad_id");
+        auto found = std::find_if(d.pads.begin(), d.pads.end(), [id](const SamplePad& pad) { return pad.id == id; });
+        if (found == d.pads.end()) fail("pad_id", "invalid_reference", "unknown pad ID: " + id);
+        Json fields = fieldsFor(op);
+        if (kind == "pad.output.set") {
+            fields = Json{{"output_track_id", required(op, {"output_track_id", "outputTrackId"}, "output_track_id")}};
+        }
+        updateSamplePad(p, d, *found, fields, "fields");
+        normalizeDeviceAssetIds(d);
+    } else if (kind == "pad.remove" || kind == "pad.delete") {
+        auto& d = device(p, text(op, {"device_id", "deviceId"}, "device_id"));
+        const auto id = text(op, {"pad_id", "padId"}, "pad_id");
+        const auto old = d.pads.size();
+        d.pads.erase(std::remove_if(d.pads.begin(), d.pads.end(), [id](const SamplePad& pad) { return pad.id == id; }), d.pads.end());
+        if (old == d.pads.size()) fail("pad_id", "invalid_reference", "unknown pad ID: " + id);
+    } else if (kind == "pad.reorder" || kind == "pad.move") {
+        auto& d = device(p, text(op, {"device_id", "deviceId"}, "device_id"));
+        if (kind == "pad.move") {
+            const auto id = text(op, {"pad_id", "padId"}, "pad_id");
+            auto found = std::find_if(d.pads.begin(), d.pads.end(), [id](const SamplePad& pad) { return pad.id == id; });
+            if (found == d.pads.end()) fail("pad_id", "invalid_reference", "unknown pad ID: " + id);
+            const auto index = integer(op, {"index"}, "index");
+            SamplePad pad = *found;
+            d.pads.erase(found);
+            if (index < 0 || static_cast<std::size_t>(index) > d.pads.size()) fail("index", "out_of_range", "pad insertion index is out of range");
+            d.pads.insert(d.pads.begin() + index, std::move(pad));
+        } else {
+            const auto ids = typed<std::vector<Id>>(required(op, {"pad_ids", "padIds"}, "pad_ids"), "pad_ids", "array of stable pad IDs");
+            if (ids.size() != d.pads.size()) fail("pad_ids", "invalid_order", "pad order must contain every current pad exactly once");
+            std::set<std::string> unique;
+            std::vector<SamplePad> ordered;
+            ordered.reserve(ids.size());
+            for (const auto& id : ids) {
+                if (!unique.insert(id).second) fail("pad_ids", "duplicate_id", "pad order contains a duplicate ID: " + id);
+                const auto found = std::find_if(d.pads.begin(), d.pads.end(), [&id](const SamplePad& pad) { return pad.id == id; });
+                if (found == d.pads.end()) fail("pad_ids", "invalid_reference", "pad order contains an unknown ID: " + id);
+                ordered.push_back(*found);
+            }
+            d.pads = std::move(ordered);
+        }
+    } else {
+        fail("op", "unknown_operation", "unsupported device operation: " + std::string(kind));
+    }
 }
 
 void applyOne(Project& p, const Json& op) {
@@ -691,7 +1133,7 @@ void applyOne(Project& p, const Json& op) {
             if (op.contains("pitch")) {
                 const auto pitch = integer(op, {"pitch"}, "pitch"); if (pitch < 0 || pitch > 127) fail("pitch", "out_of_range", "MIDI pitch must be in [0,127]"); copy.pitch = static_cast<std::uint8_t>(pitch);
             }
-            if (op.contains("velocity") || op.contains("velocity_midi")) updateNote(copy, op);
+            updateNote(copy, op);
             source.notes.push_back(std::move(copy));
         } else {
             std::string effectiveId;
@@ -701,28 +1143,33 @@ void applyOne(Project& p, const Json& op) {
             if (kind == "note.remove" || kind == "note.delete") pat.notes.erase(it);
             else updateNote(*it, fieldsFor(op));
         }
-    } else if (kind == "device.create") {
+    } else if (kind == "device.create" || kind == "device.insert") {
         const Json body = readObject(op, {"device"}, "device");
         Device d;
         d.id = text(body, {"id"}, "device.id"); requireFreshId(p, d.id, "device.id");
         d.kind = text(body, {"kind"}, "device.kind");
-        if (d.kind != "synth" && !std::any_of(effect_catalog().begin(), effect_catalog().end(), [&](const EffectDescriptor& desc) { return desc.deviceKind == d.kind; }))
+        if (!catalog_device(d.kind))
             fail("device.kind", "capability_missing", "unknown device kind; query deviceCatalog() for supported stable kinds");
         const auto version = optionalInteger(body, {"algorithm_version", "algorithmVersion"}, 1, "device.algorithm_version");
         if (version <= 0 || version > std::numeric_limits<std::uint32_t>::max()) fail("device.algorithm_version", "out_of_range", "algorithm version must be a positive uint32");
+        if (hasAny(body, {"asset_ids", "assetIds"})) {
+            d.assetIds = typed<std::vector<Id>>(required(body, {"asset_ids", "assetIds"}, "device.asset_ids"), "device.asset_ids", "array of asset IDs");
+            for (const auto& assetId : d.assetIds) if (!findAsset(p, assetId))
+                fail("device.asset_ids", "invalid_reference", "unknown Project asset ID: " + assetId);
+            normalizeDeviceAssetIds(d);
+        }
         d.algorithmVersion = static_cast<std::uint32_t>(version);
         d.seed = typed<std::uint64_t>(body.value("seed", Json(0)), "device.seed", "unsigned integer");
         d.sidechainTrackId = optionalText(body, {"sidechain_track_id", "sidechainTrackId"}, {}, "device.sidechain_track_id");
         d.sidechainPreFader = optionalBool(body, {"sidechain_pre_fader", "sidechainPreFader"}, true, "device.sidechain_pre_fader");
         if (!d.sidechainTrackId.empty() && !findTrack(p, d.sidechainTrackId)) fail("device.sidechain_track_id", "invalid_reference", "unknown sidechain track ID: " + d.sidechainTrackId);
-        for (const auto& desc : effect_catalog()) if (desc.deviceKind == d.kind) for (const auto& spec : effect_parameters(desc.kind)) d.parameters.emplace(spec.key, spec.defaultValue);
-        if (d.kind == "synth") for (const auto& spec : synthParameterSpecs()) d.parameters.emplace(spec.key, spec.defaultValue);
+        for (const auto& spec : catalog_parameters(d.kind)) d.parameters.emplace(spec.key, spec.defaultValue);
         if (const auto* params = lookup(body, {"parameters"})) {
             if (!params->is_object()) fail("device.parameters", "invalid_type", "parameters must be an object of parameter values");
             const Json units = body.value("parameter_units", Json::object());
             if (!units.is_object()) fail("device.parameter_units", "invalid_type", "parameter_units must be an object");
             for (auto it = params->begin(); it != params->end(); ++it) {
-                const auto* spec = parameterSpec(d.kind, it.key());
+                const auto* spec = catalog_parameter(d.kind, it.key());
                 if (!spec) fail("device.parameters." + it.key(), "capability_missing", "parameter is not in stable device catalog");
                 if (!units.contains(it.key())) fail("device.parameter_units." + it.key(), "missing_field", "unit is required for supplied parameter value");
                 const auto v = typed<double>(it.value(), "device.parameters." + it.key(), "number");
@@ -749,7 +1196,15 @@ void applyOne(Project& p, const Json& op) {
         p.devices.erase(std::remove_if(p.devices.begin(), p.devices.end(), [&](const Device& d) { return d.id == id; }), p.devices.end());
         p.automation.erase(std::remove_if(p.automation.begin(), p.automation.end(), [&](const Automation& a) { return a.target.deviceId == id; }), p.automation.end());
         p.modulations.erase(std::remove_if(p.modulations.begin(), p.modulations.end(), [&](const Modulation& m) { return m.sourceDeviceId == id || m.target.deviceId == id; }), p.modulations.end());
-    } else if (kind == "device.chain.set" || kind == "device.chain.add" || kind == "device.chain.remove" || kind == "device.chain.move") {
+    } else if (kind == "device.asset.bind" || kind == "device.asset.unbind" ||
+               kind == "device.sidechain.set" || kind == "device.kind.set" ||
+               kind == "preset.apply" || kind == "device.preset.apply" ||
+               kind == "pad.create" || kind == "pad.add" || kind == "pad.slice" ||
+               kind == "pad.update" || kind == "pad.set" || kind == "pad.output.set" ||
+               kind == "pad.remove" || kind == "pad.delete" || kind == "pad.reorder" ||
+               kind == "pad.move") {
+        applyP2DeviceOperation(p, op, kind);
+    } else if (kind == "device.chain.set" || kind == "device.chain.add" || kind == "device.chain.insert" || kind == "device.chain.remove" || kind == "device.chain.move") {
         auto& owner = track(p, op);
         if (kind == "device.chain.set") {
             auto ids = typed<std::vector<Id>>(required(op, {"device_ids", "deviceIds"}, "device_ids"), "device_ids", "array of IDs");
@@ -765,7 +1220,7 @@ void applyOne(Project& p, const Json& op) {
         else {
             auto id = text(op, {"device_id", "deviceId"}, "device_id");
             auto it = std::find(owner.deviceIds.begin(), owner.deviceIds.end(), id);
-            if (kind == "device.chain.add") {
+            if (kind == "device.chain.add" || kind == "device.chain.insert") {
                 if (it != owner.deviceIds.end()) fail("device_id", "duplicate_reference", "device already appears in this chain");
                 if (!findDevice(p, id)) fail("device_id", "invalid_reference", "unknown device ID: " + id);
                 for (const auto& other : p.tracks) if (&other != &owner && std::find(other.deviceIds.begin(), other.deviceIds.end(), id) != other.deviceIds.end())
@@ -796,14 +1251,10 @@ void applyOne(Project& p, const Json& op) {
     } else if (kind == "modulation.connect") {
         Modulation m;
         if (hasAny(op, {"id"})) m.id = text(op, {"id"}, "id");
-        m.sourceDeviceId = text(op, {"source_device_id", "sourceDeviceId", "source"}, "source");
-        if (m.sourceDeviceId.find('/') != std::string::npos) {
-            ParameterAddress sourceAddress;
-            try { sourceAddress = parseParameterAddress(m.sourceDeviceId); }
-            catch (const std::exception& e) { fail("source", "invalid_address", e.what()); }
-            if (sourceAddress.key != "out") fail("source", "invalid_address", "modulation source port must be /out");
-            m.sourceDeviceId = sourceAddress.deviceId;
-        }
+        const auto [sourceDeviceId, sourcePort] = modulationSourceAddress(op, "modulation");
+        m.sourceDeviceId = sourceDeviceId;
+        m.sourcePort = sourcePort;
+        (void)requireGlobalModulationSource(p, m.sourceDeviceId, m.sourcePort, "source");
         const auto* target = lookup(op, {"target"});
         if (!target) fail("target", "missing_field", "target must be stable deviceID/key address");
         try {
@@ -815,10 +1266,11 @@ void applyOne(Project& p, const Json& op) {
         } catch (const std::exception& e) { fail("target", "invalid_address", e.what()); }
         m.amount = number(op, {"depth", "amount"}, "depth");
         const auto unit = text(op, {"unit"}, "unit");
-        const auto& sourceDevice = device(p, m.sourceDeviceId, "source");
-        const auto& targetDevice = device(p, m.target.deviceId, "target");
-        const auto* spec = parameterSpec(targetDevice.kind, m.target.key);
+        auto& targetDevice = device(p, m.target.deviceId, "target");
+        const auto* spec = catalog_parameter(targetDevice.kind, m.target.key);
         if (!spec) fail("target", "capability_missing", "target parameter is not in stable device catalog");
+        if (!spec->automatable || spec->readOnly) fail("target", "invalid_target", "modulation target is not an exposed writable control");
+        materializeParameter(targetDevice, *spec);
         if (unit == "octave" || unit == "octaves") {
             if (spec->unit != "Hz") fail("unit", "invalid_unit", "octave modulation is only supported for frequency-valued targets");
             m.mapping = "octave";
@@ -829,12 +1281,55 @@ void applyOne(Project& p, const Json& op) {
         } else {
             fail("unit", "invalid_unit", "expected target physical unit '" + spec->unit + "' or octave for frequency targets");
         }
-        if (m.mapping == "octave" && sourceDevice.kind != "envelope")
-            fail("source", "invalid_reference", "octave side-chain modulation must source an envelope follower");
         m.bipolar = optionalBool(op, {"bipolar"}, m.mapping != "unipolar", "bipolar");
-        if (m.id.empty()) m.id = newId(p, "mod." + m.sourceDeviceId + "." + m.target.deviceId + "." + m.target.key);
+        if (m.id.empty()) m.id = newId(p, "mod." + m.sourceDeviceId + "." + m.sourcePort + "." + m.target.deviceId + "." + m.target.key);
         requireFreshId(p, m.id, "id");
         p.modulations.push_back(std::move(m));
+    } else if (kind == "modulation.update") {
+        const auto id = text(op, {"id", "modulation_id", "modulationId"}, "id");
+        auto it = std::find_if(p.modulations.begin(), p.modulations.end(), [&](const Modulation& m) { return m.id == id; });
+        if (it == p.modulations.end()) fail("id", "invalid_reference", "unknown modulation ID: " + id);
+        const auto& f = fieldsFor(op);
+        if (hasAny(f, {"source", "source_device_id", "sourceDeviceId", "source_port", "sourcePort"})) {
+            const auto [sourceDeviceId, sourcePort] = modulationSourceAddress(f, "fields.source", it->sourceDeviceId, it->sourcePort);
+            it->sourceDeviceId = sourceDeviceId;
+            it->sourcePort = sourcePort;
+        }
+        (void)requireGlobalModulationSource(p, it->sourceDeviceId, it->sourcePort, "fields.source");
+        if (f.contains("target")) {
+            try { it->target = parseParameterAddress(typed<std::string>(f.at("target"), "fields.target", "address")); }
+            catch (const std::exception& e) { fail("fields.target", "invalid_address", e.what()); }
+        }
+        auto& targetDevice = device(p, it->target.deviceId, "fields.target");
+        const auto* spec = catalog_parameter(targetDevice.kind, it->target.key);
+        if (!spec) fail("fields.target", "capability_missing", "target parameter is not in stable device catalog");
+        if (!spec->automatable || spec->readOnly) fail("fields.target", "invalid_target", "modulation target is not an exposed writable control");
+        materializeParameter(targetDevice, *spec);
+        if (f.contains("depth") || f.contains("amount")) it->amount = number(f, {"depth", "amount"}, "fields.depth");
+        if (f.contains("unit")) {
+            const auto unit = text(f, {"unit"}, "fields.unit");
+            if (unit == "octave" || unit == "octaves") {
+                if (spec->unit != "Hz") fail("fields.unit", "invalid_unit", "octave modulation is only supported for frequency-valued targets");
+                it->mapping = "octave";
+            } else if (unit == spec->unit) {
+                it->mapping = optionalText(f, {"mapping"}, "linear", "fields.mapping");
+                if (it->mapping != "linear" && it->mapping != "unipolar" && it->mapping != "exponential")
+                    fail("fields.mapping", "invalid_value", "mapping must be linear, unipolar, or exponential");
+            } else fail("fields.unit", "invalid_unit", "unit does not match the modulation target parameter");
+        } else if (f.contains("mapping")) {
+            it->mapping = text(f, {"mapping"}, "fields.mapping");
+            if (it->mapping != "linear" && it->mapping != "unipolar" && it->mapping != "exponential" && it->mapping != "octave" && it->mapping != "octaves")
+                fail("fields.mapping", "invalid_value", "unsupported modulation mapping");
+            if ((it->mapping == "octave" || it->mapping == "octaves") && spec->unit != "Hz")
+                fail("fields.mapping", "invalid_unit", "octave modulation is only supported for frequency-valued targets");
+        }
+        if (it->mapping == "octaves") it->mapping = "octave";
+        if (it->mapping != "linear" && it->mapping != "unipolar" &&
+            it->mapping != "exponential" && it->mapping != "octave")
+            fail("fields.mapping", "invalid_value", "unsupported modulation mapping");
+        if (it->mapping == "octave" && spec->unit != "Hz")
+            fail("fields.mapping", "invalid_unit", "octave modulation is only supported for frequency-valued targets");
+        if (f.contains("bipolar")) it->bipolar = typed<bool>(f.at("bipolar"), "fields.bipolar", "boolean");
     } else if (kind == "modulation.disconnect") {
         const auto id = text(op, {"id", "modulation_id", "modulationId"}, "id");
         const auto old = p.modulations.size();
@@ -893,9 +1388,11 @@ void applyOne(Project& p, const Json& op) {
                 a.target.key = text(*target, {"key"}, "automation.target.key");
             } else fail("automation.target", "invalid_type", "target must be address string or object");
         } catch (const std::exception& e) { fail("automation.target", "invalid_address", e.what()); }
-        const auto& targetDevice = device(p, a.target.deviceId, "automation.target");
-        const auto* spec = parameterSpec(targetDevice.kind, a.target.key);
+        auto& targetDevice = device(p, a.target.deviceId, "automation.target");
+        const auto* spec = catalog_parameter(targetDevice.kind, a.target.key);
         if (!spec) fail("automation.target", "capability_missing", "automation target is not in stable device catalog");
+        if (!spec->automatable || spec->readOnly) fail("automation.target", "not_automatable", "parameter does not support automation");
+        materializeAutomationParameter(targetDevice, *spec);
         const auto unit = text(body, {"unit"}, "automation.unit");
         a.interpolation = optionalText(body, {"interpolation"}, "linear", "automation.interpolation");
         if (a.interpolation != "step" && a.interpolation != "linear" && a.interpolation != "cubic")
@@ -905,7 +1402,7 @@ void applyOne(Project& p, const Json& op) {
             for (std::size_t i = 0; i < points->size(); ++i) {
                 const auto& pt = (*points)[i];
                 AutomationPoint point{requiredTime(pt, {"at"}, "automation.points.at"), number(pt, {"value"}, "automation.points.value"), {}};
-                checkParameterValue(targetDevice, a.target.key, point.value, unit, "automation.points[" + std::to_string(i) + "].value");
+                checkAutomationValue(targetDevice, a.target.key, point.value, unit, "automation.points[" + std::to_string(i) + "].value");
                 a.points.push_back(std::move(point));
             }
             std::sort(a.points.begin(), a.points.end(), [](const auto& left, const auto& right) { return left.at < right.at; });
@@ -926,13 +1423,28 @@ void applyOne(Project& p, const Json& op) {
         if (f.contains("target")) {
             try { it->target = parseParameterAddress(typed<std::string>(f.at("target"), "fields.target", "address")); }
             catch (const std::exception& e) { fail("fields.target", "invalid_address", e.what()); }
-            const auto& targetDevice = device(p, it->target.deviceId, "fields.target");
-            const auto* spec = parameterSpec(targetDevice.kind, it->target.key);
+            auto& targetDevice = device(p, it->target.deviceId, "fields.target");
+            const auto* spec = catalog_parameter(targetDevice.kind, it->target.key);
             if (!spec) fail("fields.target", "capability_missing", "automation target is not in stable device catalog");
+            if (!spec->automatable || spec->readOnly) fail("fields.target", "not_automatable", "parameter does not support automation");
+            materializeAutomationParameter(targetDevice, *spec);
             const auto unit = text(f, {"unit"}, "fields.unit");
             if (unit != spec->unit) fail("fields.unit", "invalid_unit", "expected unit '" + spec->unit + "'");
             for (const auto& point : it->points)
-                checkParameterValue(targetDevice, it->target.key, point.value, unit, "automation.points.value");
+                checkAutomationValue(targetDevice, it->target.key, point.value, unit, "automation.points.value");
+        }
+        if (!f.contains("target")) {
+            auto& targetDevice = device(p, it->target.deviceId, "automation.target");
+            const auto* spec = catalog_parameter(targetDevice.kind, it->target.key);
+            if (!spec) fail("fields.target", "capability_missing", "automation target is not in stable device catalog");
+            if (!spec->automatable || spec->readOnly) fail("fields.target", "not_automatable", "parameter does not support automation");
+            if (f.contains("unit")) {
+                const auto unit = text(f, {"unit"}, "fields.unit");
+                if (unit != spec->unit) fail("fields.unit", "invalid_unit", "expected unit '" + spec->unit + "'");
+                for (const auto& point : it->points)
+                    checkAutomationValue(targetDevice, it->target.key, point.value, unit, "automation.points.value");
+            }
+            materializeAutomationParameter(targetDevice, *spec);
         }
     } else if (kind == "automation.remove") {
         const auto id = text(op, {"automation_id", "lane_id", "id"}, "automation_id");
@@ -949,9 +1461,14 @@ void applyOne(Project& p, const Json& op) {
             if (pointIt == laneIt->points.end()) fail("at", "invalid_reference", "no point at requested time");
             laneIt->points.erase(pointIt);
         } else {
-            const auto& d = device(p, laneIt->target.deviceId, "automation.target");
+            auto& d = device(p, laneIt->target.deviceId, "automation.target");
+            const auto* spec = catalog_parameter(d.kind, laneIt->target.key);
+            if (!spec) fail("target", "capability_missing", "automation target is not in stable device catalog");
+            if (!spec->automatable || spec->readOnly) fail("target", "not_automatable", "parameter does not support automation");
+            materializeAutomationParameter(d, *spec);
             const auto unit = text(op, {"unit"}, "unit");
-            const double value = number(op, {"value"}, "value"); checkParameterValue(d, laneIt->target.key, value, unit, "value");
+            const double value = number(op, {"value"}, "value");
+            checkAutomationValue(d, laneIt->target.key, value, unit, "value");
             if (kind == "automation.point.add" && pointIt != laneIt->points.end()) fail("at", "duplicate_point", "automation point already exists at time");
             if (kind == "automation.point.set" && pointIt == laneIt->points.end()) fail("at", "invalid_reference", "no point at requested time");
             if (pointIt == laneIt->points.end()) laneIt->points.push_back({at, value, {}}); else pointIt->value = value;
@@ -980,19 +1497,29 @@ void applyOne(Project& p, const Json& op) {
 
 Json deviceCatalog() {
     Json result = Json::array();
-    const auto append = [&](std::string_view kind, std::span<const ParamSpec> specs) {
+    for (const auto& device : catalog_devices()) {
         Json params = Json::array();
-        for (const auto& spec : specs) {
+        for (const auto& spec : catalog_parameters(device.kind)) {
             const char* valueType = spec.valueType == ParamValueType::continuous ? "continuous" :
                                     spec.valueType == ParamValueType::discrete ? "discrete" : "toggle";
-            params.push_back({{"key", spec.key}, {"name", spec.name}, {"unit", spec.unit},
-                              {"min", spec.min}, {"max", spec.max}, {"default", spec.defaultValue},
-                              {"automatable", spec.automatable}, {"read_only", spec.readOnly}, {"value_type", valueType}});
+            std::uint32_t runtimeId = 0;
+            const bool hasRuntimeId = catalog_parameter_id(device.kind, spec.key, runtimeId);
+            Json parameter{{"key", spec.key}, {"name", spec.name}, {"unit", spec.unit},
+                           {"min", spec.min}, {"max", spec.max}, {"default", spec.defaultValue},
+                           {"automatable", spec.automatable}, {"read_only", spec.readOnly},
+                           {"requires_rebuild", spec.requiresRebuild}, {"value_type", valueType}};
+            if (hasRuntimeId) parameter["runtime_id"] = runtimeId;
+            params.push_back(std::move(parameter));
         }
-        result.push_back({{"kind", kind}, {"parameters", std::move(params)}});
-    };
-    append("synth", synthParameterSpecs());
-    for (const auto& descriptor : effect_catalog()) append(descriptor.deviceKind, effect_parameters(descriptor.kind));
+        Json sources = Json::array();
+        for (const auto& source : catalog_modulation_sources(device.kind))
+            sources.push_back({{"key", source.key}, {"name", source.name}, {"unit", source.unit},
+                               {"min", source.min}, {"max", source.max}, {"runtime_id", source.runtimeId}});
+        const char* role = device.role == DeviceRole::instrument ? "instrument" :
+                           device.role == DeviceRole::modulator ? "modulator" : "effect";
+        result.push_back({{"kind", device.kind}, {"name", device.name}, {"role", role},
+                          {"parameters", std::move(params)}, {"modulation_sources", std::move(sources)}});
+    }
     return result;
 }
 
@@ -1013,7 +1540,7 @@ OperationResult applyOperations(const Project& original, const nlohmann::json& o
             const std::string name = op.is_object() && op.contains("op") && op.at("op").is_string()
                 ? op.at("op").get<std::string>() : std::string{};
             applyOne(candidate, op);
-            if (name.rfind("routing.", 0) == 0 || name == "track.output.set" || name == "routing.send.add" || name == "routing.send.update" || name == "routing.send.remove" || name == "send.add" || name == "send.update" || name == "send.remove" || name == "track.remove" || name == "track.delete" || name == "track.create" || name == "track.add" || name == "track.update" || name == "track.set" || name == "track.mixer.set" || name == "mixer.set") {
+            if (name.rfind("routing.", 0) == 0 || name.rfind("pad.", 0) == 0 || name.rfind("device.chain.", 0) == 0 || name == "track.output.set" || name == "routing.send.add" || name == "routing.send.update" || name == "routing.send.remove" || name == "send.add" || name == "send.update" || name == "send.remove" || name == "track.remove" || name == "track.delete" || name == "track.create" || name == "track.add" || name == "track.update" || name == "track.set" || name == "track.mixer.set" || name == "mixer.set" || name == "device.create" || name == "device.insert" || name == "device.remove" || name == "device.sidechain.set") {
                 routingChanged = true; lastRoutingOp = i;
             }
             if (name.rfind("modulation.", 0) == 0 || name == "device.remove" || name == "track.remove" || name == "track.delete") { modulationChanged = true; lastModulationOp = i; }
@@ -1035,7 +1562,7 @@ OperationResult applyOperations(const Project& original, const nlohmann::json& o
     if (!result.issues.empty()) return result;
     const auto validation = validate(candidate);
     for (const auto& issue : validation.issues)
-        result.issues.push_back({issue.path, issue.code, issue.message, std::nullopt});
+        result.issues.push_back({issue.path, issue.code, issue.message, ops.empty() ? std::nullopt : std::optional<std::size_t>(ops.size() - 1)});
     if (!result.issues.empty()) return result;
     result.candidate = std::move(candidate);
     return result;

@@ -1,0 +1,154 @@
+#pragma once
+
+#include <divisi/gateway.hpp>
+
+#include <QJsonArray>
+#include <QJsonObject>
+#include <QObject>
+#include <QString>
+#include <QStringList>
+
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <memory>
+#include <stop_token>
+#include <string>
+#include <vector>
+#include <map>
+#include <set>
+
+namespace divisi {
+struct GatewayActivityEvent;
+}
+
+namespace divisi::desktop {
+
+/// A Studio-owned, trusted adapter for the opt-in local gateway. The caller must
+/// re-check expectedEpoch on the Session owner thread before dispatching work.
+using AccessHostDispatch = std::function<void(
+    nlohmann::json request, divisi::ClientContext client, std::uint64_t expectedEpoch,
+    std::stop_token stopToken, divisi::GatewayCompletion completion)>;
+
+/// Owns the only desktop LocalGateway instance. Bearer tokens are held only in
+/// private process memory and a new user-selected 0600 grant file.
+class AccessController final : public QObject {
+    Q_OBJECT
+    Q_PROPERTY(bool running READ running NOTIFY changed)
+    Q_PROPERTY(bool busy READ busy NOTIFY changed)
+    Q_PROPERTY(QString socketPath READ socketPath NOTIFY changed)
+    Q_PROPERTY(QJsonArray grants READ grants NOTIFY changed)
+    Q_PROPERTY(QJsonArray activity READ activity NOTIFY changed)
+    Q_PROPERTY(QJsonArray presenters READ presenters NOTIFY changed)
+    Q_PROPERTY(QJsonObject capabilities READ capabilities NOTIFY changed)
+    Q_PROPERTY(bool renderAvailable READ renderAvailable NOTIFY changed)
+    Q_PROPERTY(bool scriptAvailable READ scriptAvailable NOTIFY changed)
+    Q_PROPERTY(QString anonymousPolicy READ anonymousPolicy NOTIFY changed)
+    Q_PROPERTY(QString statusText READ statusText NOTIFY changed)
+    Q_PROPERTY(QString errorText READ errorText NOTIFY changed)
+    Q_PROPERTY(quint64 epoch READ epoch NOTIFY changed)
+
+public:
+    explicit AccessController(QObject* parent = nullptr);
+    ~AccessController() override;
+
+    [[nodiscard]] bool running() const noexcept { return running_; }
+    [[nodiscard]] bool busy() const noexcept { return busy_; }
+    [[nodiscard]] QString socketPath() const { return socketPath_; }
+    [[nodiscard]] QJsonArray grants() const { return grants_; }
+    [[nodiscard]] QJsonArray activity() const { return activity_; }
+    [[nodiscard]] QJsonArray presenters() const { return presenters_; }
+    [[nodiscard]] QJsonObject capabilities() const { return capabilities_; }
+    [[nodiscard]] QString anonymousPolicy() const { return anonymousPolicy_; }
+    [[nodiscard]] bool renderAvailable() const noexcept { return renderAvailable_; }
+    [[nodiscard]] bool scriptAvailable() const noexcept { return scriptAvailable_; }
+    [[nodiscard]] QString statusText() const { return statusText_; }
+    [[nodiscard]] QString errorText() const { return errorText_; }
+    [[nodiscard]] quint64 epoch() const noexcept { return epoch_; }
+
+    /// The dispatcher is installed by Studio and captures the epoch at gateway
+    /// ingress. It must reject stale epochs again on the Session owner thread.
+    void setDispatcher(AccessHostDispatch dispatch);
+    /// `--socket` is an explicit startup opt-in. An empty path means the UI may
+    /// later create a private runtime child under XDG_RUNTIME_DIR.
+    void configureLaunch(const QString& runtimeDirectory, bool explicitlyEnabled);
+    /// Only true provider/host support may be supplied here; defaults fail closed.
+    void setHostCapabilities(const divisi::GatewayCapabilities& capabilities,
+                             bool observationsAvailable,
+                             bool mediaChunkAvailable = false,
+                             bool tapAvailable = false,
+                             bool compareAvailable = false);
+    /// Called synchronously before Session/root replacement. New epoch must be
+    /// greater than the current epoch; all grants and sockets are invalidated.
+    [[nodiscard]] QStringList projectAboutToBeReplaced(quint64 nextEpoch);
+    /// Called after the new Session is installed and its branch IDs are known.
+    void projectReplaced(const QString& root, quint64 epoch, const QStringList& branches);
+
+    /// The UI may change this only while stopped. start() defaults to grantsOnly.
+    Q_INVOKABLE void setAnonymousPolicy(const QString& policy);
+    Q_INVOKABLE void start();
+    Q_INVOKABLE void stop();
+    Q_INVOKABLE void issue(const QJsonObject& scope, const QString& absoluteFile);
+    Q_INVOKABLE void revoke(const QString& id);
+
+signals:
+    void changed();
+    void grantIssued(const QString& id);
+    void draftDiscarded();
+    /// Studio must enqueue this on the Session owner and re-check the epoch there.
+    void releaseClientRequested(const QString& clientId, const QString& reason, quint64 epoch);
+
+private:
+    struct GrantRecord;
+    struct SharedState;
+
+    void startRuntime();
+    void shutdownRuntime(bool clearActivity);
+    [[nodiscard]] QStringList takePendingReleaseClientIds();
+    void refreshGrantProjection();
+    void setError(QString error);
+    void setStatus(QString status);
+    [[nodiscard]] QJsonObject makeCapabilitiesProjection() const;
+    [[nodiscard]] std::filesystem::path selectedRuntimeDirectory() const;
+    void handleGatewayActivity(const divisi::GatewayActivityEvent& event,
+                               quint64 runtimeGeneration, quint64 focusGeneration);
+    void drainGatewayActivity(quint64 runtimeGeneration);
+    void appendActivity(const divisi::GatewayActivityEvent& event);
+    void applyFocusEvent(const divisi::GatewayActivityEvent& event);
+
+    AccessHostDispatch dispatcher_;
+    std::shared_ptr<SharedState> shared_;
+    std::unique_ptr<divisi::LocalGateway> gateway_;
+    std::vector<GrantRecord> grantRecords_;
+    QJsonArray grants_;
+    QJsonArray activity_;
+    QJsonArray presenters_;
+    std::map<std::string, quint64, std::less<>> focusSequences_;
+    std::map<std::string, QJsonObject, std::less<>> focusRecords_;
+    std::map<std::string, std::string, std::less<>> sessionClientIds_;
+    std::deque<std::string> focusSequenceOrder_;
+    std::set<std::string, std::less<>> activeSessions_;
+    std::set<std::string, std::less<>> revokedClientIds_;
+    QJsonObject capabilities_;
+    QString runtimeDirectoryOverride_;
+    QString projectRoot_;
+    QStringList branches_;
+    QString socketPath_;
+    QString statusText_;
+    QString anonymousPolicy_{QStringLiteral("grantsOnly")};
+    QString errorText_;
+    divisi::GatewayCapabilities hostCapabilities_{false, false, true, false};
+    quint64 epoch_{};
+    bool observationsAvailable_{};
+    bool mediaChunkAvailable_{};
+    bool tapAvailable_{};
+    bool compareAvailable_{};
+    bool renderAvailable_{};
+    bool scriptAvailable_{};
+    bool explicitlyEnabled_{};
+    bool enabledRequested_{};
+    bool running_{};
+    bool busy_{};
+};
+
+} // namespace divisi::desktop

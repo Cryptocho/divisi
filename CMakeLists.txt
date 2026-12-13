@@ -56,6 +56,10 @@ target_link_libraries(divisi_journal PUBLIC divisi::model PRIVATE ${divisi_sqlit
 divisi_library(history src/history/history.cpp)
 target_link_libraries(divisi_history PUBLIC divisi::model)
 
+divisi_library(analysis src/analysis/analysis.cpp)
+target_include_directories(divisi_analysis SYSTEM PRIVATE "${DIVISI_POCKETFFT_INCLUDE_DIR}")
+target_link_libraries(divisi_analysis PRIVATE Threads::Threads)
+
 divisi_library(live src/live/live.cpp)
 target_link_libraries(divisi_live PUBLIC divisi::engine divisi::pipewire PRIVATE Threads::Threads)
 
@@ -92,7 +96,7 @@ endif()
 
 set(divisi_production_targets
     divisi_model divisi_synth divisi_effects divisi_engine divisi_demo divisi_media
-    divisi_pipewire divisi_commands divisi_journal divisi_history divisi_live
+    divisi_pipewire divisi_commands divisi_journal divisi_history divisi_analysis divisi_live
     divisi_session divisi_observation divisi_gateway divisi_cli_options divisi-cli)
 if(DIVISI_BUILD_DESKTOP)
     list(APPEND divisi_production_targets divisi)
@@ -117,6 +121,7 @@ if(BUILD_TESTING)
         tests/journal.cpp
         tests/history.cpp
         tests/live.cpp
+        tests/analysis.cpp
         tests/session.cpp
         tests/observation.cpp
         tests/gateway.cpp
@@ -128,6 +133,7 @@ if(BUILD_TESTING)
         divisi::demo divisi::media divisi::pipewire divisi_cli_options Threads::Threads
         divisi::commands divisi::journal divisi::history divisi::live
         divisi::session divisi::observation divisi::gateway
+        divisi::analysis
     )
     divisi_target_options(divisi-tests)
     add_test(NAME unit COMMAND divisi-tests "--test-case-exclude=PipeWire*")

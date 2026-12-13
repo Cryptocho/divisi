@@ -1,8 +1,8 @@
 #pragma once
 
 #include <divisi/engine.hpp>
+#include <divisi/midi.hpp>
 #include <divisi/pipewire.hpp>
-
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -13,6 +13,7 @@
 namespace divisi {
 
 inline constexpr std::uint64_t liveFrameNow = ~std::uint64_t{0};
+inline constexpr std::uint32_t liveKeyboardSourceSlot = 63;
 
 /// Compile policy for immutable project snapshots. `assetOwner` retains all PCM
 /// referenced by `assets` for the lifetime of active and retired graphs.
@@ -53,6 +54,7 @@ struct LiveTransportSnapshot {
     std::uint64_t timelineFrame{};
     std::uint64_t monotonicFrame{};
     std::optional<LoopRegion> loop;
+    std::uint64_t loopPass{};
 };
 
 struct LiveGraphStatus {
@@ -68,6 +70,7 @@ struct LiveGraphStatus {
 
 struct LiveModulationSourceSnapshot {
     std::string sourceDeviceId;
+    std::string sourcePort{"out"};
     double value{}; // observed source output, normally normalized to [0,1]
 };
 
@@ -94,6 +97,39 @@ struct LiveTapSnapshot {
     std::vector<Stereo> samples;
 };
 
+enum class LiveTakeCaptureKind : std::uint8_t {
+    startBoundary, midi, stopBoundary, overflow, sourceTerminal
+};
+
+/// Ordered control-side copy of realtime MIDI and take boundaries. MIDI frames
+/// are absolute monotonic output frames; persisted intervals are half-open.
+struct LiveTakeCaptureEvent {
+    LiveTakeCaptureKind captureKind{LiveTakeCaptureKind::midi};
+    MidiInputKind midiKind{MidiInputKind::noteOn};
+    std::uint64_t takeId{};
+    std::uint64_t monotonicFrame{};
+    std::uint64_t timelineFrame{};
+    std::uint64_t loopPass{};
+    std::uint64_t token{};    ///< Nonzero note-instance identity, shared by its note-off.
+    std::uint64_t sequence{}; ///< Monotonic event order, including same-sample events.
+    std::uint64_t droppedEvents{};
+    std::uint64_t lossStartFrame{};
+    std::uint64_t lossEndFrame{};
+    std::uint64_t lossFirstSequence{};
+    std::uint64_t lossLastSequence{};
+    std::uint32_t sourceSlot{};
+    std::uint32_t sampleRate{};
+    std::uint8_t channel{};
+    std::uint8_t pitch{};
+    std::uint8_t velocity{};
+    MidiCaptureLossReason lossReason{};
+    MidiSourceTerminationReason terminationReason{};
+    bool droppedEventsExact{true};
+    bool interrupted{};
+    bool partial{};
+    bool sourceTerminal{};
+};
+
 struct LiveStats {
     std::uint64_t renderedCallbacks{};
     std::uint64_t renderedFrames{};
@@ -101,6 +137,21 @@ struct LiveStats {
     std::uint64_t droppedManualEvents{};
     std::uint64_t graphAdoptions{};
     std::uint64_t renderFailures{};
+    std::uint64_t parameterEventsApplied{};
+    std::uint64_t lastParameterAppliedMonotonicFrame{};
+    std::uint64_t midiInputAppliedEvents{};
+    std::uint64_t lastMidiAppliedMonotonicFrame{};
+    std::uint64_t midiInputEvents{};
+    std::uint64_t midiInputRejectedEvents{};
+    std::uint64_t midiInputDroppedEvents{};
+    std::uint64_t midiLateEvents{};
+    std::uint64_t midiPanicReleases{};
+    std::uint64_t midiActiveNotes{};
+    std::uint64_t midiMonitorBlocks{};
+    std::uint64_t metronomeClicks{};
+    std::uint64_t takeCapturedEvents{};
+    std::uint64_t takeDroppedEvents{};
+    bool takeCaptureActive{};
     PipeWireStats pipewire{};
 };
 
@@ -142,6 +193,31 @@ public:
     bool invalidate_agent_target(const LiveParameterTarget& target,
                                  std::uint64_t generation) noexcept override;
     [[nodiscard]] std::uint64_t target_generation(const LiveParameterTarget& target) const noexcept;
+
+    /// Live MIDI input is sample-timed and bounded. Source timestamps are mapped
+    /// from PipeWire's sample clock; the callback form can be passed to MidiInput.
+    bool set_active_input_track(std::string_view trackId);
+    bool submit_midi_input(const MidiInputEvent& event) noexcept;
+    /// Studio keyboard audition uses reserved source slot 63 and Live's own sample clock.
+    bool submit_keyboard_note(std::string_view trackId, std::uint8_t pitch,
+                              std::uint8_t velocity, bool pressed) noexcept;
+    bool release_keyboard_notes() noexcept;
+    static bool midi_input_callback(void* context, const MidiInputEvent& event) noexcept;
+    bool disconnect_midi_source(std::uint32_t sourceSlot) noexcept;
+    bool set_midi_monitor_enabled(bool enabled) noexcept;
+    bool set_metronome_enabled(bool enabled) noexcept;
+
+    /// Take markers are acknowledged at the next audio boundary. Capture items
+    /// are delivered FIFO; clean stopBoundary follows all MIDI strictly before its frame.
+    bool begin_take(std::uint64_t takeId) noexcept;
+    bool end_take(std::uint64_t takeId) noexcept;
+    /// After all MIDI input callbacks and the PipeWire output callback are stopped,
+    /// finalize an interrupted take without rendering another block. The terminal
+    /// stopBoundary uses the last published exclusive monotonic frame; it is marked
+    /// partial/interrupted and is never a clean-commit signal. False means no matching
+    /// pending/active take or the reserved terminal record could not be queued.
+    bool finalize_interrupted_take(std::uint64_t takeId) noexcept;
+    [[nodiscard]] bool poll_take_capture(LiveTakeCaptureEvent& event) noexcept;
 
     /// Transport calls enqueue bounded commands; seek and loop preparation are
     /// asynchronous graph work and become active at a safe block boundary.

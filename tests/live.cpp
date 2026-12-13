@@ -122,6 +122,26 @@ constexpr std::uint32_t kMaxFrames = 512;
     return result;
 }
 
+[[nodiscard]] MidiInputEvent midiInput(std::uint32_t sourceSlot, std::uint32_t cycleStart,
+                                       std::uint32_t frameOffset, std::uint64_t sequence,
+                                       MidiInputKind kind, std::uint8_t channel = 0,
+                                       std::uint8_t data1 = 0, std::uint8_t data2 = 0,
+                                       std::uint32_t sourceClock = 1) {
+    MidiInputEvent event;
+    event.cycleStartFrame = cycleStart;
+    event.sourceFrame = static_cast<std::uint64_t>(cycleStart) + frameOffset;
+    event.sourceSequence = sequence;
+    event.frameOffset = frameOffset;
+    event.sourceSampleRate = 48'000;
+    event.sourceClockId = sourceClock;
+    event.sourceSlot = sourceSlot;
+    event.kind = kind;
+    event.channel = channel;
+    event.data1 = data1;
+    event.data2 = data2;
+    return event;
+}
+
 } // namespace
 
 TEST_CASE("A08: stale Agent parameter bounce is rejected after direct manual takeover") {
@@ -394,4 +414,678 @@ TEST_CASE("published asset owner remains alive with active Live graph") {
         CHECK_FALSE(ownerLifetime.expired());
     }
     CHECK(ownerLifetime.expired());
+}
+TEST_CASE("Live compiles native-rate audio metadata without changing source-frame semantics") {
+    Project project;
+    project.id = "live.cross-rate";
+    project.name = "cross rate source frame";
+    project.sampleRate = 48'000;
+
+    Track master;
+    master.id = "rate.master";
+    master.kind = TrackKind::master;
+    master.order = 10;
+    Track audio;
+    audio.id = "rate.audio";
+    audio.kind = TrackKind::audio;
+    audio.order = 0;
+    audio.outputId = master.id;
+    project.tracks = {master, audio};
+    project.assets.push_back({"rate.asset", "native-pcm", "audio/wav", "memory:rate",
+                              44'100, 2, 44'100, {}});
+    Clip clip;
+    clip.id = "rate.clip";
+    clip.trackId = audio.id;
+    clip.length = MusicalTime{1, 1};
+    clip.assetId = "rate.asset";
+    clip.sourceStartFrame = 22'050;
+    clip.sourceEndFrame = 44'100;
+    project.clips.push_back(clip);
+
+    auto pcm = std::make_shared<std::vector<Stereo>>(44'100, Stereo{});
+    (*pcm)[22'050] = {0.6F, 0.6F};
+    LiveCommittedSnapshot committed = snapshot(std::move(project), "rate-r1");
+    committed.compileOptions.assets.push_back(
+        {"rate.asset", pcm->data(), pcm->size(), 44'100});
+    committed.compileOptions.assetOwner = std::static_pointer_cast<const void>(pcm);
+
+    LiveRuntime live;
+    REQUIRE(live.publish_committed_snapshot(std::move(committed)));
+    CHECK(waitForActive(live, live.graph_status().request, "rate-r1"));
+    REQUIRE(live.play());
+    std::array<float, kBlock> left{};
+    std::array<float, kBlock> right{};
+    REQUIRE(processBlock(live, left, right));
+    CHECK(left[0] > 0.1F);
+    CHECK(live.stats().renderFailures == 0);
+}
+
+TEST_CASE("sparse catalog parameters remain lazily visible and named modulation ports survive snapshots") {
+    Project project = makeLiveProject(1.0);
+    project.modulations.clear();
+    Modulation modulation;
+    modulation.id = "live.macro.route";
+    modulation.sourceDeviceId = "live.synth";
+    modulation.target = {"live.filter", "cutoff"};
+    modulation.amount = 1.0;
+    modulation.bipolar = false;
+    modulation.mapping = "linear";
+    modulation.sourcePort = "macro1";
+    project.modulations.push_back(std::move(modulation));
+
+    LiveRuntime live;
+    REQUIRE(live.publish_committed_snapshot(snapshot(std::move(project), "sparse-r1")));
+    CHECK(waitForActive(live, live.graph_status().request, "sparse-r1"));
+    const LiveParameterTarget macro{"main", ParameterAddress{"live.synth", "macro1"}};
+    auto parameters = live.parameter_snapshots();
+    CHECK(std::none_of(parameters.begin(), parameters.end(), [&](const auto& item) {
+        return item.target.address == macro.address;
+    }));
+
+    REQUIRE(live.play());
+    std::array<float, kBlock> left{};
+    std::array<float, kBlock> right{};
+    REQUIRE(processBlock(live, left, right));
+    parameters = live.parameter_snapshots();
+    const auto cutoff = std::find_if(parameters.begin(), parameters.end(), [](const auto& item) {
+        return item.target.address.deviceId == "live.filter" &&
+               item.target.address.key == "cutoff";
+    });
+    REQUIRE(cutoff != parameters.end());
+    REQUIRE(cutoff->modulationSources.size() == 1);
+    CHECK(cutoff->modulationSources.front().sourceDeviceId == "live.synth");
+    CHECK(cutoff->modulationSources.front().sourcePort == "macro1");
+
+    REQUIRE(live.invalidate_agent_target(macro, 1));
+    REQUIRE(live.parameter_gesture_begin({macro, 1, 0.73}));
+    REQUIRE(processBlock(live, left, right));
+    parameters = live.parameter_snapshots();
+    const auto macroValue = std::find_if(parameters.begin(), parameters.end(), [&](const auto& item) {
+        return item.target.address == macro.address;
+    });
+    REQUIRE(macroValue != parameters.end());
+    CHECK(macroValue->baseValue == doctest::Approx(0.73).epsilon(1e-5));
+    CHECK(macroValue->effectiveValue == doctest::Approx(0.73).epsilon(1e-5));
+    CHECK(live.stats().parameterEventsApplied >= 1);
+}
+
+TEST_CASE("keyboard audition sustains voices and release tails with external monitor off while stopped or paused") {
+    {
+        Project project = makeLiveProject(1.0);
+        for (Device& device : project.devices)
+            if (device.id == "live.synth") device.parameters["release_ms"] = 500.0;
+        LiveRuntime live;
+        REQUIRE(live.publish_committed_snapshot(snapshot(std::move(project), "keyboard-stopped")));
+        CHECK(waitForActive(live, live.graph_status().request, "keyboard-stopped"));
+        REQUIRE(live.set_active_input_track("live.voice"));
+        REQUIRE(live.set_midi_monitor_enabled(false));
+        REQUIRE(live.submit_keyboard_note("live.voice", 64, 110, true));
+
+        std::array<float, kBlock> left{};
+        std::array<float, kBlock> right{};
+        REQUIRE(processBlock(live, left, right));
+        CHECK(live.transport().state == LiveTransportSnapshot::State::stopped);
+        CHECK(live.transport().timelineFrame == 0);
+        const auto audible = [&] {
+            return std::any_of(left.begin(), left.end(),
+                [](float sample) { return std::abs(sample) > 1.0e-6F; });
+        };
+        CHECK(audible());
+        CHECK(live.stats().midiActiveNotes == 1);
+        REQUIRE(processBlock(live, left, right));
+        CHECK(audible()); // No new MIDI event; the held voice still renders.
+        CHECK(live.transport().timelineFrame == 0);
+
+        REQUIRE(live.release_keyboard_notes());
+        REQUIRE(processBlock(live, left, right));
+        CHECK(live.stats().midiActiveNotes == 0);
+        CHECK(live.stats().midiPanicReleases >= 1);
+        REQUIRE(processBlock(live, left, right));
+        CHECK(audible()); // Event-free release tail remains audible.
+        CHECK(live.transport().timelineFrame == 0);
+    }
+    {
+        Project project = makeLiveProject(1.0);
+        for (Device& device : project.devices)
+            if (device.id == "live.synth") device.parameters["release_ms"] = 500.0;
+        project.clips.clear();
+        LiveRuntime live;
+        REQUIRE(live.publish_committed_snapshot(snapshot(std::move(project), "keyboard-paused")));
+        CHECK(waitForActive(live, live.graph_status().request, "keyboard-paused"));
+        REQUIRE(live.set_active_input_track("live.voice"));
+        REQUIRE(live.play());
+        std::array<float, kBlock> left{};
+        std::array<float, kBlock> right{};
+        REQUIRE(processBlock(live, left, right));
+        REQUIRE(live.pause());
+        REQUIRE(processBlock(live, left, right));
+        REQUIRE(live.transport().state == LiveTransportSnapshot::State::paused);
+        const std::uint64_t pausedTimeline = live.transport().timelineFrame;
+        REQUIRE(live.set_midi_monitor_enabled(false));
+        REQUIRE(live.submit_keyboard_note("live.voice", 67, 105, true));
+
+        REQUIRE(processBlock(live, left, right));
+        const auto audible = [&] {
+            return std::any_of(left.begin(), left.end(),
+                [](float sample) { return std::abs(sample) > 1.0e-6F; });
+        };
+        CHECK(audible());
+        CHECK(live.transport().timelineFrame == pausedTimeline);
+        REQUIRE(processBlock(live, left, right));
+        CHECK(audible());
+        CHECK(live.stats().midiActiveNotes == 1);
+        CHECK(live.transport().timelineFrame == pausedTimeline);
+
+        REQUIRE(live.release_keyboard_notes());
+        REQUIRE(processBlock(live, left, right));
+        CHECK(live.stats().midiActiveNotes == 0);
+        REQUIRE(processBlock(live, left, right));
+        CHECK(audible());
+        CHECK(live.transport().timelineFrame == pausedTimeline);
+    }
+}
+
+TEST_CASE("paused monitoring isolates scheduled voices and resumes the frozen arrangement sample-exactly") {
+    LiveRuntime reference;
+    LiveRuntime candidate;
+    REQUIRE(reference.publish_committed_snapshot(
+        snapshot(makeLiveProject(1.0), "pause-reference")));
+    REQUIRE(candidate.publish_committed_snapshot(
+        snapshot(makeLiveProject(1.0), "pause-candidate")));
+    CHECK(waitForActive(reference, reference.graph_status().request, "pause-reference"));
+    CHECK(waitForActive(candidate, candidate.graph_status().request, "pause-candidate"));
+    REQUIRE(reference.set_active_input_track("live.voice"));
+    REQUIRE(candidate.set_active_input_track("live.voice"));
+    REQUIRE(reference.play());
+    REQUIRE(candidate.play());
+
+    std::array<float, kBlock> referenceLeft{};
+    std::array<float, kBlock> referenceRight{};
+    std::array<float, kBlock> candidateLeft{};
+    std::array<float, kBlock> candidateRight{};
+    REQUIRE(processBlock(reference, referenceLeft, referenceRight));
+    REQUIRE(processBlock(candidate, candidateLeft, candidateRight));
+    CHECK(reference.transport().timelineFrame == kBlock);
+    CHECK(candidate.transport().timelineFrame == kBlock);
+
+    REQUIRE(candidate.pause());
+    REQUIRE(processBlock(candidate, candidateLeft, candidateRight));
+    CHECK(candidate.transport().state == LiveTransportSnapshot::State::paused);
+    CHECK(candidate.transport().timelineFrame == kBlock);
+    const auto peak = [](const std::array<float, kBlock>& samples) {
+        float result = 0.0F;
+        for (const float sample : samples) result = std::max(result, std::abs(sample));
+        return result;
+    };
+    CHECK(peak(candidateLeft) < 1.0e-7F);
+    for (int i = 0; i < 4; ++i) {
+        REQUIRE(processBlock(candidate, candidateLeft, candidateRight));
+        CHECK(peak(candidateLeft) < 1.0e-7F);
+        CHECK(candidate.transport().timelineFrame == kBlock);
+    }
+
+    REQUIRE(candidate.set_midi_monitor_enabled(false));
+    REQUIRE(candidate.submit_keyboard_note("live.voice", 67, 105, true));
+    REQUIRE(processBlock(candidate, candidateLeft, candidateRight));
+    CHECK(peak(candidateLeft) > 1.0e-6F);
+    CHECK(candidate.transport().timelineFrame == kBlock);
+    REQUIRE(candidate.release_keyboard_notes());
+    REQUIRE(processBlock(candidate, candidateLeft, candidateRight));
+    CHECK(candidate.stats().midiActiveNotes == 0);
+    bool quiet = false;
+    for (int i = 0; i < 240; ++i) {
+        REQUIRE(processBlock(candidate, candidateLeft, candidateRight));
+        quiet = peak(candidateLeft) < 1.0e-7F;
+        CHECK(candidate.transport().timelineFrame == kBlock);
+    }
+    CHECK(quiet);
+
+    REQUIRE(candidate.play());
+    REQUIRE(processBlock(candidate, candidateLeft, candidateRight));
+    REQUIRE(processBlock(reference, referenceLeft, referenceRight));
+    CHECK(candidate.transport().timelineFrame == 2U * kBlock);
+    CHECK(reference.transport().timelineFrame == 2U * kBlock);
+    float maximumDifference = 0.0F;
+    for (std::size_t i = 0; i < kBlock; ++i)
+        maximumDifference = std::max(maximumDifference,
+            std::max(std::abs(candidateLeft[i] - referenceLeft[i]),
+                     std::abs(candidateRight[i] - referenceRight[i])));
+    CHECK(maximumDifference < 1.0e-5F);
+}
+TEST_CASE("stop with preserved tails renders only the deliberate arrangement tail") {
+    Project project = makeLiveProject(1.0);
+    for (Device& device : project.devices)
+        if (device.id == "live.synth") device.parameters["release_ms"] = 500.0;
+    LiveRuntime live;
+    REQUIRE(live.publish_committed_snapshot(snapshot(std::move(project), "stop-tail")));
+    CHECK(waitForActive(live, live.graph_status().request, "stop-tail"));
+    REQUIRE(live.play());
+    std::array<float, kBlock> left{};
+    std::array<float, kBlock> right{};
+    REQUIRE(processBlock(live, left, right));
+    REQUIRE(live.stop(true));
+    REQUIRE(processBlock(live, left, right));
+    CHECK(live.transport().state == LiveTransportSnapshot::State::stopped);
+    CHECK(std::any_of(left.begin(), left.end(),
+        [](float sample) { return std::abs(sample) > 1.0e-6F; }));
+
+    REQUIRE(live.stop(false));
+    REQUIRE(processBlock(live, left, right));
+    CHECK(std::all_of(left.begin(), left.end(),
+        [](float sample) { return std::abs(sample) < 1.0e-7F; }));
+}
+
+
+TEST_CASE("MIDI monitor can be paused independently and disconnect releases held notes") {
+    LiveRuntime live;
+    REQUIRE(live.publish_committed_snapshot(snapshot(makeLiveProject(1.0), "midi-r1")));
+    CHECK(waitForActive(live, live.graph_status().request, "midi-r1"));
+    REQUIRE(live.set_active_input_track("live.voice"));
+    REQUIRE(live.set_midi_monitor_enabled(false));
+    REQUIRE(live.submit_midi_input(
+        midiInput(0, 0, 0, 1, MidiInputKind::noteOn, 2, 60, 100)));
+    REQUIRE(live.submit_midi_input(
+        midiInput(0, 0, kBlock, 2, MidiInputKind::watermark)));
+
+    std::array<float, kBlock> left{};
+    std::array<float, kBlock> right{};
+    REQUIRE(processBlock(live, left, right));
+    CHECK(std::all_of(left.begin(), left.end(), [](float sample) { return sample == 0.0F; }));
+    CHECK(live.stats().midiActiveNotes == 1);
+
+    REQUIRE(live.set_midi_monitor_enabled(true));
+    REQUIRE(live.submit_midi_input(
+        midiInput(0, kBlock, 0, 3, MidiInputKind::noteOn, 2, 64, 110)));
+    REQUIRE(live.submit_midi_input(
+        midiInput(0, kBlock, kBlock, 4, MidiInputKind::watermark)));
+    REQUIRE(processBlock(live, left, right));
+    CHECK(std::any_of(left.begin(), left.end(), [](float sample) { return std::abs(sample) > 1.0e-6F; }));
+    CHECK(live.stats().midiActiveNotes == 2);
+    CHECK(live.stats().midiInputAppliedEvents >= 1);
+
+    REQUIRE(live.disconnect_midi_source(0));
+    REQUIRE(processBlock(live, left, right));
+    CHECK(live.stats().midiActiveNotes == 0);
+    CHECK(live.stats().midiPanicReleases >= 2);
+}
+
+TEST_CASE("take captures paired channels and loop passes and excludes the stop-frame event") {
+    LiveRuntime live;
+    REQUIRE(live.publish_committed_snapshot(snapshot(makeLiveProject(1.0), "take-r1")));
+    CHECK(waitForActive(live, live.graph_status().request, "take-r1"));
+    REQUIRE(live.set_loop({0, 256}));
+    CHECK(waitForActive(live, live.graph_status().request, "take-r1"));
+    REQUIRE(live.set_active_input_track("live.voice"));
+    REQUIRE(live.play());
+    std::array<float, kBlock> left{};
+    std::array<float, kBlock> right{};
+    REQUIRE(processBlock(live, left, right));
+    CHECK(live.transport().timelineFrame == 128);
+    const std::uint64_t takeStartMonotonic = live.transport().monotonicFrame;
+
+    constexpr std::uint64_t takeId = 77;
+    REQUIRE(live.begin_take(takeId));
+    REQUIRE(live.submit_midi_input(
+        midiInput(0, 128, 32, 1, MidiInputKind::noteOn, 7, 60, 90)));
+    REQUIRE(live.submit_midi_input(
+        midiInput(0, 128, kBlock, 2, MidiInputKind::watermark)));
+    REQUIRE(live.submit_midi_input(
+        midiInput(0, 128, 112, 3, MidiInputKind::noteOff, 7, 60, 0)));
+    REQUIRE(live.submit_midi_input(
+        midiInput(0, 128, kBlock, 4, MidiInputKind::watermark)));
+    REQUIRE(processBlock(live, left, right));
+
+    REQUIRE(live.submit_midi_input(
+        midiInput(0, 256, 44, 5, MidiInputKind::noteOn, 7, 62, 100)));
+    REQUIRE(live.submit_midi_input(
+        midiInput(0, 256, 94, 6, MidiInputKind::noteOff, 7, 62, 0)));
+    REQUIRE(live.submit_midi_input(
+        midiInput(0, 256, kBlock, 7, MidiInputKind::watermark)));
+    REQUIRE(processBlock(live, left, right));
+    CHECK(live.transport().loopPass == 1);
+
+    REQUIRE(live.end_take(takeId));
+    REQUIRE(live.submit_midi_input(
+        midiInput(0, 384, 0, 8, MidiInputKind::noteOn, 7, 65, 80)));
+    REQUIRE(live.submit_midi_input(
+        midiInput(0, 384, kBlock, 9, MidiInputKind::watermark)));
+    REQUIRE(processBlock(live, left, right));
+    CHECK_FALSE(live.stats().takeCaptureActive);
+
+    std::vector<LiveTakeCaptureEvent> captured;
+    LiveTakeCaptureEvent event;
+    while (live.poll_take_capture(event)) captured.push_back(event);
+    REQUIRE(captured.size() == 6);
+    CHECK(captured.front().captureKind == LiveTakeCaptureKind::startBoundary);
+    CHECK(captured.front().monotonicFrame == takeStartMonotonic);
+    CHECK(captured.front().timelineFrame == 128);
+    CHECK(captured.back().captureKind == LiveTakeCaptureKind::stopBoundary);
+    const std::uint64_t stopFrame = takeStartMonotonic + 2U * kBlock;
+    CHECK(captured.back().monotonicFrame == stopFrame);
+    CHECK(captured.back().loopPass == 1);
+    CHECK(std::is_sorted(captured.begin(), captured.end(), [](const auto& a, const auto& b) {
+        return a.sequence < b.sequence;
+    }));
+
+    std::array<std::uint64_t, 2> noteTokens{};
+    std::array<std::uint64_t, 2> noteOnPasses{};
+    std::size_t noteOns = 0;
+    std::size_t noteOffs = 0;
+    for (const LiveTakeCaptureEvent& capturedEvent : captured) {
+        if (capturedEvent.captureKind != LiveTakeCaptureKind::midi) continue;
+        CHECK(capturedEvent.sourceSlot == 0);
+        CHECK(capturedEvent.channel == 7);
+        CHECK(capturedEvent.monotonicFrame < stopFrame);
+        if (capturedEvent.midiKind == MidiInputKind::noteOn) {
+            REQUIRE(noteOns < noteTokens.size());
+            noteTokens[noteOns] = capturedEvent.token;
+            noteOnPasses[noteOns] = capturedEvent.loopPass;
+            CHECK(capturedEvent.token != 0);
+            if (noteOns == 0) {
+                CHECK(capturedEvent.monotonicFrame == takeStartMonotonic + 32U);
+                CHECK(capturedEvent.timelineFrame == 160);
+            } else {
+                CHECK(capturedEvent.monotonicFrame == takeStartMonotonic + 172U);
+                CHECK(capturedEvent.timelineFrame == 44);
+            }
+            ++noteOns;
+        } else if (capturedEvent.midiKind == MidiInputKind::noteOff) {
+            REQUIRE(noteOffs < noteTokens.size());
+            CHECK(capturedEvent.token == noteTokens[noteOffs]);
+            if (noteOffs == 0) {
+                CHECK(capturedEvent.monotonicFrame == takeStartMonotonic + 112U);
+                CHECK(capturedEvent.timelineFrame == 240);
+            } else {
+                CHECK(capturedEvent.monotonicFrame == takeStartMonotonic + 222U);
+                CHECK(capturedEvent.timelineFrame == 94);
+            }
+            ++noteOffs;
+        }
+    }
+    CHECK(noteOns == 2);
+    CHECK(noteOffs == 2);
+    CHECK(noteOnPasses[0] == 0);
+    CHECK(noteOnPasses[1] == 1);
+    CHECK(std::none_of(captured.begin(), captured.end(), [](const auto& item) {
+        return item.captureKind == LiveTakeCaptureKind::midi &&
+               item.midiKind == MidiInputKind::noteOn && item.pitch == 65;
+    }));
+
+    REQUIRE(live.disconnect_midi_source(0));
+    REQUIRE(processBlock(live, left, right));
+    CHECK(live.stats().midiActiveNotes == 0);
+}
+
+TEST_CASE("metronome click is monitor-only and lands on the exact beat sample") {
+    Project project = makeLiveProject(1.0);
+    Track* voice = findTrack(project, "live.voice");
+    REQUIRE(voice != nullptr);
+    voice->muted = true;
+
+    LiveRuntime live;
+    REQUIRE(live.publish_committed_snapshot(snapshot(std::move(project), "metro-r1")));
+    CHECK(waitForActive(live, live.graph_status().request, "metro-r1"));
+    REQUIRE(live.seek(23'936));
+    CHECK(waitForActive(live, live.graph_status().request, "metro-r1"));
+    CHECK(live.transport().timelineFrame == 23'936);
+    REQUIRE(live.set_metronome_enabled(true));
+    REQUIRE(live.play());
+
+    std::array<float, kBlock> left{};
+    std::array<float, kBlock> right{};
+    REQUIRE(processBlock(live, left, right));
+    CHECK(live.stats().metronomeClicks == 1);
+    CHECK(std::all_of(left.begin(), left.begin() + 64,
+                      [](float sample) { return sample == 0.0F; }));
+    CHECK(std::any_of(left.begin() + 64, left.end(),
+                      [](float sample) { return std::abs(sample) > 1.0e-6F; }));
+    CHECK(live.transport().timelineFrame == 24'064);
+}
+TEST_CASE("accepted critical note-off is captured before its source watermark stop boundary") {
+    LiveRuntime live;
+    REQUIRE(live.publish_committed_snapshot(snapshot(makeLiveProject(1.0), "watermark-r1")));
+    CHECK(waitForActive(live, live.graph_status().request, "watermark-r1"));
+    REQUIRE(live.set_active_input_track("live.voice"));
+    REQUIRE(live.begin_take(91));
+    REQUIRE(live.submit_midi_input(
+        midiInput(0, 0, 0, 1, MidiInputKind::noteOn, 3, 60, 100)));
+    REQUIRE(live.submit_midi_input(
+        midiInput(0, 0, kBlock, 2, MidiInputKind::watermark)));
+
+    std::array<float, kBlock> left{};
+    std::array<float, kBlock> right{};
+    REQUIRE(processBlock(live, left, right));
+    REQUIRE(live.end_take(91));
+    REQUIRE(live.submit_midi_input(
+        midiInput(0, 0, 120, 3, MidiInputKind::noteOff, 3, 60, 0)));
+    REQUIRE(live.submit_midi_input(
+        midiInput(0, 0, kBlock, 4, MidiInputKind::watermark)));
+    REQUIRE(processBlock(live, left, right));
+
+    std::vector<LiveTakeCaptureEvent> captured;
+    LiveTakeCaptureEvent event;
+    while (live.poll_take_capture(event)) captured.push_back(event);
+    REQUIRE(captured.size() == 4);
+    CHECK(captured[0].captureKind == LiveTakeCaptureKind::startBoundary);
+    CHECK(captured[1].captureKind == LiveTakeCaptureKind::midi);
+    CHECK(captured[1].midiKind == MidiInputKind::noteOn);
+    CHECK(captured[2].captureKind == LiveTakeCaptureKind::midi);
+    CHECK(captured[2].midiKind == MidiInputKind::noteOff);
+    CHECK(captured[2].token == captured[1].token);
+    CHECK(captured[2].monotonicFrame < captured[3].monotonicFrame);
+    CHECK(captured[3].captureKind == LiveTakeCaptureKind::stopBoundary);
+}
+
+TEST_CASE("source terminal unblocks take and captures an ordered source-end marker") {
+    LiveRuntime live;
+    REQUIRE(live.publish_committed_snapshot(snapshot(makeLiveProject(1.0), "terminal-r1")));
+    CHECK(waitForActive(live, live.graph_status().request, "terminal-r1"));
+    REQUIRE(live.set_active_input_track("live.voice"));
+    REQUIRE(live.begin_take(92));
+    REQUIRE(live.submit_midi_input(
+        midiInput(0, 0, 64, 1, MidiInputKind::watermark)));
+
+    std::array<float, kBlock> left{};
+    std::array<float, kBlock> right{};
+    REQUIRE(processBlock(live, left, right));
+    REQUIRE(live.end_take(92));
+    MidiInputEvent terminated =
+        midiInput(0, 0, 64, 2, MidiInputKind::sourceTerminated);
+    terminated.terminationReason = MidiSourceTerminationReason::disconnected;
+    REQUIRE(live.submit_midi_input(terminated));
+    REQUIRE(processBlock(live, left, right));
+    CHECK_FALSE(live.stats().takeCaptureActive);
+
+    std::vector<LiveTakeCaptureEvent> captured;
+    LiveTakeCaptureEvent event;
+    while (live.poll_take_capture(event)) captured.push_back(event);
+    REQUIRE(captured.size() == 3);
+    CHECK(captured[0].captureKind == LiveTakeCaptureKind::startBoundary);
+    CHECK(captured[1].captureKind == LiveTakeCaptureKind::sourceTerminal);
+    CHECK(captured[1].sourceSlot == 0);
+    CHECK(captured[1].terminationReason == MidiSourceTerminationReason::disconnected);
+    CHECK(captured[2].captureKind == LiveTakeCaptureKind::stopBoundary);
+    CHECK(captured[2].sourceTerminal);
+    CHECK(captured[2].terminationReason == MidiSourceTerminationReason::disconnected);
+    CHECK_FALSE(captured[2].partial);
+}
+
+TEST_CASE("capture loss is emitted before stop and marks the take partial with exact source range") {
+    LiveRuntime live;
+    REQUIRE(live.publish_committed_snapshot(snapshot(makeLiveProject(1.0), "gap-r1")));
+    CHECK(waitForActive(live, live.graph_status().request, "gap-r1"));
+    REQUIRE(live.set_active_input_track("live.voice"));
+    REQUIRE(live.begin_take(93));
+    REQUIRE(live.submit_midi_input(
+        midiInput(0, 0, 16, 1, MidiInputKind::noteOn, 5, 60, 90)));
+    MidiInputEvent loss = midiInput(0, 0, 48, 4, MidiInputKind::captureLoss);
+    loss.lossStartFrame = 32;
+    loss.lossEndFrame = 48;
+    loss.lossFirstSequence = 2;
+    loss.lossLastSequence = 3;
+    loss.droppedEventCount = 2;
+    loss.droppedEventCountExact = true;
+    loss.lossReason = MidiCaptureLossReason::eventLimit;
+    REQUIRE(live.submit_midi_input(loss));
+    REQUIRE(live.submit_midi_input(
+        midiInput(0, 0, kBlock, 5, MidiInputKind::watermark)));
+
+    std::array<float, kBlock> left{};
+    std::array<float, kBlock> right{};
+    REQUIRE(processBlock(live, left, right));
+    REQUIRE(live.end_take(93));
+    REQUIRE(processBlock(live, left, right));
+    CHECK_FALSE(live.stats().takeCaptureActive);
+
+    std::vector<LiveTakeCaptureEvent> captured;
+    LiveTakeCaptureEvent event;
+    while (live.poll_take_capture(event)) captured.push_back(event);
+    REQUIRE(captured.size() == 4);
+    CHECK(captured[0].captureKind == LiveTakeCaptureKind::startBoundary);
+    CHECK(captured[1].captureKind == LiveTakeCaptureKind::midi);
+    CHECK(captured[2].captureKind == LiveTakeCaptureKind::overflow);
+    CHECK(captured[2].partial);
+    CHECK(captured[2].droppedEvents == 2);
+    CHECK(captured[2].droppedEventsExact);
+    CHECK(captured[2].lossStartFrame == 32);
+    CHECK(captured[2].lossEndFrame == 48);
+    CHECK(captured[2].lossFirstSequence == 2);
+    CHECK(captured[2].lossLastSequence == 3);
+    CHECK(captured[2].lossReason == MidiCaptureLossReason::eventLimit);
+    CHECK(captured[3].captureKind == LiveTakeCaptureKind::stopBoundary);
+    CHECK(captured[3].partial);
+    CHECK(captured[3].droppedEvents == 2);
+}
+
+TEST_CASE("interrupted take finalizes without another callback, including pending begin and end") {
+    {
+        LiveRuntime live;
+        REQUIRE(live.publish_committed_snapshot(snapshot(makeLiveProject(1.0), "finalize-r1")));
+        CHECK(waitForActive(live, live.graph_status().request, "finalize-r1"));
+        REQUIRE(live.set_active_input_track("live.voice"));
+        REQUIRE(live.begin_take(94));
+        REQUIRE(live.submit_midi_input(
+            midiInput(0, 0, 0, 1, MidiInputKind::noteOn, 6, 60, 100)));
+        REQUIRE(live.submit_midi_input(
+            midiInput(0, 0, kBlock, 2, MidiInputKind::watermark)));
+
+        std::array<float, kBlock> left{};
+        std::array<float, kBlock> right{};
+        REQUIRE(processBlock(live, left, right));
+        const LiveTransportSnapshot last = live.transport();
+        REQUIRE(live.end_take(94));
+        REQUIRE(live.finalize_interrupted_take(94));
+        CHECK_FALSE(live.stats().takeCaptureActive);
+        CHECK(live.stats().midiActiveNotes == 0);
+        CHECK(live.transport().monotonicFrame == last.monotonicFrame);
+
+        std::vector<LiveTakeCaptureEvent> captured;
+        LiveTakeCaptureEvent event;
+        while (live.poll_take_capture(event)) captured.push_back(event);
+        REQUIRE(captured.size() == 3);
+        CHECK(captured[0].captureKind == LiveTakeCaptureKind::startBoundary);
+        CHECK(captured[1].captureKind == LiveTakeCaptureKind::midi);
+        CHECK(captured[1].midiKind == MidiInputKind::noteOn);
+        CHECK(captured[2].captureKind == LiveTakeCaptureKind::stopBoundary);
+        CHECK(captured[2].interrupted);
+        CHECK(captured[2].partial);
+        CHECK(captured[2].monotonicFrame == last.monotonicFrame);
+        CHECK(captured[2].timelineFrame == last.timelineFrame);
+        CHECK(captured[2].loopPass == last.loopPass);
+        CHECK(std::none_of(captured.begin(), captured.end(), [](const auto& item) {
+            return item.captureKind == LiveTakeCaptureKind::midi &&
+                   item.midiKind == MidiInputKind::noteOff;
+        }));
+    }
+    {
+        LiveRuntime live;
+        REQUIRE(live.publish_committed_snapshot(snapshot(makeLiveProject(1.0), "pending-r1")));
+        CHECK(waitForActive(live, live.graph_status().request, "pending-r1"));
+        REQUIRE(live.set_active_input_track("live.voice"));
+        const LiveTransportSnapshot last = live.transport();
+        REQUIRE(live.begin_take(95));
+        REQUIRE(live.end_take(95));
+        REQUIRE(live.finalize_interrupted_take(95));
+        std::vector<LiveTakeCaptureEvent> captured;
+        LiveTakeCaptureEvent event;
+        while (live.poll_take_capture(event)) captured.push_back(event);
+        REQUIRE(captured.size() == 2);
+        CHECK(captured[0].captureKind == LiveTakeCaptureKind::startBoundary);
+        CHECK(captured[1].captureKind == LiveTakeCaptureKind::stopBoundary);
+        CHECK(captured[1].interrupted);
+        CHECK(captured[1].partial);
+        CHECK(captured[0].monotonicFrame == last.monotonicFrame);
+        CHECK(captured[1].monotonicFrame == last.monotonicFrame);
+    }
+}
+
+TEST_CASE("changing MIDI arm route does not panic arrangement notes on the new target") {
+    Project project = makeLiveProject(1.0);
+    Track* firstVoice = findTrack(project, "live.voice");
+    REQUIRE(firstVoice != nullptr);
+    firstVoice->muted = true;
+
+    Track secondVoice;
+    secondVoice.id = "live.voice2";
+    secondVoice.name = "Second Voice";
+    secondVoice.kind = TrackKind::instrument;
+    secondVoice.order = 1;
+    secondVoice.outputId = "live.master";
+    secondVoice.deviceIds = {"route.synth", "route.env", "route.filter"};
+    project.tracks.push_back(secondVoice);
+
+    Device synth;
+    synth.id = "route.synth";
+    synth.kind = "synth";
+    synth.seed = 234;
+    synth.parameters = {{"level", 1.0}, {"unison", 1.0}, {"detune_cents", 0.0},
+                        {"stereo_width", 0.0}, {"attack_ms", 0.0}, {"decay_ms", 0.0},
+                        {"sustain", 1.0}, {"release_ms", 0.0}, {"sub_level", 0.0},
+                        {"oscillator2_level", 0.0}, {"waveform", 4.0}};
+    Device envelope;
+    envelope.id = "route.env";
+    envelope.kind = "envelope";
+    envelope.parameters = {{"attack_ms", 2.0}, {"release_ms", 150.0}};
+    Device filter;
+    filter.id = "route.filter";
+    filter.kind = "filter";
+    filter.parameters = {{"cutoff", 12'000.0}, {"depth_octaves", 0.0}};
+    project.devices.push_back(synth);
+    project.devices.push_back(envelope);
+    project.devices.push_back(filter);
+
+    Pattern pattern;
+    pattern.id = "route.pattern";
+    pattern.name = "arrangement note";
+    pattern.loopDuration = MusicalTime{8, 1};
+    Note note;
+    note.id = "route.note";
+    note.pitch = 67;
+    note.length = MusicalTime{8, 1};
+    note.velocity = 1.0;
+    pattern.notes.push_back(note);
+    project.patterns.push_back(pattern);
+    Clip clip;
+    clip.id = "route.clip";
+    clip.trackId = "live.voice2";
+    clip.length = MusicalTime{8, 1};
+    clip.patternId = "route.pattern";
+    project.clips.push_back(clip);
+
+    LiveRuntime live;
+    REQUIRE(live.publish_committed_snapshot(snapshot(std::move(project), "route-r1")));
+    CHECK(waitForActive(live, live.graph_status().request, "route-r1"));
+    REQUIRE(live.set_active_input_track("live.voice"));
+    REQUIRE(live.play());
+    std::array<float, kBlock> left{};
+    std::array<float, kBlock> right{};
+    REQUIRE(processBlock(live, left, right));
+    CHECK(std::any_of(left.begin(), left.end(),
+                      [](float sample) { return std::abs(sample) > 1.0e-6F; }));
+
+    REQUIRE(live.set_active_input_track("live.voice2"));
+    REQUIRE(processBlock(live, left, right));
+    CHECK(std::any_of(left.begin(), left.end(),
+                      [](float sample) { return std::abs(sample) > 1.0e-6F; }));
+    CHECK(live.stats().midiInputAppliedEvents == 0);
 }

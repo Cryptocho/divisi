@@ -42,6 +42,11 @@ qt_add_resources(divisi studio_surface
         app/desktop/qml/AccessActivity.qml
         app/desktop/qml/AccessPanel.qml
         app/desktop/qml/AccessScope.qml
+        app/desktop/qml/AnalysisPanel.qml
+        app/desktop/qml/AnalysisPicker.qml
+        app/desktop/qml/AnalysisReadouts.qml
+        app/desktop/qml/AnalysisSources.qml
+        app/desktop/qml/AnalysisViewer.qml
         app/desktop/qml/AudioEditor.qml
         app/desktop/qml/AudioWaveform.qml
         app/desktop/qml/AutomationCurve.qml

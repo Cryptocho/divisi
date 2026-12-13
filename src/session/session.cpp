@@ -1,0 +1,999 @@
+#include "session_internal.hpp"
+
+#include <divisi/commands.hpp>
+#include <divisi/demo.hpp>
+#include <divisi/engine.hpp>
+#include <divisi/live.hpp>
+#include <divisi/model.hpp>
+
+#include <algorithm>
+#include <exception>
+#include <limits>
+#include <sstream>
+#include <stdexcept>
+#include <atomic>
+#include <chrono>
+
+namespace divisi {
+namespace {
+
+struct GestureParameterSpec {
+    std::string unit;
+    double minimum{};
+    double maximum{};
+    std::string valueType;
+};
+
+[[nodiscard]] std::optional<GestureParameterSpec> parameterSpec(
+    const Project& project, const ParameterAddress& target) {
+    const auto* device = findDevice(project, target.deviceId);
+    if (!device) return std::nullopt;
+    for (const auto& kind : deviceCatalog()) {
+        if (kind.value("kind", std::string{}) != device->kind) continue;
+        for (const auto& parameter : kind.value("parameters", nlohmann::json::array())) {
+            if (parameter.value("key", std::string{}) == target.key) {
+                return GestureParameterSpec{
+                    parameter.value("unit", std::string{}),
+                    parameter.value("min", 0.0),
+                    parameter.value("max", 0.0),
+                    parameter.value("value_type", std::string{"continuous"}),
+                };
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+[[nodiscard]] bool validValue(std::string_view valueType, double minimum,
+                              double maximum, double value) noexcept {
+    if (!std::isfinite(value) || value < minimum || value > maximum) return false;
+    if ((valueType == "discrete" || valueType == "toggle") && std::floor(value) != value) return false;
+    return valueType != "toggle" || value == 0.0 || value == 1.0;
+}
+
+[[nodiscard]] bool validGestureValue(const GestureParameterSpec& spec, double value) noexcept {
+    return validValue(spec.valueType, spec.minimum, spec.maximum, value);
+}
+
+[[nodiscard]] SessionResult failure(std::string code, std::string message) {
+    SessionResult result;
+    result.code = std::move(code);
+    result.message = std::move(message);
+    return result;
+}
+
+[[nodiscard]] std::string exceptionMessage(const std::exception& error) {
+    return error.what();
+}
+
+[[nodiscard]] std::string freshProjectId() {
+    static std::atomic_uint64_t sequence{0};
+    const auto timestamp = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    return "project-" + std::to_string(timestamp) + "-" +
+           std::to_string(sequence.fetch_add(1, std::memory_order_relaxed));
+}
+
+} // namespace
+
+Session::Impl::Impl(Repository repo, SessionOptions sessionOptions)
+    : repository(std::make_unique<Repository>(std::move(repo))),
+      options(std::move(sessionOptions)), ownerThread(std::this_thread::get_id()) {
+    const auto metadata = repository->projectMetadata();
+    activeBranch = metadata.defaultBranch.empty() ? "main" : metadata.defaultBranch;
+    for (const auto& branch : repository->branches()) {
+        std::vector<RevisionInfo> ancestry;
+        auto current = branch.headRevision;
+        while (!current.empty()) {
+            try {
+                const auto revision = repository->revision(current);
+                ancestry.push_back(revision);
+                current = revision.parents.empty() ? std::string{} : revision.parents.front();
+            } catch (...) {
+                // Read metadata only; malformed ancestry cannot force snapshot materialization on open.
+                break;
+            }
+        }
+        std::reverse(ancestry.begin(), ancestry.end());
+        auto& undo = undoStacks[branch.name];
+        auto& redo = redoStacks[branch.name];
+        for (const auto& revision : ancestry) {
+            if (revision.branch != branch.name) continue;
+            if (revision.historyAction == "edit") {
+                if (revision.parents.empty()) continue;
+                undo.push_back(revision.id);
+                redo.clear();
+            } else if (revision.historyAction == "undo") {
+                const auto target = std::find(undo.begin(), undo.end(), revision.historyTarget);
+                if (target != undo.end()) {
+                    undo.erase(target);
+                    redo.push_back(revision.historyTarget);
+                }
+            } else if (revision.historyAction == "redo") {
+                const auto target = std::find(redo.begin(), redo.end(), revision.historyTarget);
+                if (target != redo.end()) {
+                    redo.erase(target);
+                    undo.push_back(revision.historyTarget);
+                }
+            }
+        }
+    }
+}
+
+void Session::Impl::requireOwnerThread() const {
+    if (std::this_thread::get_id() != ownerThread) {
+        throw std::runtime_error("Session must be used on its owning control thread");
+    }
+}
+
+bool Session::Impl::permitted(const ClientContext& client, Permission permission) const {
+    return client.trustedUser || client.permissions.contains(permission);
+}
+
+bool Session::Impl::canRead(const ClientContext& client, std::string_view branch) const {
+    if (client.trustedUser) return true;
+    if (!client.permissions.contains(Permission::readProject) &&
+        !client.permissions.contains(Permission::writeBranch) &&
+        !client.permissions.contains(Permission::writeMain) &&
+        !client.permissions.contains(Permission::createBranch)) return false;
+    if (client.readableBranches.contains(branch)) return true;
+    const auto owner = branchOwners.find(branch);
+    return owner != branchOwners.end() &&
+           (owner->second == client.clientId ||
+            (owner->second.empty() && client.permissions.contains(Permission::readProject)));
+}
+
+bool Session::Impl::canReadRevision(const ClientContext& client,
+                                    std::string_view targetRevision) const {
+    if (client.trustedUser) return true;
+    for (const auto& branch : repository->branches()) {
+        if (!canRead(client, branch.name)) continue;
+        auto current = branch.headRevision;
+        std::set<std::string, std::less<>> visited;
+        while (!current.empty() && visited.insert(current).second) {
+            if (current == targetRevision) return true;
+            try {
+                const auto info = repository->revision(current);
+                current = info.parents.empty() ? std::string{} : info.parents.front();
+            } catch (...) {
+                // A broken first-parent edge must not broaden a client's readable scope.
+                break;
+            }
+        }
+    }
+    return false;
+}
+
+bool Session::Impl::canWrite(const ClientContext& client, std::string_view branch) const {
+    if (client.trustedUser) return true;
+    if (branch == "main") {
+        return client.permissions.contains(Permission::writeMain) &&
+               (client.writableBranches.empty() || client.writableBranches.contains("main"));
+    }
+    if (client.writableBranches.contains(branch) &&
+        client.permissions.contains(Permission::writeBranch)) return true;
+    const auto owner = branchOwners.find(branch);
+    return owner != branchOwners.end() && owner->second == client.clientId &&
+           (client.permissions.contains(Permission::writeBranch) ||
+            client.permissions.contains(Permission::createBranch));
+}
+
+bool Session::Impl::canMerge(const ClientContext& client, std::string_view branch) const {
+    if (client.trustedUser) return true;
+    return client.permissions.contains(Permission::merge) &&
+           client.mergeTargets.contains(branch);
+}
+
+std::string Session::Impl::resolveBranch(std::string_view branch,
+                                         const ClientContext& client) const {
+    if (!branch.empty()) return std::string(branch);
+    if (!client.trustedUser) throw std::runtime_error("a branch must be specified for an untrusted client");
+    return activeBranch;
+}
+
+Project Session::Impl::loadAuthorized(const ClientContext& client,
+                                      std::string_view branch,
+                                      std::string_view revision) const {
+    if (!canRead(client, branch)) throw std::runtime_error("permission denied for branch read");
+    if (!revision.empty()) {
+        if (!canReadRevision(client, revision)) throw std::runtime_error("permission denied for revision read");
+        return repository->loadRevision(revision);
+    }
+    return repository->loadRevision(repository->head(branch).headRevision);
+}
+
+std::shared_ptr<const DecodedAssets> Session::Impl::loadAssets(
+    const Project& project, std::string* error) {
+    std::string key;
+    const auto append = [&key](std::string_view part) {
+        key += std::to_string(part.size());
+        key += ':';
+        key.append(part);
+        key += '|';
+    };
+    for (const auto& asset : project.assets) {
+        append(asset.id);
+        append(asset.contentHash);
+        append(asset.uri);
+        append(std::to_string(asset.sampleRate));
+        append(std::to_string(asset.channels));
+        append(std::to_string(asset.frames));
+    }
+    if (const auto found = decodedAssetCache.find(key); found != decodedAssetCache.end()) {
+        if (auto cached = found->second.lock()) return cached;
+    }
+    auto decoded = load_project_assets(project, repository->root());
+    if (!decoded) {
+        if (error) *error = decoded.error().message;
+        return {};
+    }
+    auto owned = std::make_shared<const DecodedAssets>(std::move(*decoded));
+    decodedAssetCache[key] = owned;
+    return owned;
+}
+
+std::optional<std::string> Session::Impl::compile(const Project& project) {
+    if (options.compileCandidate) {
+        try {
+            return options.compileCandidate(project);
+        } catch (const std::exception& error) {
+            return exceptionMessage(error);
+        } catch (...) {
+            return std::string("candidate compiler threw an unknown exception");
+        }
+    }
+    std::string assetError;
+    const auto decoded = loadAssets(project, &assetError);
+    if (!decoded) return std::string("project asset loading failed: ") + assetError;
+    const auto views = make_audio_asset_views(*decoded);
+    EngineCompileOptions options;
+    options.assets = views;
+    std::string error;
+    auto compiled = Engine::compile(project, {}, options, &error);
+    if (!compiled) return error.empty() ? std::optional<std::string>("engine compilation failed")
+                                        : std::optional<std::string>(std::move(error));
+    return std::nullopt;
+}
+
+std::string Session::Impl::newId(std::string_view prefix) {
+    const auto metadata = repository->projectMetadata();
+    return std::string(prefix) + "-" + metadata.projectId + "-" + std::to_string(nextId++);
+}
+
+std::string Session::Impl::author(const ClientContext& client) const {
+    if (!client.clientId.empty()) return client.clientId;
+    return client.trustedUser ? "user" : "client";
+}
+
+void Session::Impl::queueEvent(SessionEvent event) {
+    pendingEvents.push_back(std::move(event));
+}
+
+void Session::Impl::notifyPending() {
+    requireOwnerThread();
+    std::vector<SessionEvent> events;
+    std::vector<SessionObserver> sinks;
+    {
+        std::lock_guard lock(mutex);
+        events.swap(pendingEvents);
+        sinks.reserve(observers.size());
+        for (const auto& [id, observer] : observers) {
+            (void)id;
+            sinks.push_back(observer);
+        }
+    }
+    for (const auto& event : events) {
+        for (const auto& observer : sinks) {
+            try {
+                if (observer) observer(event);
+            } catch (...) {
+                // Observer failures cannot roll back a durable project operation.
+            }
+        }
+    }
+}
+
+void Session::Impl::publish(std::string_view branch, std::string_view revision,
+                            const Project& project) {
+    if (!options.live || branch != activeBranch) return;
+    std::string assetError;
+    const auto decoded = loadAssets(project, &assetError);
+    if (!decoded) {
+        queueEvent({SessionEventKind::requestFailed, {}, std::string(branch),
+                    std::string(revision), {}, {}, 0, "ASSET_LOAD_FAILED", assetError});
+        return;
+    }
+    auto immutable = std::make_shared<const Project>(project);
+    LiveCommittedSnapshot snapshot;
+    snapshot.project = std::move(immutable);
+    snapshot.branch = std::string(branch);
+    snapshot.revision = std::string(revision);
+    snapshot.compileOptions.assets = make_audio_asset_views(*decoded);
+    snapshot.compileOptions.assetOwner = decoded;
+    if (!options.live->publish_committed_snapshot(std::move(snapshot))) {
+        queueEvent({SessionEventKind::requestFailed, {}, std::string(branch),
+                    std::string(revision), {}, {}, 0, "LIVE_PUBLISH_REJECTED",
+                    "Live sink rejected the committed snapshot; durable history is unchanged"});
+    }
+}
+
+std::pair<std::string, std::uint64_t> Session::Impl::generationFor(
+    std::string_view branch, const ParameterAddress& target) const {
+    const auto address = formatParameterAddress(target);
+    const auto found = generations.find({std::string(branch), address});
+    return {address, found == generations.end() ? 0 : found->second};
+}
+
+bool Session::Impl::generationsMatch(const StagedTransaction& transaction,
+                                     std::string* conflictTarget) const {
+    for (const auto& [address, observed] : transaction.generations) {
+        const auto found = generations.find({transaction.branch, address});
+        const auto current = found == generations.end() ? 0 : found->second;
+        if (current != observed) {
+            if (conflictTarget) *conflictTarget = address;
+            return false;
+        }
+    }
+    return true;
+}
+
+SessionResult Session::Impl::commitCandidate(const ClientContext& client,
+                                             std::string_view branch,
+                                             std::string_view expectedHead,
+                                             Project candidate,
+                                             Project before,
+                                             std::string label,
+                                             std::vector<std::string> additionalParents,
+                                             bool recordUndo,
+                                             bool allowMerge,
+                                             std::string_view completingGesture,
+                                             std::string historyAction,
+                                             std::string historyTarget) {
+    if (!canWrite(client, branch) && !(allowMerge && canMerge(client, branch))) {
+        return failure("PERMISSION_DENIED", "client cannot write or merge into this branch");
+    }
+    const auto head = repository->head(branch);
+    if (head.headRevision != expectedHead) {
+        auto result = failure("STALE_REVISION", "branch head changed before commit");
+        result.branch = std::string(branch);
+        result.revisionId = head.headRevision;
+        return result;
+    }
+    const auto controlValidation = validate(candidate);
+    if (!controlValidation.ok()) {
+        auto result = failure("INVALID_EDIT", "candidate failed project validation");
+        result.branch = std::string(branch);
+        return result;
+    }
+    if (const auto compileError = compile(candidate)) {
+        const bool unresolved = compileError->find("asset loading failed") != std::string::npos;
+        auto result = failure(unresolved ? "UNRESOLVED_DEPENDENCY" : "INVALID_EDIT",
+                              "candidate failed engine compilation: " + *compileError);
+        result.branch = std::string(branch);
+        return result;
+    }
+
+    std::vector<std::string> conflictingGestures;
+    for (const auto& [token, gesture] : gestures) {
+        if (gesture.branch != branch || token == completingGesture) continue;
+        const auto* previousValue = findParameter(before, gesture.target);
+        const auto* candidateValue = findParameter(candidate, gesture.target);
+        if (!previousValue || *previousValue != gesture.startValue ||
+            !candidateValue || *candidateValue != gesture.startValue) {
+            conflictingGestures.push_back(token);
+        }
+    }
+
+    if (!conflictingGestures.empty() && !client.trustedUser) {
+        const auto& gesture = gestures.at(conflictingGestures.front());
+        auto result = failure("HUMAN_OVERRIDE",
+                              "remote edit conflicts with an active human gesture; the branch was not changed");
+        result.branch = std::string(branch);
+        result.revisionId = std::string(expectedHead);
+        result.target = gesture.formattedTarget;
+        result.gestureToken = gesture.token;
+        result.generation = gesture.generation;
+        return result;
+    }
+    for (const auto& token : conflictingGestures) {
+        const auto active = gestures.find(token);
+        if (active == gestures.end()) continue;
+        const auto gesture = active->second;
+        const auto* previousValue = findParameter(before, gesture.target);
+        const double restoreValue = previousValue ? *previousValue : gesture.startValue;
+        if (options.live && !options.live->parameter_gesture_cancel(
+                LiveParameterGesture{{gesture.branch, gesture.target}, gesture.generation,
+                                     restoreValue, liveFrameNow})) {
+            auto result = failure("HUMAN_OVERRIDE",
+                                  "target conflict could not be cleared in Live; retry or cancel the gesture");
+            result.branch = std::string(branch);
+            result.revisionId = std::string(expectedHead);
+            result.gestureToken = gesture.token;
+            result.generation = gesture.generation;
+            return result;
+        }
+        queueEvent({SessionEventKind::gestureCancelled, client.clientId, gesture.branch,
+                    std::string(expectedHead), {}, gesture.formattedTarget, gesture.generation,
+                    "HUMAN_OVERRIDE", "gesture was cancelled before its target changed"});
+        gestures.erase(active);
+    }
+
+    candidate.revisionId.clear();
+    candidate.parentRevisionId = std::string(expectedHead);
+    const auto committed = repository->commit(branch, expectedHead, std::move(candidate),
+        CommitInfo{author(client), std::move(label), std::move(additionalParents),
+                   std::move(historyAction), std::move(historyTarget)});
+    for (auto& [token, gesture] : gestures) {
+        (void)token;
+        if (gesture.branch == branch) gesture.baseRevision = committed.id;
+    }
+    if (recordUndo) {
+        undoStacks[std::string(branch)].push_back(committed.id);
+        redoStacks[std::string(branch)].clear();
+    }
+    if (options.live && branch == activeBranch) {
+        const auto committedProject = repository->loadRevision(committed.id);
+        publish(branch, committed.id, committedProject);
+    }
+    queueEvent({SessionEventKind::revisionCommitted, client.clientId,
+                std::string(branch), committed.id, {}, {}, 0, {}, {}});
+
+    SessionResult result;
+    result.ok = true;
+    result.branch = std::string(branch);
+    result.revisionId = committed.id;
+    result.transactionId = newId("commit");
+    return result;
+}
+
+std::unique_ptr<Session> Session::createNew(const std::filesystem::path& root,
+                                            Project initialProject,
+                                            SessionOptions options) {
+    if (initialProject.id.empty()) initialProject.id = freshProjectId();
+    if (initialProject.name.empty()) initialProject.name = "Untitled";
+    initialProject.revisionId.clear();
+    initialProject.parentRevisionId.clear();
+    if (initialProject.tracks.empty()) {
+        Track master;
+        master.id = "master-" + initialProject.id;
+        master.name = "Master";
+        master.kind = TrackKind::master;
+        master.order = 0;
+        initialProject.tracks.push_back(std::move(master));
+    }
+    if (!validate(initialProject).ok()) throw std::invalid_argument("initial project is invalid");
+    auto repository = Repository::create(root, std::move(initialProject));
+    auto session = std::unique_ptr<Session>(new Session(std::make_unique<Impl>(std::move(repository),
+                                                                               std::move(options))));
+    const auto head = session->impl_->repository->head(session->impl_->activeBranch);
+    if (session->impl_->options.live) {
+        const auto project = session->impl_->repository->loadRevision(head.headRevision);
+        session->impl_->publish(session->impl_->activeBranch, head.headRevision, project);
+    }
+    session->impl_->queueEvent({SessionEventKind::projectOpened, "user",
+                                session->impl_->activeBranch, head.headRevision, {}, {}, 0, {}, {}});
+    session->impl_->notifyPending();
+    return session;
+}
+
+std::unique_ptr<Session> Session::createDemo(const std::filesystem::path& root,
+                                             SessionOptions options) {
+    return createNew(root, make_demo_project(), std::move(options));
+}
+
+std::unique_ptr<Session> Session::open(const std::filesystem::path& root,
+                                       SessionOptions options) {
+    auto repository = Repository::open(root);
+    auto session = std::unique_ptr<Session>(new Session(std::make_unique<Impl>(std::move(repository),
+                                                                               std::move(options))));
+    const auto head = session->impl_->repository->head(session->impl_->activeBranch);
+    if (session->impl_->options.live) {
+        const auto project = session->impl_->repository->loadRevision(head.headRevision);
+        if (!validate(project).ok()) throw std::runtime_error("repository head contains an invalid project");
+        session->impl_->publish(session->impl_->activeBranch, head.headRevision, project);
+    }
+    session->impl_->queueEvent({SessionEventKind::projectOpened, "user",
+                                session->impl_->activeBranch, head.headRevision, {}, {}, 0, {}, {}});
+    session->impl_->notifyPending();
+    return session;
+}
+
+Session::Session(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {}
+Session::Session(Session&&) noexcept = default;
+Session& Session::operator=(Session&&) noexcept = default;
+Session::~Session() = default;
+
+Project Session::snapshot(const ClientContext& client, std::string_view branch,
+                          std::string_view revision) const {
+    impl_->requireOwnerThread();
+    const auto name = impl_->resolveBranch(branch, client);
+    return impl_->loadAuthorized(client, name, revision);
+}
+
+std::string Session::snapshotJson(const ClientContext& client, std::string_view branch,
+                                  std::string_view revision) const {
+    return encodeProject(snapshot(client, branch, revision));
+}
+
+SessionState Session::state(const ClientContext& client) const {
+    impl_->requireOwnerThread();
+    const auto branch = impl_->resolveBranch({}, client);
+    if (!impl_->canRead(client, branch)) throw std::runtime_error("permission denied for branch state");
+    const auto metadata = impl_->repository->projectMetadata();
+    const auto head = impl_->repository->head(branch);
+    SessionState state;
+    state.projectRoot = impl_->repository->root();
+    state.assetRoot = state.projectRoot / "assets";
+    state.projectId = metadata.projectId;
+    state.projectName = metadata.name;
+    state.activeBranch = branch;
+    state.headRevision = head.headRevision;
+    state.currentRevision = head.headRevision;
+    state.dirty = std::any_of(impl_->gestures.begin(), impl_->gestures.end(),
+        [&](const auto& entry) { return entry.second.branch == branch; });
+    return state;
+}
+
+std::filesystem::path Session::projectRoot() const {
+    impl_->requireOwnerThread();
+    return impl_->repository->root();
+}
+
+std::filesystem::path Session::assetRoot() const {
+    impl_->requireOwnerThread();
+    return impl_->repository->root() / "assets";
+}
+
+std::vector<BranchSnapshot> Session::branches(const ClientContext& client) const {
+    impl_->requireOwnerThread();
+    std::vector<BranchSnapshot> result;
+    for (const auto& branch : impl_->repository->branches()) {
+        if (!impl_->canRead(client, branch.name)) continue;
+        result.push_back({branch.name, branch.headRevision, branch.author, branch.createdAtUnixMs});
+    }
+    return result;
+}
+
+nlohmann::json Session::diff(const ClientContext& client, std::string_view branch,
+                             std::string_view baseRevision,
+                             std::string_view candidateRevision,
+                             std::size_t offset, std::size_t limit) const {
+    impl_->requireOwnerThread();
+    if (limit > 1000) throw std::invalid_argument("diff page limit exceeds 1000");
+    auto before = impl_->loadAuthorized(client, branch, baseRevision);
+    auto after = impl_->loadAuthorized(client, branch, candidateRevision);
+    const auto page = history::diffPage(before, after, offset, limit);
+    nlohmann::json changes = nlohmann::json::array();
+    for (const auto& change : page.changes) {
+        changes.push_back({
+            {"selector", history::selectorToJson(change.selector)},
+            {"before", change.before ? *change.before : nlohmann::json(nullptr)},
+            {"after", change.after ? *change.after : nlohmann::json(nullptr)},
+        });
+    }
+    return {
+        {"branch", std::string(branch)},
+        {"base_revision", std::string(baseRevision)},
+        {"candidate_revision", std::string(candidateRevision)},
+        {"offset", page.offset},
+        {"total", page.total},
+        {"has_more", page.hasMore()},
+        {"changes", std::move(changes)},
+    };
+}
+
+bool Session::canUndo(const ClientContext& client, std::string_view branch) const {
+    impl_->requireOwnerThread();
+    try {
+        const auto selected = impl_->resolveBranch(branch, client);
+        const auto found = impl_->undoStacks.find(selected);
+        return impl_->canWrite(client, selected) &&
+               found != impl_->undoStacks.end() && !found->second.empty();
+    } catch (...) {
+        return false;
+    }
+}
+
+bool Session::canRedo(const ClientContext& client, std::string_view branch) const {
+    impl_->requireOwnerThread();
+    try {
+        const auto selected = impl_->resolveBranch(branch, client);
+        const auto found = impl_->redoStacks.find(selected);
+        return impl_->canWrite(client, selected) &&
+               found != impl_->redoStacks.end() && !found->second.empty();
+    } catch (...) {
+        return false;
+    }
+}
+
+SessionResult Session::selectBranch(std::string_view branch, const ClientContext& client) {
+    impl_->requireOwnerThread();
+    SessionResult result;
+    try {
+        if (!client.trustedUser) return failure("PERMISSION_DENIED", "only trusted Studio may change the active view branch");
+        const auto head = impl_->repository->head(branch);
+        impl_->activeBranch = std::string(branch);
+        const auto project = impl_->repository->loadRevision(head.headRevision);
+        impl_->publish(branch, head.headRevision, project);
+        result.ok = true;
+        result.branch = std::string(branch);
+        result.revisionId = head.headRevision;
+        impl_->queueEvent({SessionEventKind::branchChanged, client.clientId,
+                           std::string(branch), head.headRevision, {}, {}, 0, {}, {}});
+    } catch (const std::exception& error) {
+        result = failure("NOT_FOUND", error.what());
+    }
+    impl_->notifyPending();
+    return result;
+}
+
+SessionResult Session::save(const ClientContext& client) {
+    impl_->requireOwnerThread();
+    try {
+        const auto branch = impl_->resolveBranch({}, client);
+        if (!impl_->canRead(client, branch)) return failure("PERMISSION_DENIED", "client cannot read this branch");
+        SessionResult result;
+        result.ok = true;
+        result.branch = branch;
+        result.revisionId = impl_->repository->head(branch).headRevision;
+        result.message = "all committed project state is already durable";
+        return result;
+    } catch (const std::exception& error) {
+        return failure("PERMISSION_DENIED", error.what());
+    }
+}
+
+SessionResult Session::saveAs(const std::filesystem::path& destination,
+                              const ClientContext& client) {
+    (void)destination;
+    impl_->requireOwnerThread();
+    if (!client.trustedUser && !impl_->permitted(client, Permission::writeMain)) {
+        return failure("PERMISSION_DENIED", "Save As requires trusted-user permission");
+    }
+    return failure("UNSUPPORTED", "Save As requires Journal history-and-asset-preserving copy support");
+}
+
+SubscriptionId Session::subscribe(SessionObserver observer) {
+    impl_->requireOwnerThread();
+    std::lock_guard lock(impl_->mutex);
+    const auto id = impl_->nextSubscription++;
+    impl_->observers.emplace(id, std::move(observer));
+    return id;
+}
+
+void Session::unsubscribe(SubscriptionId id) {
+    impl_->requireOwnerThread();
+    std::lock_guard lock(impl_->mutex);
+    impl_->observers.erase(id);
+}
+
+SessionResult Session::releaseClient(std::string_view clientId) {
+    impl_->requireOwnerThread();
+    SessionResult result;
+    result.ok = true;
+    for (auto it = impl_->gestures.begin(); it != impl_->gestures.end();) {
+        const auto gesture = it->second;
+        if (gesture.clientId != clientId) {
+            ++it;
+            continue;
+        }
+        const auto head = impl_->repository->head(gesture.branch);
+        const auto latest = impl_->repository->loadRevision(head.headRevision);
+        const auto* currentValue = findParameter(latest, gesture.target);
+        const bool changed = !currentValue || *currentValue != gesture.startValue;
+        const double restoreValue = currentValue ? *currentValue : gesture.startValue;
+        const bool liveCancelled = !impl_->options.live || impl_->options.live->parameter_gesture_cancel(
+            LiveParameterGesture{{gesture.branch, gesture.target}, gesture.generation,
+                                 restoreValue, liveFrameNow});
+        if (!liveCancelled && !changed) {
+            result = failure("LIVE_REJECTED", "Live could not release a disconnected client's gesture");
+            ++it;
+            continue;
+        }
+        if (!liveCancelled) {
+            result = failure("LIVE_REJECTED", "Session cleared the disconnected gesture but Live rejected restoration");
+        }
+        impl_->queueEvent({SessionEventKind::gestureCancelled, std::string(clientId),
+                           gesture.branch, head.headRevision, {},
+                           formatParameterAddress(gesture.target), gesture.generation, {}, {}});
+        it = impl_->gestures.erase(it);
+    }
+    impl_->notifyPending();
+    return result;
+}
+
+std::pair<GestureToken, SessionResult> Session::beginGesture(
+    const ClientContext& client, std::string_view branchName,
+    const ParameterAddress& target, double initialValue) {
+    impl_->requireOwnerThread();
+    GestureToken token;
+    SessionResult result;
+    try {
+        const auto branch = impl_->resolveBranch(branchName, client);
+        if (!impl_->canWrite(client, branch)) return {{}, failure("PERMISSION_DENIED", "client cannot gesture this branch")};
+        if (!std::isfinite(initialValue)) return {{}, failure("INVALID_EDIT", "gesture value must be finite")};
+        const auto address = formatParameterAddress(target);
+        auto project = impl_->loadAuthorized(client, branch);
+        const auto* parameter = findParameter(project, target);
+        if (!parameter) return {{}, failure("INVALID_EDIT", "gesture target does not exist")};
+        const auto spec = parameterSpec(project, target);
+        if (!spec) return {{}, failure("CAPABILITY_MISSING", "gesture target has no declared physical unit")};
+        if (!validGestureValue(*spec, initialValue)) {
+            return {{}, failure("INVALID_EDIT", "initial gesture value is outside the target's valid range")};
+        }
+        for (const auto& [id, active] : impl_->gestures) {
+            if (active.branch == branch && active.target == target) {
+                return {{}, failure("HUMAN_OVERRIDE", "target already has an active gesture")};
+            }
+        }
+        const auto revision = project.revisionId;
+        auto generation = ++impl_->nextGeneration;
+        auto previous = impl_->generations.find({branch, address});
+        if (previous != impl_->generations.end() && generation <= previous->second) {
+            generation = previous->second + 1;
+            impl_->nextGeneration = generation;
+        }
+        if (impl_->options.live) {
+            const LiveParameterTarget liveTarget{branch, target};
+            if (!impl_->options.live->invalidate_agent_target(liveTarget, generation)) {
+                return {{}, failure("LIVE_REJECTED", "Live rejected the parameter generation claim")};
+            }
+            if (!impl_->options.live->parameter_gesture_begin(
+                    LiveParameterGesture{liveTarget, generation, initialValue, liveFrameNow})) {
+                return {{}, failure("LIVE_REJECTED", "Live rejected the gesture begin event")};
+            }
+        }
+        impl_->generations[{branch, address}] = generation;
+        token.value = impl_->newId("gesture");
+        token.generation = generation;
+        impl_->gestures.emplace(token.value, Impl::Gesture{token.value, client.clientId,
+            branch, target, address, generation, *parameter, initialValue, spec->unit,
+            spec->minimum, spec->maximum, spec->valueType, revision});
+        result.ok = true;
+        result.branch = branch;
+        result.revisionId = revision;
+        result.gestureToken = token.value;
+        result.generation = generation;
+        impl_->queueEvent({SessionEventKind::gestureBegan, client.clientId, branch,
+                           revision, {}, address, generation, {}, {}});
+    } catch (const std::exception& error) {
+        result = failure("INVALID_REQUEST", error.what());
+    }
+    impl_->notifyPending();
+    return {std::move(token), std::move(result)};
+}
+
+SessionResult Session::changeGesture(const ClientContext& client, std::string_view token,
+                                     double value) {
+    impl_->requireOwnerThread();
+    const auto found = impl_->gestures.find(token);
+    if (found == impl_->gestures.end()) return failure("NOT_FOUND", "gesture token is not active");
+    auto& gesture = found->second;
+    if (gesture.clientId != client.clientId && !client.trustedUser) {
+        return failure("PERMISSION_DENIED", "gesture belongs to another client");
+    }
+    if (!impl_->canWrite(client, gesture.branch)) return failure("PERMISSION_DENIED", "client cannot write this branch");
+    if (!validValue(gesture.valueType, gesture.minimum, gesture.maximum, value)) {
+        return failure("INVALID_EDIT", "gesture value is outside the target's valid range");
+    }
+    if (impl_->options.live && !impl_->options.live->parameter_gesture_change(
+            LiveParameterGesture{{gesture.branch, gesture.target}, gesture.generation, value, liveFrameNow})) {
+        return failure("LIVE_REJECTED", "Live rejected the gesture preview");
+    }
+    gesture.value = value;
+    SessionResult result;
+    result.ok = true;
+    result.branch = gesture.branch;
+    result.revisionId = gesture.baseRevision;
+    result.gestureToken = gesture.token;
+    result.generation = gesture.generation;
+    impl_->queueEvent({SessionEventKind::gestureChanged, client.clientId, gesture.branch,
+                       gesture.baseRevision, {}, gesture.formattedTarget,
+                       gesture.generation, {}, {}});
+    impl_->notifyPending();
+    return result;
+}
+
+SessionResult Session::cancelGesture(const ClientContext& client, std::string_view token) {
+    impl_->requireOwnerThread();
+    const auto found = impl_->gestures.find(token);
+    if (found == impl_->gestures.end()) return failure("NOT_FOUND", "gesture token is not active");
+    const auto gesture = found->second;
+    if (gesture.clientId != client.clientId && !client.trustedUser) {
+        return failure("PERMISSION_DENIED", "gesture belongs to another client");
+    }
+    const auto head = impl_->repository->head(gesture.branch);
+    const auto latest = impl_->repository->loadRevision(head.headRevision);
+    const auto* currentValue = findParameter(latest, gesture.target);
+    const bool changedSinceBegin = !currentValue || *currentValue != gesture.startValue;
+    const double restoreValue = currentValue ? *currentValue : gesture.startValue;
+    const bool liveCancelled = !impl_->options.live || impl_->options.live->parameter_gesture_cancel(
+        LiveParameterGesture{{gesture.branch, gesture.target}, gesture.generation,
+                             restoreValue, liveFrameNow});
+    if (!liveCancelled && !changedSinceBegin) {
+        return failure("LIVE_REJECTED", "Live rejected cancellation; retry to release the active gesture");
+    }
+    impl_->gestures.erase(found);
+    SessionResult result;
+    result.ok = true;
+    result.branch = gesture.branch;
+    result.revisionId = head.headRevision;
+    result.gestureToken = gesture.token;
+    result.generation = gesture.generation;
+    if (!liveCancelled) {
+        result.code = "LIVE_REJECTED";
+        result.message = "Session lease cleared after a target conflict; Live rejected restoration";
+        impl_->queueEvent({SessionEventKind::requestFailed, client.clientId, gesture.branch,
+                           head.headRevision, {}, formatParameterAddress(gesture.target),
+                           gesture.generation, result.code, result.message});
+    } else if (changedSinceBegin) {
+        result.message = "gesture cancelled and restored to the latest committed target value";
+    }
+    impl_->queueEvent({SessionEventKind::gestureCancelled, client.clientId, gesture.branch,
+                       head.headRevision, {}, formatParameterAddress(gesture.target),
+                       gesture.generation, {}, {}});
+    impl_->notifyPending();
+    return result;
+}
+
+SessionResult Session::endGesture(const ClientContext& client, std::string_view token,
+                                 std::string label) {
+    impl_->requireOwnerThread();
+    const auto found = impl_->gestures.find(token);
+    if (found == impl_->gestures.end()) return failure("NOT_FOUND", "gesture token is not active");
+    const auto gesture = found->second;
+    if (gesture.clientId != client.clientId && !client.trustedUser) {
+        return failure("PERMISSION_DENIED", "gesture belongs to another client");
+    }
+    if (!impl_->canWrite(client, gesture.branch)) return failure("PERMISSION_DENIED", "client cannot write this branch");
+    const auto headRevision = gesture.baseRevision;
+    auto before = impl_->repository->loadRevision(headRevision);
+    const auto* currentValue = findParameter(before, gesture.target);
+    if (!currentValue || *currentValue != gesture.startValue) {
+        const double restoreValue = currentValue ? *currentValue : gesture.startValue;
+        const bool liveCancelled = !impl_->options.live || impl_->options.live->parameter_gesture_cancel(
+            LiveParameterGesture{{gesture.branch, gesture.target}, gesture.generation,
+                                 restoreValue, liveFrameNow});
+        impl_->gestures.erase(found);
+        impl_->queueEvent({SessionEventKind::gestureCancelled, client.clientId, gesture.branch,
+                           headRevision, {}, gesture.formattedTarget,
+                           gesture.generation, "HUMAN_OVERRIDE", "gesture target changed or disappeared"});
+        if (!liveCancelled) impl_->queueEvent({SessionEventKind::requestFailed, client.clientId,
+            gesture.branch, headRevision, {}, gesture.formattedTarget,
+            gesture.generation, "LIVE_REJECTED", "Live did not accept gesture cleanup"});
+        auto conflict = failure("HUMAN_OVERRIDE", currentValue
+            ? "gesture target changed during the drag; the lease was released"
+            : "gesture target was removed during the drag; the lease was released");
+        conflict.branch = gesture.branch;
+        conflict.revisionId = headRevision;
+        conflict.gestureToken = gesture.token;
+        conflict.generation = gesture.generation;
+        impl_->notifyPending();
+        return conflict;
+    }
+    if (*currentValue == gesture.value) {
+        const bool liveEnded = !impl_->options.live || impl_->options.live->parameter_gesture_end(
+            LiveParameterGesture{{gesture.branch, gesture.target}, gesture.generation,
+                                 gesture.value, liveFrameNow});
+        impl_->gestures.erase(found);
+        SessionResult noOp;
+        noOp.ok = true;
+        noOp.branch = gesture.branch;
+        noOp.revisionId = headRevision;
+        noOp.gestureToken = gesture.token;
+        noOp.generation = gesture.generation;
+        noOp.message = "gesture ended without a project change";
+        if (!liveEnded) {
+            noOp.code = "LIVE_REJECTED";
+            noOp.message = "no-op gesture ended, but Live rejected its final control event";
+            impl_->queueEvent({SessionEventKind::requestFailed, client.clientId, gesture.branch,
+                               headRevision, {}, gesture.formattedTarget,
+                               gesture.generation, noOp.code, noOp.message});
+        }
+        impl_->queueEvent({SessionEventKind::gestureEnded, client.clientId, gesture.branch,
+                           headRevision, {}, gesture.formattedTarget, gesture.generation, {}, {}});
+        impl_->notifyPending();
+        return noOp;
+    }
+    const nlohmann::json operation = {
+        {"op", "parameter.set"}, {"target", gesture.formattedTarget},
+        {"value", gesture.value}, {"unit", gesture.unit},
+    };
+    auto applied = applyOperations(before, nlohmann::json::array({operation}));
+    if (!applied.ok()) return failure("INVALID_EDIT", "gesture value failed parameter validation");
+    auto candidate = std::move(*applied.candidate);
+    auto result = impl_->commitCandidate(client, gesture.branch, headRevision,
+                                         std::move(candidate), before, std::move(label),
+                                         {}, true, false, gesture.token);
+    if (!result.ok) return result;
+
+    const bool liveEnded = !impl_->options.live || impl_->options.live->parameter_gesture_end(
+        LiveParameterGesture{{gesture.branch, gesture.target}, gesture.generation,
+                             gesture.value, liveFrameNow});
+    impl_->gestures.erase(found);
+    result.gestureToken = gesture.token;
+    result.generation = gesture.generation;
+    if (!liveEnded) {
+        result.code = "LIVE_REJECTED";
+        result.message = "gesture transaction committed, but Live rejected the final control event";
+        impl_->queueEvent({SessionEventKind::requestFailed, client.clientId, gesture.branch,
+                           result.revisionId, result.transactionId, gesture.formattedTarget,
+                           gesture.generation, result.code, result.message});
+    }
+    impl_->queueEvent({SessionEventKind::gestureEnded, client.clientId, gesture.branch,
+                       result.revisionId, result.transactionId, gesture.formattedTarget,
+                       gesture.generation, {}, {}});
+    impl_->notifyPending();
+    return result;
+}
+
+SessionResult Session::undo(const ClientContext& client, std::string_view branch) {
+    impl_->requireOwnerThread();
+    SessionResult result;
+    try {
+        const auto selected = impl_->resolveBranch(branch, client);
+        result = impl_->undoOrRedo(client, selected, false);
+    } catch (const std::exception& error) {
+        result = failure("INVALID_REQUEST", error.what());
+    }
+    impl_->notifyPending();
+    return result;
+}
+
+SessionResult Session::redo(const ClientContext& client, std::string_view branch) {
+    impl_->requireOwnerThread();
+    SessionResult result;
+    try {
+        const auto selected = impl_->resolveBranch(branch, client);
+        result = impl_->undoOrRedo(client, selected, true);
+    } catch (const std::exception& error) {
+        result = failure("INVALID_REQUEST", error.what());
+    }
+    impl_->notifyPending();
+    return result;
+}
+
+SessionResult Session::Impl::undoOrRedo(const ClientContext& client,
+                                        std::string_view branch, bool isRedo) {
+    if (!canWrite(client, branch)) return failure("PERMISSION_DENIED", "client cannot write this branch");
+    const auto head = repository->head(branch);
+    auto& sourceStack = isRedo ? redoStacks[std::string(branch)] : undoStacks[std::string(branch)];
+    auto& destinationStack = isRedo ? undoStacks[std::string(branch)] : redoStacks[std::string(branch)];
+    if (sourceStack.empty()) return failure(isRedo ? "NOTHING_TO_REDO" : "NOTHING_TO_UNDO",
+                                            isRedo ? "no transaction is available to redo" : "no transaction is available to undo");
+    const auto editRevisionId = sourceStack.back();
+    const auto editRevision = repository->revision(editRevisionId);
+    if (editRevision.historyAction != "edit" || editRevision.parents.empty()) {
+        return failure("UNDO_HISTORY_INVALID", "history target is not a reversible edit revision");
+    }
+    const auto before = repository->loadRevision(editRevision.parents.front());
+    const auto after = repository->loadRevision(editRevisionId);
+    auto current = repository->loadRevision(head.headRevision);
+    auto merged = isRedo ? history::forward(current, before, after)
+                         : history::reverse(current, before, after);
+    if (!merged.ok()) {
+        nlohmann::json data = nlohmann::json::object();
+        data["conflicts"] = nlohmann::json::array();
+        for (const auto& conflict : merged.conflicts) {
+            data["conflicts"].push_back({{"selector", history::selectorToJson(conflict.selector)},
+                                         {"reason", conflict.reason}});
+        }
+        data["errors"] = nlohmann::json::array();
+        for (const auto& error : merged.errors) {
+            data["errors"].push_back({{"selector", history::selectorToJson(error.selector)},
+                                      {"code", error.code}, {"message", error.message}});
+        }
+        return failure("UNDO_CONFLICT", data.dump());
+    }
+    auto commit = commitCandidate(client, branch, head.headRevision, std::move(merged.project),
+                                  std::move(current),
+                                  std::string(isRedo ? "Redo " : "Undo ") + editRevision.label,
+                                  {}, false, false, {},
+                                  isRedo ? "redo" : "undo", editRevisionId);
+    if (!commit.ok) return commit;
+    sourceStack.pop_back();
+    destinationStack.push_back(editRevisionId);
+    return commit;
+}
+
+} // namespace divisi

@@ -63,3 +63,34 @@ TEST_CASE("CLI rejects partial, duplicate, out-of-range and overflowing options"
     CHECK_FALSE(parse({"play", "--loop", "--loop"}));
     CHECK_FALSE(parse({"render", "-o", "out.wav", "--loop"}));
 }
+
+TEST_CASE("CLI resolves durable projects by a single branch or immutable revision") {
+    const auto snapshot = parse({"snapshot", "--project", "测试/词曲.divisi/", "--branch", "candidate"});
+    REQUIRE(snapshot);
+    CHECK(snapshot->command == Command::snapshot);
+    CHECK(snapshot->project == "测试/词曲.divisi/");
+    CHECK(snapshot->branch == "candidate");
+    CHECK_FALSE(snapshot->frameCount);
+    const auto render = parse({"render", "--project", "song.divisi", "--revision", "abc",
+                               "--frames", "2048", "--out", "片段.wav"});
+    REQUIRE(render);
+    CHECK(render->revision == "abc");
+    CHECK_FALSE(parse({"snapshot"}));
+    CHECK_FALSE(parse({"snapshot", "--project", "song.json", "--branch", "main"}));
+    CHECK_FALSE(parse({"snapshot", "--project", "song.divisi", "--branch", "x", "--revision", "abc"}));
+    CHECK_FALSE(parse({"snapshot", "--project", "song.divisi", "--frames", "1"}));
+    CHECK_FALSE(parse({"play", "--variant", "dry", "--branch", "main"}));
+    CHECK_FALSE(parse({"play", "--project", "song.divisi/"}));
+    CHECK_FALSE(is_repository_path(".divisi"));
+    CHECK_FALSE(is_repository_path("/"));
+}
+
+TEST_CASE("CLI Agent and MCP flags are left for the shared SDK parser") {
+    const auto agent = parse({"agent", "--socket", "/tmp/path.sock", "request",
+                              "inspect", "--params", R"({"中文":"工程"})"});
+    REQUIRE(agent);
+    CHECK(agent->command == Command::agent);
+    const auto mcp = parse({"mcp", "--socket", "/tmp/path.sock"});
+    REQUIRE(mcp);
+    CHECK(mcp->command == Command::mcp);
+}

@@ -6,6 +6,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -614,5 +615,302 @@ TEST_CASE("normal sends route topologically as additional parallel paths") {
     for (std::size_t index = 0; index < source.size(); ++index) {
         CHECK(left[index] == doctest::Approx(source[index].l * 1.5F).epsilon(1.0e-6));
         CHECK(right[index] == doctest::Approx(source[index].r * 1.5F).epsilon(1.0e-6));
+    }
+}
+TEST_CASE("live parameter overrides release to automation across call order, loops and preroll") {
+    Project project = makeSynthProject(120.0,
+        {makeNote("gesture.note", MusicalTime{0, 1}, MusicalTime{8, 1})});
+    Device filter;
+    filter.id = "gesture.filter";
+    filter.kind = "filter";
+    filter.parameters = {{"cutoff", 12'000.0}};
+    project.devices.push_back(filter);
+    project.tracks[1].deviceIds.push_back(filter.id);
+    Automation automation;
+    automation.id = "gesture.cutoff.automation";
+    automation.target = {filter.id, "cutoff"};
+    automation.interpolation = "linear";
+    automation.points = {{MusicalTime{0, 1}, 12'000.0, {}},
+                         {MusicalTime{4, 1}, 6'000.0, {}}};
+    project.automation.push_back(std::move(automation));
+
+    const auto automationAt = [](std::uint64_t frame) {
+        return 12'000.0 - 6'000.0 * static_cast<double>(frame) / 96'000.0;
+    };
+    EngineConfig config;
+    config.maxFrames = 256;
+    config.controlEventCapacity = 16;
+    auto engine = Engine::compile(project, config);
+    REQUIRE(engine);
+    const ParameterHandle cutoff = engine->find_parameter("gesture.filter", "cutoff");
+    REQUIRE(cutoff);
+
+    // An earlier cancel invalidates a previously queued far-future value for this handle.
+    REQUIRE(engine->enqueue_parameter(cutoff, 300, 7'000.0));
+    REQUIRE(engine->enqueue_parameter(cutoff, 100, 9'000.0));
+    REQUIRE(engine->enqueue_release_override(cutoff, 200));
+    (void)render(*engine, 101, 256);
+    CHECK(engine->parameter_target(cutoff) == doctest::Approx(9'000.0));
+    (void)render(*engine, 100, 256);
+    CHECK(std::abs(engine->parameter_target(cutoff) - automationAt(200)) < 0.1);
+    (void)render(*engine, 100, 256);
+    CHECK(std::abs(engine->parameter_target(cutoff) - automationAt(300)) < 0.1);
+
+    // Same-frame call order is honored: release-then-value ends overridden; value-then-release restores.
+    REQUIRE(engine->enqueue_release_override(cutoff, 400));
+    REQUIRE(engine->enqueue_parameter(cutoff, 400, 9'000.0));
+    (void)render(*engine, 100, 256);
+    CHECK(engine->parameter_target(cutoff) == doctest::Approx(9'000.0));
+    REQUIRE(engine->enqueue_parameter(cutoff, 500, 8'000.0));
+    REQUIRE(engine->enqueue_release_override(cutoff, 500));
+    (void)render(*engine, 100, 256);
+    CHECK(std::abs(engine->parameter_target(cutoff) - automationAt(500)) < 0.1);
+
+    // Gesture state survives a timeline loop, while an older queued sample cannot revive after cancel.
+    REQUIRE(engine->set_loop({0, 5003, LoopMode::restartFromPreRoll}));
+    REQUIRE(engine->enqueue_parameter(cutoff, 6000, 7'000.0));
+    REQUIRE(engine->enqueue_parameter(cutoff, 800, 9'000.0));
+    REQUIRE(engine->enqueue_release_override(cutoff, 5500));
+    (void)render(*engine, 299, 256);
+    (void)render(*engine, 1, 256);
+    CHECK(engine->parameter_target(cutoff) == doctest::Approx(9'000.0));
+    (void)render(*engine, 4700, 256);
+    CHECK(engine->frame_position() == 498);
+    CHECK(engine->monotonic_frame_position() == 5501);
+    CHECK(std::abs(engine->parameter_target(cutoff) - automationAt(497)) < 0.1);
+    (void)render(*engine, 500, 256);
+    CHECK(engine->frame_position() == 998);
+    CHECK(engine->monotonic_frame_position() == 6001);
+    CHECK(std::abs(engine->parameter_target(cutoff) - automationAt(997)) < 0.1);
+
+    // Seeking preserves emitted-frame time but drops controls from the prior control epoch.
+    REQUIRE(engine->enqueue_parameter(cutoff, 6006, 7'000.0));
+    REQUIRE(engine->seek(200));
+    CHECK(engine->frame_position() == 200);
+    CHECK(engine->monotonic_frame_position() == 6001);
+    (void)render(*engine, 6, 256);
+    CHECK(std::abs(engine->parameter_target(cutoff) - automationAt(205)) < 0.1);
+    REQUIRE(engine->enqueue_parameter(cutoff, 6007, 9'000.0));
+    REQUIRE(engine->enqueue_release_override(cutoff, 6008));
+    (void)render(*engine, 1, 256);
+    CHECK(engine->parameter_target(cutoff) == doctest::Approx(9'000.0));
+    (void)render(*engine, 1, 256);
+    CHECK(std::abs(engine->parameter_target(cutoff) - automationAt(207)) < 0.1);
+
+    // Rejection is observable to the producer; reset drops the queued old-epoch value.
+    EngineConfig boundedConfig = config;
+    boundedConfig.controlEventCapacity = 1;
+    auto bounded = Engine::compile(project, boundedConfig);
+    REQUIRE(bounded);
+    const ParameterHandle boundedCutoff = bounded->find_parameter("gesture.filter", "cutoff");
+    REQUIRE(boundedCutoff);
+    CHECK(bounded->enqueue_parameter(boundedCutoff, 10, 7'000.0));
+    CHECK_FALSE(bounded->enqueue_release_override(boundedCutoff, 11));
+    CHECK(bounded->reset());
+    (void)render(*bounded, 1, 256);
+    CHECK(std::abs(bounded->parameter_target(boundedCutoff) - automationAt(0)) < 0.1);
+    CHECK_FALSE(bounded->enqueue_release_override(boundedCutoff, 0));
+}
+TEST_CASE("base parameter commits persist, release gestures, respect automation and restore through preroll/loops") {
+    Project project = makeSynthProject(120.0,
+        {makeNote("base.commit.note", MusicalTime{0, 1}, MusicalTime{8, 1})});
+    Device filter;
+    filter.id = "base.commit.filter";
+    filter.kind = "filter";
+    filter.parameters = {{"cutoff", 12'000.0}};
+    project.devices.push_back(filter);
+    project.tracks[1].deviceIds.push_back(filter.id);
+    Automation cutoffAutomation;
+    cutoffAutomation.id = "base.commit.automation";
+    cutoffAutomation.target = {filter.id, "cutoff"};
+    cutoffAutomation.interpolation = "linear";
+    cutoffAutomation.points = {{MusicalTime{0, 1}, 12'000.0, {}},
+                               {MusicalTime{4, 1}, 6'000.0, {}}};
+    project.automation.push_back(std::move(cutoffAutomation));
+    const auto automationAt = [](std::uint64_t frame) {
+        return 12'000.0 - 6'000.0 * static_cast<double>(frame) / 96'000.0;
+    };
+
+    EngineConfig config;
+    config.maxFrames = 256;
+    config.controlEventCapacity = 16;
+    auto engine = Engine::compile(project, config);
+    REQUIRE(engine);
+    const ParameterHandle cutoff = engine->find_parameter(filter.id, "cutoff");
+    REQUIRE(cutoff);
+
+    // The older queued future gesture is discarded; the base commit takes effect
+    // exactly at frame 100, but active automation remains the audible base.
+    REQUIRE(engine->enqueue_parameter(cutoff, 300, 7'000.0));
+    REQUIRE(engine->enqueue_base_parameter(cutoff, 100, 9'000.0));
+    (void)render(*engine, 101, 256);
+    CHECK(std::abs(engine->parameter_target(cutoff) - automationAt(100)) < 0.1);
+    CHECK(std::abs(engine->parameter_base_value(cutoff) - automationAt(100)) < 0.1);
+    (void)render(*engine, 200, 256);
+    CHECK(std::abs(engine->parameter_target(cutoff) - automationAt(300)) < 0.1);
+    CHECK(std::abs(engine->parameter_base_value(cutoff) - automationAt(300)) < 0.1);
+
+    // On the same sample, a base commit after a gesture releases that override.
+    REQUIRE(engine->enqueue_parameter(cutoff, 301, 11'000.0));
+    REQUIRE(engine->enqueue_base_parameter(cutoff, 301, 8'000.0));
+    (void)render(*engine, 1, 256);
+    CHECK(std::abs(engine->parameter_target(cutoff) - automationAt(301)) < 0.1);
+    CHECK(std::abs(engine->parameter_base_value(cutoff) - automationAt(301)) < 0.1);
+
+    // Seeking prerolls from the persisted base. A checkpoint compiled from the
+    // project snapshot must not replace this runtime base at the next loop wrap.
+    REQUIRE(engine->seek(100'050));
+    CHECK(engine->monotonic_frame_position() == 302);
+    CHECK(engine->parameter_base_value(cutoff) == doctest::Approx(8'000.0));
+    REQUIRE(engine->set_loop({100'050, 105'053, LoopMode::restartFromPreRoll}));
+    (void)render(*engine, 5003, 256);
+    CHECK(engine->frame_position() == 100'050);
+    CHECK(engine->parameter_base_value(cutoff) == doctest::Approx(8'000.0));
+    CHECK(engine->parameter_target(cutoff) == doctest::Approx(8'000.0));
+
+    Project nonAutomated = makeSynthProject(120.0,
+        {makeNote("base.nonautomated.note", MusicalTime{0, 1}, MusicalTime{8, 1})});
+    Device plainFilter;
+    plainFilter.id = "base.plain.filter";
+    plainFilter.kind = "filter";
+    plainFilter.parameters = {{"cutoff", 12'000.0}};
+    nonAutomated.devices.push_back(plainFilter);
+    nonAutomated.tracks[1].deviceIds.push_back(plainFilter.id);
+    auto plain = Engine::compile(nonAutomated, config);
+    REQUIRE(plain);
+    const ParameterHandle plainCutoff = plain->find_parameter(plainFilter.id, "cutoff");
+    REQUIRE(plainCutoff);
+    REQUIRE(plain->enqueue_base_parameter(plainCutoff, 10, 10'000.0));
+    (void)render(*plain, 11, 256);
+    CHECK(plain->parameter_base_value(plainCutoff) == doctest::Approx(10'000.0));
+    REQUIRE(plain->seek(1000));
+    CHECK(plain->parameter_base_value(plainCutoff) == doctest::Approx(10'000.0));
+
+    // Overflow and invalid input are synchronously reported; a reset invalidates
+    // an unconsumed commit from the old control epoch.
+    EngineConfig boundedConfig = config;
+    boundedConfig.controlEventCapacity = 1;
+    auto bounded = Engine::compile(nonAutomated, boundedConfig);
+    REQUIRE(bounded);
+    const ParameterHandle boundedCutoff = bounded->find_parameter(plainFilter.id, "cutoff");
+    REQUIRE(boundedCutoff);
+    CHECK(bounded->enqueue_base_parameter(boundedCutoff, 10, 9'000.0));
+    CHECK_FALSE(bounded->enqueue_base_parameter(boundedCutoff, 11, 8'000.0));
+    CHECK_FALSE(bounded->enqueue_base_parameter(boundedCutoff, 11, std::numeric_limits<double>::quiet_NaN()));
+    CHECK(bounded->reset());
+    (void)render(*bounded, 1, 256);
+    CHECK(bounded->parameter_target(boundedCutoff) == doctest::Approx(12'000.0));
+    CHECK_FALSE(bounded->enqueue_base_parameter(boundedCutoff, 0, 9'000.0));
+}
+TEST_CASE("loop checkpoint seeks reuse exact preroll and reject state after a base commit") {
+    constexpr double bpm = 127.0;
+    const std::uint64_t loopStart = frameAtQuarter(4.0, bpm);
+    constexpr std::uint64_t loopLength = 20'000;
+    constexpr std::uint64_t selectionOffset = 2'500;
+    constexpr std::uint64_t selectionFrames = 512;
+    const std::uint64_t selectionStart = loopStart + selectionOffset;
+    EngineConfig config;
+    config.maxFrames = 256;
+
+    const Project project = makeSynthProject(bpm,
+        {makeNote("checkpoint.crossing", MusicalTime{0, 1}, MusicalTime{16, 1}, 48)}, true);
+    auto cached = Engine::compile(project, config);
+    auto fullPreroll = Engine::compile(project, config);
+    REQUIRE(cached);
+    REQUIRE(fullPreroll);
+    REQUIRE(cached->set_loop({loopStart, loopStart + loopLength, LoopMode::restartFromPreRoll}));
+    REQUIRE(cached->seek(loopStart)); // set_loop has already prepared this exact state
+    CHECK(cached->frame_position() == loopStart);
+    CHECK(cached->monotonic_frame_position() == 0);
+    (void)render(*cached, 128, 128);
+    REQUIRE(cached->seek(selectionStart)); // used instance, still reuses the loop checkpoint
+    CHECK(cached->monotonic_frame_position() == 128);
+    REQUIRE(fullPreroll->seek(selectionStart)); // no loop checkpoint: reconstruct from frame zero
+    const auto cachedSelection = render(*cached, selectionFrames, 128);
+    const auto fullSelection = render(*fullPreroll, selectionFrames, 128);
+    CHECK(residualRms(cachedSelection, fullSelection) == 0.0);
+
+    Project edited = makeSynthProject(bpm,
+        {makeNote("checkpoint.base.crossing", MusicalTime{0, 1}, MusicalTime{16, 1}, 48)}, true);
+    Device filter;
+    filter.id = "checkpoint.filter";
+    filter.kind = "filter";
+    filter.parameters = {{"cutoff", 12'000.0}, {"resonance", 0.9}};
+    edited.devices.push_back(filter);
+    edited.tracks[1].deviceIds.insert(edited.tracks[1].deviceIds.begin() + 1, filter.id);
+    auto baseChanged = Engine::compile(edited, config);
+    REQUIRE(baseChanged);
+    REQUIRE(baseChanged->set_loop({loopStart, loopStart + loopLength, LoopMode::restartFromPreRoll}));
+    const ParameterHandle cutoff = baseChanged->find_parameter(filter.id, "cutoff");
+    REQUIRE(cutoff);
+    REQUIRE(baseChanged->enqueue_base_parameter(cutoff, 0, 6'000.0));
+    (void)render(*baseChanged, 1, 128); // invalidates the prepared checkpoint's base revision
+    REQUIRE(baseChanged->seek(selectionStart)); // must fall back to a fresh exact preroll
+
+    findDevice(edited, filter.id)->parameters["cutoff"] = 6'000.0;
+    auto committedSnapshot = Engine::compile(edited, config);
+    REQUIRE(committedSnapshot);
+    REQUIRE(committedSnapshot->seek(selectionStart));
+    const auto changedSelection = render(*baseChanged, selectionFrames, 128);
+    const auto snapshotSelection = render(*committedSnapshot, selectionFrames, 128);
+    CHECK(residualRms(changedSelection, snapshotSelection) == 0.0);
+}
+TEST_CASE("restart wraps restore notes and preserve committed gain after a late-cycle note") {
+    constexpr double bpm = 120.0;
+    const std::uint64_t quarterFrames = frameAtQuarter(1.0, bpm);
+    const std::uint64_t loopStart = frameAtQuarter(4.0, bpm);
+    const std::uint64_t loopEnd = frameAtQuarter(8.0, bpm);
+    const std::uint64_t loopLength = loopEnd - loopStart;
+    const std::uint64_t restFrames = loopLength - quarterFrames;
+    const std::uint64_t bStart = frameAtQuarter(7.0, bpm) - loopStart;
+    Project project = makeSynthProject(bpm, {
+        makeNote("wrap.voice.a", MusicalTime{3, 1}, MusicalTime{2, 1}, 48),
+        makeNote("wrap.voice.b", MusicalTime{7, 1}, MusicalTime{1, 1}, 72),
+    });
+    Device gain;
+    gain.id = "wrap.gain";
+    gain.kind = "gain";
+    gain.parameters = {{"gain_db", 0.0}};
+    project.devices.push_back(gain);
+    project.tracks[1].deviceIds.push_back(gain.id);
+
+    EngineConfig config;
+    config.maxFrames = 256;
+    auto engine = Engine::compile(project, config);
+    REQUIRE(engine);
+    REQUIRE(engine->set_loop({loopStart, loopEnd, LoopMode::restartFromPreRoll}));
+    REQUIRE(engine->seek(loopStart));
+    const ParameterHandle gainHandle = engine->find_parameter(gain.id, "gain_db");
+    REQUIRE(gainHandle);
+    REQUIRE(engine->enqueue_base_parameter(gainHandle, 0, -6.0));
+
+    Project committedProject = project;
+    findDevice(committedProject, gain.id)->parameters["gain_db"] = -6.0;
+    auto expectedEngine = Engine::compile(committedProject, config);
+    REQUIRE(expectedEngine);
+    REQUIRE(expectedEngine->seek(loopStart));
+    const auto expectedFirstQuarter = render(*expectedEngine, quarterFrames, 256);
+
+    const auto firstPass = render(*engine, loopLength, 256);
+    const std::span<const Stereo> firstPassIntro{firstPass.data(),
+        static_cast<std::size_t>(quarterFrames)};
+    CHECK(residualRms(firstPassIntro, expectedFirstQuarter) == 0.0);
+    float bPeak = 0.0F;
+    for (std::size_t index = static_cast<std::size_t>(bStart); index < firstPass.size(); ++index) {
+        bPeak = std::max(bPeak, std::max(std::abs(firstPass[index].l), std::abs(firstPass[index].r)));
+    }
+    CHECK(bPeak > 0.001F); // B played in the final quarter before the first wrap.
+    CHECK(engine->frame_position() == loopStart);
+    CHECK(engine->parameter_base_value(gainHandle) == doctest::Approx(-6.0));
+
+    for (std::uint64_t wrap = 1; wrap <= 3; ++wrap) {
+        const auto introAfterWrap = render(*engine, quarterFrames, 256);
+        CHECK(residualRms(introAfterWrap, expectedFirstQuarter) == 0.0);
+        CHECK(engine->parameter_base_value(gainHandle) == doctest::Approx(-6.0));
+        CHECK(engine->parameter_target(gainHandle) == doctest::Approx(-6.0));
+        if (wrap < 3) {
+            (void)render(*engine, restFrames, 256);
+            CHECK(engine->frame_position() == loopStart);
+        }
     }
 }

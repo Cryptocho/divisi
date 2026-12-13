@@ -1,0 +1,118 @@
+#pragma once
+
+#include <divisi/session.hpp>
+
+#include <divisi/journal.hpp>
+#include <divisi/media.hpp>
+#include <divisi/history.hpp>
+#include <nlohmann/json.hpp>
+
+#include <map>
+#include <mutex>
+#include <thread>
+#include <unordered_map>
+#include <utility>
+
+namespace divisi {
+
+struct Session::Impl {
+    struct StagedTransaction {
+        std::string id;
+        std::string clientId;
+        std::string branch;
+        std::string baseRevision;
+        std::string label;
+        Project before;
+        Project candidate;
+        std::vector<std::pair<std::string, std::uint64_t>> generations;
+        nlohmann::json changes;
+    };
+
+    struct Gesture {
+        std::string token;
+        std::string clientId;
+        std::string branch;
+        ParameterAddress target;
+        std::string formattedTarget;
+        std::uint64_t generation{};
+        double startValue{};
+        double value{};
+        std::string unit;
+        double minimum{};
+        double maximum{};
+        std::string valueType;
+        std::string baseRevision;
+    };
+
+
+    struct IdempotencyEntry {
+        std::string fingerprint;
+        nlohmann::json response;
+    };
+
+    std::unique_ptr<Repository> repository;
+    SessionOptions options;
+    std::thread::id ownerThread;
+    std::string activeBranch{"main"};
+    std::uint64_t nextId{1};
+    std::uint64_t nextSubscription{1};
+    std::uint64_t nextGeneration{1};
+    std::map<std::string, std::string, std::less<>> branchOwners;
+    std::map<std::string, StagedTransaction, std::less<>> transactions;
+    std::map<std::string, Gesture, std::less<>> gestures;
+    std::map<std::pair<std::string, std::string>, std::uint64_t> generations;
+    std::map<std::pair<std::string, std::string>, IdempotencyEntry> idempotency;
+    std::map<std::string, std::vector<std::string>, std::less<>> undoStacks;
+    std::map<std::string, std::vector<std::string>, std::less<>> redoStacks;
+    std::map<std::string, std::weak_ptr<const DecodedAssets>, std::less<>> decodedAssetCache;
+    std::map<SubscriptionId, SessionObserver> observers;
+    std::vector<SessionEvent> pendingEvents;
+    mutable std::mutex mutex;
+
+    Impl(Repository repo, SessionOptions sessionOptions);
+    ~Impl() = default;
+
+    void requireOwnerThread() const;
+    [[nodiscard]] bool permitted(const ClientContext& client, Permission permission) const;
+    [[nodiscard]] bool canRead(const ClientContext& client, std::string_view branch) const;
+    [[nodiscard]] bool canWrite(const ClientContext& client, std::string_view branch) const;
+    [[nodiscard]] bool canMerge(const ClientContext& client, std::string_view branch) const;
+    [[nodiscard]] std::string resolveBranch(std::string_view branch,
+                                            const ClientContext& client) const;
+    [[nodiscard]] Project loadAuthorized(const ClientContext& client,
+                                         std::string_view branch,
+                                         std::string_view revision = {}) const;
+    [[nodiscard]] std::shared_ptr<const DecodedAssets> loadAssets(
+        const Project& project, std::string* error);
+    [[nodiscard]] std::optional<std::string> compile(const Project& project);
+    [[nodiscard]] std::string newId(std::string_view prefix);
+    [[nodiscard]] std::string author(const ClientContext& client) const;
+    [[nodiscard]] bool canReadRevision(const ClientContext& client,
+                                       std::string_view revision) const;
+    [[nodiscard]] SessionResult commitCandidate(const ClientContext& client,
+                                                std::string_view branch,
+                                                std::string_view expectedHead,
+                                                Project candidate,
+                                                Project before,
+                                                std::string label,
+                                                std::vector<std::string> additionalParents = {},
+                                                bool recordUndo = true,
+                                                bool allowMerge = false,
+                                                std::string_view completingGesture = {},
+                                                std::string historyAction = "edit",
+                                                std::string historyTarget = {});
+    [[nodiscard]] std::pair<std::string, std::uint64_t> generationFor(
+        std::string_view branch, const ParameterAddress& target) const;
+    [[nodiscard]] bool generationsMatch(const StagedTransaction& transaction,
+                                        std::string* conflictTarget = nullptr) const;
+    void queueEvent(SessionEvent event);
+    void notifyPending();
+    void publish(std::string_view branch, std::string_view revision,
+                 const Project& project);
+    [[nodiscard]] nlohmann::json dispatch(const nlohmann::json& request,
+                                          const ClientContext& client);
+    [[nodiscard]] SessionResult undoOrRedo(const ClientContext& client,
+                                           std::string_view branch, bool isRedo);
+};
+
+} // namespace divisi

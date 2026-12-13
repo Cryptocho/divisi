@@ -1,11 +1,14 @@
 #include "project.hpp"
 
+#include <divisi/journal.hpp>
+
 #include <cerrno>
 #include <cstdio>
 #include <fstream>
 #include <limits>
 #include <stdexcept>
 #include <system_error>
+#include <utility>
 
 namespace divisi::cli {
 namespace {
@@ -27,6 +30,11 @@ divisi::DemoVariant demo_variant(const Options& options) {
 
 std::runtime_error path_error(const std::filesystem::path& path, std::string_view message) {
     return std::runtime_error(path.string() + ": " + std::string(message));
+}
+
+std::filesystem::path repository_path(std::string_view path) {
+    // The caller has checked that this is a named .divisi directory.
+    return std::filesystem::path(path.substr(0, path.find_last_not_of('/') + 1));
 }
 
 Project read_project(const std::filesystem::path& path) {
@@ -53,6 +61,15 @@ Project read_project(const std::filesystem::path& path) {
 
 ProjectSource open_project_source(const Options& options) {
     if (!options.project) return {make_demo_project(demo_variant(options)), "."};
+    if (is_repository_path(*options.project)) {
+        const auto root = repository_path(*options.project);
+        try {
+            const auto reader = SnapshotReader::open(root);
+            return {reader.resolveSnapshot(options.branch.value_or(""), options.revision.value_or("")), reader.root()};
+        } catch (const JournalError& error) {
+            throw path_error(root, error.what());
+        }
+    }
     const auto path = std::filesystem::path(*options.project);
     const auto parent = path.parent_path();
     return {read_project(path), parent.empty() ? std::filesystem::path(".") : parent};
@@ -68,8 +85,19 @@ FrameRange select_frames(const Options& options) {
 }
 
 void save_demo_project(const Options& options) {
-    const auto path = std::filesystem::path(options.output.value());
-    auto text = encodeProject(make_demo_project(demo_variant(options)), 2);
+    const auto output = options.output.value();
+    auto project = make_demo_project(demo_variant(options));
+    if (is_repository_path(output)) {
+        const auto root = repository_path(output);
+        try {
+            (void)Repository::create(root, std::move(project), "divisi-cli", "Create editable demo");
+        } catch (const JournalError& error) {
+            throw path_error(root, error.what());
+        }
+        return;
+    }
+    const auto path = std::filesystem::path(output);
+    auto text = encodeProject(project, 2);
     text += '\n';
     // Exclusive creation avoids replacing an existing edit, including through a symlink.
     std::FILE* file = std::fopen(path.c_str(), "wbx");

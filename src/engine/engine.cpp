@@ -182,6 +182,7 @@ struct RuntimeParameter {
     bool readOnly{};
     bool liveOverride{};
     double liveValue{};
+    std::uint64_t lastReleaseOrder{};
     double baseNow{};
     double targetNow{};
     double lastApplied{std::numeric_limits<double>::quiet_NaN()};
@@ -260,6 +261,8 @@ struct LiveEvent {
     std::uint64_t generation{};
     std::uint32_t parameter{};
     double value{};
+    bool releaseOverride{};
+    bool setBaseValue{};
 };
 
 [[nodiscard]] bool isFinite(double value) noexcept { return std::isfinite(value); }
@@ -347,6 +350,8 @@ struct Engine::Impl {
     bool stopped{};
     LoopRegion loop{};
     std::unique_ptr<Impl> loopCheckpoint;
+    std::uint64_t baseRevision{};
+    std::uint64_t loopCheckpointBaseRevision{};
     bool preparingCheckpoint{};
 
     [[nodiscard]] static std::unique_ptr<Impl> create(const Project& source,
@@ -381,6 +386,7 @@ struct Engine::Impl {
     [[nodiscard]] Stereo faderPan(const RuntimeTrack& track, Stereo input) const noexcept;
     [[nodiscard]] bool resetState() noexcept;
     [[nodiscard]] bool replayTo(std::uint64_t target) noexcept;
+    [[nodiscard]] bool replayFromLoopCheckpointTo(std::uint64_t target) noexcept;
     [[nodiscard]] bool prepareCheckpoint(LoopRegion requested) noexcept;
     void restoreCheckpoint() noexcept;
     void copyRuntimeStateFrom(const Impl& source) noexcept;
@@ -1248,6 +1254,10 @@ bool Engine::Impl::applyParameter(std::size_t parameterIndex, double value) noex
 
 void Engine::Impl::updateParameter(std::size_t parameterIndex, std::uint64_t atFrame) noexcept {
     RuntimeParameter& parameter = parameters[parameterIndex];
+    if (parameter.automation.empty() && parameter.modulations.empty()) {
+        const double stableValue = parameter.liveOverride ? parameter.liveValue : parameter.initialValue;
+        if (parameter.lastApplied == stableValue && parameter.targetNow == stableValue) return;
+    }
     double base = parameter.liveOverride ? parameter.liveValue : automationValue(parameter, atFrame);
     parameter.baseNow = clampParameter(parameter, base);
     double target = parameter.baseNow;
@@ -1400,8 +1410,26 @@ void Engine::Impl::applyPendingControls() noexcept {
             pendingControls[index - 1] = pendingControls[index];
         }
         --pendingControlCount;
-        if (event.generation != liveGeneration.load(std::memory_order_relaxed) || event.parameter >= parameters.size()) continue;
+        if (event.generation != liveGeneration.load(std::memory_order_relaxed) ||
+            event.parameter >= parameters.size()) continue;
         RuntimeParameter& parameter = parameters[event.parameter];
+        if (event.setBaseValue) {
+            parameter.initialValue = clampParameter(parameter, event.value);
+            ++baseRevision;
+            if (baseRevision == 0) ++baseRevision;
+            parameter.liveOverride = false;
+            parameter.liveValue = 0.0;
+            parameter.lastReleaseOrder = event.order;
+            continue;
+        }
+        if (event.releaseOverride) {
+            parameter.liveOverride = false;
+            parameter.liveValue = 0.0;
+            parameter.lastReleaseOrder = event.order;
+            continue;
+        }
+        // A cancel invalidates older gesture samples already queued for later frames.
+        if (event.order <= parameter.lastReleaseOrder) continue;
         parameter.liveOverride = true;
         parameter.liveValue = clampParameter(parameter, event.value);
     }
@@ -1533,6 +1561,7 @@ bool Engine::Impl::resetState() noexcept {
     for (RuntimeParameter& parameter : parameters) {
         parameter.liveOverride = false;
         parameter.liveValue = 0.0;
+        parameter.lastReleaseOrder = 0;
         parameter.lastApplied = std::numeric_limits<double>::quiet_NaN();
         parameter.baseNow = parameter.initialValue;
         parameter.targetNow = parameter.initialValue;
@@ -1587,6 +1616,22 @@ bool Engine::Impl::replayTo(std::uint64_t target) noexcept {
     renderDiscard(target);
     return timelineFrame == target;
 }
+bool Engine::Impl::replayFromLoopCheckpointTo(std::uint64_t target) noexcept {
+    if (!loopCheckpoint || loopCheckpointBaseRevision != baseRevision ||
+        target < loop.startFrame || target >= loop.endFrame ||
+        loop.mode != LoopMode::restartFromPreRoll ||
+        loopCheckpoint->devices.size() != devices.size() ||
+        loopCheckpoint->parameters.size() != parameters.size()) {
+        return false;
+    }
+    (void)resetState();
+    copyRuntimeStateFrom(*loopCheckpoint);
+    for (std::size_t index = 0; index < parameters.size(); ++index) {
+        updateParameter(index, timelineFrame);
+    }
+    renderDiscard(target - loop.startFrame);
+    return timelineFrame == target;
+}
 
 bool Engine::Impl::prepareCheckpoint(LoopRegion requested) noexcept {
     try {
@@ -1603,8 +1648,15 @@ bool Engine::Impl::prepareCheckpoint(LoopRegion requested) noexcept {
         checkpointOptions.assets = assetViews;
         std::string error;
         auto checkpoint = create(project, config, checkpointOptions, error, true);
-        if (!checkpoint || !checkpoint->replayTo(requested.startFrame)) return false;
+        if (!checkpoint || checkpoint->parameters.size() != parameters.size()) return false;
+        // The prepared snapshot must reflect runtime base commits already applied to this instance.
+        for (std::size_t index = 0; index < parameters.size(); ++index) {
+            checkpoint->parameters[index].initialValue = parameters[index].initialValue;
+        }
+        checkpoint->baseRevision = baseRevision;
+        if (!checkpoint->replayTo(requested.startFrame)) return false;
         loopCheckpoint = std::move(checkpoint);
+        loopCheckpointBaseRevision = baseRevision;
         loop = requested;
         loopActive = true;
         return true;
@@ -1649,16 +1701,18 @@ void Engine::Impl::copyRuntimeStateFrom(const Impl& source) noexcept {
 
 void Engine::Impl::restoreCheckpoint() noexcept {
     if (loopCheckpoint) {
+        // Rewind timeline, notes and effects on every restart-mode wrap. Runtime
+        // controls are monotonic output-time state and are reapplied below.
         copyRuntimeStateFrom(*loopCheckpoint);
-        // Runtime controls are monotonic output-time events, not part of the timeline snapshot.
-        for (std::size_t index = 0; index < parameters.size(); ++index) {
-            RuntimeParameter& parameter = parameters[index];
-            if (parameter.liveOverride) updateParameter(index, timelineFrame);
-        }
     } else {
         timelineFrame = loop.startFrame;
         eventCursor = static_cast<std::size_t>(std::lower_bound(events.begin(), events.end(), timelineFrame,
             [](const ScheduledEvent& event, std::uint64_t frame) { return event.frame < frame; }) - events.begin());
+    }
+    // The snapshot may predate a durable base commit; restore historical DSP/voice
+    // continuity, then apply the current base and any active live overrides.
+    for (std::size_t index = 0; index < parameters.size(); ++index) {
+        updateParameter(index, timelineFrame);
     }
     publishedTimeline.store(timelineFrame, std::memory_order_release);
 }
@@ -1698,9 +1752,16 @@ bool Engine::reset() noexcept {
 bool Engine::seek(std::uint64_t absoluteFrame) noexcept {
     if (!impl_) return false;
     const bool hadLoop = impl_->loopActive;
+    const bool validLoopCheckpoint =
+        hadLoop && impl_->loop.mode == LoopMode::restartFromPreRoll &&
+        impl_->loopCheckpoint != nullptr &&
+        impl_->loopCheckpointBaseRevision == impl_->baseRevision &&
+        absoluteFrame >= impl_->loop.startFrame && absoluteFrame < impl_->loop.endFrame;
     impl_->loopActive = false;
     impl_->stopped = false;
-    const bool success = impl_->replayTo(absoluteFrame);
+    const bool success = validLoopCheckpoint
+        ? impl_->replayFromLoopCheckpointTo(absoluteFrame)
+        : impl_->replayTo(absoluteFrame);
     impl_->loopActive = hadLoop;
     return success;
 }
@@ -1711,6 +1772,7 @@ bool Engine::set_loop(LoopRegion loop) noexcept {
     if (loop.mode == LoopMode::carryEffectTails) {
         impl_->loop = loop;
         impl_->loopCheckpoint.reset();
+        impl_->loopCheckpointBaseRevision = 0;
         impl_->loopActive = true;
     }
     return true;
@@ -1723,6 +1785,7 @@ void Engine::clear_loop() noexcept {
     if (!impl_) return;
     impl_->loopActive = false;
     impl_->loopCheckpoint.reset();
+    impl_->loopCheckpointBaseRevision = 0;
 }
 
 std::uint64_t Engine::frame_position() const noexcept {
@@ -1754,6 +1817,35 @@ bool Engine::enqueue_parameter(ParameterHandle handle, std::uint64_t frame, doub
     const RuntimeParameter& parameter = impl_->parameters[handle.value];
     if (parameter.readOnly || value < parameter.minimum || value > parameter.maximum) return false;
     LiveEvent event{frame, write, impl_->liveGeneration.load(std::memory_order_acquire), handle.value, value};
+    impl_->controlQueue[static_cast<std::size_t>(write % impl_->controlQueue.size())] = event;
+    impl_->controlWrite.store(write + 1U, std::memory_order_release);
+    return true;
+}
+bool Engine::enqueue_release_override(ParameterHandle handle, std::uint64_t monotonicFrame) noexcept {
+    if (!impl_ || !handle || handle.value >= impl_->parameters.size()) return false;
+    if (monotonicFrame < impl_->publishedMonotonic.load(std::memory_order_acquire)) return false;
+    const RuntimeParameter& parameter = impl_->parameters[handle.value];
+    if (parameter.readOnly) return false;
+    const std::uint64_t write = impl_->controlWrite.load(std::memory_order_relaxed);
+    const std::uint64_t read = impl_->controlRead.load(std::memory_order_acquire);
+    if (write - read >= impl_->controlQueue.size()) return false;
+    LiveEvent event{monotonicFrame, write, impl_->liveGeneration.load(std::memory_order_acquire),
+                    handle.value, 0.0, true};
+    impl_->controlQueue[static_cast<std::size_t>(write % impl_->controlQueue.size())] = event;
+    impl_->controlWrite.store(write + 1U, std::memory_order_release);
+    return true;
+}
+bool Engine::enqueue_base_parameter(ParameterHandle handle, std::uint64_t monotonicFrame,
+                                   double value) noexcept {
+    if (!impl_ || !handle || handle.value >= impl_->parameters.size() || !std::isfinite(value)) return false;
+    if (monotonicFrame < impl_->publishedMonotonic.load(std::memory_order_acquire)) return false;
+    const RuntimeParameter& parameter = impl_->parameters[handle.value];
+    if (parameter.readOnly || value < parameter.minimum || value > parameter.maximum) return false;
+    const std::uint64_t write = impl_->controlWrite.load(std::memory_order_relaxed);
+    const std::uint64_t read = impl_->controlRead.load(std::memory_order_acquire);
+    if (write - read >= impl_->controlQueue.size()) return false;
+    LiveEvent event{monotonicFrame, write, impl_->liveGeneration.load(std::memory_order_acquire),
+                    handle.value, value, false, true};
     impl_->controlQueue[static_cast<std::size_t>(write % impl_->controlQueue.size())] = event;
     impl_->controlWrite.store(write + 1U, std::memory_order_release);
     return true;

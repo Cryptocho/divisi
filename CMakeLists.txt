@@ -2,10 +2,10 @@ cmake_minimum_required(VERSION 3.25)
 project(Divisi VERSION 0.1.0 LANGUAGES CXX)
 
 option(DIVISI_BUILD_DESKTOP "Build the Qt Quick Divisi desktop" OFF)
-option(DIVISI_BUILD_AGENT "Build the local Agent service and SDK integration" OFF)
-if(DIVISI_BUILD_DESKTOP OR DIVISI_BUILD_AGENT)
-    message(FATAL_ERROR
-        "Desktop and Agent integration are not implemented in P0. Use the headless preset.")
+option(DIVISI_BUILD_AGENT "Enable the Python SDK, gateway CLI and MCP tooling" OFF)
+option(DIVISI_DEV_BRIDGE "Enable the opt-in desktop development test bridge" OFF)
+if(DIVISI_DEV_BRIDGE AND NOT DIVISI_BUILD_DESKTOP)
+    message(FATAL_ERROR "DIVISI_DEV_BRIDGE requires DIVISI_BUILD_DESKTOP.")
 endif()
 
 set(CMAKE_CXX_STANDARD 23)
@@ -47,22 +47,61 @@ target_link_libraries(divisi_media PUBLIC divisi::engine PRIVATE PkgConfig::SndF
 divisi_library(pipewire src/pipewire/pipewire.cpp)
 target_link_libraries(divisi_pipewire PRIVATE PkgConfig::PipeWire Threads::Threads)
 
+divisi_library(commands src/commands/commands.cpp)
+target_link_libraries(divisi_commands PUBLIC divisi::model PRIVATE divisi::effects divisi::synth)
+
+divisi_library(journal src/journal/journal.cpp)
+target_link_libraries(divisi_journal PUBLIC divisi::model PRIVATE ${divisi_sqlite_target} OpenSSL::Crypto)
+
+divisi_library(history src/history/history.cpp)
+target_link_libraries(divisi_history PUBLIC divisi::model)
+
+divisi_library(live src/live/live.cpp)
+target_link_libraries(divisi_live PUBLIC divisi::engine divisi::pipewire PRIVATE Threads::Threads)
+
+divisi_library(session src/session/session.cpp src/session/protocol.cpp)
+target_link_libraries(divisi_session PUBLIC divisi::model PRIVATE
+    divisi::commands divisi::demo divisi::engine divisi::history divisi::journal
+    divisi::live divisi::media Threads::Threads)
+
+divisi_library(observation src/observation/observation.cpp)
+target_link_libraries(divisi_observation PUBLIC divisi::session PRIVATE
+    divisi::media PkgConfig::PangoCairo Threads::Threads)
+
+divisi_library(gateway src/gateway/gateway.cpp)
+target_link_libraries(divisi_gateway PUBLIC divisi::session PRIVATE Threads::Threads)
+
 add_library(divisi_cli_options STATIC app/cli/options.cpp)
 divisi_target_options(divisi_cli_options)
 
 add_executable(divisi-cli
     app/cli/main.cpp app/cli/project.cpp app/cli/playback.cpp
     app/cli/audio.cpp
+    app/cli/agent.cpp
 )
 target_link_libraries(divisi-cli PRIVATE
-    divisi_cli_options divisi::demo divisi::media divisi::pipewire Threads::Threads)
+    divisi_cli_options divisi::demo divisi::journal divisi::media divisi::pipewire Threads::Threads)
 divisi_target_options(divisi-cli)
 
-include(cmake/ClangTidy.cmake)
-divisi_add_tidy(
+if(DIVISI_BUILD_DESKTOP)
+    include(cmake/Desktop.cmake)
+endif()
+if(DIVISI_BUILD_AGENT)
+    include(cmake/AgentTools.cmake)
+endif()
+
+set(divisi_production_targets
     divisi_model divisi_synth divisi_effects divisi_engine divisi_demo divisi_media
-    divisi_pipewire divisi_cli_options divisi-cli
-)
+    divisi_pipewire divisi_commands divisi_journal divisi_history divisi_live
+    divisi_session divisi_observation divisi_gateway divisi_cli_options divisi-cli)
+if(DIVISI_BUILD_DESKTOP)
+    list(APPEND divisi_production_targets divisi)
+endif()
+if(TARGET divisi_debug_bridge)
+    list(APPEND divisi_production_targets divisi_debug_bridge)
+endif()
+include(cmake/ClangTidy.cmake)
+divisi_add_tidy(${divisi_production_targets})
 
 if(BUILD_TESTING)
     add_executable(divisi-tests
@@ -74,12 +113,21 @@ if(BUILD_TESTING)
         tests/demo.cpp
         tests/media.cpp
         tests/pipewire.cpp
+        tests/commands.cpp
+        tests/journal.cpp
+        tests/history.cpp
+        tests/live.cpp
+        tests/session.cpp
+        tests/observation.cpp
+        tests/gateway.cpp
         app/cli/options_test.cpp
     )
     target_include_directories(divisi-tests PRIVATE "${PROJECT_SOURCE_DIR}/app/cli")
     target_link_libraries(divisi-tests PRIVATE
         doctest::doctest divisi::model divisi::synth divisi::effects divisi::engine
         divisi::demo divisi::media divisi::pipewire divisi_cli_options Threads::Threads
+        divisi::commands divisi::journal divisi::history divisi::live
+        divisi::session divisi::observation divisi::gateway
     )
     divisi_target_options(divisi-tests)
     add_test(NAME unit COMMAND divisi-tests "--test-case-exclude=PipeWire*")
@@ -89,6 +137,11 @@ if(BUILD_TESTING)
         "-DDIVISI_TEST_PARENT=${CMAKE_CURRENT_BINARY_DIR}/Testing"
         -P "${PROJECT_SOURCE_DIR}/cmake/RunCliSmoke.cmake")
     set_tests_properties(cli.offline PROPERTIES TIMEOUT 60)
+    add_test(NAME cli.snapshot COMMAND "${CMAKE_COMMAND}"
+        "-DDIVISI_CLI=$<TARGET_FILE:divisi-cli>"
+        "-DDIVISI_TEST_PARENT=${CMAKE_CURRENT_BINARY_DIR}/Testing"
+        -P "${PROJECT_SOURCE_DIR}/cmake/RunSnapshotSmoke.cmake")
+    set_tests_properties(cli.snapshot PROPERTIES TIMEOUT 45)
     find_program(DIVISI_BASH NAMES bash REQUIRED)
     add_test(NAME pipewire.private COMMAND
         "${DIVISI_BASH}" "${PROJECT_SOURCE_DIR}/tests/pipewire/run-private.sh"

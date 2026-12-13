@@ -106,6 +106,15 @@ public:
     /// capacity pending buffer so far-future events do not block earlier controls.
     [[nodiscard]] bool enqueue_parameter(ParameterHandle handle, std::uint64_t frame,
                                          double value) noexcept;
+    /// Clear a live gesture override at a monotonic output frame; automation resumes
+    /// on that sample. Older queued values for this handle are invalidated.
+    [[nodiscard]] bool enqueue_release_override(ParameterHandle handle,
+                                                std::uint64_t monotonicFrame) noexcept;
+    /// Update the durable runtime base at the output frame and release any gesture
+    /// override. Automation/modulation still take precedence where they are active.
+    [[nodiscard]] bool enqueue_base_parameter(ParameterHandle handle,
+                                              std::uint64_t monotonicFrame,
+                                              double value) noexcept;
     /// Latest unsmoothed target after automation/modulation, and latest source
     /// follower level (0..1), for test/inspection outside render().
     [[nodiscard]] double parameter_target(ParameterHandle handle) const noexcept;

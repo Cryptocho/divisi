@@ -1,0 +1,336 @@
+#include <divisi/demo.hpp>
+#include <divisi/journal.hpp>
+
+#include <doctest/doctest.h>
+#include <sqlite3.h>
+
+#include <atomic>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <system_error>
+#include <thread>
+#include <unistd.h>
+
+namespace {
+
+struct TemporaryProject {
+    std::filesystem::path base;
+    std::filesystem::path root;
+    TemporaryProject() {
+        static std::atomic<unsigned> sequence{};
+        base = std::filesystem::temp_directory_path() /
+            ("divisi-journal-test-" + std::to_string(static_cast<long long>(::getpid())) + "-" +
+             std::to_string(sequence.fetch_add(1)));
+        root = base / "work.divisi";
+        std::filesystem::create_directories(base);
+    }
+    ~TemporaryProject() {
+        std::error_code ignored;
+        std::filesystem::remove_all(base, ignored);
+    }
+};
+
+divisi::RepositoryOptions failAt(divisi::FailurePoint target) {
+    return divisi::RepositoryOptions{[target](divisi::FailurePoint point) {
+        if (point == target) throw std::runtime_error("injected repository interruption");
+    }};
+}
+
+void changeName(divisi::Project& project, std::string name) {
+    project.name = std::move(name);
+}
+
+} // namespace
+
+TEST_CASE("Journal creates immutable revisions and atomically moves branch heads") {
+    TemporaryProject temporary;
+    auto repository = divisi::Repository::create(temporary.root, divisi::make_demo_project(), "Alice", "Start");
+    const auto first = repository.head();
+    CHECK(first.name == "main");
+    CHECK(first.author == "Alice");
+    CHECK(first.headRevision.size() == 64);
+    CHECK(repository.projectMetadata().projectId == divisi::make_demo_project().id);
+    CHECK(repository.root() == std::filesystem::canonical(temporary.root));
+
+    auto project = repository.loadRevision(first.headRevision);
+    CHECK(project.revisionId == first.headRevision);
+    CHECK(project.parentRevisionId.empty());
+    changeName(project, "Edited project");
+    const auto second = repository.commit("main", first.headRevision, project,
+                                          divisi::CommitInfo{"Agent", "Rename", {}});
+    CHECK(second.parents == std::vector<std::string>{first.headRevision});
+    CHECK(second.author == "Agent");
+    CHECK(second.label == "Rename");
+    CHECK(repository.head().headRevision == second.id);
+    CHECK(repository.history("main", 10).size() == 2);
+    CHECK(repository.loadRevision(first.headRevision).name != "Edited project");
+    CHECK(repository.loadRevision(second.id).name == "Edited project");
+    CHECK_THROWS((void)repository.commit("main", first.headRevision, project,
+                                        divisi::CommitInfo{"Agent", "Stale", {}}));
+
+    const auto feature = repository.createBranch("candidate-1", first.headRevision, "Bob");
+    CHECK(feature.headRevision == first.headRevision);
+    CHECK(feature.author == "Bob");
+    auto candidate = repository.loadRevision(feature.headRevision);
+    changeName(candidate, "Candidate project");
+    const auto candidateRevision = repository.commit("candidate-1", feature.headRevision, candidate,
+        divisi::CommitInfo{"Bob", "Candidate", {second.id}});
+    CHECK(candidateRevision.parents.size() == 2);
+    CHECK(candidateRevision.parents[0] == first.headRevision);
+    CHECK(candidateRevision.parents[1] == second.id);
+    CHECK(repository.branches().size() == 2);
+    CHECK(repository.loadRevision(candidateRevision.id).parentRevisionId == first.headRevision);
+
+    CHECK_THROWS((void)repository.assetPath("../project.json"));
+    CHECK_THROWS((void)repository.verifyAsset("../project.json"));
+    CHECK_THROWS((void)repository.createBranch("../escape", first.headRevision, "Alice"));
+    CHECK_THROWS((void)divisi::Repository::open(temporary.root)); // single writer lease
+    bool wrongThreadRejected = false;
+    std::thread nonOwningThread([&] {
+        try {
+            (void)repository.head();
+        } catch (const divisi::JournalError&) {
+            wrongThreadRejected = true;
+        }
+    });
+    nonOwningThread.join();
+    CHECK(wrongThreadRejected);
+
+    repository.close();
+    CHECK_FALSE(repository.isOpen());
+    repository.reopen();
+    CHECK(repository.head().headRevision == second.id);
+    repository.close();
+    auto reopened = divisi::Repository::open(temporary.root);
+    CHECK(reopened.loadRevision(candidateRevision.id).name == "Candidate project");
+}
+
+TEST_CASE("SnapshotReader resolves committed branch and revision snapshots while the writer stays open") {
+    TemporaryProject temporary;
+    auto writer = divisi::Repository::create(temporary.root, divisi::make_demo_project(), "User", "Initial");
+    const auto initial = writer.head();
+    auto reader = divisi::SnapshotReader::open(temporary.root);
+    CHECK(reader.isOpen());
+    CHECK(reader.root() == writer.root());
+    CHECK(reader.projectMetadata().projectId == writer.projectMetadata().projectId);
+    CHECK(reader.head().headRevision == initial.headRevision);
+    CHECK(reader.resolveSnapshot().revisionId == initial.headRevision);
+    CHECK(reader.resolveSnapshot("main", "").revisionId == initial.headRevision);
+    CHECK(reader.resolveSnapshot("", initial.headRevision).revisionId == initial.headRevision);
+    CHECK_THROWS((void)reader.resolveSnapshot("main", initial.headRevision));
+    const std::string missingRevision(64, '0');
+    CHECK_THROWS((void)reader.loadRevision(missingRevision));
+    CHECK_THROWS((void)reader.resolveSnapshot("", missingRevision));
+
+    const auto branch = writer.createBranch("preview", initial.headRevision, "Agent");
+    auto candidate = writer.loadRevision(initial.headRevision);
+    changeName(candidate, "Branch snapshot");
+    const auto committed = writer.commit("preview", branch.headRevision, candidate,
+                                         divisi::CommitInfo{"Agent", "Preview", {}});
+    CHECK(reader.head("preview").headRevision == committed.id);
+    CHECK(reader.resolveSnapshot("preview", "").name == "Branch snapshot");
+    CHECK(reader.resolveSnapshot("", committed.id).name == "Branch snapshot");
+    CHECK_THROWS((void)divisi::Repository::open(temporary.root));
+}
+
+TEST_CASE("Journal copies, content-addresses, and verifies regular-file assets safely") {
+    TemporaryProject temporary;
+    auto repository = divisi::Repository::create(temporary.root, divisi::make_demo_project());
+    const auto source = temporary.base / "source.bin";
+    {
+        std::ofstream file(source, std::ios::binary);
+        file.write("immutable asset bytes\0tail", 26);
+    }
+    const auto asset = repository.importAsset(source);
+    CHECK(asset.sha256.size() == 64);
+    CHECK(asset.sizeBytes > 0);
+    CHECK(asset.path == repository.assetPath(asset.sha256));
+    CHECK(repository.verifyAsset(asset.sha256));
+    CHECK(repository.importAsset(source).sha256 == asset.sha256);
+
+    std::filesystem::create_symlink(source, temporary.base / "symlink.bin");
+    CHECK_THROWS((void)repository.importAsset(temporary.base / "symlink.bin"));
+    {
+        std::ofstream corrupt(asset.path, std::ios::binary | std::ios::trunc);
+        corrupt << "tampered";
+    }
+    CHECK_FALSE(repository.verifyAsset(asset.sha256));
+    CHECK_THROWS((void)repository.importAsset(source)); // Never replace a corrupt immutable name.
+}
+
+TEST_CASE("Structured undo/redo metadata round-trips independently of commit labels") {
+    TemporaryProject temporary;
+    auto repository = divisi::Repository::create(temporary.root, divisi::make_demo_project(), "User", "Initial");
+    const auto initial = repository.head();
+
+    auto ordinaryProject = repository.loadRevision(initial.headRevision);
+    const auto ordinary = repository.commit("main", initial.headRevision, ordinaryProject,
+        divisi::CommitInfo{"User", "Undo abc", {}});
+    CHECK(repository.revision(ordinary.id).historyAction == "edit");
+    CHECK(repository.revision(ordinary.id).historyTarget.empty());
+
+    auto inverseProject = repository.loadRevision(ordinary.id);
+    changeName(inverseProject, "Undone state");
+    const auto undo = repository.commit("main", ordinary.id, inverseProject,
+        divisi::CommitInfo{"User", "Undo abc", {}, "undo", ordinary.id});
+    CHECK(undo.historyAction == "undo");
+    CHECK(undo.historyTarget == ordinary.id);
+
+    auto redoProject = repository.loadRevision(undo.id);
+    changeName(redoProject, "Redone state");
+    const auto redo = repository.commit("main", undo.id, redoProject,
+        divisi::CommitInfo{"User", "Redo abc", {}, "redo", ordinary.id});
+    CHECK(redo.historyAction == "redo");
+    CHECK(redo.historyTarget == ordinary.id);
+    CHECK(repository.history().front().historyAction == "redo");
+    CHECK(repository.history().front().historyTarget == ordinary.id);
+
+    const auto currentHead = repository.head().headRevision;
+    auto invalidCandidate = repository.loadRevision(currentHead);
+    CHECK_THROWS((void)repository.commit("main", currentHead, invalidCandidate,
+        divisi::CommitInfo{"User", "Bad target", {}, "undo", std::string(64, 'f')}));
+    CHECK_THROWS((void)repository.commit("main", currentHead, invalidCandidate,
+        divisi::CommitInfo{"User", "Target is not an edit", {}, "redo", undo.id}));
+    CHECK_THROWS((void)repository.commit("main", currentHead, invalidCandidate,
+        divisi::CommitInfo{"User", "Edit target invalid", {}, "edit", ordinary.id}));
+    CHECK_THROWS((void)repository.commit("main", currentHead, invalidCandidate,
+        divisi::CommitInfo{"User", "Unknown action", {}, "revert", {}}));
+    CHECK(repository.head().headRevision == currentHead);
+
+    repository.close();
+    auto reopened = divisi::Repository::open(temporary.root);
+    CHECK(reopened.revision(undo.id).historyAction == "undo");
+    CHECK(reopened.revision(undo.id).historyTarget == ordinary.id);
+    CHECK(reopened.revision(redo.id).historyAction == "redo");
+    CHECK(reopened.revision(redo.id).historyTarget == ordinary.id);
+    CHECK(reopened.history().front().historyAction == "redo");
+}
+
+TEST_CASE("Journal opens v1 repositories without the optional history metadata table") {
+    TemporaryProject temporary;
+    std::string originalId;
+    {
+        auto repository = divisi::Repository::create(temporary.root, divisi::make_demo_project());
+        originalId = repository.head().headRevision;
+    }
+    sqlite3* db = nullptr;
+    REQUIRE(sqlite3_open((temporary.root / "history.sqlite").c_str(), &db) == SQLITE_OK);
+    REQUIRE(sqlite3_exec(db, "DROP TABLE revision_history_metadata", nullptr, nullptr, nullptr) == SQLITE_OK);
+    REQUIRE(sqlite3_close(db) == SQLITE_OK);
+
+    auto repository = divisi::Repository::open(temporary.root);
+    CHECK(repository.revision(originalId).historyAction == "edit");
+    CHECK(repository.revision(originalId).historyTarget.empty());
+    CHECK(repository.history().front().historyAction == "edit");
+    auto project = repository.loadRevision(originalId);
+    changeName(project, "Still v1");
+    const auto next = repository.commit("main", originalId, project, divisi::CommitInfo{"User", "Normal", {}});
+    CHECK(repository.revision(next.id).historyAction == "edit");
+    repository.close();
+    {
+        auto interrupted = divisi::Repository::open(
+            temporary.root, failAt(divisi::FailurePoint::beforeSqliteCommit));
+        auto undoCandidate = interrupted.loadRevision(next.id);
+        changeName(undoCandidate, "Uncommitted undo");
+        CHECK_THROWS((void)interrupted.commit("main", next.id, undoCandidate,
+            divisi::CommitInfo{"User", "Undo Normal", {}, "undo", originalId}));
+        CHECK(interrupted.head().headRevision == next.id);
+    }
+
+    REQUIRE(sqlite3_open_v2((temporary.root / "history.sqlite").c_str(), &db, SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK);
+    sqlite3_stmt* query = nullptr;
+    REQUIRE(sqlite3_prepare_v2(db,
+        "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='revision_history_metadata'",
+        -1, &query, nullptr) == SQLITE_OK);
+    REQUIRE(sqlite3_step(query) == SQLITE_ROW);
+    CHECK(sqlite3_column_int(query, 0) == 0);
+    sqlite3_finalize(query);
+    CHECK(sqlite3_close(db) == SQLITE_OK);
+
+    auto reader = divisi::SnapshotReader::open(temporary.root);
+    CHECK(reader.resolveSnapshot().name == "Still v1");
+}
+
+TEST_CASE("Journal A13 recovery preserves the last committed head at each failure boundary") {
+    TemporaryProject temporary;
+    auto repository = divisi::Repository::create(temporary.root, divisi::make_demo_project(), "User", "Initial");
+    const std::string originalHead = repository.head().headRevision;
+    repository.close();
+
+    const auto source = temporary.base / "asset.dat";
+    {
+        std::ofstream file(source, std::ios::binary);
+        file << "asset payload";
+    }
+    {
+        auto interrupted = divisi::Repository::open(temporary.root, failAt(divisi::FailurePoint::afterAssetTempSync));
+        CHECK_THROWS((void)interrupted.importAsset(source));
+    }
+    {
+        auto recovered = divisi::Repository::open(temporary.root);
+        CHECK(recovered.head().headRevision == originalHead);
+    }
+    {
+        auto interrupted = divisi::Repository::open(temporary.root, failAt(divisi::FailurePoint::afterAssetPublished));
+        CHECK_THROWS((void)interrupted.importAsset(source));
+    }
+    {
+        auto recovered = divisi::Repository::open(temporary.root);
+        CHECK(recovered.head().headRevision == originalHead);
+        const auto copied = recovered.importAsset(source);
+        CHECK(recovered.verifyAsset(copied.sha256));
+    }
+
+    for (const auto point : {divisi::FailurePoint::afterSnapshotPublished,
+                             divisi::FailurePoint::beforeSqliteCommit}) {
+        auto interrupted = divisi::Repository::open(temporary.root, failAt(point));
+        auto candidate = interrupted.loadRevision(originalHead);
+        changeName(candidate, point == divisi::FailurePoint::afterSnapshotPublished ? "Snapshot only" : "Rolled back");
+        CHECK_THROWS((void)interrupted.commit("main", originalHead, candidate,
+                                              divisi::CommitInfo{"Agent", "Interrupted", {}}));
+        interrupted.close();
+        auto recovered = divisi::Repository::open(temporary.root);
+        CHECK(recovered.head().headRevision == originalHead);
+        CHECK(recovered.history().size() == 1);
+    }
+
+    {
+        auto interrupted = divisi::Repository::open(temporary.root, failAt(divisi::FailurePoint::afterSqliteCommit));
+        auto candidate = interrupted.loadRevision(originalHead);
+        changeName(candidate, "Committed before interruption");
+        CHECK_THROWS((void)interrupted.commit("main", originalHead, candidate,
+                                              divisi::CommitInfo{"Agent", "Committed", {}}));
+    }
+    {
+        auto recovered = divisi::Repository::open(temporary.root);
+        const auto committed = recovered.head();
+        CHECK(committed.headRevision != originalHead);
+        CHECK(recovered.revision(committed.headRevision).parents == std::vector<std::string>{originalHead});
+        CHECK(recovered.loadRevision(committed.headRevision).name == "Committed before interruption");
+    }
+}
+
+TEST_CASE("Journal refuses unknown and missing schemas without repairing them") {
+    TemporaryProject temporary;
+    {
+        auto repository = divisi::Repository::create(temporary.root, divisi::make_demo_project());
+    }
+    sqlite3* db = nullptr;
+    REQUIRE(sqlite3_open((temporary.root / "history.sqlite").c_str(), &db) == SQLITE_OK);
+    REQUIRE(sqlite3_exec(db, "PRAGMA user_version=777", nullptr, nullptr, nullptr) == SQLITE_OK);
+    REQUIRE(sqlite3_close(db) == SQLITE_OK);
+    CHECK_THROWS((void)divisi::Repository::open(temporary.root));
+    REQUIRE(sqlite3_open_v2((temporary.root / "history.sqlite").c_str(), &db, SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK);
+    sqlite3_stmt* statement = nullptr;
+    REQUIRE(sqlite3_prepare_v2(db, "PRAGMA user_version", -1, &statement, nullptr) == SQLITE_OK);
+    REQUIRE(sqlite3_step(statement) == SQLITE_ROW);
+    CHECK(sqlite3_column_int(statement, 0) == 777);
+    sqlite3_finalize(statement);
+    REQUIRE(sqlite3_close(db) == SQLITE_OK);
+
+    REQUIRE(sqlite3_open((temporary.root / "history.sqlite").c_str(), &db) == SQLITE_OK);
+    REQUIRE(sqlite3_exec(db, "PRAGMA user_version=0; PRAGMA application_id=0", nullptr, nullptr, nullptr) == SQLITE_OK);
+    REQUIRE(sqlite3_close(db) == SQLITE_OK);
+    CHECK_THROWS((void)divisi::Repository::open(temporary.root));
+}

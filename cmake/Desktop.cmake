@@ -1,0 +1,81 @@
+set(divisi_qt_components Core Gui Qml Quick QuickControls2 QuickDialogs2 QuickShapes Svg)
+if(DIVISI_DEV_BRIDGE)
+    list(APPEND divisi_qt_components Network Test)
+endif()
+find_package(Qt6 6.6 REQUIRED COMPONENTS ${divisi_qt_components})
+
+add_executable(divisi
+    app/desktop/main.cpp
+    app/desktop/studio_controller.cpp
+    app/desktop/studio_controller.hpp
+    app/desktop/timeline/timeline_canvas.cpp
+    app/desktop/timeline/timeline_canvas.hpp
+    app/desktop/timeline/timeline_qml.cpp
+    app/desktop/timeline/timeline_qml.hpp
+)
+set_target_properties(divisi PROPERTIES AUTOMOC ON)
+target_link_libraries(divisi PRIVATE
+    Qt6::Core Qt6::Gui Qt6::Qml Qt6::Quick Qt6::QuickControls2
+    Qt6::QuickDialogs2 Qt6::QuickShapes Qt6::Svg
+    divisi::commands divisi::demo divisi::effects divisi::gateway
+    divisi::journal divisi::live divisi::observation divisi::session divisi::synth
+)
+divisi_target_options(divisi)
+
+qt_add_resources(divisi studio_surface
+    PREFIX "/"
+    BASE "${PROJECT_SOURCE_DIR}"
+    FILES
+        app/desktop/qml/Main.qml
+        app/desktop/qml/Entry.qml
+        app/desktop/qml/Collaboration.qml
+        app/desktop/qml/DeviceRack.qml
+        app/desktop/qml/DisplayMenu.qml
+        app/desktop/qml/DockPopup.qml
+        app/desktop/qml/EnvelopeScope.qml
+        app/desktop/qml/FilterResponse.qml
+        app/desktop/qml/Glyph.qml
+        app/desktop/qml/Ink.qml
+        app/desktop/qml/Knob.qml
+        app/desktop/qml/LibraryPane.qml
+        app/desktop/qml/Mixer.qml
+        app/desktop/qml/Pad.qml
+        app/desktop/qml/PeakMeter.qml
+        app/desktop/qml/PhraseInspector.qml
+        app/desktop/qml/TrackHeaders.qml
+        app/desktop/qml/Transport.qml
+        app/desktop/qml/Style.js
+        app/desktop/qml/divisi.svg
+        app/desktop/timeline/Arrangement.qml
+        app/desktop/timeline/PianoRoll.qml
+)
+
+if(DIVISI_DEV_BRIDGE)
+    add_library(divisi_debug_bridge STATIC
+        app/desktop/debug/debug_bridge.cpp
+        app/desktop/debug/debug_bridge.hpp
+    )
+    set_target_properties(divisi_debug_bridge PROPERTIES AUTOMOC ON)
+    target_link_libraries(divisi_debug_bridge PUBLIC Qt6::Core Qt6::Gui Qt6::Quick Qt6::Network PRIVATE Qt6::Test)
+    target_include_directories(divisi_debug_bridge PUBLIC "${PROJECT_SOURCE_DIR}/app/desktop/debug")
+    divisi_target_options(divisi_debug_bridge)
+    target_compile_definitions(divisi PRIVATE DIVISI_DEV_BRIDGE=1)
+    target_link_libraries(divisi PRIVATE divisi_debug_bridge)
+
+    if(BUILD_TESTING)
+        find_program(DIVISI_XVFB_RUN NAMES xvfb-run REQUIRED)
+        find_program(DIVISI_BASH NAMES bash REQUIRED)
+        add_executable(divisi-debug-fixture tests/debug/bridge_fixture.cpp)
+        target_link_libraries(divisi-debug-fixture PRIVATE divisi_debug_bridge Qt6::Qml Qt6::Test)
+        divisi_target_options(divisi-debug-fixture)
+
+        add_executable(divisi-debug-client tests/debug/client.cpp)
+        target_link_libraries(divisi-debug-client PRIVATE Qt6::Core Qt6::Network)
+        divisi_target_options(divisi-debug-client)
+
+        add_test(NAME desktop.debug_bridge COMMAND
+            "${DIVISI_BASH}" "${PROJECT_SOURCE_DIR}/tests/debug/run-xvfb.sh"
+            "$<TARGET_FILE:divisi-debug-fixture>" "$<TARGET_FILE:divisi-debug-client>")
+        set_tests_properties(desktop.debug_bridge PROPERTIES LABELS "desktop;isolated;dev" TIMEOUT 30)
+    endif()
+endif()

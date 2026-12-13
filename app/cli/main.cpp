@@ -8,6 +8,7 @@
 
 namespace divisi::cli {
 int audio_command(const Options& options);
+int launch_agent_tool(Command command, std::span<char*> args);
 } // namespace divisi::cli
 
 int main(int argc, char** argv) {
@@ -31,12 +32,18 @@ int main(int argc, char** argv) {
             save_demo_project(options);
             std::cout << "Saved editable project to " << *options.output << '\n';
             return 0;
+        case Command::snapshot:
+            std::cout << divisi::encodeProject(open_project_source(options).project, 2) << '\n';
+            return std::cout ? 0 : 1;
         case Command::render:
         case Command::play:
             return audio_command(options);
         case Command::devices:
             list_pipewire_devices();
             return 0;
+        case Command::agent:
+        case Command::mcp:
+            return launch_agent_tool(options.command, {argv + 2, static_cast<std::size_t>(argc - 2)});
         case Command::none:
             std::cerr << "divisi-cli: command required\n";
             return 2;

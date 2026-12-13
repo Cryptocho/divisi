@@ -10,7 +10,8 @@
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
         "CMAKE_EXPORT_COMPILE_COMMANDS": true,
-        "BUILD_TESTING": true
+        "BUILD_TESTING": true,
+        "DIVISI_DEV_BRIDGE": false
       }
     },
     {
@@ -24,7 +25,7 @@
     },
     {
       "name": "desktop",
-      "displayName": "Desktop (reserved until desktop integration)",
+      "displayName": "Qt Quick desktop and native CLI",
       "inherits": "release-base",
       "cacheVariables": {
         "DIVISI_BUILD_DESKTOP": true,
@@ -33,18 +34,27 @@
     },
     {
       "name": "full",
-      "displayName": "Desktop and Agent (reserved until full integration)",
+      "displayName": "Desktop, CLI, Python SDK and MCP",
       "inherits": "release-base",
       "cacheVariables": {
         "DIVISI_BUILD_DESKTOP": true,
         "DIVISI_BUILD_AGENT": true
+      }
+    },
+    {
+      "name": "desktop-dev",
+      "displayName": "Full development build with the opt-in GUI test bridge",
+      "inherits": "full",
+      "cacheVariables": {
+        "DIVISI_DEV_BRIDGE": true
       }
     }
   ],
   "buildPresets": [
     { "name": "headless", "configurePreset": "headless", "jobs": 4 },
     { "name": "desktop", "configurePreset": "desktop", "jobs": 4 },
-    { "name": "full", "configurePreset": "full", "jobs": 4 }
+    { "name": "full", "configurePreset": "full", "jobs": 4 },
+    { "name": "desktop-dev", "configurePreset": "desktop-dev", "jobs": 4 }
   ],
   "testPresets": [
     {
@@ -55,6 +65,7 @@
     },
     { "name": "headless", "configurePreset": "headless", "inherits": "test-base" },
     { "name": "desktop", "configurePreset": "desktop", "inherits": "test-base" },
-    { "name": "full", "configurePreset": "full", "inherits": "test-base" }
+    { "name": "full", "configurePreset": "full", "inherits": "test-base" },
+    { "name": "desktop-dev", "configurePreset": "desktop-dev", "inherits": "test-base" }
   ]
 }

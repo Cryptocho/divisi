@@ -35,13 +35,24 @@ function(divisi_add_tidy)
         message(FATAL_ERROR "The Divisi tidy target needs at least one production C++ source")
     endif()
 
+    set(tidy_driver_args)
+    if(DIVISI_BUILD_DESKTOP AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        # Some system Qt builds propagate this GCC-only code-generation option.
+        # Remove it from analysis commands, not from the actual Qt build.
+        execute_process(COMMAND "${DIVISI_RUN_CLANG_TIDY}" --help
+            OUTPUT_VARIABLE tidy_usage ERROR_QUIET)
+        if(tidy_usage MATCHES "-removed-arg")
+            list(APPEND tidy_driver_args "-removed-arg=-mno-direct-extern-access")
+        endif()
+    endif()
+
     string(REGEX REPLACE [[([][+.*()^$?|\])]] [[\\\1]] root_pattern "${PROJECT_SOURCE_DIR}")
     add_custom_target(tidy
         COMMAND "${DIVISI_RUN_CLANG_TIDY}" -j 2 -quiet
             "-clang-tidy-binary=${DIVISI_CLANG_TIDY}"
             "-config-file=${PROJECT_SOURCE_DIR}/.clang-tidy"
             "-header-filter=^${root_pattern}/(include/divisi|src|app)/"
-            -p "${PROJECT_BINARY_DIR}" ${source_filters}
+            -p "${PROJECT_BINARY_DIR}" ${tidy_driver_args} ${source_filters}
         COMMENT "Checking Divisi production C++ with clang-tidy (2 jobs; no fixes)"
         USES_TERMINAL
         VERBATIM

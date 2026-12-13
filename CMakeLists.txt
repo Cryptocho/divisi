@@ -71,6 +71,9 @@ target_link_libraries(divisi_journal PUBLIC divisi::model PRIVATE
 divisi_library(history src/history/history.cpp)
 target_link_libraries(divisi_history PUBLIC divisi::model)
 
+divisi_library(take src/take/take.cpp)
+target_link_libraries(divisi_take PUBLIC divisi::model)
+
 divisi_library(analysis src/analysis/analysis.cpp)
 target_include_directories(divisi_analysis SYSTEM PRIVATE "${DIVISI_POCKETFFT_INCLUDE_DIR}")
 target_link_libraries(divisi_analysis PRIVATE Threads::Threads)
@@ -120,7 +123,7 @@ endif()
 set(divisi_production_targets
     divisi_model divisi_synth divisi_effects divisi_engine divisi_demo divisi_media
     divisi_audition divisi_script
-    divisi_sampler divisi_catalog divisi_pipewire divisi_commands divisi_journal divisi_history divisi_analysis divisi_delivery divisi_live
+    divisi_sampler divisi_catalog divisi_pipewire divisi_commands divisi_journal divisi_history divisi_take divisi_analysis divisi_delivery divisi_live
     divisi_session divisi_observation divisi_gateway divisi_cli_options divisi-cli)
 if(DIVISI_BUILD_DESKTOP)
     list(APPEND divisi_production_targets divisi)
@@ -153,6 +156,7 @@ if(BUILD_TESTING)
         tests/pack.cpp
         tests/history.cpp
         tests/live.cpp
+        tests/take.cpp
         tests/analysis.cpp
         tests/audition.cpp
         tests/script.cpp
@@ -169,7 +173,7 @@ if(BUILD_TESTING)
         divisi::commands divisi::journal divisi::history divisi::live
         divisi::session divisi::observation divisi::gateway
         divisi::audition divisi::script
-        divisi::analysis divisi::sampler divisi::catalog divisi::delivery
+        divisi::analysis divisi::sampler divisi::catalog divisi::delivery divisi::take
         LibArchive::LibArchive OpenSSL::Crypto ${divisi_sqlite_target}
     )
     divisi_target_options(divisi-tests)

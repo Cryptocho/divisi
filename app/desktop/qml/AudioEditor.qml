@@ -805,7 +805,7 @@ Rectangle {
                 }
                 Ink {
                     width: Math.max(40, parent.width - 407 * root.densityScale)
-                    text: root.isReference ? "参考轨独立于主混音；监听与分析接入留待 P2c" : ""
+                    text: root.isReference ? "参考轨不进主混音；到「分析」选择「参考曲」试听。" : ""
                     color: S.lilac
                     font.pixelSize: 11
                 }

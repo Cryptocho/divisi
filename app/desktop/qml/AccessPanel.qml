@@ -223,12 +223,20 @@ Rectangle {
                     text: '在「新授权」填写客户端标识，勾选允许访问的分支和能力。将授权文件保存在工程外的私有目录，只交给指定客户端。'
                 }
                 Ink {
+                    width: parent.width; wrapMode: Text.Wrap; color: S.sub
+                    text: '完整构建（full）附带以下命令。将引号内的示例文字替换为实际值；客户端标识须与授权完全一致。'
+                }
+                Ink {
                     width: parent.width; wrapMode: Text.Wrap; color: S.lilac; font.family: S.mono
-                    text: '--socket <套接字地址>   --client-identity <客户端标识>   --grant-file <授权文件路径>'
+                    text: 'divisi-cli agent --socket "套接字地址" --client-identity "客户端标识" --grant-file "授权文件路径" shell'
+                }
+                Ink {
+                    width: parent.width; wrapMode: Text.Wrap; color: S.lilac; font.family: S.mono
+                    text: 'divisi-cli mcp --socket "套接字地址" --client-identity "客户端标识" --grant-file "授权文件路径"'
                 }
                 Ink {
                     width: parent.width; wrapMode: Text.Wrap; color: S.sub
-                    text: 'CLI（divisi）和 MCP（divisi.mcp）使用以上参数，Python SDK 可用 divisi.sdk.read_grant_file 读取授权文件。标识必须完全一致；不要在命令行、聊天或工程里粘贴文件内容。'
+                    text: '第一条命令打开交互式客户端，第二条启动 MCP 服务。Python SDK 可用 divisi.sdk.read_grant_file 读取授权文件。不要在命令行、聊天或工程里粘贴文件内容。'
                 }
                 Ink {
                     width: parent.width; wrapMode: Text.Wrap; color: S.amber

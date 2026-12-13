@@ -1252,6 +1252,223 @@ MergeResult selectiveMerge(const Project& base, const Project& current, const Pr
     return merge(base, current, candidate, options);
 }
 
+MergeResult mergeContributions(const Project& current,
+                               const std::vector<MergeContribution>& contributions) {
+    MergeResult result;
+    result.project = current;
+    const ChangeSelector requestSelector{ChangeEntity::project, current.id, "$contributions",
+                                         {}, {}, std::nullopt, std::nullopt};
+    if (contributions.empty() || contributions.size() > 2) {
+        result.errors.push_back({requestSelector, "invalid_contribution_count",
+                                 "multi-source merge requires one or two contributions"});
+        return result;
+    }
+
+    struct SourcePlan {
+        MergeResult staged;
+        std::vector<Change> intents;
+    };
+    std::vector<SourcePlan> plans;
+    plans.reserve(contributions.size());
+    for (const auto& contribution : contributions) {
+        if (contribution.selections.empty()) {
+            result.errors.push_back({requestSelector, "explicit_selection_required",
+                                     "each contribution must provide explicit change selections"});
+            continue;
+        }
+        if (contribution.base.id != current.id || contribution.candidate.id != current.id) {
+            result.errors.push_back({requestSelector, "project_id_mismatch",
+                                     "all contribution snapshots must belong to the target project"});
+            continue;
+        }
+        SourcePlan plan;
+        plan.staged = selectiveMerge(contribution.base, current, contribution.candidate,
+                                     contribution.selections);
+        if (!plan.staged.ok()) {
+            result.conflicts.insert(result.conflicts.end(), plan.staged.conflicts.begin(),
+                                    plan.staged.conflicts.end());
+            result.errors.insert(result.errors.end(), plan.staged.errors.begin(),
+                                 plan.staged.errors.end());
+            plans.push_back(std::move(plan));
+            continue;
+        }
+        for (const auto& appliedSelector : plan.staged.applied) {
+            const auto change = std::find_if(plan.staged.candidateChanges.begin(),
+                                             plan.staged.candidateChanges.end(),
+                                             [&](const Change& item) {
+                                                 return item.selector == appliedSelector ||
+                                                     (item.selector.entity == appliedSelector.entity &&
+                                                      item.selector.id == appliedSelector.id &&
+                                                      item.selector.field == appliedSelector.field &&
+                                                      item.selector.key == appliedSelector.key &&
+                                                      item.selector.parentId == appliedSelector.parentId);
+                                             });
+            if (change == plan.staged.candidateChanges.end()) {
+                result.errors.push_back({appliedSelector, "missing_selected_change",
+                                         "selected merge result has no corresponding candidate change"});
+                continue;
+            }
+            plan.intents.push_back(*change);
+        }
+        plans.push_back(std::move(plan));
+    }
+    if (!result.errors.empty() || !result.conflicts.empty()) {
+        result.project = current;
+        result.applied.clear();
+        return result;
+    }
+
+    const auto overlapsAcrossSources = [](const ChangeSelector& left, const ChangeSelector& right) {
+        if (selectorOverlap(left, right)) return true;
+        const bool globallyNested = left.entity == right.entity &&
+            (left.entity == ChangeEntity::note || left.entity == ChangeEntity::send ||
+             left.entity == ChangeEntity::pad);
+        if (globallyNested && left.id == right.id && left.parentId != right.parentId) return true;
+        const bool identityReplacement = left.entity != right.entity && left.id == right.id &&
+            (left.field == "$entity" || right.field == "$entity");
+        return identityReplacement;
+    };
+    const auto equivalentAssetIntent = [&](std::size_t leftSource, std::size_t rightSource,
+                                           const Change& left, const Change& right) {
+        if (left.selector.entity != ChangeEntity::asset || right.selector.entity != ChangeEntity::asset ||
+            left.selector.id != right.selector.id) return false;
+        const Asset* leftAsset = findAssetById(contributions[leftSource].candidate, left.selector.id);
+        const Asset* rightAsset = findAssetById(contributions[rightSource].candidate, right.selector.id);
+        return leftAsset && rightAsset && sameResolvedAsset(*leftAsset, *rightAsset);
+    };
+    for (std::size_t leftSource = 0; leftSource < plans.size(); ++leftSource) {
+        for (std::size_t rightSource = leftSource + 1; rightSource < plans.size(); ++rightSource) {
+            for (const auto& left : plans[leftSource].intents) {
+                for (const auto& right : plans[rightSource].intents) {
+                    if (!overlapsAcrossSources(left.selector, right.selector) ||
+                        sameOutcome(left, right) ||
+                        equivalentAssetIntent(leftSource, rightSource, left, right)) continue;
+                    result.conflicts.push_back({left.selector, left.before, left.after, right.after,
+                                                left.selector.entity == ChangeEntity::automation &&
+                                                        left.selector.field == "points"
+                                                    ? "multi_source_automation_conflict"
+                                                    : "multi_source_conflict"});
+                }
+            }
+        }
+    }
+
+    const auto assetReferences = [](const std::vector<Change>& intents) {
+        std::map<std::string, ChangeSelector, std::less<>> references;
+        const auto add = [&](const std::string& id, const ChangeSelector& selector) {
+            if (!id.empty()) references.try_emplace(id, selector);
+        };
+        for (const auto& change : intents) {
+            const auto& address = change.selector;
+            if (address.entity == ChangeEntity::pad) {
+                if (address.field == "$entity" && change.after && change.after->is_object()) {
+                    add(change.after->value("asset_id", std::string{}), address);
+                } else if (address.field == "asset_id" && change.after && change.after->is_string()) {
+                    add(change.after->get<std::string>(), address);
+                }
+            } else if (address.entity == ChangeEntity::clip) {
+                if (address.field == "$entity" && change.after && change.after->is_object()) {
+                    add(change.after->value("asset_id", std::string{}), address);
+                } else if (address.field == "asset_id" && change.after && change.after->is_string()) {
+                    add(change.after->get<std::string>(), address);
+                }
+            } else if (address.entity == ChangeEntity::device && address.field == "asset_ids" &&
+                       change.after && change.after->is_boolean() && change.after->get<bool>()) {
+                add(address.key, address);
+            } else if (address.entity == ChangeEntity::device && address.field == "$entity" &&
+                       change.after && change.after->is_object()) {
+                if (change.after->contains("asset_ids") && change.after->at("asset_ids").is_array()) {
+                    for (const auto& assetId : change.after->at("asset_ids")) add(assetId.get<std::string>(), address);
+                }
+                if (change.after->contains("pads") && change.after->at("pads").is_array()) {
+                    for (const auto& pad : change.after->at("pads")) {
+                        add(pad.value("asset_id", std::string{}), address);
+                    }
+                }
+            }
+        }
+        return references;
+    };
+    for (std::size_t leftSource = 0; leftSource < plans.size(); ++leftSource) {
+        for (std::size_t rightSource = leftSource + 1; rightSource < plans.size(); ++rightSource) {
+            const auto leftReferences = assetReferences(plans[leftSource].intents);
+            const auto rightReferences = assetReferences(plans[rightSource].intents);
+            std::set<std::string, std::less<>> leftAssetChanges;
+            std::set<std::string, std::less<>> rightAssetChanges;
+            for (const auto& change : plans[leftSource].intents) {
+                if (change.selector.entity == ChangeEntity::asset) leftAssetChanges.insert(change.selector.id);
+            }
+            for (const auto& change : plans[rightSource].intents) {
+                if (change.selector.entity == ChangeEntity::asset) rightAssetChanges.insert(change.selector.id);
+            }
+            std::set<std::string, std::less<>> toCompare;
+            for (const auto& [id, selector] : leftReferences) {
+                (void)selector;
+                if (rightReferences.contains(id) || rightAssetChanges.contains(id)) toCompare.insert(id);
+            }
+            for (const auto& [id, selector] : rightReferences) {
+                (void)selector;
+                if (leftAssetChanges.contains(id)) toCompare.insert(id);
+            }
+            for (const auto& id : leftAssetChanges) {
+                if (rightAssetChanges.contains(id)) toCompare.insert(id);
+            }
+            for (const auto& id : toCompare) {
+                const Asset* leftAsset = findAssetById(contributions[leftSource].candidate, id);
+                const Asset* rightAsset = findAssetById(contributions[rightSource].candidate, id);
+                if ((!leftAsset && !rightAsset) ||
+                    (leftAsset && rightAsset && sameResolvedAsset(*leftAsset, *rightAsset))) continue;
+                ChangeSelector selector{ChangeEntity::asset, id, "$resolution", {}, {},
+                                        std::nullopt, std::nullopt};
+                if (const auto found = leftReferences.find(id); found != leftReferences.end()) {
+                    selector = found->second;
+                } else if (const auto found = rightReferences.find(id); found != rightReferences.end()) {
+                    selector = found->second;
+                } else {
+                    const auto change = std::find_if(plans[leftSource].intents.begin(),
+                                                     plans[leftSource].intents.end(),
+                                                     [&](const Change& item) {
+                                                         return item.selector.entity == ChangeEntity::asset &&
+                                                                item.selector.id == id;
+                                                     });
+                    if (change != plans[leftSource].intents.end()) selector = change->selector;
+                }
+                const std::optional<Json> leftValue = leftAsset
+                    ? std::optional<Json>(Json{{"content_hash", leftAsset->contentHash}})
+                    : std::nullopt;
+                const std::optional<Json> rightValue = rightAsset
+                    ? std::optional<Json>(Json{{"content_hash", rightAsset->contentHash}})
+                    : std::nullopt;
+                result.conflicts.push_back({selector, std::nullopt, leftValue, rightValue,
+                                            "multi_source_asset_resolution_conflict"});
+            }
+        }
+    }
+    if (!result.conflicts.empty()) {
+        result.project = current;
+        result.applied.clear();
+        return result;
+    }
+
+    Project working = current;
+    for (const auto& contribution : contributions) {
+        const MergeResult staged = selectiveMerge(contribution.base, working,
+                                                  contribution.candidate, contribution.selections);
+        if (!staged.ok()) {
+            result.conflicts.insert(result.conflicts.end(), staged.conflicts.begin(), staged.conflicts.end());
+            result.errors.insert(result.errors.end(), staged.errors.begin(), staged.errors.end());
+            result.project = current;
+            result.applied.clear();
+            return result;
+        }
+        working = staged.project;
+    }
+    result.project = std::move(working);
+    result.candidateChanges = diff(current, result.project);
+    for (const auto& change : result.candidateChanges) result.applied.push_back(change.selector);
+    return result;
+}
+
 MergeResult reverse(const Project& current, const Project& before, const Project& after,
                     const MergeOptions& options) {
     return merge(after, current, before, options);

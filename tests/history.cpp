@@ -549,3 +549,188 @@ TEST_CASE("P2 blocking a referenced asset or bus deletion, and selecting depende
     CHECK(findTrack(removeBusTogether.project, "track.bus") == nullptr);
     CHECK(findPad(removeBusTogether.project, "device.sampler", "pad.kick")->outputTrackId.empty());
 }
+
+TEST_CASE("SPEC 01 A+B contributions publish one net reversible diff and retain manual 9600 Hz") {
+    Project base = projectFixture();
+    Device upperSaw;
+    upperSaw.id = "device.upper-saw";
+    upperSaw.kind = "synth";
+    upperSaw.parameters = {{"detune_cents", 0.0}};
+    base.devices.push_back(upperSaw);
+    findTrack(base, "track.lead")->deviceIds.push_back("device.upper-saw");
+
+    Clip kickMovement;
+    kickMovement.id = "clip.kick-movement";
+    kickMovement.trackId = "track.kick";
+    kickMovement.start = MusicalTime{0};
+    kickMovement.length = MusicalTime{4};
+    kickMovement.patternId = "pattern.shared";
+    base.clips.push_back(kickMovement);
+
+    Project current = base;
+    *findParameter(current, {"device.filter", "cutoff_hz"}) = 9600.0;
+
+    Project candidateA = base;
+    findDevice(candidateA, "device.upper-saw")->parameters["detune_cents"] = 12.0;
+    Project candidateB = base;
+    findClip(candidateB, "clip.kick-movement")->start = MusicalTime{2};
+
+    const ChangeSelector detune{ChangeEntity::device, "device.upper-saw", "parameters",
+                                "detune_cents", {}, std::nullopt, std::nullopt};
+    const ChangeSelector movement{ChangeEntity::clip, "clip.kick-movement", "start",
+                                  {}, {}, std::nullopt, std::nullopt};
+    const std::vector<MergeContribution> contributions{
+        {base, candidateA, {{detune, SelectionDecision::takeCandidate}}},
+        {base, candidateB, {{movement, SelectionDecision::takeCandidate}}},
+    };
+    const auto combined = mergeContributions(current, contributions);
+    REQUIRE(combined.ok());
+    CHECK(*findParameter(combined.project, {"device.filter", "cutoff_hz"}) == doctest::Approx(9600.0));
+    CHECK(*findParameter(combined.project, {"device.upper-saw", "detune_cents"}) == doctest::Approx(12.0));
+    CHECK(findClip(combined.project, "clip.kick-movement")->start == MusicalTime{2});
+    REQUIRE(combined.candidateChanges.size() == 2);
+
+    const auto undone = reverse(combined.project, current, combined.project);
+    REQUIRE(undone.ok());
+    CHECK(*findParameter(undone.project, {"device.filter", "cutoff_hz"}) == doctest::Approx(9600.0));
+    CHECK(*findParameter(undone.project, {"device.upper-saw", "detune_cents"}) == doctest::Approx(0.0));
+    CHECK(findClip(undone.project, "clip.kick-movement")->start == MusicalTime{0});
+}
+
+TEST_CASE("multi-source merge coalesces identical selections and conflicts on different values") {
+    const Project base = projectFixture();
+    Project current = base;
+    *findParameter(current, {"device.filter", "cutoff_hz"}) = 9600.0;
+    const ChangeSelector cutoff{ChangeEntity::device, "device.filter", "parameters",
+                                "cutoff_hz", {}, std::nullopt, std::nullopt};
+
+    Project candidateA = base;
+    Project candidateB = base;
+    *findParameter(candidateA, {"device.filter", "cutoff_hz"}) = 11000.0;
+    *findParameter(candidateB, {"device.filter", "cutoff_hz"}) = 11000.0;
+    const std::vector<MergeContribution> same{
+        {base, candidateA, {{cutoff, SelectionDecision::takeCandidate}}},
+        {base, candidateB, {{cutoff, SelectionDecision::takeCandidate}}},
+    };
+    const auto coalesced = mergeContributions(current, same);
+    REQUIRE(coalesced.ok());
+    CHECK(*findParameter(coalesced.project, {"device.filter", "cutoff_hz"}) == doctest::Approx(11000.0));
+    REQUIRE(coalesced.candidateChanges.size() == 1);
+
+    *findParameter(candidateB, {"device.filter", "cutoff_hz"}) = 12000.0;
+    const std::vector<MergeContribution> different{
+        {base, candidateA, {{cutoff, SelectionDecision::takeCandidate}}},
+        {base, candidateB, {{cutoff, SelectionDecision::takeCandidate}}},
+    };
+    const auto conflict = mergeContributions(current, different);
+    CHECK_FALSE(conflict.ok());
+    REQUIRE(!conflict.conflicts.empty());
+    CHECK(conflict.conflicts.front().reason == "multi_source_conflict");
+    CHECK(*findParameter(conflict.project, {"device.filter", "cutoff_hz"}) == doctest::Approx(9600.0));
+    CHECK(conflict.applied.empty());
+}
+
+TEST_CASE("multi-source merge blocks a bus deletion without its selected pad dependent") {
+    const Project base = samplerFixture();
+    Project candidate = base;
+    candidate.tracks.erase(std::remove_if(candidate.tracks.begin(), candidate.tracks.end(),
+                                          [](const Track& track) { return track.id == "track.bus"; }),
+                           candidate.tracks.end());
+    findPad(candidate, "device.sampler", "pad.kick")->outputTrackId.clear();
+    const ChangeSelector busDelete{ChangeEntity::track, "track.bus", "$entity", {}, {},
+                                   std::nullopt, std::nullopt};
+    const std::vector<MergeContribution> contributions{
+        {base, candidate, {{busDelete, SelectionDecision::takeCandidate}}},
+    };
+    const auto blocked = mergeContributions(base, contributions);
+    CHECK_FALSE(blocked.ok());
+    REQUIRE(!blocked.errors.empty());
+    CHECK(findTrack(blocked.project, "track.bus") != nullptr);
+    CHECK(findPad(blocked.project, "device.sampler", "pad.kick")->outputTrackId == "track.bus");
+    CHECK(blocked.applied.empty());
+}
+
+TEST_CASE("multi-source merge requires explicit selections") {
+    const Project base = projectFixture();
+    Project candidate = base;
+    *findParameter(candidate, {"device.filter", "cutoff_hz"}) = 11000.0;
+    const auto implicit = mergeContributions(base, {{base, candidate, {}}});
+    CHECK_FALSE(implicit.ok());
+    REQUIRE(!implicit.errors.empty());
+    CHECK(implicit.errors.front().code == "explicit_selection_required");
+    CHECK(*findParameter(implicit.project, {"device.filter", "cutoff_hz"}) == doctest::Approx(10000.0));
+    CHECK(implicit.applied.empty());
+}
+
+TEST_CASE("multi-source merge coalesces one asset binding and blocks different resolved bytes") {
+    const Project base = samplerFixture();
+    Project candidateA = base;
+    candidateA.assets.push_back(sampleAsset("asset.shared", "hash:shared", "samples/a.wav", 1200));
+    findDevice(candidateA, "device.sampler")->assetIds.push_back("asset.shared");
+    findPad(candidateA, "device.sampler", "pad.kick")->assetId = "asset.shared";
+
+    Project candidateB = base;
+    candidateB.assets.push_back(sampleAsset("asset.shared", "hash:shared", "samples/alias.wav", 1200));
+    findDevice(candidateB, "device.sampler")->assetIds.push_back("asset.shared");
+    findPad(candidateB, "device.sampler", "pad.snare")->assetId = "asset.shared";
+
+    const ChangeSelector kickAsset{ChangeEntity::pad, "pad.kick", "asset_id", {}, "device.sampler",
+                                   std::nullopt, std::nullopt};
+    const ChangeSelector snareAsset{ChangeEntity::pad, "pad.snare", "asset_id", {}, "device.sampler",
+                                    std::nullopt, std::nullopt};
+    const std::vector<MergeContribution> sameResolved{
+        {base, candidateA, {{kickAsset, SelectionDecision::takeCandidate}}},
+        {base, candidateB, {{snareAsset, SelectionDecision::takeCandidate}}},
+    };
+    const auto coalesced = mergeContributions(base, sameResolved);
+    REQUIRE(coalesced.ok());
+    CHECK(findPad(coalesced.project, "device.sampler", "pad.kick")->assetId == "asset.shared");
+    CHECK(findPad(coalesced.project, "device.sampler", "pad.snare")->assetId == "asset.shared");
+    REQUIRE(assetById(coalesced.project, "asset.shared") != nullptr);
+    CHECK(assetById(coalesced.project, "asset.shared")->contentHash == "hash:shared");
+    CHECK(std::count(findDevice(coalesced.project, "device.sampler")->assetIds.begin(),
+                     findDevice(coalesced.project, "device.sampler")->assetIds.end(),
+                     "asset.shared") == 1);
+
+    Project differentBytes = candidateB;
+    differentBytes.assets.back().contentHash = "hash:different";
+    const std::vector<MergeContribution> differentResolved{
+        {base, candidateA, {{kickAsset, SelectionDecision::takeCandidate}}},
+        {base, differentBytes, {{snareAsset, SelectionDecision::takeCandidate}}},
+    };
+    const auto blocked = mergeContributions(base, differentResolved);
+    CHECK_FALSE(blocked.ok());
+    REQUIRE(!blocked.conflicts.empty());
+    CHECK(findPad(blocked.project, "device.sampler", "pad.kick")->assetId == "asset.kick");
+    CHECK(findPad(blocked.project, "device.sampler", "pad.snare")->assetId == "asset.snare");
+    CHECK(assetById(blocked.project, "asset.shared") == nullptr);
+}
+
+TEST_CASE("multi-source merge conflicts on overlapping automation points atomically") {
+    const Project base = projectFixture();
+    Project candidateA = base;
+    findAutomation(candidateA, "automation.cutoff")->points.insert(
+        findAutomation(candidateA, "automation.cutoff")->points.begin() + 2,
+        {MusicalTime{3}, 8200.0, {}});
+    Project candidateB = base;
+    findAutomation(candidateB, "automation.cutoff")->points.insert(
+        findAutomation(candidateB, "automation.cutoff")->points.begin() + 2,
+        {MusicalTime{5, 2}, 8400.0, {}});
+
+    const auto changesA = diff(base, candidateA);
+    const auto changesB = diff(base, candidateB);
+    const Change* pointA = findChange(changesA, ChangeEntity::automation, "automation.cutoff", "points", "3/1");
+    const Change* pointB = findChange(changesB, ChangeEntity::automation, "automation.cutoff", "points", "5/2");
+    REQUIRE(pointA != nullptr);
+    REQUIRE(pointB != nullptr);
+    const std::vector<MergeContribution> contributions{
+        {base, candidateA, {{pointA->selector, SelectionDecision::takeCandidate}}},
+        {base, candidateB, {{pointB->selector, SelectionDecision::takeCandidate}}},
+    };
+    const auto blocked = mergeContributions(base, contributions);
+    CHECK_FALSE(blocked.ok());
+    REQUIRE(!blocked.conflicts.empty());
+    CHECK(blocked.conflicts.front().reason == "multi_source_automation_conflict");
+    CHECK(findAutomation(blocked.project, "automation.cutoff")->points.size() == 5);
+    CHECK(blocked.applied.empty());
+}

@@ -84,6 +84,13 @@ struct ChangeSelection {
     SelectionDecision decision{SelectionDecision::takeCandidate};
 };
 
+/// One explicitly selected branch contribution to a net merge.
+struct MergeContribution {
+    Project base;
+    Project candidate;
+    std::vector<ChangeSelection> selections;
+};
+
 struct MergeOptions {
     /// When true, merge every non-conflicting candidate change. When false,
     /// only selectors listed in `selections` are considered.
@@ -129,6 +136,12 @@ struct MergeResult {
 [[nodiscard]] MergeResult selectiveMerge(const Project& base, const Project& current,
                                          const Project& candidate,
                                          const std::vector<ChangeSelection>& selections);
+
+/// Combine one or two independently based, explicitly selected contributions
+/// into a single net snapshot. Identical selected values coalesce; differing
+/// or overlapping choices block the whole result. No implicit select-all mode.
+[[nodiscard]] MergeResult mergeContributions(const Project& current,
+                                             const std::vector<MergeContribution>& contributions);
 
 /// Revert one committed transition by applying its inverse as a three-way
 /// patch. Unrelated later edits survive; overlapping later edits are conflicts.

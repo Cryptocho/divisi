@@ -26,7 +26,7 @@ target_compile_definitions(divisi_script PRIVATE
     "DIVISI_SCRIPT_PYTHON=\"${DIVISI_PYTHON_EXECUTABLE}\"")
 
 if(BUILD_TESTING)
-    set_property(SOURCE tests/script.cpp APPEND PROPERTY COMPILE_DEFINITIONS
+    set_property(SOURCE tests/script.cpp tests/authorized_jobs.cpp APPEND PROPERTY COMPILE_DEFINITIONS
         "DIVISI_SCRIPT_PYTHON=\"${DIVISI_PYTHON_EXECUTABLE}\"")
     add_test(NAME agent.python COMMAND "${CMAKE_COMMAND}" -E env
         "PYTHONPATH=${divisi_python_root}" "PYTHONNOUSERSITE=1"

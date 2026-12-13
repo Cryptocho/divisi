@@ -81,6 +81,12 @@ target_link_libraries(divisi_analysis PRIVATE Threads::Threads)
 divisi_library(delivery src/delivery/delivery.cpp)
 target_link_libraries(divisi_delivery PUBLIC divisi::media)
 
+# Session and Gateway consume independent revocable authority; the
+# observation provider remains a higher layer.
+divisi_library(authorized_jobs src/observation/authorized_jobs.cpp)
+target_link_libraries(divisi_authorized_jobs PUBLIC divisi::model PRIVATE
+    divisi::commands divisi::delivery divisi::script)
+
 divisi_library(live src/live/live.cpp)
 target_link_libraries(divisi_live PUBLIC divisi::audition divisi::engine divisi::pipewire PRIVATE
     divisi::catalog divisi::take Threads::Threads)
@@ -128,7 +134,8 @@ set(divisi_production_targets
     divisi_model divisi_synth divisi_effects divisi_engine divisi_demo divisi_media
     divisi_audition divisi_script
     divisi_sampler divisi_catalog divisi_pipewire divisi_commands divisi_journal divisi_history divisi_take divisi_analysis divisi_delivery divisi_live
-    divisi_session divisi_observation_views divisi_observation divisi_gateway divisi_cli_options divisi-cli)
+    divisi_authorized_jobs divisi_session divisi_observation_views divisi_observation
+    divisi_gateway divisi_cli_options divisi-cli)
 if(DIVISI_BUILD_DESKTOP)
     list(APPEND divisi_production_targets divisi divisi_desktop_timeline)
 endif()
@@ -166,6 +173,7 @@ if(BUILD_TESTING)
         tests/script.cpp
         tests/delivery.cpp
         tests/session.cpp
+        tests/authorized_jobs.cpp
         tests/observation.cpp
         tests/observation_views.cpp
         tests/gateway.cpp
@@ -176,7 +184,7 @@ if(BUILD_TESTING)
         doctest::doctest divisi::model divisi::synth divisi::effects divisi::engine
         divisi::demo divisi::media divisi::pipewire divisi_cli_options Threads::Threads
         divisi::commands divisi::journal divisi::history divisi::live
-        divisi::session divisi::observation divisi::observation_views divisi::gateway
+        divisi::authorized_jobs divisi::session divisi::observation divisi::observation_views divisi::gateway
         divisi::audition divisi::script
         divisi::analysis divisi::sampler divisi::catalog divisi::delivery divisi::take
         PkgConfig::Cairo LibArchive::LibArchive OpenSSL::Crypto ${divisi_sqlite_target}

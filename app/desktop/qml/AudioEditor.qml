@@ -31,16 +31,18 @@ Rectangle {
         String(project.id || ""), assetId, assetContentHash, sourceRate, totalFrames
     ])
     readonly property bool peaksForCurrentSource: peaksAssetKey !== "" && peaksAssetKey === waveformSourceKey
-    readonly property bool isReference: track && track.kind === "reference"
+    readonly property bool isReference: !!track && track.kind === "reference"
     readonly property real sourceRate: asset ? Number(asset.sample_rate || 0) : 0
     readonly property real projectRate: Number(project.sample_rate || 0)
     readonly property real totalFrames: asset ? Number(asset.frames || 0) : 0
     readonly property real sourceStart: audioClip ? Number(audioClip.source_start_frame || 0) : 0
     readonly property real sourceEnd: audioClip && Number(audioClip.source_end_frame || 0) > 0
                                              ? Number(audioClip.source_end_frame) : totalFrames
-    readonly property real absoluteDurationSeconds: audioClip && Number(audioClip.absolute_duration_frames || 0) > 0 && projectRate > 0
-                                                     ? Number(audioClip.absolute_duration_frames) / projectRate
-                                                     : sourceRate > 0 ? Math.max(0, sourceEnd - sourceStart) / sourceRate : 0
+    readonly property real absoluteDurationFrames: audioClip && Number(audioClip.absolute_duration_frames || 0) > 0
+                                                        ? Number(audioClip.absolute_duration_frames)
+                                                        : audioClip ? Math.max(0, Number(audioClip.source_end_frame || 0)
+                                                                                   - Number(audioClip.source_start_frame || 0)) : 0
+    readonly property real absoluteDurationSeconds: projectRate > 0 ? absoluteDurationFrames / projectRate : 0
     readonly property real clipStartQn: audioClip
                                                 ? (audioClip.timebase === "absolute"
                                                    ? (projectRate > 0 ? qnAfterSeconds(0, Number(audioClip.absolute_frame_anchor || 0) / projectRate) : 0)
@@ -420,6 +422,58 @@ Rectangle {
         songDownbeatQn = nearestBarDownbeat(numeric)
         panelStatus = "目标已吸附到 " + barBeatLabel(songDownbeatQn)
     }
+    function buildTimebaseFields(target) {
+        if (!validAudioClip) return { ok: false, error: "未选择有效音频片段" }
+        if (target !== "musical" && target !== "absolute") return { ok: false, error: "不支持的定位方式" }
+        const current = audioClip.timebase === "absolute" ? "absolute" : "musical"
+        if (target === current) return { ok: true, noOp: true, fields: {} }
+        if (!(projectRate > 0)) return { ok: false, error: "工程采样率不可用；未更改定位方式" }
+        const fields = { timebase: target }
+        if (target === "absolute") {
+            const startQn = clipStartQn, lengthQn = clipLengthQn
+            if (!Number.isFinite(startQn) || !Number.isFinite(lengthQn) || startQn < 0 || lengthQn <= 0)
+                return { ok: false, error: "片段的拍点区间无效；未锁定时间" }
+            const startFrame = frameAtQn(startQn)
+            const endFrame = frameAtQn(startQn + lengthQn)
+            const durationFrames = endFrame - startFrame
+            if (!Number.isSafeInteger(startFrame) || !Number.isSafeInteger(endFrame) ||
+                    !Number.isSafeInteger(durationFrames) || durationFrames < 1)
+                return { ok: false, error: "当前拍点区间无法表示为非零工程帧；未锁定时间" }
+            fields.absolute_frame_anchor = startFrame
+            fields.absolute_duration_frames = durationFrames
+        } else {
+            const startFrame = Number(audioClip.absolute_frame_anchor || 0)
+            const durationFrames = Number(absoluteDurationFrames)
+            if (!Number.isSafeInteger(startFrame) || startFrame < 0 ||
+                    !Number.isSafeInteger(durationFrames) || durationFrames < 1)
+                return { ok: false, error: "绝对帧起止无效；未切换到随拍定位" }
+            const startQn = clipStartQn
+            const endQn = qnAfterSeconds(startQn, durationFrames / projectRate)
+            const lengthQn = endQn - startQn
+            if (!Number.isFinite(startQn) || !Number.isFinite(lengthQn) || startQn < 0 || lengthQn <= 0)
+                return { ok: false, error: "绝对帧区间无法换算成非零拍点时长；未切换" }
+            const start = timeObject(startQn), length = timeObject(lengthQn)
+            if (!Number.isSafeInteger(start.numerator) || !Number.isSafeInteger(length.numerator) ||
+                    length.numerator <= 0 ||
+                    frameAtQn(qn(start)) !== startFrame ||
+                    frameAtQn(qn(start) + qn(length)) !== startFrame + durationFrames)
+                return { ok: false, error: "当前速度下的拍点精度不能保留原工程帧起止；未切换" }
+            fields.start = start
+            fields.length = length
+            fields.absolute_frame_anchor = 0
+            fields.absolute_duration_frames = 0
+        }
+        return { ok: true, noOp: false, fields: fields }
+    }
+    function setClipTimebase(target) {
+        if (!validAudioTrack || !validAudioClip || operationPending) return
+        const plan = buildTimebaseFields(target)
+        if (!plan.ok) { panelStatus = plan.error; return }
+        if (plan.noOp) return
+        captureEditHead()
+        const label = target === "absolute" ? "锁定音频片段工程时间" : "将音频片段改为随拍定位"
+        dispatchClipFields(plan.fields, label, editBaseRevision, editBaseBranch, false)
+    }
     function alignToSongDownbeat() {
         if (!validSource || !validAudioClip || sourceDownbeatFrame < regionStartFrame || sourceDownbeatFrame >= regionEndFrame) {
             panelStatus = "请先在所选源区间内标记一个强拍"
@@ -589,7 +643,7 @@ Rectangle {
                 height: 22 * root.densityScale
                 spacing: 8 * root.densityScale
                 Ink {
-                    text: root.audioClip ? (root.audioClip.timebase === "absolute" ? "绝对帧锚定" : "随拍定位") : ""
+                    text: root.audioClip ? "当前定位" : ""
                     color: S.ink
                     font.pixelSize: 11
                 }
@@ -611,6 +665,41 @@ Rectangle {
                     checked: waveform.markDownbeat; enabled: root.validSource
                     hint: "开启后点击波形标记一个源帧强拍；右键波形也可直接标记"
                     onClicked: waveform.markDownbeat = !waveform.markDownbeat
+                }
+            }
+            Row {
+                objectName: "audio.timebase.row"
+                width: parent.width
+                height: 27 * root.densityScale
+                spacing: 6 * root.densityScale
+                Ink { text: "定位方式"; color: S.sub; width: 70 * root.densityScale; font.pixelSize: 11 }
+                Pad {
+                    objectName: "audio.timebase.musical"
+                    label: "随拍定位"; width: 116 * root.densityScale; height: 25 * root.densityScale
+                    pixels: 11; accent: root.accent
+                    checked: !!root.audioClip && root.audioClip.timebase !== "absolute"
+                    enabled: root.validAudioClip && !root.operationPending
+                    hint: "保持小节/拍位置；BPM变化会改变实际秒数，素材按原始速率播放、不拉伸"
+                    onClicked: root.setClipTimebase("musical")
+                }
+                Pad {
+                    objectName: "audio.timebase.absolute"
+                    label: "锁定时间"; width: 116 * root.densityScale; height: 25 * root.densityScale
+                    pixels: 11; accent: root.accent
+                    checked: !!root.audioClip && root.audioClip.timebase === "absolute"
+                    enabled: root.validAudioClip && !root.operationPending
+                    hint: "保持工程采样帧起止；BPM变化会改变小节位置，素材不拉伸"
+                    onClicked: root.setClipTimebase("absolute")
+                }
+                Ink {
+                    objectName: "audio.timebase.behavior"
+                    width: Math.max(0, parent.width - 320 * root.densityScale)
+                    text: !root.audioClip ? "选择音频片段后可设置定位方式"
+                          : root.audioClip.timebase === "absolute"
+                            ? "BPM变化不改工程帧起止；小节位置会变"
+                            : "BPM变化改实际秒数；保持拍点位置"
+                    color: S.sub
+                    font.pixelSize: 10
                 }
             }
 

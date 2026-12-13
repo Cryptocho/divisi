@@ -126,6 +126,13 @@ target_link_libraries(divisi-cli PRIVATE
     divisi_cli_options divisi::demo divisi::delivery divisi::journal divisi::media divisi::pipewire Threads::Threads)
 divisi_target_options(divisi-cli)
 
+# Opt-in benchmark; it is neither a default build product nor a default test.
+add_executable(divisi-performance EXCLUDE_FROM_ALL tests/performance/harness.cpp)
+target_link_libraries(divisi-performance PRIVATE
+    divisi::demo divisi::engine divisi::live divisi::media divisi::model
+    divisi::observation divisi::pipewire Threads::Threads)
+divisi_target_options(divisi-performance)
+
 # Offline A06/A10 acceptance retains WAV/PNG artifacts for inspection.
 add_executable(divisi-observation-acceptance EXCLUDE_FROM_ALL tests/production/observations.cpp)
 target_link_libraries(divisi-observation-acceptance PRIVATE

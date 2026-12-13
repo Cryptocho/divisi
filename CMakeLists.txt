@@ -44,7 +44,7 @@ divisi_library(demo src/demo/demo.cpp)
 target_link_libraries(divisi_demo PUBLIC divisi::model)
 
 divisi_library(media src/media/media.cpp)
-target_link_libraries(divisi_media PUBLIC divisi::engine PRIVATE PkgConfig::SndFile)
+target_link_libraries(divisi_media PUBLIC divisi::engine PRIVATE PkgConfig::SndFile OpenSSL::Crypto)
 
 divisi_library(pipewire src/pipewire/pipewire.cpp src/pipewire/midi.cpp)
 target_link_libraries(divisi_pipewire PRIVATE PkgConfig::PipeWire Threads::Threads)
@@ -141,7 +141,7 @@ if(BUILD_TESTING)
         divisi::commands divisi::journal divisi::history divisi::live
         divisi::session divisi::observation divisi::gateway
         divisi::analysis divisi::sampler
-        LibArchive::LibArchive ${divisi_sqlite_target}
+        LibArchive::LibArchive OpenSSL::Crypto ${divisi_sqlite_target}
     )
     divisi_target_options(divisi-tests)
     add_test(NAME unit COMMAND divisi-tests "--test-case-exclude=PipeWire*")

@@ -864,7 +864,7 @@ struct IndependentObservationProvider::Impl {
 
         rejectObservationCacheAssets(project, job->root);
         auto decoded = load_project_assets(project, job->root,
-            AssetLoadOptions{sampleRate, options.maxFramesPerAsset, options.maxTotalAssetFrames, false});
+            AssetLoadOptions{0U, options.maxFramesPerAsset, options.maxTotalAssetFrames, false});
         if (!decoded) throw std::runtime_error("asset preparation failed: " + errorText(decoded.error()));
         auto assets = make_audio_asset_views(*decoded);
         std::vector<std::string_view> soloViews;

@@ -17,8 +17,8 @@
 
 namespace divisi {
 
-/// Interleaved stereo audio. `sampleRate` describes samples; source metadata is
-/// retained separately. Rate conversion uses deterministic linear interpolation.
+/// Interleaved stereo audio; `sampleRate` describes `samples` and source metadata
+/// preserves original frame/rate indexing even when a derived buffer is resampled.
 struct AudioBuffer {
     std::uint32_t sampleRate{0};
     std::vector<Stereo> samples;
@@ -26,13 +26,16 @@ struct AudioBuffer {
     std::uint32_t sourceSampleRate{0};
     std::uint16_t sourceChannels{0};
     std::uint64_t sourceFrames{0};
+    std::uint64_t sourceStartFrame{0};
+    /// Exclusive original source frame end after trimming.
+    std::uint64_t sourceEndFrame{0};
 };
 
 struct DecodeOptions {
     /// Inclusive source-frame start and exclusive source-frame end.
     std::uint64_t sourceStartFrame{0};
     std::optional<std::uint64_t> sourceEndFrame{};
-    /// Zero preserves the file's rate; otherwise resample to this rate.
+    /// Zero preserves the file's rate; nonzero explicitly resamples decoded output.
     std::uint32_t targetSampleRate{0};
     /// Bound both retained source data and output frames. A zero limit is invalid.
     std::uint64_t maxFrames{50'000'000};
@@ -51,6 +54,7 @@ struct MediaError {
         cancelled,
         graph_error,
         unknown_tap,
+        sink_error,
     } code{Code::io_error};
     std::string message;
 };
@@ -58,7 +62,7 @@ struct MediaError {
 template <class T>
 using MediaResult = std::expected<T, MediaError>;
 struct AssetLoadOptions {
-    /// Zero preserves each asset's native rate; otherwise resample all to this rate.
+    /// Zero preserves each asset's original rate and frame indexing; nonzero is explicit resampling.
     std::uint32_t targetSampleRate{0};
     std::uint64_t maxFramesPerAsset{50'000'000};
     std::uint64_t maxTotalFrames{100'000'000};
@@ -69,14 +73,16 @@ struct AssetLoadOptions {
 using DecodedAssets = std::unordered_map<std::string, AudioBuffer>;
 
 /// Resolve each Asset.uri against an existing absolute project root, decode it,
-/// and index by stable Asset::id. Paths escaping the canonical root are denied
-/// unless `allowExternalAssets` is explicitly enabled.
+/// and index by stable Asset::id. Non-empty contentHash must be Journal's bare
+/// lowercase 64-hex SHA-256 and is verified before decode; empty legacy hashes
+/// remain unverified. Escaping paths/symlinks are denied unless external access
+/// is explicitly authorized.
 [[nodiscard]] MediaResult<DecodedAssets> load_project_assets(
     const Project& project, const std::filesystem::path& projectRoot,
     const AssetLoadOptions& options = {});
 
-/// Views keep the asset ID and sample pointers; do not mutate or destroy `assets`
-/// until every Engine compiled with the returned views has been destroyed.
+/// Views use each buffer's current sample rate; project loading defaults to the
+/// original source rate so sample-frame clip/pad offsets remain source-relative.
 [[nodiscard]] std::vector<AudioAssetView> make_audio_asset_views(
     const DecodedAssets& assets);
 
@@ -103,6 +109,30 @@ struct AudioStats {
     double rms{0.0};
     double peak{0.0};
 };
+
+struct WaveformBucket {
+    std::uint64_t startFrame{0};
+    std::uint64_t frames{0};
+    float minLeft{0.0F};
+    float maxLeft{0.0F};
+    float minRight{0.0F};
+    float maxRight{0.0F};
+};
+
+struct WaveformLevel {
+    std::uint64_t framesPerBucket{0};
+    std::vector<WaveformBucket> buckets;
+};
+
+struct WaveformPyramid {
+    std::vector<WaveformLevel> levels;
+};
+
+/// Build CPU waveform extrema levels. Level zero uses baseFramesPerBucket;
+/// higher levels merge adjacent buckets. Empty input produces no levels.
+[[nodiscard]] MediaResult<WaveformPyramid> make_waveform_pyramid(
+    std::span<const Stereo> samples, std::uint32_t baseFramesPerBucket = 256,
+    std::uint32_t maxLevels = 0);
 
 /// Streaming, bounded stereo WAV writer. It owns its file and is deliberately
 /// not usable from a realtime callback. Call close() to observe finalization errors.
@@ -135,9 +165,24 @@ private:
     std::uint32_t sampleRate = 48'000,
     WavEncoding encoding = WavEncoding::float32);
 
-/// Offline render window uses absolute project frames [startFrame,endFrame).
-/// The driver reconstructs exact state from frame zero and renders/discards
-/// pre-roll in bounded blocks; it clears any Engine loop for this linear range.
+/// Tail treatment after the selected [startFrame,endFrame) has been rendered.
+enum class TailMode { none, fixed, threshold };
+
+struct TailOptions {
+    TailMode mode{TailMode::none};
+    /// Exact tail length for fixed mode; legacy threshold minimum if minimumFrames is zero.
+    std::uint64_t fixedFrames{0};
+    /// Peak threshold in dBFS for threshold mode, checked against master output.
+    double thresholdDbfs{-60.0};
+    /// Hard tail limit for threshold mode.
+    std::uint64_t maxFrames{0};
+    /// Consecutive master samples whose absolute peak is under threshold.
+    std::uint64_t quietFrames{4'800};
+    /// Minimum frame count before a threshold tail may stop (zero allows early cutoff).
+    std::uint64_t minimumFrames{0};
+};
+/// Offline render uses absolute project frames [startFrame,endFrame). The driver
+/// reconstructs state from frame zero, discards pre-roll, and clears loops.
 struct OfflineRenderOptions {
     std::uint64_t startFrame{0};
     std::uint64_t endFrame{0};
@@ -146,26 +191,72 @@ struct OfflineRenderOptions {
     std::vector<std::string> captureTaps;
     std::uint64_t maxCaptureFrames{50'000'000};
     std::stop_token stopToken{};
+    /// Tap IDs delivered blockwise to `OfflineRenderCallbacks::onBlock`; not retained.
+    std::vector<std::string> streamTaps;
+    TailOptions tail{};
 };
 
+
+struct OfflineTapBlock {
+    std::string_view id;
+    std::span<const Stereo> samples;
+};
+
+struct OfflineBlockView {
+    /// Monotonic frame offset starting at selection frame zero and continuing through tail.
+    std::uint64_t outputFrame{0};
+    /// Project frame represented by this block; held at endFrame during the tail.
+    std::uint64_t projectFrame{0};
+    bool tail{false};
+    std::span<const Stereo> master;
+    std::span<const OfflineTapBlock> taps;
+};
+
+struct OfflineProgress {
+    std::uint64_t preRollFrames{0};
+    std::uint64_t renderedFrames{0};
+    /// Expected output bound; threshold tails use their maxFrames bound.
+    std::uint64_t totalFrames{0};
+    bool tail{false};
+};
+
+using OfflineBlockSink = MediaResult<void> (*)(void*, const OfflineBlockView&);
+using OfflineProgressSink = void (*)(void*, const OfflineProgress&);
+
+struct OfflineRenderCallbacks {
+    void* context{nullptr};
+    OfflineBlockSink onBlock{nullptr};
+    OfflineProgressSink onProgress{nullptr};
+};
+
+/// Stats span selected output plus tail; captured buffers exclude pre-roll.
 struct OfflineRenderResult {
     AudioStats stats;
     std::uint64_t preRollFrames{0};
     bool cancelled{false};
     std::vector<Stereo> samples;
     std::unordered_map<std::string, std::vector<Stereo>> taps;
+    std::uint64_t selectedFrames{0};
+    std::uint64_t tailFrames{0};
+    bool tailLimitReached{false};
+    AudioStats tailStats{};
 };
 
-/// Render without duplicating Graph scheduling/DSP. Cancellation is checked
-/// between bounded Engine blocks; a cancelled render returns valid partial stats.
+/// Render through the shared Graph Engine. Cancellation is checked between blocks;
+/// onBlock sees aligned master/taps for selected/tail output, not pre-roll.
+/// Block spans expire on callback return; caller-owned sink files must be staged
+/// and discarded on errors/cancellation. Progress includes discarded pre-roll.
 [[nodiscard]] MediaResult<OfflineRenderResult> render_offline(
     Engine& engine, const OfflineRenderOptions& options,
-    WavWriter* writer = nullptr);
-/// Writes to a unique sibling temporary and atomically publishes without replace
-/// only after a successful close and non-cancelled render.
+    WavWriter* masterWriter = nullptr,
+    const OfflineRenderCallbacks& callbacks = {});
+/// Publishes through a unique sibling temporary only after successful close and
+/// a non-cancelled render; existing target paths are never replaced.
+/// Only this master target is published atomically; callback-owned outputs require staging.
 [[nodiscard]] MediaResult<OfflineRenderResult> render_to_wav(
     Engine& engine, const OfflineRenderOptions& options,
     const std::filesystem::path& path,
-    WavEncoding encoding = WavEncoding::float32);
+    WavEncoding encoding = WavEncoding::float32,
+    const OfflineRenderCallbacks& callbacks = {});
 
 } // namespace divisi

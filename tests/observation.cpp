@@ -1,5 +1,6 @@
 #include <divisi/demo.hpp>
 #include <divisi/media.hpp>
+#include <openssl/evp.h>
 #include <divisi/observation.hpp>
 
 #include <doctest/doctest.h>
@@ -12,6 +13,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <iomanip>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -19,6 +21,7 @@
 #include <thread>
 #include <vector>
 
+#include <sstream>
 namespace {
 using namespace divisi;
 using Json = nlohmann::json;
@@ -74,6 +77,19 @@ private:
 [[nodiscard]] std::vector<unsigned char> readBytes(const std::filesystem::path& path) {
     std::ifstream file(path, std::ios::binary);
     return {std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+}
+[[nodiscard]] std::string sha256Hex(const std::vector<unsigned char>& bytes) {
+    std::array<unsigned char, EVP_MAX_MD_SIZE> digest{};
+    unsigned int length = 0;
+    if (EVP_Digest(bytes.data(), bytes.size(), digest.data(), &length, EVP_sha256(), nullptr) != 1) {
+        throw std::runtime_error("could not hash test audio asset");
+    }
+    std::ostringstream value;
+    value << std::hex << std::setfill('0');
+    for (unsigned int index = 0; index < length; ++index) {
+        value << std::setw(2) << static_cast<unsigned int>(digest[index]);
+    }
+    return value.str();
 }
 } // namespace
 
@@ -286,4 +302,128 @@ TEST_CASE("completed observation artifacts expire and become unavailable") {
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
     CHECK_FALSE(std::filesystem::exists(imagePath));
+}
+
+TEST_CASE("listen preserves native-rate managed asset source cuts at a different project rate") {
+    TemporaryRepository repository;
+    const std::uint32_t sourceRate = 44'100;
+    const std::uint32_t projectRate = 48'000;
+    std::vector<Stereo> source(sourceRate);
+    for (std::size_t index = 0; index < source.size(); ++index) {
+        const double sample = std::sin(static_cast<double>(index) * 0.017) * 0.55 +
+                              std::cos(static_cast<double>(index) * 0.0031) * 0.2;
+        source[index] = {static_cast<float>(sample), static_cast<float>(sample * -0.73)};
+    }
+
+    const auto stagedPath = repository.path() / "native-44100.wav";
+    const auto written = write_wav(stagedPath, source, sourceRate, WavEncoding::float32);
+    REQUIRE(written);
+    const std::string contentHash = sha256Hex(readBytes(stagedPath));
+    const auto assetDirectory = repository.path() / "assets";
+    std::filesystem::create_directories(assetDirectory);
+    std::filesystem::rename(stagedPath, assetDirectory / contentHash);
+
+    Project project;
+    project.id = "observation.native-rate-project";
+    project.name = "Native-rate source-cut regression";
+    project.sampleRate = projectRate;
+    project.tempoMap = {{MusicalTime{0, 1}, 120.0, {}}};
+    Track master;
+    master.id = "observation.master";
+    master.name = "Master";
+    master.kind = TrackKind::master;
+    master.order = 1;
+    Track audio;
+    audio.id = "observation.audio";
+    audio.name = "44.1 kHz source";
+    audio.kind = TrackKind::audio;
+    audio.outputId = master.id;
+    audio.order = 0;
+    project.tracks = {master, audio};
+    Asset asset;
+    asset.id = "observation.managed-audio";
+    asset.contentHash = contentHash;
+    asset.mediaType = "audio/wav";
+    asset.uri = "assets/" + contentHash;
+    asset.sampleRate = sourceRate;
+    asset.channels = 2;
+    asset.frames = source.size();
+    project.assets.push_back(asset);
+    Clip clip;
+    clip.id = "observation.cut-clip";
+    clip.trackId = audio.id;
+    clip.start = MusicalTime{2, 1};
+    clip.length = MusicalTime{1, 1};
+    clip.assetId = asset.id;
+    clip.sourceStartFrame = 11'025;
+    clip.sourceEndFrame = 33'075;
+    project.clips.push_back(clip);
+
+    const std::uint64_t selectedStart = 48'000;
+    const std::uint64_t selectedFrames = 24'000;
+    auto nativeAssets = load_project_assets(
+        project, repository.path(), AssetLoadOptions{0U, 100'000, 100'000, false});
+    REQUIRE(nativeAssets);
+    REQUIRE(nativeAssets->at(asset.id).sampleRate == sourceRate);
+    auto views = make_audio_asset_views(*nativeAssets);
+    EngineCompileOptions compileOptions;
+    compileOptions.assets = std::span<const AudioAssetView>(views);
+    EngineConfig engineConfig;
+    engineConfig.sampleRate = projectRate;
+    engineConfig.maxFrames = 512;
+    std::string compileError;
+    auto engine = Engine::compile(project, engineConfig, compileOptions, &compileError);
+    REQUIRE_MESSAGE(engine != nullptr, compileError);
+
+    std::vector<float> left(engineConfig.maxFrames);
+    std::vector<float> right(engineConfig.maxFrames);
+    std::uint64_t remaining = selectedStart;
+    while (remaining > 0) {
+        const auto count = static_cast<std::uint32_t>(
+            std::min<std::uint64_t>(remaining, engineConfig.maxFrames));
+        REQUIRE(engine->render(left.data(), right.data(), count));
+        remaining -= count;
+    }
+    std::vector<Stereo> expected;
+    expected.reserve(static_cast<std::size_t>(selectedFrames));
+    remaining = selectedFrames;
+    while (remaining > 0) {
+        const auto count = static_cast<std::uint32_t>(
+            std::min<std::uint64_t>(remaining, engineConfig.maxFrames));
+        REQUIRE(engine->render(left.data(), right.data(), count));
+        for (std::uint32_t index = 0; index < count; ++index) {
+            expected.push_back({left[index], right[index]});
+        }
+        remaining -= count;
+    }
+
+    IndependentObservationProvider provider;
+    const ClientContext client = observer("native-rate-client");
+    const Json accepted = provider.submit(
+        "listen", {{"signal", "master"}, {"start_frame", selectedStart},
+                   {"duration_seconds", 0.5}, {"sample_rate", projectRate}, {"format", "float32"}},
+        project, repository.path(), client);
+    REQUIRE(accepted.value("accepted", false));
+    const Json result = waitFor(provider, accepted, project, repository.path(), client);
+    CHECK(result.at("frame_start") == selectedStart);
+    CHECK(result.at("frame_end") == selectedStart + selectedFrames);
+    CHECK(result.at("pre_roll_frames") == selectedStart);
+    const auto observed = decode_audio_file(result.at("media").at("path").get<std::string>());
+    REQUIRE(observed);
+    REQUIRE(observed->sampleRate == projectRate);
+    REQUIRE(observed->samples.size() == expected.size());
+
+    CHECK(expected.front().l != doctest::Approx(0.0));
+    CHECK(expected.back().r != doctest::Approx(0.0));
+    CHECK(observed->samples.front().l == doctest::Approx(expected.front().l).epsilon(1e-6));
+    CHECK(observed->samples.front().r == doctest::Approx(expected.front().r).epsilon(1e-6));
+    CHECK(observed->samples.back().l == doctest::Approx(expected.back().l).epsilon(1e-6));
+    CHECK(observed->samples.back().r == doctest::Approx(expected.back().r).epsilon(1e-6));
+    double maximumError = 0.0;
+    for (std::size_t index = 0; index < expected.size(); ++index) {
+        maximumError = std::max(maximumError,
+            std::max(std::abs(static_cast<double>(observed->samples[index].l) - expected[index].l),
+                     std::abs(static_cast<double>(observed->samples[index].r) - expected[index].r)));
+    }
+    CHECK(maximumError < 1e-6);
 }

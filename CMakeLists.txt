@@ -109,7 +109,7 @@ target_link_libraries(divisi_observation PUBLIC divisi::audition divisi::session
     Threads::Threads)
 
 divisi_library(gateway src/gateway/gateway.cpp)
-target_link_libraries(divisi_gateway PUBLIC divisi::session PRIVATE Threads::Threads)
+target_link_libraries(divisi_gateway PUBLIC divisi::authorized_jobs divisi::session PRIVATE Threads::Threads)
 
 add_library(divisi_cli_options STATIC app/cli/options.cpp)
 divisi_target_options(divisi_cli_options)

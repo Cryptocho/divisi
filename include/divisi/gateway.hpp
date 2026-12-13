@@ -1,6 +1,7 @@
 #pragma once
 
 #include <divisi/session.hpp>
+#include <divisi/authorized_jobs.hpp>
 
 #include <nlohmann/json.hpp>
 
@@ -26,6 +27,8 @@ struct GatewayCapabilities {
     bool image{false};
     bool structuredData{true};
     bool localFileRefs{false};
+    /// Optional client opt-in; remains false for legacy handshakes.
+    bool inlineMedia{false};
 };
 
 /// Every non-default capability is explicitly provisioned by trusted host code.
@@ -36,26 +39,112 @@ struct GatewayScope {
     std::set<std::string, std::less<>> writableBranches;
     std::set<std::string, std::less<>> mergeTargets;
     GatewayCapabilities media;
+    /// Trusted host-supplied job capability; never accepted in RPC params.
+    std::shared_ptr<const JobAuthority> jobAuthority;
+    /// The grant owner retains this same revocation handle and calls revoke().
+    std::shared_ptr<JobRevocation> jobRevocation;
     bool sharedMonitor{false};
 };
+
+enum class GatewayActivityKind : std::uint8_t {
+    connected, rpcResponse, focusUpdated, focusCleared, disconnected
+};
+
+/// Stages distinguish an accepted background job from status and actual result delivery.
+enum class GatewayActivityStage : std::uint8_t {
+    rpcResponse, jobAccepted, jobStatus, resultDelivered
+};
+
+enum class GatewayModalityDelivery : std::uint8_t {
+    notRequested, metricsOnly, generatedNotDelivered, localReferenceProvided, chunksDelivered
+};
+
+struct GatewayModalityActivity {
+    GatewayModalityDelivery audioDelivery{GatewayModalityDelivery::notRequested};
+    GatewayModalityDelivery imageDelivery{GatewayModalityDelivery::notRequested};
+    /// False means never attested, not a claim that the user did not hear it.
+    bool heard{false};
+    /// True only when structured numeric metrics are present in the actual result.
+    bool metricsDelivered{false};
+};
+
+struct GatewayFocusRecord {
+    std::string branch;
+    std::string revision;
+    std::uint64_t startFrame{};
+    std::uint64_t endFrame{};
+    std::optional<std::string> trackId;
+};
+
+/// Safe host-facing activity; never contains credentials, authority objects or file paths.
+struct GatewayActivityEvent {
+    GatewayActivityKind kind{GatewayActivityKind::rpcResponse};
+    std::string clientId;
+    std::string sessionId;
+    std::uint64_t projectEpoch{};
+    std::uint64_t sequence{}; // monotonically increasing within sessionId
+    std::uint64_t timestampUnixMs{};
+    bool hostGrant{false};
+    std::string activityIdentity{"anonymous"}; // host grant identity or fixed anonymous label
+    std::set<Permission> permissions;
+    std::set<std::string, std::less<>> readableBranches;
+    std::set<std::string, std::less<>> writableBranches;
+    std::set<std::string, std::less<>> mergeTargets;
+    GatewayCapabilities capabilities;
+    bool sharedMonitor{false};
+    std::string method;
+    /// Originating operation for owner-verified job/status/chunk attribution; method stays the RPC.
+    std::optional<std::string> sourceMethod;
+    GatewayActivityStage stage{GatewayActivityStage::rpcResponse};
+    bool success{true};
+    /// Error code, or DISCONNECTED/GRANT_REVOKED/PROJECT_REPLACED/SERVICE_STOPPED on close.
+    std::string code;
+    std::string branch;
+    std::string revision;
+    std::optional<GatewayFocusRecord> focus;
+    GatewayModalityActivity modalityActivity;
+};
+
+using GatewayActivityHandler = std::function<void(GatewayActivityEvent)>;
+
+/// Called synchronously on revoke/project replacement/service stop, including
+/// offline grants. `reason` is GRANT_REVOKED, PROJECT_REPLACED, or SERVICE_STOPPED.
+/// Must promptly enqueue cleanup; it must not call Session inline.
+using GatewayClientReleaseHandler = std::function<void(
+    std::string clientId, std::string reason, std::uint64_t projectEpoch)>;
 
 struct GatewayOptions {
     /// Must be an absolute, user-owned, private runtime directory (0700).
     /// The gateway creates its socket here with mode 0600.
     std::filesystem::path runtimeDirectory;
     std::optional<std::uint32_t> allowedPeerUid;
-    /// Host-supported media/representation modes, intersected with handshake.
-    GatewayCapabilities capabilities{true, true, true, true};
+    /// GUI sets true; no credential then fails closed without anonymous fallback.
+    bool requireGrant{false};
+    /// Optional host-selected anonymous profile; nullopt preserves the P1 CLI scope.
+    std::optional<GatewayScope> defaultScope;
+    std::uint64_t runtimeEpoch{};
+    /// Host-supported modes, intersected with handshake and grant scope.
+    GatewayCapabilities capabilities{true, true, true, true, false};
     std::size_t maxFrameBytes{1024U * 1024U};
     std::size_t maxQueuedRequestsPerClient{32};
     /// Per-client outbound bound; minimum accepted value is 512 bytes.
     std::size_t maxQueuedResponseBytesPerClient{1024U * 1024U};
     std::size_t maxConnections{32};
-    /// Zero disables monitor storage. Events are replayed through
-    /// gateway.monitor.poll only to explicitly granted clients.
+    /// Zero disables bounded monitor storage.
     std::size_t monitorEventCapacity{256};
-    /// Observation RPC methods are installed only if Session has a provider.
+    /// Session/provider feature availability; all authorized features fail closed.
     bool observationsAvailable{false};
+    bool findAvailable{false};
+    bool analyzeAvailable{false};
+    bool compareAvailable{false};
+    bool renderAvailable{false};
+    bool executeAvailable{false};
+    bool mediaChunkAvailable{false};
+    bool tapAvailable{false};
+    /// Must enqueue host/UI activity promptly; never call Session or Qt inline.
+    GatewayActivityHandler activityHandler;
+    /// Synchronous enqueue-only cleanup barrier for revoked host client scopes.
+    GatewayClientReleaseHandler releaseClientHandler;
 };
 
 struct GatewayGrant {
@@ -63,6 +152,8 @@ struct GatewayGrant {
     /// through an authorized out-of-band host channel.
     std::string token;
     std::string clientIdentity;
+    /// Stable, opaque Session owner id for this grant; not a credential.
+    std::string clientId;
 };
 
 struct GatewayMonitorEvent {
@@ -97,8 +188,8 @@ public:
     [[nodiscard]] static std::unique_ptr<LocalGateway> start(
         GatewayOptions options, GatewayDispatchHandler dispatch);
 
-    /// Stops accepting, shuts down all client sockets, and joins gateway threads.
-    /// It does not wait for already-enqueued host callbacks to run.
+    /// Stops accepting, releases client scopes synchronously via releaseClientHandler,
+    /// shuts down sockets, and joins gateway threads; it never waits for Session work.
     void stop() noexcept;
     [[nodiscard]] std::filesystem::path socketPath() const;
 
@@ -106,9 +197,18 @@ public:
     /// identity. The token is bound to the current peer UID. No RPC can issue grants.
     [[nodiscard]] GatewayGrant issueGrant(std::string clientIdentity,
                                            GatewayScope scope);
-    /// Immediately rejects new handshakes using token; active connections are
-    /// disconnected and their per-request stop tokens requested.
+    /// Immediately rejects new handshakes using token and requests per-request stops.
+    /// Synchronously queues releaseClientHandler(clientId, "GRANT_REVOKED", epoch),
+    /// including when its client is currently disconnected.
     [[nodiscard]] bool revokeGrant(std::string_view token);
+    /// Revoke every host-issued grant, stop its jobs, close its connections, and
+    /// synchronously queue unique GRANT_REVOKED client releases.
+    [[nodiscard]] std::size_t revokeAllGrants();
+    /// Advance the runtime epoch on project replacement; stale/equal epochs fail
+    /// closed. Releases all active scopes (including anonymous) and offline grants
+    /// with PROJECT_REPLACED and their old epoch before returning.
+    [[nodiscard]] bool invalidateProject(std::uint64_t newEpoch);
+    [[nodiscard]] std::uint64_t runtimeEpoch() const noexcept;
 
     /// Append a bounded, replayable event. No clients receive it unless they have
     /// an explicit sharedMonitor grant and poll gateway.monitor.poll.

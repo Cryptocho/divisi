@@ -53,8 +53,8 @@ struct Session::Impl {
         bool cancelAccepted{false};
         bool ownerReleased{false};
         bool terminalReleased{false};
-        std::optional<nlohmann::json> initialPage;
-        std::optional<nlohmann::json> lastStatusPage;
+        std::optional<nlohmann::json> initialPage{};
+        std::optional<nlohmann::json> lastStatusPage{};
     };
 
     struct Gesture {

@@ -9,6 +9,9 @@
 namespace divisi::cli {
 int audio_command(const Options& options);
 int launch_agent_tool(Command command, std::span<char*> args);
+int export_group(const Options& options);
+int pack_repository(const Options& options);
+int unpack_repository(const Options& options);
 } // namespace divisi::cli
 
 int main(int argc, char** argv) {
@@ -41,6 +44,12 @@ int main(int argc, char** argv) {
         case Command::devices:
             list_pipewire_devices();
             return 0;
+        case Command::exportGroup:
+            return export_group(options);
+        case Command::pack:
+            return pack_repository(options);
+        case Command::unpack:
+            return unpack_repository(options);
         case Command::agent:
         case Command::mcp:
             return launch_agent_tool(options.command, {argv + 2, static_cast<std::size_t>(argc - 2)});

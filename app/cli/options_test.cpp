@@ -94,3 +94,69 @@ TEST_CASE("CLI Agent and MCP flags are left for the shared SDK parser") {
     REQUIRE(mcp);
     CHECK(mcp->command == Command::mcp);
 }
+
+TEST_CASE("CLI packs exactly one committed project selection and restores only into .divisi") {
+    const auto pack = parse({"pack", "--project", "工程.divisi/", "--revision", "abc", "--with-history",
+                             "--out", "副本.divisipack"});
+    REQUIRE(pack);
+    CHECK(pack->command == Command::pack);
+    CHECK(pack->project == "工程.divisi/");
+    CHECK(pack->revision == "abc");
+    CHECK(pack->withHistory);
+    CHECK(pack->output == "副本.divisipack");
+    const auto unpack = parse({"unpack", "--pack", "副本.divisipack", "-o", "恢复.divisi"});
+    REQUIRE(unpack);
+    CHECK(unpack->command == Command::unpack);
+    CHECK(unpack->packFile == "副本.divisipack");
+    CHECK_FALSE(parse({"pack", "--project", "工程.json", "--out", "副本.divisipack"}));
+    CHECK_FALSE(parse({"pack", "--project", "工程.divisi", "--out", "副本.zip"}));
+    CHECK_FALSE(parse({"pack", "--project", "工程.divisi", "--out", ".divisipack"}));
+    CHECK_FALSE(parse({"pack", "--project", "工程.divisi", "--out", "副本.divisipack",
+                       "--branch", "main", "--revision", "abc"}));
+    CHECK_FALSE(parse({"unpack", "--pack", "副本.divisipack", "--out", "恢复.json"}));
+    CHECK_FALSE(parse({"unpack", "--pack", "副本.divisipack", "--out", "恢复.divisi", "--branch", "main"}));
+    CHECK_FALSE(parse({"unpack", "--out", "恢复.divisi"}));
+}
+
+TEST_CASE("CLI production export selects an exact frame interval, artifacts and a bounded tail") {
+    const auto opts = parse({"export", "--project", "歌曲.divisi", "--out", "分轨", "--branch", "candidate",
+                             "--start-frame", "1536000", "--frames", "768000", "--stems", "both",
+                             "--track", "lead", "--track", "sub", "--buses", "--returns", "--midi", "--no-mix",
+                             "--tail-frames", "1024", "--tail-threshold-dbfs", "-80.25",
+                             "--tail-max-frames", "96000", "--tail-quiet-frames", "48000"});
+    REQUIRE(opts);
+    CHECK(opts->command == Command::exportGroup);
+    CHECK(opts->startFrame == 1536000);
+    CHECK(opts->frameCount == 768000);
+    CHECK(opts->delivery.stems == StemSelection::both);
+    CHECK(opts->delivery.buses);
+    CHECK(opts->delivery.returns);
+    CHECK(opts->delivery.midi);
+    CHECK(opts->delivery.noMix);
+    REQUIRE(opts->delivery.tracks.size() == 2);
+    CHECK(opts->delivery.tracks.front() == "lead");
+    CHECK(opts->delivery.tracks.back() == "sub");
+    CHECK(opts->delivery.tailFrames == 1024);
+    CHECK(opts->delivery.tailThresholdDb == -80.25);
+    CHECK(opts->delivery.tailMaxFrames == 96000);
+    CHECK(opts->delivery.tailQuietFrames == 48000);
+}
+
+TEST_CASE("CLI production export rejects ambiguous artifacts and invalid numeric bounds") {
+    CHECK_FALSE(parse({"export", "--project", "p.json", "--out", "o", "--frames", "1"}));
+    CHECK_FALSE(parse({"export", "--project", "p.divisi", "--out", "o"}));
+    CHECK_FALSE(parse({"export", "--project", "p.divisi", "--out", "o", "--frames", "1", "--no-mix"}));
+    CHECK_FALSE(parse({"export", "--project", "p.divisi", "--out", "o", "--frames", "1", "--track", "x"}));
+    CHECK_FALSE(parse({"export", "--project", "p.divisi", "--out", "o", "--frames", "1", "--midi",
+                       "--track", "x", "--track", "x"}));
+    CHECK_FALSE(parse({"export", "--project", "p.divisi", "--out", "o", "--frames", "1",
+                       "--tail-threshold-dbfs", "NaN", "--tail-max-frames", "100"}));
+    CHECK_FALSE(parse({"export", "--project", "p.divisi", "--out", "o", "--frames", "1",
+                       "--tail-threshold-dbfs", "-80"}));
+    CHECK_FALSE(parse({"export", "--project", "p.divisi", "--out", "o", "--frames", "1",
+                       "--tail-max-frames", "10"}));
+    CHECK_FALSE(parse({"export", "--project", "p.divisi", "--out", "o", "--frames", "1",
+                       "--tail-threshold-dbfs", "-80", "--tail-max-frames", "10", "--tail-quiet-frames", "11"}));
+    CHECK_FALSE(parse({"export", "--project", "p.divisi", "--out", "o", "--frames", "9223372036854775807",
+                       "--tail-frames", "1"}));
+}

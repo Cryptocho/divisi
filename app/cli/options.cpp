@@ -1,6 +1,8 @@
 #include "options.hpp"
 
+#include <algorithm>
 #include <charconv>
+#include <cmath>
 #include <limits>
 #include <ostream>
 #include <system_error>
@@ -16,6 +18,9 @@ Command parse_command(std::string_view name) {
     if (name == "render") return Command::render;
     if (name == "play") return Command::play;
     if (name == "devices") return Command::devices;
+    if (name == "pack") return Command::pack;
+    if (name == "unpack") return Command::unpack;
+    if (name == "export") return Command::exportGroup;
     if (name == "agent") return Command::agent;
     if (name == "mcp") return Command::mcp;
     return Command::none;
@@ -33,6 +38,21 @@ std::optional<Int> number(std::string_view value, Int minimum, Int maximum) {
         return std::nullopt;
     }
     return parsed;
+}
+
+std::optional<double> decibels(std::string_view value) {
+    double parsed{};
+    const auto [end, ec] = std::from_chars(value.data(), value.data() + value.size(), parsed);
+    if (ec != std::errc{} || end != value.data() + value.size() || !std::isfinite(parsed) || parsed > 0.0) {
+        return std::nullopt;
+    }
+    return parsed;
+}
+
+bool is_pack_path(std::string_view path) noexcept {
+    const auto slash = path.rfind('/');
+    const auto name = slash == std::string_view::npos ? path : path.substr(slash + 1);
+    return name.size() > ".divisipack"sv.size() && name.ends_with(".divisipack");
 }
 
 std::unexpected<std::string> error_at(std::string_view flag, std::string_view message) {
@@ -66,23 +86,41 @@ std::expected<Options, std::string> parse_options(std::span<const std::string_vi
         return options;
     }
 
+    constexpr auto frameLimit = std::numeric_limits<std::int64_t>::max();
     const bool selectingAudio = options.command == Command::render || options.command == Command::play;
-    const bool selectingProject = selectingAudio || options.command == Command::snapshot;
-    const bool writingFile = options.command == Command::render || options.command == Command::fixture;
+    const bool packing = options.command == Command::pack;
+    const bool unpacking = options.command == Command::unpack;
+    const bool exporting = options.command == Command::exportGroup;
+    const bool selectingProject = selectingAudio || packing || exporting || options.command == Command::snapshot;
+    const bool writing = packing || unpacking || exporting ||
+                         options.command == Command::render || options.command == Command::fixture;
+    auto& delivery = options.delivery;
     while (!args.empty()) {
         const auto flag = args.front() == "-o" ? "--out"sv : args.front();
         args = args.subspan(1);
-        if (options.command == Command::play && flag == "--loop") {
-            if (options.loop) return error_at(flag, "specified more than once");
-            options.loop = true;
+        bool* toggle = nullptr;
+        if (options.command == Command::play && flag == "--loop") toggle = &options.loop;
+        if (packing && flag == "--with-history") toggle = &options.withHistory;
+        if (exporting) {
+            if (flag == "--midi") toggle = &delivery.midi;
+            if (flag == "--no-mix") toggle = &delivery.noMix;
+            if (flag == "--buses") toggle = &delivery.buses;
+            if (flag == "--returns") toggle = &delivery.returns;
+        }
+        if (toggle != nullptr) {
+            if (*toggle) return error_at(flag, "specified more than once");
+            *toggle = true;
             continue;
         }
         const bool valid =
             (flag == "--variant" && (selectingAudio || options.command == Command::fixture)) ||
-            (flag == "--out" && writingFile) ||
-            ((flag == "--start-frame" || flag == "--frames") && selectingAudio) ||
+            (flag == "--out" && writing) ||
+            (flag == "--pack" && unpacking) ||
+            ((flag == "--start-frame" || flag == "--frames") && (selectingAudio || exporting)) ||
             ((flag == "--project" || flag == "--branch" || flag == "--revision") && selectingProject) ||
-            ((flag == "--device" || flag == "--quantum") && options.command == Command::play);
+            ((flag == "--device" || flag == "--quantum") && options.command == Command::play) ||
+            (exporting && (flag == "--stems" || flag == "--track" || flag == "--tail-threshold-dbfs" ||
+                           flag == "--tail-frames" || flag == "--tail-max-frames" || flag == "--tail-quiet-frames"));
         if (!valid) return error_at(flag, "unknown option for this command");
         if (args.empty() || args.front().empty() || args.front().starts_with("--") ||
             args.front() == "-o" || args.front() == "-h") {
@@ -99,8 +137,12 @@ std::expected<Options, std::string> parse_options(std::span<const std::string_vi
             else return error_at(flag, "expected dry, volume or filter");
         } else if (flag == "--out") {
             if (options.output) return error_at(flag, "specified more than once");
-            if (value == "-") return error_at(flag, "a file path is required; stdout is not supported");
+            if (value == "-") return error_at(flag, "an output path is required; stdout is not supported");
             options.output = value;
+        } else if (flag == "--pack") {
+            if (options.packFile) return error_at(flag, "specified more than once");
+            if (!is_pack_path(value)) return error_at(flag, "expected a .divisipack file path");
+            options.packFile = value;
         } else if (flag == "--project") {
             if (options.project) return error_at(flag, "specified more than once");
             if (value == "-") return error_at(flag, "a project path is required; stdin is not supported");
@@ -120,17 +162,49 @@ std::expected<Options, std::string> parse_options(std::span<const std::string_vi
             if (!options.quantum) return error_at(flag, "expected an integer in [1, 8192]");
         } else if (flag == "--start-frame") {
             if (options.startFrame) return error_at(flag, "specified more than once");
-            options.startFrame = number<std::int64_t>(value, 0, std::numeric_limits<std::int64_t>::max());
+            options.startFrame = number<std::int64_t>(value, 0, frameLimit);
             if (!options.startFrame) return error_at(flag, "expected a non-negative 64-bit integer");
         } else if (flag == "--frames") {
             if (options.frameCount) return error_at(flag, "specified more than once");
-            options.frameCount = number<std::int64_t>(value, 1, std::numeric_limits<std::int64_t>::max());
+            options.frameCount = number<std::int64_t>(value, 1, frameLimit);
             if (!options.frameCount) return error_at(flag, "expected a positive 64-bit integer");
+        } else if (flag == "--stems") {
+            if (delivery.stems) return error_at(flag, "specified more than once");
+            if (value == "dry") delivery.stems = StemSelection::dry;
+            else if (value == "wet") delivery.stems = StemSelection::wet;
+            else if (value == "both") delivery.stems = StemSelection::both;
+            else return error_at(flag, "expected dry, wet or both");
+        } else if (flag == "--track") {
+            if (std::ranges::find(delivery.tracks, value) != delivery.tracks.end()) {
+                return error_at(flag, "track ID specified more than once");
+            }
+            delivery.tracks.push_back(value);
+        } else if (flag == "--tail-threshold-dbfs") {
+            if (delivery.tailThresholdDb) return error_at(flag, "specified more than once");
+            delivery.tailThresholdDb = decibels(value);
+            if (!delivery.tailThresholdDb) return error_at(flag, "expected finite dBFS at or below 0");
+        } else if (flag == "--tail-frames" || flag == "--tail-max-frames" || flag == "--tail-quiet-frames") {
+            const bool allowZero = flag == "--tail-frames";
+            auto& target = allowZero ? delivery.tailFrames :
+                flag == "--tail-max-frames" ? delivery.tailMaxFrames : delivery.tailQuietFrames;
+            if (target) return error_at(flag, "specified more than once");
+            target = number<std::uint64_t>(value, allowZero ? 0 : 1, frameLimit);
+            if (!target) return error_at(flag, allowZero ? "expected a non-negative frame count" :
+                                                             "expected a positive frame count");
         }
     }
-    if (writingFile && !options.output) return std::unexpected("--out is required");
+    if (writing && !options.output) return std::unexpected("--out is required");
     if (options.variant && options.project) return std::unexpected("choose either --project or --variant, not both");
     if (options.command == Command::snapshot && !options.project) return std::unexpected("--project is required");
+    if ((packing || exporting) && (!options.project || !is_repository_path(*options.project))) {
+        return std::unexpected("--project must name an existing .divisi project directory");
+    }
+    if (packing && !is_pack_path(*options.output)) return std::unexpected("--out must name a .divisipack file");
+    if (unpacking && !options.packFile) return std::unexpected("--pack is required");
+    if (unpacking && !is_repository_path(*options.output)) {
+        return std::unexpected("--out must name a new .divisi directory");
+    }
+    if (exporting && !options.frameCount) return std::unexpected("--frames is required for export");
     if (selectingAudio && options.project && !options.frameCount) {
         return std::unexpected("--frames is required with --project");
     }
@@ -139,8 +213,29 @@ std::expected<Options, std::string> parse_options(std::span<const std::string_vi
         return std::unexpected("--branch and --revision require a .divisi project directory");
     }
     if (options.startFrame && options.frameCount &&
-        *options.startFrame > std::numeric_limits<std::int64_t>::max() - *options.frameCount) {
+        *options.startFrame > frameLimit - *options.frameCount) {
         return std::unexpected("--start-frame + --frames exceeds the project frame range");
+    }
+    if (exporting) {
+        const bool trackArtifacts = delivery.stems || delivery.buses || delivery.returns || delivery.midi;
+        if (!trackArtifacts && (delivery.noMix || !delivery.tracks.empty())) {
+            return std::unexpected("--no-mix and --track need stems, buses, returns, or MIDI to export");
+        }
+        if (delivery.tailThresholdDb && !delivery.tailMaxFrames) {
+            return std::unexpected("--tail-threshold-dbfs requires --tail-max-frames");
+        }
+        if (!delivery.tailThresholdDb && (delivery.tailMaxFrames || delivery.tailQuietFrames)) {
+            return std::unexpected("--tail-max-frames and --tail-quiet-frames require --tail-threshold-dbfs");
+        }
+        if (delivery.tailMaxFrames && (delivery.tailFrames.value_or(0) > *delivery.tailMaxFrames ||
+                                      delivery.tailQuietFrames.value_or(0) > *delivery.tailMaxFrames)) {
+            return std::unexpected("tail minimum or quiet duration exceeds --tail-max-frames");
+        }
+        const auto end = options.startFrame.value_or(0) + *options.frameCount;
+        if (delivery.tailMaxFrames.value_or(delivery.tailFrames.value_or(0)) >
+            static_cast<std::uint64_t>(frameLimit - end)) {
+            return std::unexpected("selection and tail exceed the project frame range");
+        }
     }
     return options;
 }
@@ -155,6 +250,9 @@ void print_help(std::ostream& out, Command command) {
                "  render    Render the example or a saved project to a stereo WAV file\n"
                "  play      Play the same project through PipeWire\n"
                "  devices   List PipeWire playback devices\n"
+               "  export    Export a committed selection as WAV stems, a mix, and/or MIDI\n"
+               "  pack      Copy a committed project to a portable .divisipack file\n"
+               "  unpack    Restore a portable .divisipack to a new project directory\n"
                "  agent     Connect to a running project service using the SDK (full preset)\n"
                "  mcp       Expose that service as an MCP stdio tool (full preset)\n"
                "\n"
@@ -198,6 +296,31 @@ void print_help(std::ostream& out, Command command) {
         break;
     case Command::devices:
         out << "Usage: divisi-cli devices\n\nList available playback devices on the connected PipeWire daemon.\n";
+        break;
+    case Command::pack:
+        out << "Usage: divisi-cli pack --project SONG.divisi --out SONG.divisipack\n"
+               "                       [--branch NAME | --revision ID] [--with-history]\n"
+               "\n"
+               "Package the selected committed snapshot without opening the project for writing.\n"
+               "Defaults to the main branch. --with-history includes the selected revision's ancestry.\n"
+               "The destination file must not exist.\n";
+        break;
+    case Command::unpack:
+        out << "Usage: divisi-cli unpack --pack SONG.divisipack --out RESTORED.divisi\n"
+               "\n"
+               "Verify the package and restore it into a new editable directory. Does not overwrite.\n";
+        break;
+    case Command::exportGroup:
+        out << "Usage: divisi-cli export --project SONG.divisi --out NEW_DIR --frames N\n"
+               "                        [--branch NAME | --revision ID] [--start-frame N]\n"
+               "                        [--stems dry|wet|both] [--buses] [--returns] [--midi]\n"
+               "                        [--no-mix] [--track ID ...] [--tail-frames N]\n"
+               "                        [--tail-threshold-dbfs DB --tail-max-frames N [--tail-quiet-frames N]]\n"
+               "\n"
+               "Export a pinned committed snapshot; defaults to main, frame 0, stereo mix and no tail.\n"
+               "The end frame is exclusive. Repeat --track for each desired per-track export.\n"
+               "Set --tail-frames for a fixed audio tail, or as a minimum when using a dBFS threshold.\n"
+               "Output is a new directory containing media and a versioned manifest.\n";
         break;
     case Command::agent:
         out << "Usage: divisi-cli agent --socket PATH request METHOD [--params JSON|@FILE|-]\n"

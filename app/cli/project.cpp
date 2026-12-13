@@ -32,11 +32,6 @@ std::runtime_error path_error(const std::filesystem::path& path, std::string_vie
     return std::runtime_error(path.string() + ": " + std::string(message));
 }
 
-std::filesystem::path repository_path(std::string_view path) {
-    // The caller has checked that this is a named .divisi directory.
-    return std::filesystem::path(path.substr(0, path.find_last_not_of('/') + 1));
-}
-
 Project read_project(const std::filesystem::path& path) {
     std::ifstream input(path, std::ios::binary | std::ios::ate);
     if (!input) throw path_error(path, "could not open project for reading");
@@ -58,6 +53,11 @@ Project read_project(const std::filesystem::path& path) {
 }
 
 } // namespace
+
+std::filesystem::path repository_path(std::string_view path) {
+    if (!is_repository_path(path)) throw std::invalid_argument("expected a named .divisi project directory");
+    return std::filesystem::path(path.substr(0, path.find_last_not_of('/') + 1));
+}
 
 ProjectSource open_project_source(const Options& options) {
     if (!options.project) return {make_demo_project(demo_variant(options)), "."};

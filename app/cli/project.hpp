@@ -18,6 +18,7 @@ struct FrameRange {
     std::uint64_t count;
 };
 
+[[nodiscard]] std::filesystem::path repository_path(std::string_view path);
 [[nodiscard]] ProjectSource open_project_source(const Options& options);
 [[nodiscard]] FrameRange select_frames(const Options& options);
 void save_demo_project(const Options& options);

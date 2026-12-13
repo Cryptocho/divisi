@@ -75,6 +75,9 @@ divisi_library(analysis src/analysis/analysis.cpp)
 target_include_directories(divisi_analysis SYSTEM PRIVATE "${DIVISI_POCKETFFT_INCLUDE_DIR}")
 target_link_libraries(divisi_analysis PRIVATE Threads::Threads)
 
+divisi_library(delivery src/delivery/delivery.cpp)
+target_link_libraries(divisi_delivery PUBLIC divisi::media)
+
 divisi_library(live src/live/live.cpp)
 target_link_libraries(divisi_live PUBLIC divisi::engine divisi::pipewire PRIVATE Threads::Threads)
 
@@ -97,9 +100,11 @@ add_executable(divisi-cli
     app/cli/main.cpp app/cli/project.cpp app/cli/playback.cpp
     app/cli/audio.cpp
     app/cli/agent.cpp
+    app/cli/export.cpp
+    app/cli/pack.cpp
 )
 target_link_libraries(divisi-cli PRIVATE
-    divisi_cli_options divisi::demo divisi::journal divisi::media divisi::pipewire Threads::Threads)
+    divisi_cli_options divisi::demo divisi::delivery divisi::journal divisi::media divisi::pipewire Threads::Threads)
 divisi_target_options(divisi-cli)
 
 if(DIVISI_BUILD_DESKTOP)
@@ -112,7 +117,7 @@ endif()
 set(divisi_production_targets
     divisi_model divisi_synth divisi_effects divisi_engine divisi_demo divisi_media
     divisi_audition divisi_script
-    divisi_sampler divisi_catalog divisi_pipewire divisi_commands divisi_journal divisi_history divisi_analysis divisi_live
+    divisi_sampler divisi_catalog divisi_pipewire divisi_commands divisi_journal divisi_history divisi_analysis divisi_delivery divisi_live
     divisi_session divisi_observation divisi_gateway divisi_cli_options divisi-cli)
 if(DIVISI_BUILD_DESKTOP)
     list(APPEND divisi_production_targets divisi)
@@ -148,6 +153,7 @@ if(BUILD_TESTING)
         tests/analysis.cpp
         tests/audition.cpp
         tests/script.cpp
+        tests/delivery.cpp
         tests/session.cpp
         tests/observation.cpp
         tests/gateway.cpp
@@ -160,7 +166,7 @@ if(BUILD_TESTING)
         divisi::commands divisi::journal divisi::history divisi::live
         divisi::session divisi::observation divisi::gateway
         divisi::audition divisi::script
-        divisi::analysis divisi::sampler divisi::catalog
+        divisi::analysis divisi::sampler divisi::catalog divisi::delivery
         LibArchive::LibArchive OpenSSL::Crypto ${divisi_sqlite_target}
     )
     divisi_target_options(divisi-tests)
@@ -176,6 +182,11 @@ if(BUILD_TESTING)
         "-DDIVISI_TEST_PARENT=${CMAKE_CURRENT_BINARY_DIR}/Testing"
         -P "${PROJECT_SOURCE_DIR}/cmake/RunSnapshotSmoke.cmake")
     set_tests_properties(cli.snapshot PROPERTIES TIMEOUT 45)
+    add_test(NAME cli.production COMMAND "${CMAKE_COMMAND}"
+        "-DDIVISI_CLI=$<TARGET_FILE:divisi-cli>"
+        "-DDIVISI_TEST_PARENT=${CMAKE_CURRENT_BINARY_DIR}/Testing"
+        -P "${PROJECT_SOURCE_DIR}/cmake/RunProductionCliSmoke.cmake")
+    set_tests_properties(cli.production PROPERTIES LABELS "headless;delivery" TIMEOUT 90)
     find_program(DIVISI_BASH NAMES bash REQUIRED)
     add_executable(divisi-midi-sender tests/pipewire/midi_sender.cpp)
     target_link_libraries(divisi-midi-sender PRIVATE PkgConfig::PipeWire Threads::Threads)

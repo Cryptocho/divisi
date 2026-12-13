@@ -61,6 +61,19 @@ bool is_asset_hash(std::string_view hash) noexcept {
     });
 }
 
+bool is_branch_name(std::string_view name) noexcept {
+    const auto alphanumeric = [](unsigned char c) {
+        return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
+    };
+    if (name.empty() || name.size() > 128 ||
+        !alphanumeric(static_cast<unsigned char>(name.front()))) {
+        return false;
+    }
+    return std::ranges::all_of(name, [&](unsigned char c) {
+        return alphanumeric(c) || c == '.' || c == '_' || c == '-';
+    });
+}
+
 std::unexpected<std::string> error_at(std::string_view flag, std::string_view message) {
     return std::unexpected(std::string(flag) + ": " + std::string(message));
 }
@@ -162,8 +175,17 @@ std::expected<Options, std::string> parse_options(std::span<const std::string_vi
             if (value == "-") return error_at(flag, "a project path is required; stdin is not supported");
             options.project = value;
         } else if (flag == "--branch") {
-            if (options.branch) return error_at(flag, "specified more than once");
-            options.branch = value;
+            if (packing) {
+                if (!is_branch_name(value)) return error_at(flag, "invalid branch name");
+                if (std::ranges::find(options.packBranches, value) != options.packBranches.end()) {
+                    return error_at(flag, "specified more than once");
+                }
+                options.packBranches.push_back(value);
+                if (!options.branch) options.branch = value;
+            } else {
+                if (options.branch) return error_at(flag, "specified more than once");
+                options.branch = value;
+            }
         } else if (flag == "--revision") {
             if (options.revision) return error_at(flag, "specified more than once");
             options.revision = value;
@@ -226,6 +248,9 @@ std::expected<Options, std::string> parse_options(std::span<const std::string_vi
         return std::unexpected("--frames is required with --project");
     }
     if (options.branch && options.revision) return std::unexpected("choose either --branch or --revision, not both");
+    if (packing && options.packBranches.size() > 1 && !options.withHistory) {
+        return std::unexpected("multiple --branch selections require --with-history");
+    }
     if ((options.branch || options.revision) && (!options.project || !is_repository_path(*options.project))) {
         return std::unexpected("--branch and --revision require a .divisi project directory");
     }
@@ -316,11 +341,14 @@ void print_help(std::ostream& out, Command command) {
         break;
     case Command::pack:
         out << "Usage: divisi-cli pack --project SONG.divisi --out SONG.divisipack\n"
-               "                       [--branch NAME | --revision ID] [--with-history]\n"
+               "                       [--branch NAME ... | --revision ID] [--with-history]\n"
                "                       [--exclude-asset SHA256 ... --allow-nonportable]\n"
                "\n"
                "Package the selected committed snapshot without opening the project for writing.\n"
                "Defaults to the main branch. --with-history includes the selected revision's ancestry.\n"
+               "Repeat --branch with --with-history to include ordered branch heads and their histories.\n"
+               "If main is selected, its head remains the package default; otherwise the first\n"
+               "selected branch is aliased as main.\n"
                "Use --revision to distribute an exact, previously reviewed snapshot.\n"
                "Repeat --exclude-asset with bare lowercase SHA-256 hashes to keep only their references,\n"
                "omitting their bytes across every asset ID in the selected snapshot or history.\n"

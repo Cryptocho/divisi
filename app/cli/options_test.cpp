@@ -121,6 +121,43 @@ TEST_CASE("CLI packs exactly one committed project selection and restores only i
     CHECK_FALSE(parse({"unpack", "--out", "恢复.divisi"}));
 }
 
+TEST_CASE("CLI pack selects ordered branches only for explicit history") {
+    const auto single = parse({"pack", "--project", "song.divisi", "--out", "single.divisipack",
+                               "--branch", "candidate"});
+    REQUIRE(single);
+    CHECK(single->branch == "candidate");
+    CHECK((single->packBranches == std::vector<std::string_view>{"candidate"}));
+    CHECK_FALSE(single->withHistory);
+
+    const auto ordered = parse({"pack", "--project", "song.divisi", "--out", "multi.divisipack",
+                                "--with-history", "--branch", "candidate", "--branch", "main"});
+    REQUIRE(ordered);
+    CHECK(ordered->branch == "candidate");
+    CHECK((ordered->packBranches == std::vector<std::string_view>{"candidate", "main"}));
+    CHECK(ordered->withHistory);
+
+    CHECK_FALSE(parse({"pack", "--project", "song.divisi", "--out", "multi.divisipack",
+                       "--branch", "candidate", "--branch", "main"}));
+    CHECK_FALSE(parse({"pack", "--project", "song.divisi", "--out", "multi.divisipack",
+                       "--with-history", "--branch", "candidate", "--branch", "candidate"}));
+    CHECK_FALSE(parse({"pack", "--project", "song.divisi", "--out", "multi.divisipack",
+                       "--with-history", "--branch", ""}));
+    CHECK_FALSE(parse({"pack", "--project", "song.divisi", "--out", "multi.divisipack",
+                       "--with-history", "--branch", "not/a/branch"}));
+    CHECK_FALSE(parse({"pack", "--project", "song.divisi", "--out", "multi.divisipack",
+                       "--with-history", "--branch", "candidate", "--revision", "abc"}));
+    CHECK_FALSE(parse({"pack", "--project", "song.divisi", "--out", "multi.divisipack",
+                       "--revision", "abc", "--revision", "def"}));
+    CHECK_FALSE(parse({"export", "--project", "song.divisi", "--out", "stems", "--frames", "1",
+                       "--branch", "main", "--branch", "candidate"}));
+
+    std::ostringstream help;
+    print_help(help, Command::pack);
+    CHECK(help.str().find("Repeat --branch with --with-history") != std::string::npos);
+    CHECK(help.str().find("If main is selected, its head remains the package default") != std::string::npos);
+    CHECK(help.str().find("selected branch is aliased as main") != std::string::npos);
+}
+
 TEST_CASE("CLI asset hash exclusions and incomplete restores require explicit nonportable consent") {
     constexpr std::string_view first = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     constexpr std::string_view second = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";

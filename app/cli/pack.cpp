@@ -49,7 +49,11 @@ int pack_repository(const Options& options) {
     const auto root = repository_path(options.project.value());
     const auto path = std::filesystem::absolute(std::filesystem::path(options.output.value()));
     PackOptions plan;
-    if (options.branch) plan.branches.emplace_back(*options.branch);
+    if (!options.packBranches.empty()) {
+        for (const auto branch : options.packBranches) plan.branches.emplace_back(branch);
+    } else if (options.branch) {
+        plan.branches.emplace_back(*options.branch);
+    }
     if (options.revision) plan.revisions.emplace_back(*options.revision);
     plan.includeHistory = options.withHistory;
     plan.allowMissingAssets = options.allowNonportable;

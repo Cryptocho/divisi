@@ -33,7 +33,9 @@ struct Options {
     bool help{};
     std::optional<DemoVariant> variant;
     std::optional<std::string_view> project;
+    // The first selected pack branch is also exposed through branch for source compatibility.
     std::optional<std::string_view> branch;
+    std::vector<std::string_view> packBranches;
     std::optional<std::string_view> revision;
     std::optional<std::string_view> output;
     std::optional<std::string_view> device;

@@ -253,7 +253,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     if args._inner:
         return args
     if args.preset == "full" and os.environ.get("DIVISI_PERF_LONG_RUN") != "1":
-        parser.error("full runs are disabled until Main schedules them; set DIVISI_PERF_LONG_RUN=1 only then")
+        parser.error("full workload is opt-in; set DIVISI_PERF_LONG_RUN=1 when intending to run the full workload")
     if not args.binary.is_file():
         parser.error(f"performance executable does not exist: {args.binary}")
     if args.mode == "pressure":

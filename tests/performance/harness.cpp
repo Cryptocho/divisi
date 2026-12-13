@@ -126,17 +126,17 @@ void validateRunPreset(const Arguments& args) {
         if (args.warmupSeconds > 60U || args.durationSeconds > 1800U)
             throw std::invalid_argument("realtime run exceeds the 60s warmup/1800s measurement maximum");
         if (!fullRunAuthorized && (args.warmupSeconds > 2U || args.durationSeconds > 10U))
-            throw std::invalid_argument("long realtime run requires Main's DIVISI_PERF_LONG_RUN=1 authorization");
+            throw std::invalid_argument("long realtime run is opt-in; set DIVISI_PERF_LONG_RUN=1 when intending to run the full workload");
     } else if (args.mode == "concurrent") {
         if (args.warmupSeconds > 10U || args.durationSeconds > 600U)
             throw std::invalid_argument("concurrent run exceeds the 10s warmup/600s measurement maximum");
         if (!fullRunAuthorized && (args.warmupSeconds > 2U || args.durationSeconds > 10U))
-            throw std::invalid_argument("long concurrent run requires Main's DIVISI_PERF_LONG_RUN=1 authorization");
+            throw std::invalid_argument("long concurrent run is opt-in; set DIVISI_PERF_LONG_RUN=1 when intending to run the full workload");
     } else if (args.mode == "resources") {
         if (args.iterations > 100U)
             throw std::invalid_argument("resource run is bounded at 100 candidates");
         if (!fullRunAuthorized && args.iterations > 3U)
-            throw std::invalid_argument("100-candidate resource run requires Main's DIVISI_PERF_LONG_RUN=1 authorization");
+            throw std::invalid_argument("100-candidate resource run is opt-in; set DIVISI_PERF_LONG_RUN=1 when intending to run the full workload");
     } else if (args.mode == "pressure") {
         if (args.warmupSeconds != 0U || args.durationSeconds != 0U || args.iterations != 0U)
             throw std::invalid_argument("pressure is a fixed deterministic smoke check");

@@ -92,6 +92,10 @@ target_link_libraries(divisi_session PUBLIC divisi::model PRIVATE
     divisi::catalog divisi::commands divisi::demo divisi::engine divisi::history divisi::journal
     divisi::live divisi::media divisi::sampler divisi::synth Threads::Threads)
 
+divisi_library(observation_views src/observation/views.cpp)
+target_link_libraries(divisi_observation_views PUBLIC divisi::analysis divisi::engine PRIVATE
+    divisi::catalog PkgConfig::Cairo PkgConfig::PangoCairo)
+
 divisi_library(observation src/observation/observation.cpp)
 target_link_libraries(divisi_observation PUBLIC divisi::session PRIVATE
     divisi::media PkgConfig::PangoCairo Threads::Threads)
@@ -124,7 +128,7 @@ set(divisi_production_targets
     divisi_model divisi_synth divisi_effects divisi_engine divisi_demo divisi_media
     divisi_audition divisi_script
     divisi_sampler divisi_catalog divisi_pipewire divisi_commands divisi_journal divisi_history divisi_take divisi_analysis divisi_delivery divisi_live
-    divisi_session divisi_observation divisi_gateway divisi_cli_options divisi-cli)
+    divisi_session divisi_observation_views divisi_observation divisi_gateway divisi_cli_options divisi-cli)
 if(DIVISI_BUILD_DESKTOP)
     list(APPEND divisi_production_targets divisi divisi_desktop_timeline)
 endif()
@@ -163,6 +167,7 @@ if(BUILD_TESTING)
         tests/delivery.cpp
         tests/session.cpp
         tests/observation.cpp
+        tests/observation_views.cpp
         tests/gateway.cpp
         app/cli/options_test.cpp
     )
@@ -171,10 +176,10 @@ if(BUILD_TESTING)
         doctest::doctest divisi::model divisi::synth divisi::effects divisi::engine
         divisi::demo divisi::media divisi::pipewire divisi_cli_options Threads::Threads
         divisi::commands divisi::journal divisi::history divisi::live
-        divisi::session divisi::observation divisi::gateway
+        divisi::session divisi::observation divisi::observation_views divisi::gateway
         divisi::audition divisi::script
         divisi::analysis divisi::sampler divisi::catalog divisi::delivery divisi::take
-        LibArchive::LibArchive OpenSSL::Crypto ${divisi_sqlite_target}
+        PkgConfig::Cairo LibArchive::LibArchive OpenSSL::Crypto ${divisi_sqlite_target}
     )
     divisi_target_options(divisi-tests)
     add_test(NAME unit COMMAND divisi-tests "--test-case-exclude=PipeWire*")

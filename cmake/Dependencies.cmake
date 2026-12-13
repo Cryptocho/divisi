@@ -36,6 +36,7 @@ if(NOT DIVISI_PIPEWIRE_HAS_SPA_UMP)
 endif()
 
 pkg_check_modules(SndFile REQUIRED IMPORTED_TARGET sndfile>=1.0.28)
+pkg_check_modules(Cairo REQUIRED IMPORTED_TARGET cairo)
 pkg_check_modules(PangoCairo REQUIRED IMPORTED_TARGET pangocairo>=1.40)
 pkg_check_modules(Zstd REQUIRED IMPORTED_TARGET libzstd)
 find_path(DIVISI_POCKETFFT_INCLUDE_DIR NAMES pocketfft_hdronly.h

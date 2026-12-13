@@ -80,6 +80,7 @@ qt_add_resources(divisi studio_surface
         app/desktop/qml/SampleField.qml
         app/desktop/qml/SampleWave.qml
         app/desktop/qml/SamplerPanel.qml
+        app/desktop/qml/ShortcutEditor.qml
         app/desktop/qml/SourceActions.qml
         app/desktop/qml/SynthMatrix.qml
         app/desktop/qml/SynthPanel.qml

@@ -361,6 +361,7 @@ struct Manifest {
     std::vector<RevisionInfo> revisions;
     std::vector<std::string> objectHashes;
     std::vector<std::string> assetHashes;
+    std::vector<std::string> excludedAssetHashes;
     std::vector<PackDependency> unbundledAssets;
 };
 
@@ -372,11 +373,12 @@ Json manifestJson(const Manifest& manifest) {
     for (const auto& value : manifest.revisions) revisions.push_back(revisionJson(value));
     for (const auto& value : manifest.unbundledAssets) dependencies.push_back(dependencyJson(value));
     return Json{{"asset_hashes", manifest.assetHashes}, {"branches", std::move(branches)},
-                {"complete_history", manifest.completeHistory}, {"format", "divisipack"},
-                {"format_version", kPackFormatVersion}, {"include_history", manifest.includeHistory},
-                {"object_hashes", manifest.objectHashes}, {"portable", manifest.portable},
-                {"project", projectMetadataJson(manifest.project)}, {"revisions", std::move(revisions)},
-                {"snapshot_hash", manifest.snapshotHash}, {"snapshot_source_revision", manifest.snapshotSourceRevision},
+                {"complete_history", manifest.completeHistory}, {"excluded_asset_hashes", manifest.excludedAssetHashes},
+                {"format", "divisipack"}, {"format_version", kPackFormatVersion},
+                {"include_history", manifest.includeHistory}, {"object_hashes", manifest.objectHashes},
+                {"portable", manifest.portable}, {"project", projectMetadataJson(manifest.project)},
+                {"revisions", std::move(revisions)}, {"snapshot_hash", manifest.snapshotHash},
+                {"snapshot_source_revision", manifest.snapshotSourceRevision},
                 {"source_revisions", manifest.sourceRevisions}, {"unbundled_assets", std::move(dependencies)}};
 }
 
@@ -401,6 +403,9 @@ Manifest parseManifest(std::string_view bytes) {
         for (const auto& value : json.at("revisions")) manifest.revisions.push_back(parseRevisionJson(value));
         for (const auto& value : json.at("object_hashes")) manifest.objectHashes.push_back(canonicalHash(value.get<std::string>()));
         for (const auto& value : json.at("asset_hashes")) manifest.assetHashes.push_back(canonicalHash(value.get<std::string>()));
+        for (const auto& value : json.value("excluded_asset_hashes", Json::array())) {
+            manifest.excludedAssetHashes.push_back(canonicalHash(value.get<std::string>()));
+        }
         for (const auto& value : json.at("unbundled_assets")) manifest.unbundledAssets.push_back(parseDependencyJson(value));
         auto unique = [](const auto& values) {
             using Value = typename std::decay_t<decltype(values)>::value_type;
@@ -411,7 +416,27 @@ Manifest parseManifest(std::string_view bytes) {
         if (!unique(manifest.sourceRevisions) || !unique(manifest.objectHashes) || !unique(manifest.assetHashes)) {
             fail("duplicate hash or reference in pack manifest");
         }
-        if (manifest.portable && !manifest.unbundledAssets.empty()) fail("portable pack declares unbundled assets");
+        if (!unique(manifest.excludedAssetHashes)) fail("duplicate excluded asset hash");
+        const std::set<std::string> excluded(manifest.excludedAssetHashes.begin(), manifest.excludedAssetHashes.end());
+        const std::set<std::string> bundled(manifest.assetHashes.begin(), manifest.assetHashes.end());
+        for (const auto& hash : excluded) {
+            if (bundled.contains(hash)) fail("excluded asset hash is also bundled");
+            if (std::none_of(manifest.unbundledAssets.begin(), manifest.unbundledAssets.end(),
+                             [&](const PackDependency& dependency) {
+                                 return dependency.contentHash == hash && dependency.reason == "excluded-reference-only";
+                             })) {
+                fail("excluded hash has no reference-only manifest record");
+            }
+        }
+        for (const auto& dependency : manifest.unbundledAssets) {
+            if (dependency.reason == "excluded-reference-only" &&
+                (dependency.contentHash.empty() || !excluded.contains(dependency.contentHash))) {
+                fail("reference-only dependency is absent from excluded hash list");
+            }
+        }
+        if (manifest.portable && (!manifest.unbundledAssets.empty() || !manifest.excludedAssetHashes.empty())) {
+            fail("portable pack declares omitted assets");
+        }
         if (manifest.completeHistory && !manifest.includeHistory) fail("completeHistory requires history data");
         if (manifest.includeHistory) {
             if (manifest.revisions.empty() || manifest.branches.empty() || manifest.snapshotHash.size() != 0) {
@@ -753,27 +778,41 @@ using AssetDependencyKey = std::pair<std::string, std::string>;
 
 struct AssetReferenceUsage {
     std::set<std::string> bundledHashes;
+    std::set<std::string> excludedHashes;
     std::set<AssetDependencyKey> unbundledReferences;
 };
 
 void accountProjectAssets(const Project& project, const Manifest& manifest,
                          AssetReferenceUsage& usage) {
     const std::set<std::string> bundled(manifest.assetHashes.begin(), manifest.assetHashes.end());
-    std::set<AssetDependencyKey> declared;
+    const std::set<std::string> excluded(manifest.excludedAssetHashes.begin(), manifest.excludedAssetHashes.end());
+    std::map<AssetDependencyKey, std::string> declared;
     for (const auto& dependency : manifest.unbundledAssets) {
-        if (!declared.emplace(dependency.assetId, dependency.contentHash).second) {
+        if (!declared.emplace(AssetDependencyKey{dependency.assetId, dependency.contentHash},
+                              dependency.reason).second) {
             fail("duplicate unbundled asset dependency in pack manifest");
         }
     }
     for (const auto& asset : project.assets) {
         const std::string hash = isHash(asset.contentHash) ? canonicalHash(asset.contentHash) : std::string{};
+        if (!hash.empty() && excluded.contains(hash)) {
+            const AssetDependencyKey reference{asset.id, hash};
+            const auto found = declared.find(reference);
+            if (found == declared.end() || found->second != "excluded-reference-only") {
+                fail("excluded media hash was not marked reference-only in the pack manifest");
+            }
+            usage.excludedHashes.insert(hash);
+            usage.unbundledReferences.insert(reference);
+            continue;
+        }
         if (!hash.empty() && bundled.contains(hash)) {
             usage.bundledHashes.insert(hash);
             continue;
         }
         const AssetDependencyKey reference{asset.id, hash};
-        if (!declared.contains(reference)) {
-            fail("project snapshot contains a media reference omitted from the pack manifest");
+        const auto found = declared.find(reference);
+        if (found == declared.end() || found->second == "excluded-reference-only") {
+            fail("project snapshot contains an unlisted or inconsistent media reference");
         }
         usage.unbundledReferences.insert(reference);
     }
@@ -781,7 +820,9 @@ void accountProjectAssets(const Project& project, const Manifest& manifest,
 
 void finishAssetReferenceCheck(const Manifest& manifest, const AssetReferenceUsage& usage) {
     const std::set<std::string> bundled(manifest.assetHashes.begin(), manifest.assetHashes.end());
+    const std::set<std::string> excluded(manifest.excludedAssetHashes.begin(), manifest.excludedAssetHashes.end());
     if (usage.bundledHashes != bundled) fail("pack contains unreferenced or missing managed assets");
+    if (usage.excludedHashes != excluded) fail("pack exclusion list does not match selected media references");
     std::set<AssetDependencyKey> declared;
     for (const auto& dependency : manifest.unbundledAssets) {
         declared.emplace(dependency.assetId, dependency.contentHash);
@@ -965,6 +1006,7 @@ PackReport reportFor(const Manifest& manifest, const std::filesystem::path& arti
     for (const auto& revision : manifest.revisions) report.includedRevisions.push_back(revision.id);
     report.includedAssets = manifest.assetHashes;
     report.unbundledAssets = manifest.unbundledAssets;
+    report.excludedAssetHashes = manifest.excludedAssetHashes;
     report.includesHistory = manifest.includeHistory;
     report.portable = manifest.portable;
     return report;
@@ -980,6 +1022,20 @@ void syncAndCloseWriter(ArchiveWriter& writer, int fd) {
 PackReport createPack(const std::filesystem::path& repositoryRoot,
                       const std::filesystem::path& destination,
                       const PackOptions& options) {
+    std::set<std::string> excludedHashes;
+    for (const auto& value : options.excludedAssetHashes) {
+        if (!excludedHashes.insert(canonicalHash(value)).second) {
+            fail("duplicate excluded SHA-256 asset hash");
+        }
+    }
+    if (!options.pinnedBranches.empty()) {
+        if (!options.includeHistory || options.completeHistory) {
+            fail("pinned branch heads require selected history, not completeHistory");
+        }
+        if (!options.branches.empty()) {
+            fail("pinned and dynamically resolved branch selectors cannot be combined");
+        }
+    }
     const auto output = canonicalParentAndCheckFresh(destination, ".divisipack");
     const auto destinationDirectory = openDirectory(output.parent_path());
     const std::string outputName = output.filename().string();
@@ -1006,7 +1062,7 @@ PackReport createPack(const std::filesystem::path& repositoryRoot,
                 selectedBranches.push_back(branch);
             }
         } else {
-            if (options.branches.empty() && options.revisions.empty()) {
+            if (options.branches.empty() && options.revisions.empty() && options.pinnedBranches.empty()) {
                 const auto main = branchMap.find("main");
                 if (main == branchMap.end()) fail("repository has no main branch");
                 selectedBranches.push_back(main->second);
@@ -1018,6 +1074,24 @@ PackReport createPack(const std::filesystem::path& repositoryRoot,
                 if (found == branchMap.end()) throw JournalError("selected pack branch does not exist: " + name);
                 selectedBranches.push_back(found->second);
                 roots.push_back(found->second.headRevision);
+            }
+            std::set<std::string> pinnedNames;
+            for (const auto& pin : options.pinnedBranches) {
+                validateBranch(pin.name);
+                if (!pinnedNames.insert(pin.name).second) fail("duplicate pinned branch name");
+                const std::string expectedHead = canonicalHash(pin.headRevision);
+                const auto found = branchMap.find(pin.name);
+                if (found == branchMap.end()) {
+                    throw JournalError("pinned branch no longer exists: " + pin.name);
+                }
+                if (found->second.headRevision != expectedHead) {
+                    throw JournalError("pinned branch head changed since preview: " + pin.name);
+                }
+                if (!revisionMap.contains(expectedHead)) {
+                    throw JournalError("pinned branch revision is unavailable: " + pin.name);
+                }
+                selectedBranches.push_back(found->second);
+                roots.push_back(expectedHead);
             }
             for (const auto& value : options.revisions) {
                 const std::string id = canonicalHash(value);
@@ -1039,10 +1113,12 @@ PackReport createPack(const std::filesystem::path& repositoryRoot,
         manifest.completeHistory = completeHistory;
         manifest.portable = !options.allowMissingAssets;
         manifest.sourceRevisions = roots;
+        manifest.excludedAssetHashes.assign(excludedHashes.begin(), excludedHashes.end());
 
         std::set<std::string> objectHashes;
         std::set<std::string> assetHashes;
         std::set<std::string> missingKeys;
+        std::set<std::string> excludedReferencedHashes;
         std::vector<Asset> referencedAssets;
         const auto gatherAssets = [&](const Project& project) {
             for (const auto& asset : project.assets) {
@@ -1052,6 +1128,9 @@ PackReport createPack(const std::filesystem::path& repositoryRoot,
                 std::string reason;
                 if (hash.empty()) {
                     reason = "external-or-unhashed-reference";
+                } else if (excludedHashes.contains(hash)) {
+                    reason = "excluded-reference-only";
+                    excludedReferencedHashes.insert(hash);
                 } else {
                     std::uint64_t size = 0;
                     Fd assetDirectory = openDirectory(reader.root() / "assets");
@@ -1157,6 +1236,11 @@ PackReport createPack(const std::filesystem::path& repositoryRoot,
             manifest.branches = selectedBranches;
             manifest.objectHashes.assign(objectHashes.begin(), objectHashes.end());
         }
+        for (const auto& hash : excludedHashes) {
+            if (!excludedReferencedHashes.contains(hash)) {
+                fail("excluded asset hash is not referenced by the selected snapshot or history");
+            }
+        }
         manifest.assetHashes.assign(assetHashes.begin(), assetHashes.end());
         std::erase_if(manifest.unbundledAssets, [&](const PackDependency& dependency) {
             return !dependency.contentHash.empty() &&
@@ -1164,7 +1248,9 @@ PackReport createPack(const std::filesystem::path& repositoryRoot,
         });
         if (!manifest.unbundledAssets.empty()) {
             manifest.portable = false;
-            if (!options.allowMissingAssets) fail("pack selection references missing, corrupt, or external assets");
+            if (!options.allowMissingAssets) {
+                fail("pack selection references missing, corrupt, external, or reference-only assets");
+            }
         }
         if (options.allowMissingAssets) manifest.portable = false;
         Project assetReferenceProject;

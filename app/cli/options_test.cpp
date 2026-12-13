@@ -104,10 +104,13 @@ TEST_CASE("CLI packs exactly one committed project selection and restores only i
     CHECK(pack->revision == "abc");
     CHECK(pack->withHistory);
     CHECK(pack->output == "副本.divisipack");
+    CHECK_FALSE(pack->allowNonportable);
+    CHECK(pack->excludedAssetHashes.empty());
     const auto unpack = parse({"unpack", "--pack", "副本.divisipack", "-o", "恢复.divisi"});
     REQUIRE(unpack);
     CHECK(unpack->command == Command::unpack);
     CHECK(unpack->packFile == "副本.divisipack");
+    CHECK_FALSE(unpack->allowNonportable);
     CHECK_FALSE(parse({"pack", "--project", "工程.json", "--out", "副本.divisipack"}));
     CHECK_FALSE(parse({"pack", "--project", "工程.divisi", "--out", "副本.zip"}));
     CHECK_FALSE(parse({"pack", "--project", "工程.divisi", "--out", ".divisipack"}));
@@ -116,6 +119,50 @@ TEST_CASE("CLI packs exactly one committed project selection and restores only i
     CHECK_FALSE(parse({"unpack", "--pack", "副本.divisipack", "--out", "恢复.json"}));
     CHECK_FALSE(parse({"unpack", "--pack", "副本.divisipack", "--out", "恢复.divisi", "--branch", "main"}));
     CHECK_FALSE(parse({"unpack", "--out", "恢复.divisi"}));
+}
+
+TEST_CASE("CLI asset hash exclusions and incomplete restores require explicit nonportable consent") {
+    constexpr std::string_view first = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    constexpr std::string_view second = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const auto packed = parse({"pack", "--project", "工程.divisi", "--out", "分发.divisipack",
+                               "--revision", "reviewed", "--with-history", "--exclude-asset", first,
+                               "--allow-nonportable", "--exclude-asset", second});
+    REQUIRE(packed);
+    CHECK(packed->allowNonportable);
+    CHECK(packed->withHistory);
+    CHECK(packed->revision == "reviewed");
+    CHECK((packed->excludedAssetHashes == std::vector<std::string_view>{first, second}));
+
+    const auto noConsent = parse({"pack", "--project", "工程.divisi", "--out", "分发.divisipack",
+                                  "--exclude-asset", first});
+    REQUIRE_FALSE(noConsent);
+    CHECK(noConsent.error().find("--allow-nonportable") != std::string::npos);
+    CHECK_FALSE(parse({"pack", "--project", "工程.divisi", "--out", "分发.divisipack",
+                       "--allow-nonportable", "--exclude-asset", first, "--exclude-asset", first}));
+    CHECK_FALSE(parse({"pack", "--project", "工程.divisi", "--out", "分发.divisipack",
+                       "--allow-nonportable", "--exclude-asset", "/original/素材.wav"}));
+    CHECK_FALSE(parse({"pack", "--project", "工程.divisi", "--out", "分发.divisipack",
+                       "--allow-nonportable", "--exclude-asset", "a123"}));
+    CHECK_FALSE(parse({"pack", "--project", "工程.divisi", "--out", "分发.divisipack",
+                       "--allow-nonportable", "--exclude-asset"}));
+
+    const auto unpack = parse({"unpack", "--pack", "分发.divisipack", "-o", "恢复.divisi", "--allow-nonportable"});
+    REQUIRE(unpack);
+    CHECK(unpack->allowNonportable);
+    CHECK(unpack->excludedAssetHashes.empty());
+    CHECK_FALSE(parse({"unpack", "--pack", "分发.divisipack", "-o", "恢复.divisi", "--allow-nonportable",
+                       "--exclude-asset", first}));
+    CHECK_FALSE(parse({"unpack", "--pack", "分发.divisipack", "-o", "恢复.divisi", "--allow-nonportable",
+                       "--allow-nonportable"}));
+    CHECK_FALSE(parse({"snapshot", "--project", "工程.divisi", "--allow-nonportable"}));
+
+    std::ostringstream help;
+    print_help(help, Command::pack);
+    CHECK(help.str().find("--exclude-asset") != std::string::npos);
+    CHECK(help.str().find("--allow-nonportable") != std::string::npos);
+    std::ostringstream restoreHelp;
+    print_help(restoreHelp, Command::unpack);
+    CHECK(restoreHelp.str().find("--allow-nonportable") != std::string::npos);
 }
 
 TEST_CASE("CLI production export selects an exact frame interval, artifacts and a bounded tail") {

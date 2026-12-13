@@ -43,6 +43,8 @@ struct Options {
     bool loop{};
     std::optional<std::string_view> packFile;
     bool withHistory{};
+    bool allowNonportable{};
+    std::vector<std::string_view> excludedAssetHashes;
     ExportOptions delivery;
 };
 

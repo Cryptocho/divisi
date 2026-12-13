@@ -4,6 +4,7 @@
 
 #include <archive.h>
 #include <archive_entry.h>
+#include <sqlite3.h>
 #include <doctest/doctest.h>
 #include <algorithm>
 
@@ -11,6 +12,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <utility>
 #include <vector>
@@ -68,6 +70,21 @@ divisi::RevisionInfo addAssetRevision(divisi::Repository& repository,
                              divisi::CommitInfo{"PackTest", "Attach asset", {}});
 }
 
+void removeBranchForTest(const std::filesystem::path& repositoryRoot, std::string_view branchName) {
+    sqlite3* database = nullptr;
+    REQUIRE(sqlite3_open_v2((repositoryRoot / "history.sqlite").c_str(), &database,
+                            SQLITE_OPEN_READWRITE, nullptr) == SQLITE_OK);
+    sqlite3_stmt* statement = nullptr;
+    REQUIRE(sqlite3_prepare_v2(database, "DELETE FROM branches WHERE name=?1", -1,
+                               &statement, nullptr) == SQLITE_OK);
+    REQUIRE(sqlite3_bind_text(statement, 1, branchName.data(), static_cast<int>(branchName.size()),
+                              SQLITE_TRANSIENT) == SQLITE_OK);
+    REQUIRE(sqlite3_step(statement) == SQLITE_DONE);
+    CHECK(sqlite3_changes(database) == 1);
+    REQUIRE(sqlite3_finalize(statement) == SQLITE_OK);
+    REQUIRE(sqlite3_close(database) == SQLITE_OK);
+}
+
 void writeRawPackEntries(const std::filesystem::path& path,
                          const std::vector<std::pair<std::string, std::string>>& members) {
     archive* writer = archive_write_new();
@@ -111,6 +128,34 @@ std::vector<std::string> archivedNames(const std::filesystem::path& path) {
     REQUIRE(archive_read_close(reader) == ARCHIVE_OK);
     archive_read_free(reader);
     return names;
+}
+
+std::string archivedText(const std::filesystem::path& path, std::string_view targetName) {
+    archive* reader = archive_read_new();
+    REQUIRE(reader != nullptr);
+    REQUIRE(archive_read_support_filter_zstd(reader) == ARCHIVE_OK);
+    REQUIRE(archive_read_support_format_tar(reader) == ARCHIVE_OK);
+    REQUIRE(archive_read_open_filename(reader, path.c_str(), 64 * 1024) == ARCHIVE_OK);
+    std::string contents;
+    archive_entry* entry = nullptr;
+    for (;;) {
+        const int status = archive_read_next_header(reader, &entry);
+        if (status == ARCHIVE_EOF) break;
+        REQUIRE(status == ARCHIVE_OK);
+        if (targetName == archive_entry_pathname(entry)) {
+            char buffer[4096];
+            la_ssize_t size = 0;
+            while ((size = archive_read_data(reader, buffer, sizeof(buffer))) > 0) {
+                contents.append(buffer, static_cast<std::size_t>(size));
+            }
+            REQUIRE(size == 0);
+            break;
+        }
+        archive_read_data_skip(reader);
+    }
+    REQUIRE(archive_read_close(reader) == ARCHIVE_OK);
+    archive_read_free(reader);
+    return contents;
 }
 
 } // namespace
@@ -229,7 +274,7 @@ TEST_CASE("History pack and Save As clone preserve branches, revision IDs, paren
     CHECK(reopened.head("main").headRevision == mainEdit.id);
     CHECK(reopened.verifyAsset(historyAssetHash));
 }
-TEST_CASE("Selected branch pack closes over a cross-branch undo target and its media") {
+TEST_CASE("Selected branch pack closes over cross-branch undo targets and excludes every ID by hash") {
     PackWorkspace workspace;
     const auto assetSource = workspace.base / "target-branch.raw";
     writeAsset(assetSource, "asset reachable only through historyTarget");
@@ -237,11 +282,18 @@ TEST_CASE("Selected branch pack closes over a cross-branch undo target and its m
     const auto initial = source.head();
     const auto targetEdit = addAssetRevision(source, assetSource, "Original media edit");
     const std::string assetHash = source.loadRevision(targetEdit.id).assets.front().contentHash;
+    auto targetWithAlias = source.loadRevision(targetEdit.id);
+    auto alias = targetWithAlias.assets.front();
+    alias.id = "pack.asset.alias";
+    targetWithAlias.assets.push_back(alias);
+    targetWithAlias.name = "Target edit with two references";
+    const auto aliasedTarget = source.commit("main", targetEdit.id, std::move(targetWithAlias),
+        divisi::CommitInfo{"Agent", "Add alias reference", {}});
     const auto branch = source.createBranch("cross", initial.headRevision, "Agent");
     auto inverse = source.loadRevision(branch.headRevision);
     inverse.name = "Cross-branch inverse";
     const auto undo = source.commit("cross", branch.headRevision, inverse,
-        divisi::CommitInfo{"Agent", "Undo main edit", {}, "undo", targetEdit.id});
+        divisi::CommitInfo{"Agent", "Undo main edit", {}, "undo", aliasedTarget.id});
 
     divisi::PackOptions options;
     options.branches = {"cross"};
@@ -257,9 +309,189 @@ TEST_CASE("Selected branch pack closes over a cross-branch undo target and its m
     (void)divisi::unpackPack(artifact, destination);
     auto restored = divisi::Repository::open(destination);
     CHECK(restored.head("cross").headRevision == undo.id);
-    CHECK(restored.revision(undo.id).historyTarget == targetEdit.id);
-    CHECK(restored.loadRevision(targetEdit.id).assets.front().contentHash == assetHash);
+    CHECK(restored.revision(undo.id).historyTarget == aliasedTarget.id);
+    CHECK(restored.loadRevision(aliasedTarget.id).assets.size() == 2);
     CHECK(restored.verifyAsset(assetHash));
+    divisi::PackOptions noReferenceOnlyConsent = options;
+    noReferenceOnlyConsent.excludedAssetHashes = {assetHash};
+    const auto unconfirmedArtifact = workspace.base / "unconfirmed-reference-only.divisipack";
+    CHECK_THROWS((void)divisi::createPack(workspace.source, unconfirmedArtifact, noReferenceOnlyConsent));
+    CHECK_FALSE(std::filesystem::exists(unconfirmedArtifact));
+    divisi::PackOptions unrelatedExclusion = options;
+    unrelatedExclusion.allowMissingAssets = true;
+    unrelatedExclusion.excludedAssetHashes = {std::string(64, '0')};
+    const auto unrelatedArtifact = workspace.base / "unrelated-reference-only.divisipack";
+    CHECK_THROWS((void)divisi::createPack(workspace.source, unrelatedArtifact, unrelatedExclusion));
+    CHECK_FALSE(std::filesystem::exists(unrelatedArtifact));
+    divisi::PackOptions duplicateExclusion = options;
+    duplicateExclusion.allowMissingAssets = true;
+    duplicateExclusion.excludedAssetHashes = {assetHash, assetHash};
+    const auto duplicateArtifact = workspace.base / "duplicate-reference-only.divisipack";
+    CHECK_THROWS((void)divisi::createPack(workspace.source, duplicateArtifact, duplicateExclusion));
+    CHECK_FALSE(std::filesystem::exists(duplicateArtifact));
+    divisi::PackOptions pathExclusion = options;
+    pathExclusion.allowMissingAssets = true;
+    pathExclusion.excludedAssetHashes = {(workspace.base / "untrusted-path.wav").string()};
+    const auto pathArtifact = workspace.base / "path-reference-only.divisipack";
+    CHECK_THROWS((void)divisi::createPack(workspace.source, pathArtifact, pathExclusion));
+    CHECK_FALSE(std::filesystem::exists(pathArtifact));
+
+
+    divisi::PackOptions referenceOnly = options;
+    referenceOnly.allowMissingAssets = true;
+    referenceOnly.excludedAssetHashes = {assetHash};
+    const auto omittedArtifact = workspace.base / "cross-reference-only.divisipack";
+    const auto omitted = divisi::createPack(workspace.source, omittedArtifact, referenceOnly);
+    CHECK_FALSE(omitted.portable);
+    CHECK(omitted.excludedAssetHashes == std::vector<std::string>{assetHash});
+    CHECK(std::find(omitted.includedAssets.begin(), omitted.includedAssets.end(), assetHash) ==
+          omitted.includedAssets.end());
+    REQUIRE(omitted.unbundledAssets.size() == 2);
+    CHECK(std::all_of(omitted.unbundledAssets.begin(), omitted.unbundledAssets.end(),
+                      [](const divisi::PackDependency& dependency) {
+                          return dependency.reason == "excluded-reference-only";
+                      }));
+    CHECK(std::any_of(omitted.unbundledAssets.begin(), omitted.unbundledAssets.end(),
+                      [](const divisi::PackDependency& dependency) {
+                          return dependency.assetId == "pack.asset";
+                      }));
+    CHECK(std::any_of(omitted.unbundledAssets.begin(), omitted.unbundledAssets.end(),
+                      [](const divisi::PackDependency& dependency) {
+                          return dependency.assetId == "pack.asset.alias";
+                      }));
+    const auto names = archivedNames(omittedArtifact);
+    CHECK(std::find(names.begin(), names.end(), "assets/" + assetHash) == names.end());
+    const auto omittedDestination = workspace.base / "cross-reference-only.divisi";
+    CHECK_THROWS((void)divisi::unpackPack(omittedArtifact, omittedDestination));
+    CHECK_FALSE(std::filesystem::exists(omittedDestination));
+    divisi::UnpackOptions allowMissing;
+    allowMissing.allowMissingAssets = true;
+    const auto imported = divisi::unpackPack(omittedArtifact, omittedDestination, allowMissing);
+    CHECK(imported.excludedAssetHashes == std::vector<std::string>{assetHash});
+    auto omittedRestored = divisi::Repository::open(omittedDestination);
+    CHECK(omittedRestored.loadRevision(aliasedTarget.id).assets.size() == 2);
+    CHECK_FALSE(omittedRestored.verifyAsset(assetHash));
+
+    divisi::PackOptions snapshotOnly;
+    snapshotOnly.revisions = {aliasedTarget.id};
+    snapshotOnly.allowMissingAssets = true;
+    snapshotOnly.excludedAssetHashes = {assetHash};
+    const auto snapshotArtifact = workspace.base / "snapshot-reference-only.divisipack";
+    const auto snapshotOmitted = divisi::createPack(workspace.source, snapshotArtifact, snapshotOnly);
+    CHECK_FALSE(snapshotOmitted.includesHistory);
+    CHECK(snapshotOmitted.excludedAssetHashes == std::vector<std::string>{assetHash});
+    const auto snapshotNames = archivedNames(snapshotArtifact);
+    CHECK(std::find(snapshotNames.begin(), snapshotNames.end(), "assets/" + assetHash) == snapshotNames.end());
+    const auto snapshotDestination = workspace.base / "snapshot-reference-only.divisi";
+    const auto snapshotImport = divisi::unpackPack(snapshotArtifact, snapshotDestination, allowMissing);
+    CHECK(snapshotImport.excludedAssetHashes == std::vector<std::string>{assetHash});
+    auto snapshotRestored = divisi::Repository::open(snapshotDestination);
+    const auto snapshotProject = snapshotRestored.loadRevision(snapshotRestored.head().headRevision);
+    REQUIRE(snapshotProject.assets.size() == 2);
+    CHECK(std::all_of(snapshotProject.assets.begin(), snapshotProject.assets.end(),
+                      [](const divisi::Asset& asset) { return asset.uri.empty(); }));
+    CHECK_FALSE(snapshotRestored.verifyAsset(assetHash));
+}
+
+TEST_CASE("Pinned branch heads preserve same-head aliases and omit branches added after preview") {
+    PackWorkspace workspace;
+    auto source = divisi::Repository::create(workspace.source, divisi::make_demo_project());
+    const auto main = source.head();
+    const auto alias = source.createBranch("alias", main.headRevision, "PackTest");
+    CHECK(alias.headRevision == main.headRevision);
+
+    std::vector<divisi::PinnedBranch> pins;
+    {
+        auto reader = divisi::SnapshotReader::open(workspace.source);
+        const auto frozen = reader.freezeIndex();
+        REQUIRE(frozen.branches.size() == 2);
+        for (const auto& branch : frozen.branches) {
+            pins.push_back(divisi::PinnedBranch{branch.name, branch.headRevision});
+        }
+    }
+    (void)source.createBranch("late-branch", main.headRevision, "PackTest");
+    divisi::PackOptions options;
+    options.includeHistory = true;
+    options.pinnedBranches = pins;
+
+    divisi::PackOptions noHistory = options;
+    noHistory.includeHistory = false;
+    const auto noHistoryPack = workspace.base / "pinned-no-history.divisipack";
+    CHECK_THROWS((void)divisi::createPack(workspace.source, noHistoryPack, noHistory));
+    CHECK_FALSE(std::filesystem::exists(noHistoryPack));
+    divisi::PackOptions dynamicMix = options;
+    dynamicMix.branches = {"late-branch"};
+    const auto dynamicMixPack = workspace.base / "pinned-dynamic-mix.divisipack";
+    CHECK_THROWS((void)divisi::createPack(workspace.source, dynamicMixPack, dynamicMix));
+    CHECK_FALSE(std::filesystem::exists(dynamicMixPack));
+    divisi::PackOptions fullHistoryMix = options;
+    fullHistoryMix.completeHistory = true;
+    const auto fullHistoryMixPack = workspace.base / "pinned-complete-mix.divisipack";
+    CHECK_THROWS((void)divisi::createPack(workspace.source, fullHistoryMixPack, fullHistoryMix));
+    CHECK_FALSE(std::filesystem::exists(fullHistoryMixPack));
+
+    const auto packed = divisi::createPack(workspace.source, workspace.pack, options);
+    CHECK(packed.includedRevisions == std::vector<std::string>{main.headRevision});
+    const auto restoredPath = workspace.base / "pinned-branches.divisi";
+    (void)divisi::unpackPack(workspace.pack, restoredPath);
+    auto restored = divisi::Repository::open(restoredPath);
+    const auto branches = restored.branches();
+    REQUIRE(branches.size() == 2);
+    CHECK(std::any_of(branches.begin(), branches.end(), [&](const divisi::BranchInfo& branch) {
+        return branch.name == "main" && branch.headRevision == main.headRevision;
+    }));
+    CHECK(std::any_of(branches.begin(), branches.end(), [&](const divisi::BranchInfo& branch) {
+        return branch.name == "alias" && branch.headRevision == main.headRevision;
+    }));
+    CHECK(std::none_of(branches.begin(), branches.end(), [](const divisi::BranchInfo& branch) {
+        return branch.name == "late-branch";
+    }));
+}
+
+TEST_CASE("Pinned branch heads reject changed and deleted branches without publishing") {
+    PackWorkspace workspace;
+    auto source = divisi::Repository::create(workspace.source, divisi::make_demo_project());
+    const auto initial = source.head();
+    const auto moving = source.createBranch("moving", initial.headRevision, "PackTest");
+    const auto removed = source.createBranch("removed", initial.headRevision, "PackTest");
+
+    std::vector<divisi::PinnedBranch> frozenPins;
+    {
+        auto reader = divisi::SnapshotReader::open(workspace.source);
+        const auto frozen = reader.freezeIndex();
+        for (const auto& branch : frozen.branches) {
+            if (branch.name == "moving" || branch.name == "removed") {
+                frozenPins.push_back(divisi::PinnedBranch{branch.name, branch.headRevision});
+            }
+        }
+    }
+    REQUIRE(frozenPins.size() == 2);
+    auto movedProject = source.loadRevision(moving.headRevision);
+    movedProject.name = "Moved branch head";
+    const auto advanced = source.commit("moving", moving.headRevision, std::move(movedProject),
+        divisi::CommitInfo{"PackTest", "Advance moving head", {}});
+    CHECK(advanced.id != moving.headRevision);
+    const auto movingPin = std::find_if(frozenPins.begin(), frozenPins.end(),
+        [](const divisi::PinnedBranch& pin) { return pin.name == "moving"; });
+    REQUIRE(movingPin != frozenPins.end());
+    divisi::PackOptions changedOptions;
+    changedOptions.includeHistory = true;
+    changedOptions.pinnedBranches = {*movingPin};
+    const auto changedPack = workspace.base / "changed-head.divisipack";
+    CHECK_THROWS((void)divisi::createPack(workspace.source, changedPack, changedOptions));
+    CHECK_FALSE(std::filesystem::exists(changedPack));
+
+    source.close();
+    removeBranchForTest(workspace.source, "removed");
+    const auto removedPin = std::find_if(frozenPins.begin(), frozenPins.end(),
+        [](const divisi::PinnedBranch& pin) { return pin.name == "removed"; });
+    REQUIRE(removedPin != frozenPins.end());
+    divisi::PackOptions deletedOptions;
+    deletedOptions.includeHistory = true;
+    deletedOptions.pinnedBranches = {*removedPin};
+    const auto deletedPack = workspace.base / "deleted-branch.divisipack";
+    CHECK_THROWS((void)divisi::createPack(workspace.source, deletedPack, deletedOptions));
+    CHECK_FALSE(std::filesystem::exists(deletedPack));
 }
 
 TEST_CASE("Pack detects same-length asset corruption and requires explicit non-portable consent") {
@@ -317,6 +549,11 @@ TEST_CASE("Pack never follows external asset URIs and reports unhashable depende
     CHECK_FALSE(packed.portable);
     REQUIRE(packed.unbundledAssets.size() == 1);
     CHECK(packed.unbundledAssets.front().reason == "external-or-unhashed-reference");
+    const auto manifestText = archivedText(workspace.pack, "manifest.json");
+    CHECK_FALSE(manifestText.empty());
+    CHECK(manifestText.find(external.uri) == std::string::npos);
+    CHECK(manifestText.find(workspace.source.string()) == std::string::npos);
+    CHECK(manifestText.find(workspace.base.string()) == std::string::npos);
     divisi::UnpackOptions allow;
     allow.allowMissingAssets = true;
     (void)divisi::unpackPack(workspace.pack, workspace.unpacked, allow);

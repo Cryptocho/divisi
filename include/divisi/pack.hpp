@@ -10,6 +10,12 @@
 
 namespace divisi {
 
+/// A branch name paired with its head revision frozen by a caller's preview.
+struct PinnedBranch {
+    std::string name;
+    std::string headRevision;
+};
+
 struct PackOptions {
     /// Selected branch heads and/or immutable revision IDs. Both empty selects
     /// main. Branches and revisions are treated as a union.
@@ -20,9 +26,19 @@ struct PackOptions {
     bool includeHistory{false};
     /// Override selectors and include every branch and reachable revision.
     bool completeHistory{false};
-    /// Explicitly permit missing/corrupt/external media references. This always
-    /// makes the report non-portable; no external path is ever followed.
+    /// Explicitly permit missing/corrupt/external media references and
+    /// reference-only omissions. This always makes the report non-portable;
+    /// no external path is ever followed.
     bool allowMissingAssets{false};
+    /// Explicit trusted reference-only omissions, identified globally by bare
+    /// SHA-256 across every asset reference in the selected revision scope.
+    /// Every hash must be referenced; the caller owns trust/confirmation.
+    std::vector<std::string> excludedAssetHashes;
+    /// Exact pre-reviewed branch heads. Requires includeHistory and cannot be
+    /// combined with dynamic branches or completeHistory. The pack fails if
+    /// any pinned name is missing or its head changed; unpinned new branches
+    /// are never included.
+    std::vector<PinnedBranch> pinnedBranches;
 };
 
 struct UnpackLimits {
@@ -33,7 +49,8 @@ struct UnpackLimits {
 };
 
 struct UnpackOptions {
-    /// Required for explicitly non-portable packs with absent/corrupt media.
+    /// Required for explicitly non-portable packs with absent/corrupt or
+    /// reference-only media.
     bool allowMissingAssets{false};
     UnpackLimits limits{};
 };
@@ -53,11 +70,15 @@ struct PackReport {
     std::vector<PackDependency> unbundledAssets;
     bool includesHistory{};
     bool portable{true};
+    /// Canonical hashes explicitly omitted as reference-only across the scope.
+    std::vector<std::string> excludedAssetHashes;
 };
 
 /// Create a deterministic TAR+Zstandard .divisipack from immutable repository
-/// objects and managed SHA-256 assets. This path-only API opens a short-lived
-/// SnapshotReader on the calling thread and never accepts a live Repository.
+/// objects and managed SHA-256 assets. Explicit exclusions omit all bytes for
+/// each selected hash and list the reference-only reason in the manifest.
+/// This path-only API opens a short-lived SnapshotReader on the calling thread
+/// and never accepts a live Repository.
 [[nodiscard]] PackReport createPack(const std::filesystem::path& repositoryRoot,
                                     const std::filesystem::path& destination,
                                     const PackOptions& options = {});

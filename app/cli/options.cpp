@@ -55,6 +55,12 @@ bool is_pack_path(std::string_view path) noexcept {
     return name.size() > ".divisipack"sv.size() && name.ends_with(".divisipack");
 }
 
+bool is_asset_hash(std::string_view hash) noexcept {
+    return hash.size() == 64 && std::ranges::all_of(hash, [](char c) {
+        return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+    });
+}
+
 std::unexpected<std::string> error_at(std::string_view flag, std::string_view message) {
     return std::unexpected(std::string(flag) + ": " + std::string(message));
 }
@@ -101,6 +107,7 @@ std::expected<Options, std::string> parse_options(std::span<const std::string_vi
         bool* toggle = nullptr;
         if (options.command == Command::play && flag == "--loop") toggle = &options.loop;
         if (packing && flag == "--with-history") toggle = &options.withHistory;
+        if ((packing || unpacking) && flag == "--allow-nonportable") toggle = &options.allowNonportable;
         if (exporting) {
             if (flag == "--midi") toggle = &delivery.midi;
             if (flag == "--no-mix") toggle = &delivery.noMix;
@@ -116,6 +123,7 @@ std::expected<Options, std::string> parse_options(std::span<const std::string_vi
             (flag == "--variant" && (selectingAudio || options.command == Command::fixture)) ||
             (flag == "--out" && writing) ||
             (flag == "--pack" && unpacking) ||
+            (flag == "--exclude-asset" && packing) ||
             ((flag == "--start-frame" || flag == "--frames") && (selectingAudio || exporting)) ||
             ((flag == "--project" || flag == "--branch" || flag == "--revision") && selectingProject) ||
             ((flag == "--device" || flag == "--quantum") && options.command == Command::play) ||
@@ -143,6 +151,12 @@ std::expected<Options, std::string> parse_options(std::span<const std::string_vi
             if (options.packFile) return error_at(flag, "specified more than once");
             if (!is_pack_path(value)) return error_at(flag, "expected a .divisipack file path");
             options.packFile = value;
+        } else if (flag == "--exclude-asset") {
+            if (!is_asset_hash(value)) return error_at(flag, "expected a bare lowercase 64-character SHA-256 hash");
+            if (std::ranges::find(options.excludedAssetHashes, value) != options.excludedAssetHashes.end()) {
+                return error_at(flag, "SHA-256 hash specified more than once");
+            }
+            options.excludedAssetHashes.push_back(value);
         } else if (flag == "--project") {
             if (options.project) return error_at(flag, "specified more than once");
             if (value == "-") return error_at(flag, "a project path is required; stdin is not supported");
@@ -200,6 +214,9 @@ std::expected<Options, std::string> parse_options(std::span<const std::string_vi
         return std::unexpected("--project must name an existing .divisi project directory");
     }
     if (packing && !is_pack_path(*options.output)) return std::unexpected("--out must name a .divisipack file");
+    if (packing && !options.excludedAssetHashes.empty() && !options.allowNonportable) {
+        return std::unexpected("--exclude-asset requires --allow-nonportable; the archive will not contain all media");
+    }
     if (unpacking && !options.packFile) return std::unexpected("--pack is required");
     if (unpacking && !is_repository_path(*options.output)) {
         return std::unexpected("--out must name a new .divisi directory");
@@ -251,8 +268,8 @@ void print_help(std::ostream& out, Command command) {
                "  play      Play the same project through PipeWire\n"
                "  devices   List PipeWire playback devices\n"
                "  export    Export a committed selection as WAV stems, a mix, and/or MIDI\n"
-               "  pack      Copy a committed project to a portable .divisipack file\n"
-               "  unpack    Restore a portable .divisipack to a new project directory\n"
+               "  pack      Copy a committed project to a .divisipack file (portable by default)\n"
+               "  unpack    Restore a .divisipack to a new project directory\n"
                "  agent     Connect to a running project service using the SDK (full preset)\n"
                "  mcp       Expose that service as an MCP stdio tool (full preset)\n"
                "\n"
@@ -300,15 +317,22 @@ void print_help(std::ostream& out, Command command) {
     case Command::pack:
         out << "Usage: divisi-cli pack --project SONG.divisi --out SONG.divisipack\n"
                "                       [--branch NAME | --revision ID] [--with-history]\n"
+               "                       [--exclude-asset SHA256 ... --allow-nonportable]\n"
                "\n"
                "Package the selected committed snapshot without opening the project for writing.\n"
                "Defaults to the main branch. --with-history includes the selected revision's ancestry.\n"
+               "Use --revision to distribute an exact, previously reviewed snapshot.\n"
+               "Repeat --exclude-asset with bare lowercase SHA-256 hashes to keep only their references,\n"
+               "omitting their bytes across every asset ID in the selected snapshot or history.\n"
+               "--allow-nonportable marks the pack non-portable and permits missing or unverifiable media.\n"
+               "By default, the package must be complete.\n"
                "The destination file must not exist.\n";
         break;
     case Command::unpack:
-        out << "Usage: divisi-cli unpack --pack SONG.divisipack --out RESTORED.divisi\n"
+        out << "Usage: divisi-cli unpack --pack SONG.divisipack --out RESTORED.divisi [--allow-nonportable]\n"
                "\n"
-               "Verify the package and restore it into a new editable directory. Does not overwrite.\n";
+               "Verify the package and restore it into a new editable directory. Does not overwrite.\n"
+               "--allow-nonportable acknowledges that missing or reference-only media will remain missing.\n";
         break;
     case Command::exportGroup:
         out << "Usage: divisi-cli export --project SONG.divisi --out NEW_DIR --frames N\n"

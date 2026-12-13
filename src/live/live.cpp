@@ -38,6 +38,7 @@ constexpr std::uint32_t kTapCapturePageLimit = 4'096;
 constexpr std::size_t kTakeCaptureReserved = 8;
 constexpr std::size_t kTransportHistoryCapacity = 128;
 constexpr std::uint32_t kMaxTapFrames = 8192;
+constexpr std::size_t kCallbackHistoryCapacity = 16;
 constexpr std::uint64_t kNoFrame = std::numeric_limits<std::uint64_t>::max();
 
 // Bounded multi-producer/single-consumer (or single-producer/single-consumer)
@@ -474,6 +475,12 @@ struct ParameterBinding {
     ParameterHandle handle{};
     std::vector<SourceValueRecord*> modulationSources;
     ParameterHandle monitorHandle{};
+    double mainBaseValue{};
+    double monitorBaseValue{};
+    bool mainOverrideActive{};
+    bool monitorOverrideActive{};
+    double mainOverrideValue{};
+    double monitorOverrideValue{};
 };
 struct MeterBinding {
     std::uint32_t meter{};
@@ -512,6 +519,8 @@ struct MetronomeTick {
 struct Graph {
     std::unique_ptr<Engine> engine;
     std::unique_ptr<Engine> monitorEngine;
+    EnginePerformanceStateMetadata performanceStateMetadata;
+    EnginePerformanceStateMetadata monitorPerformanceStateMetadata;
     std::shared_ptr<const LiveCommittedSnapshot> source;
     std::string branch;
     std::string revision;
@@ -529,11 +538,15 @@ struct Graph {
     std::optional<LiveTransportSnapshot::State> stateAfterAdoption;
     bool anchorTransport{};
     bool clearsRestart{};
+    bool explicitSeek{};
+    std::uint64_t transferSourceRequest{};
+    bool transferPrepared{};
     std::vector<std::uint32_t> targetSlots;
     std::vector<ParameterBinding> parameters;
     std::vector<MeterBinding> meters;
     std::vector<TapBinding> taps;
     std::array<bool, kMeterCapacity> activeMeterSlots{};
+    std::array<bool, kMidiTrackCapacity> liveWetTrackSlots{};
     std::uint32_t masterMeter{std::numeric_limits<std::uint32_t>::max()};
     std::vector<TrackHandle> inputTrackHandles;
     std::vector<TrackHandle> monitorInputTrackHandles;
@@ -646,6 +659,7 @@ struct LiveRuntime::Impl {
     std::atomic<std::size_t> midiTrackCount{};
     std::unordered_map<std::string, std::uint32_t> midiTrackLookup;
     std::atomic<std::uint32_t> activeMidiTrackSlot{std::numeric_limits<std::uint32_t>::max()};
+    std::array<bool, kMidiTrackCapacity> wetLiveStateDirty{};
     std::atomic<bool> midiRouteChangePending{};
     std::atomic<bool> midiPanicAllPending{};
     std::atomic<bool> midiMonitorEnabled{true};
@@ -704,6 +718,7 @@ struct LiveRuntime::Impl {
     std::vector<ParameterEvent> pendingEvents;
     Graph* activeGraph{};        // render thread only
     Graph* stagedGraph{};        // render thread only
+    std::atomic<Graph*> activeGraphForCompile{};
     std::array<CommitBatchState, 32> commitBatches{};
 
     mutable std::mutex workerMutex;
@@ -724,6 +739,8 @@ struct LiveRuntime::Impl {
     std::atomic<std::uint32_t> activeGraphSampleRate{};
     std::atomic<std::uint64_t> failedRequest{};
     std::atomic<bool> compiling{};
+    std::atomic<bool> reprepareDeferredGraph{};
+    std::uint64_t deferredRefreshRequest{}; // render-thread only
     mutable std::mutex statusMutex;
     std::unordered_map<std::uint64_t, GraphRequestInfo> requestNames;
     std::string lastError;
@@ -751,6 +768,8 @@ struct LiveRuntime::Impl {
     std::atomic<std::uint64_t> playAfterSeekSequence{};
     std::atomic<bool> playAfterPreparedSeek{};
     std::atomic<std::uint64_t> lastBlockFrames{128};
+    std::array<std::atomic<std::uint32_t>, kCallbackHistoryCapacity> callbackFrameHistory{};
+    std::atomic<std::uint64_t> callbackHistoryWrites{};
     std::atomic<bool> tailRendering{};
     std::atomic<std::uint64_t> tailFramesLeft{};
     std::uint64_t pendingParameterApplications{};
@@ -1357,9 +1376,14 @@ struct LiveRuntime::Impl {
             {
                 std::unique_lock lock(workerMutex);
                 workerWake.wait_for(lock, std::chrono::milliseconds(5), [this] {
-                    return workerExit || queuedBuild.has_value();
+                    return workerExit || queuedBuild.has_value() ||
+                        reprepareDeferredGraph.load(std::memory_order_acquire);
                 });
                 if (workerExit) break;
+                const bool refreshRequested =
+                    reprepareDeferredGraph.exchange(false, std::memory_order_acq_rel);
+                if (refreshRequested && !queuedBuild)
+                    (void)queueBuildLocked(std::nullopt, std::nullopt, true);
                 if (queuedBuild) {
                     request = std::move(*queuedBuild);
                     queuedBuild.reset();
@@ -1384,6 +1408,133 @@ struct LiveRuntime::Impl {
         Graph* graph = nullptr;
         while (retiredQueue.pop(graph)) delete graph;
     }
+    [[nodiscard]] static bool hasWetDelayOrReverb(const Device& device) noexcept {
+        if (device.kind != "delay" && device.kind != "reverb") return false;
+        const auto wet = device.parameters.find("wet");
+        return wet == device.parameters.end() || wet->second > 0.0;
+    }
+
+    void buildLiveWetTrackSlots(Graph& graph) {
+        const Project& project = *graph.source->project;
+        graph.liveWetTrackSlots.fill(false);
+        std::unordered_map<std::string_view, std::size_t> trackIndices;
+        std::unordered_map<std::string_view, const Device*> devices;
+        trackIndices.reserve(project.tracks.size());
+        devices.reserve(project.devices.size());
+        std::size_t masterTrack = std::numeric_limits<std::size_t>::max();
+        for (std::size_t i = 0; i < project.tracks.size(); ++i) {
+            const Track& track = project.tracks[i];
+            trackIndices.emplace(track.id, i);
+            if (track.kind == TrackKind::master) masterTrack = i;
+        }
+        for (const Device& device : project.devices)
+            devices.emplace(device.id, &device);
+
+        std::vector<std::uint8_t> visited(project.tracks.size());
+        std::vector<std::size_t> pending;
+        pending.reserve(project.tracks.size());
+        for (std::size_t sourceIndex = 0; sourceIndex < project.tracks.size(); ++sourceIndex) {
+            const Track& sourceTrack = project.tracks[sourceIndex];
+            const std::uint32_t sourceSlot = findMidiTrackSlot(sourceTrack.id, false);
+            if (sourceSlot >= graph.liveWetTrackSlots.size()) continue;
+            std::fill(visited.begin(), visited.end(), 0);
+            pending.clear();
+            pending.push_back(sourceIndex);
+            bool wet = false;
+            while (!pending.empty() && !wet) {
+                const std::size_t index = pending.back();
+                pending.pop_back();
+                if (index >= project.tracks.size() || visited[index] != 0) continue;
+                visited[index] = 1;
+                const Track& track = project.tracks[index];
+                for (const std::string& deviceId : track.deviceIds) {
+                    const auto device = devices.find(deviceId);
+                    if (device == devices.end()) continue;
+                    if (hasWetDelayOrReverb(*device->second)) {
+                        wet = true;
+                        break;
+                    }
+                    for (const SamplePad& pad : device->second->pads) {
+                        if (pad.outputTrackId.empty()) continue;
+                        const auto target = trackIndices.find(pad.outputTrackId);
+                        if (target != trackIndices.end() && visited[target->second] == 0)
+                            pending.push_back(target->second);
+                    }
+                }
+                if (wet) break;
+                if (track.kind != TrackKind::master) {
+                    if (track.outputId.empty()) {
+                        if (masterTrack != std::numeric_limits<std::size_t>::max() &&
+                            visited[masterTrack] == 0)
+                            pending.push_back(masterTrack);
+                    } else if (const auto output = trackIndices.find(track.outputId);
+                               output != trackIndices.end() && visited[output->second] == 0) {
+                        pending.push_back(output->second);
+                    }
+                }
+                for (const Send& send : track.sends) {
+                    if (send.sidechain) continue;
+                    const auto target = trackIndices.find(send.targetTrackId);
+                    if (target != trackIndices.end() && visited[target->second] == 0)
+                        pending.push_back(target->second);
+                }
+            }
+            graph.liveWetTrackSlots[sourceSlot] = wet;
+        }
+    }
+    // Engine max_frames is a work limit, not the live callback cycle.
+    [[nodiscard]] std::uint64_t callbackBoundaryQuantum() const noexcept {
+        const std::uint64_t fallback =
+            std::max<std::uint64_t>(1U, lastBlockFrames.load(std::memory_order_relaxed));
+        std::array<std::uint32_t, kCallbackHistoryCapacity> history{};
+        std::size_t count = 0;
+        bool stable = false;
+        for (unsigned int attempt = 0; attempt < 2; ++attempt) {
+            const std::uint64_t writes = callbackHistoryWrites.load(std::memory_order_acquire);
+            count = static_cast<std::size_t>(
+                std::min<std::uint64_t>(writes, kCallbackHistoryCapacity));
+            if (count == 0) return fallback;
+            const std::uint64_t first = writes - count;
+            for (std::size_t i = 0; i < count; ++i) {
+                const std::size_t index = static_cast<std::size_t>(
+                    (first + i) % kCallbackHistoryCapacity);
+                history[i] = callbackFrameHistory[index].load(std::memory_order_relaxed);
+            }
+            if (callbackHistoryWrites.load(std::memory_order_acquire) == writes) {
+                stable = true;
+                break;
+            }
+        }
+        if (stable) {
+            for (std::size_t period = 1; period * 2U <= count; ++period) {
+                bool repeats = true;
+                for (std::size_t i = period; i < count; ++i) {
+                    if (history[i] != history[i - period]) {
+                        repeats = false;
+                        break;
+                    }
+                }
+                if (!repeats) continue;
+                std::uint64_t cycleFrames = 0;
+                for (std::size_t i = count - period; i < count; ++i)
+                    cycleFrames += history[i];
+                if (cycleFrames != 0) return cycleFrames;
+            }
+        }
+        const auto gcd = [](std::uint32_t lhs, std::uint32_t rhs) noexcept {
+            while (rhs != 0) {
+                const std::uint32_t remainder = lhs % rhs;
+                lhs = rhs;
+                rhs = remainder;
+            }
+            return lhs;
+        };
+        std::uint32_t quantum = history[0];
+        for (std::size_t i = 1; i < count; ++i)
+            quantum = gcd(quantum, history[i]);
+        return quantum == 0 ? fallback : quantum;
+    }
+
 
     void compileRequest(BuildRequest request) {
         auto graph = std::make_unique<Graph>();
@@ -1395,6 +1546,7 @@ struct LiveRuntime::Impl {
         graph->request = request.id;
         graph->transportSequenceAtBuild = request.transportSequenceAtBuild;
         graph->restartEpochAtBuild = request.restartEpochAtBuild;
+        graph->explicitSeek = request.seekFrame.has_value();
         const LiveCompileOptions& config = request.source->compileOptions;
         std::vector<std::string_view> soloViews;
         std::vector<std::string_view> mutedViews;
@@ -1438,6 +1590,30 @@ struct LiveRuntime::Impl {
             reportCompileFailure(request.id, error.empty() ? "live graph compilation failed" : std::move(error));
             return;
         }
+        try {
+            graph->performanceStateMetadata = graph->engine->performance_state_metadata();
+            graph->monitorPerformanceStateMetadata =
+                graph->monitorEngine->performance_state_metadata();
+        } catch (...) {
+            reportCompileFailure(request.id, "live performance metadata allocation failed");
+            return;
+        }
+        Graph* transferSource = activeGraphForCompile.load(std::memory_order_acquire);
+        if (transferSource != nullptr && !request.seekFrame &&
+            transferSource->request == activeRequest.load(std::memory_order_acquire) &&
+            transferSource->source->project->id == graph->source->project->id &&
+            transferSource->branch == graph->branch &&
+            transferSource->engine->sample_rate() == graph->engine->sample_rate()) {
+            const bool mainPrepared =
+                graph->engine->prepare_live_performance_state_transfer_from(
+                    transferSource->performanceStateMetadata);
+            const bool monitorPrepared =
+                graph->monitorEngine->prepare_live_performance_state_transfer_from(
+                    transferSource->monitorPerformanceStateMetadata);
+            graph->transferPrepared = mainPrepared && monitorPrepared;
+            if (graph->transferPrepared)
+                graph->transferSourceRequest = transferSource->request;
+        }
         const std::uint32_t maxFrames = graph->engine->max_frames();
         graph->scratchLeft.resize(maxFrames);
         graph->scratchRight.resize(maxFrames);
@@ -1477,6 +1653,7 @@ struct LiveRuntime::Impl {
                         graph->monitorEngine->find_track(track.id);
                 }
             }
+            buildLiveWetTrackSlots(*graph);
             for (const Device& device : request.source->project->devices) {
                 for (const auto& [key, ignored] : device.parameters) {
                     (void)ignored;
@@ -1494,6 +1671,10 @@ struct LiveRuntime::Impl {
                         graph->targetSlots.push_back(slot);
                         graph->parameters.push_back({slot, handle, {}});
                         graph->parameters.back().monitorHandle = monitorHandle;
+                        graph->parameters.back().mainBaseValue =
+                            graph->engine->parameter_base_value(handle);
+                        graph->parameters.back().monitorBaseValue =
+                            graph->monitorEngine->parameter_base_value(monitorHandle);
                     }
                 }
                 for (const ParamSpec& spec : catalog_parameters(device.kind)) {
@@ -1513,6 +1694,10 @@ struct LiveRuntime::Impl {
                         graph->targetSlots.push_back(slot);
                         graph->parameters.push_back({slot, handle, {}});
                         graph->parameters.back().monitorHandle = monitorHandle;
+                        graph->parameters.back().mainBaseValue =
+                            graph->engine->parameter_base_value(handle);
+                        graph->parameters.back().monitorBaseValue =
+                            graph->monitorEngine->parameter_base_value(monitorHandle);
                     }
                 }
             }
@@ -1567,8 +1752,10 @@ struct LiveRuntime::Impl {
         bool clearsRestart = request.seekFrame.has_value();
         const bool restartFromStop = !request.seekFrame &&
             restartRequired.load(std::memory_order_acquire);
-        const std::uint64_t lead = std::max<std::uint64_t>(
-            maxFrames, lastBlockFrames.load(std::memory_order_relaxed));
+        const std::uint64_t quantum = callbackBoundaryQuantum();
+        const std::uint64_t minimumLead = std::max<std::uint64_t>(maxFrames, quantum);
+        const std::uint64_t lead =
+            (minimumLead / quantum + (minimumLead % quantum != 0 ? 1U : 0U)) * quantum;
         std::uint64_t target = origin.timelineFrame;
         std::uint64_t targetLoopPass = origin.loopPass;
         if (request.seekFrame) {
@@ -1761,9 +1948,9 @@ struct LiveRuntime::Impl {
         record.sequence.fetch_add(1, std::memory_order_release);
     }
 
-    [[nodiscard]] const ParameterBinding* findBinding(
-        const Graph& graph, std::uint32_t target) const noexcept {
-        for (const ParameterBinding& binding : graph.parameters)
+    [[nodiscard]] ParameterBinding* findBinding(
+        Graph& graph, std::uint32_t target) noexcept {
+        for (ParameterBinding& binding : graph.parameters)
             if (binding.target == target) return &binding;
         return nullptr;
     }
@@ -1899,7 +2086,7 @@ struct LiveRuntime::Impl {
                 }
                 continue;
             }
-            const ParameterBinding* binding = findBinding(*activeGraph, pending.target);
+            ParameterBinding* binding = findBinding(*activeGraph, pending.target);
             const ParameterHandle handle = binding == nullptr ? ParameterHandle{} :
                 (monitorPerformanceTarget ? binding->monitorHandle : binding->handle);
             if (!handle) {
@@ -1929,6 +2116,21 @@ struct LiveRuntime::Impl {
                 else if (!pending.baseUpdate) rejectedAgentEvents.fetch_add(1, std::memory_order_relaxed);
                 completeBaseEvent(pending, false);
                 continue;
+            }
+            bool& overrideActive = monitorPerformanceTarget
+                ? binding->monitorOverrideActive : binding->mainOverrideActive;
+            double& overrideValue = monitorPerformanceTarget
+                ? binding->monitorOverrideValue : binding->mainOverrideValue;
+            double& baseValue = monitorPerformanceTarget
+                ? binding->monitorBaseValue : binding->mainBaseValue;
+            if (pending.baseUpdate) {
+                baseValue = pending.value;
+                overrideActive = false;
+            } else if (pending.phase == LiveGesturePhase::cancel) {
+                overrideActive = false;
+            } else {
+                overrideActive = true;
+                overrideValue = pending.value;
             }
             ++pendingParameterApplications;
             if (pending.baseUpdate) {
@@ -1977,24 +2179,52 @@ struct LiveRuntime::Impl {
         }
     }
     void synchronizeParameters(Graph& graph, bool fromMonitor) noexcept {
-        Engine& source = fromMonitor ? *graph.monitorEngine : *graph.engine;
         Engine& destination = fromMonitor ? *graph.engine : *graph.monitorEngine;
-        for (const ParameterBinding& binding : graph.parameters) {
+        for (ParameterBinding& binding : graph.parameters) {
             if (binding.target >= targetCount.load(std::memory_order_acquire)) continue;
-            const ParameterHandle sourceHandle =
-                fromMonitor ? binding.monitorHandle : binding.handle;
             const ParameterHandle destinationHandle =
                 fromMonitor ? binding.handle : binding.monitorHandle;
-            if (!sourceHandle || !destinationHandle) continue;
+            if (!destinationHandle) continue;
+            double& destinationBase =
+                fromMonitor ? binding.mainBaseValue : binding.monitorBaseValue;
+            const double sourceBase =
+                fromMonitor ? binding.monitorBaseValue : binding.mainBaseValue;
+            bool& destinationOverrideActive =
+                fromMonitor ? binding.mainOverrideActive : binding.monitorOverrideActive;
+            double& destinationOverrideValue =
+                fromMonitor ? binding.mainOverrideValue : binding.monitorOverrideValue;
+            const bool sourceOverrideActive =
+                fromMonitor ? binding.monitorOverrideActive : binding.mainOverrideActive;
+            const double sourceOverrideValue =
+                fromMonitor ? binding.monitorOverrideValue : binding.mainOverrideValue;
             const std::uint64_t frame = destination.monotonic_frame_position();
-            (void)destination.enqueue_base_parameter(
-                destinationHandle, frame, source.parameter_base_value(sourceHandle));
+            if (destinationBase != sourceBase &&
+                destination.enqueue_base_parameter(destinationHandle, frame, sourceBase)) {
+                destinationBase = sourceBase;
+                destinationOverrideActive = false;
+            }
             const TargetRecord& target = targets[binding.target];
-            if (target.hasManualValue.load(std::memory_order_acquire)) {
-                (void)destination.enqueue_parameter(destinationHandle, frame,
-                    target.manualValue.load(std::memory_order_relaxed));
-            } else {
-                (void)releaseOverride(destination, destinationHandle, frame);
+            const bool manualOverride = target.hasManualValue.load(std::memory_order_acquire);
+            const double manualValue = target.manualValue.load(std::memory_order_relaxed);
+            const bool pendingManualGesture =
+                target.gestureActive.load(std::memory_order_acquire);
+            const bool useManualValue = manualOverride &&
+                (!sourceOverrideActive || sourceOverrideValue == manualValue ||
+                 pendingManualGesture);
+            const bool desiredOverrideActive = useManualValue || sourceOverrideActive;
+            const double desiredOverrideValue =
+                useManualValue ? manualValue : sourceOverrideValue;
+            if (desiredOverrideActive) {
+                if ((!destinationOverrideActive ||
+                     destinationOverrideValue != desiredOverrideValue) &&
+                    destination.enqueue_parameter(destinationHandle, frame,
+                                                  desiredOverrideValue)) {
+                    destinationOverrideActive = true;
+                    destinationOverrideValue = desiredOverrideValue;
+                }
+            } else if (destinationOverrideActive &&
+                       releaseOverride(destination, destinationHandle, frame)) {
+                destinationOverrideActive = false;
             }
         }
     }
@@ -2296,6 +2526,11 @@ struct LiveRuntime::Impl {
                              LiveTapCaptureEndReason::sampleLimit);
         }
     }
+    void requestDeferredGraphRefresh(std::uint64_t request) noexcept {
+        if (deferredRefreshRequest == request) return;
+        deferredRefreshRequest = request;
+        reprepareDeferredGraph.store(true, std::memory_order_release);
+    }
 
     void adoptGraphIfReady(std::uint64_t currentFrame) noexcept {
         collectReadyGraphs();
@@ -2306,14 +2541,78 @@ struct LiveRuntime::Impl {
             return;
         }
         if (activeGraph != nullptr && !retiredQueue.has_space()) return;
-        if (activeGraph != nullptr && currentFrame < stagedGraph->adoptAt &&
-            transportState.load(std::memory_order_acquire) == LiveTransportSnapshot::State::playing)
-            return;
+        const auto state = transportState.load(std::memory_order_acquire);
+        const bool playing = state == LiveTransportSnapshot::State::playing;
+        if (activeGraph != nullptr && playing && currentFrame < stagedGraph->adoptAt) return;
+        if (activeGraph != nullptr) {
+            const bool projectChanged =
+                activeGraph->source->project->id != stagedGraph->source->project->id;
+            const bool branchChanged = activeGraph->branch != stagedGraph->branch;
+            const bool sampleRateChanged =
+                activeGraph->engine->sample_rate() != stagedGraph->engine->sample_rate();
+            const bool discontinuity = projectChanged || branchChanged || sampleRateChanged ||
+                stagedGraph->explicitSeek;
+            if (tailRendering.load(std::memory_order_acquire) && !discontinuity) return;
+            if (discontinuity) {
+                activeGraph->engine->stop(false);
+                activeGraph->monitorEngine->stop(false);
+                clearMidiTokens();
+            } else {
+                stopDeletedTrackMidi(*activeGraph, *stagedGraph, currentFrame,
+                    activeGraph->engine->frame_position(), loopPass, activeGraph->loop,
+                    playing, activeGraph->engine->sample_rate());
+                if (!stagedGraph->transferPrepared ||
+                    stagedGraph->transferSourceRequest != activeGraph->request) {
+                    requestDeferredGraphRefresh(stagedGraph->request);
+                    return;
+                }
+                for (std::size_t slot = 0; slot < wetLiveStateDirty.size(); ++slot) {
+                    if (wetLiveStateDirty[slot] &&
+                        (activeGraph->liveWetTrackSlots[slot] ||
+                         stagedGraph->liveWetTrackSlots[slot]))
+                        return;
+                }
+                const bool mainCompatible =
+                    stagedGraph->engine->can_apply_live_performance_state_transfer_from(
+                        *activeGraph->engine);
+                const bool monitorCompatible =
+                    stagedGraph->monitorEngine->can_apply_live_performance_state_transfer_from(
+                        *activeGraph->monitorEngine);
+                if (!mainCompatible || !monitorCompatible) return;
+                bool timelineStale = false;
+                if (!stagedGraph->anchorTransport) {
+                    if (playing) {
+                        timelineStale = currentFrame > stagedGraph->adoptAt;
+                    } else {
+                        timelineStale =
+                            stagedGraph->targetTimeline != activeGraph->engine->frame_position() ||
+                            stagedGraph->targetLoopPass != loopPass;
+                    }
+                }
+                if (timelineStale) {
+                    requestDeferredGraphRefresh(stagedGraph->request);
+                    return;
+                }
+                const bool mainApplied =
+                    stagedGraph->engine->apply_live_performance_state_transfer_from(
+                        *activeGraph->engine);
+                const bool monitorApplied =
+                    stagedGraph->monitorEngine->apply_live_performance_state_transfer_from(
+                        *activeGraph->monitorEngine);
+                if (!mainApplied || !monitorApplied) {
+                    requestDeferredGraphRefresh(stagedGraph->request);
+                    return;
+                }
+            }
+        } else {
+            clearMidiTokens();
+        }
         Graph* previous = std::exchange(activeGraph, stagedGraph);
         stagedGraph = nullptr;
-        clearMidiTokens();
+        deferredRefreshRequest = 0;
         pendingParameterApplications = 0;
         activeRequest.store(activeGraph->request, std::memory_order_release);
+        activeGraphForCompile.store(activeGraph, std::memory_order_release);
         activeBranchId.store(activeGraph->branchId, std::memory_order_release);
         activeTopologyHash.store(activeGraph->topologyHash, std::memory_order_release);
         activeGraphSampleRate.store(activeGraph->engine->sample_rate(), std::memory_order_release);
@@ -2351,7 +2650,7 @@ struct LiveRuntime::Impl {
         }
         for (const std::uint32_t slot : activeGraph->targetSlots)
             if (slot < count) targets[slot].registered.store(true, std::memory_order_release);
-        for (const ParameterBinding& binding : activeGraph->parameters) {
+        for (ParameterBinding& binding : activeGraph->parameters) {
             if (binding.target >= count) continue;
             TargetRecord& target = targets[binding.target];
             const std::uint32_t sources = static_cast<std::uint32_t>(
@@ -2359,14 +2658,20 @@ struct LiveRuntime::Impl {
             for (std::uint32_t i = 0; i < sources; ++i)
                 target.activeSources[i].store(binding.modulationSources[i], std::memory_order_relaxed);
             target.activeSourceCount.store(sources, std::memory_order_release);
-            if (!target.gestureActive.load(std::memory_order_acquire)) {
-                target.hasManualValue.store(false, std::memory_order_release);
-                continue;
-            }
             if (!target.hasManualValue.load(std::memory_order_acquire)) continue;
-            const auto localFrame = activeGraph->engine->monotonic_frame_position();
-            (void)activeGraph->engine->enqueue_parameter(binding.handle, localFrame,
-                target.manualValue.load(std::memory_order_relaxed));
+            const double value = target.manualValue.load(std::memory_order_relaxed);
+            const std::uint64_t mainFrame = activeGraph->engine->monotonic_frame_position();
+            if (activeGraph->engine->enqueue_parameter(binding.handle, mainFrame, value)) {
+                binding.mainOverrideActive = true;
+                binding.mainOverrideValue = value;
+            }
+            const std::uint64_t monitorFrame =
+                activeGraph->monitorEngine->monotonic_frame_position();
+            if (activeGraph->monitorEngine->enqueue_parameter(
+                    binding.monitorHandle, monitorFrame, value)) {
+                binding.monitorOverrideActive = true;
+                binding.monitorOverrideValue = value;
+            }
         }
         updateSnapshots(*activeGraph);
         graphAdoptions.fetch_add(1, std::memory_order_relaxed);
@@ -2477,6 +2782,11 @@ struct LiveRuntime::Impl {
         const std::uint64_t blockEnd = blockStart + frames;
         transportSequence.fetch_add(1, std::memory_order_acq_rel);
         lastBlockFrames.store(frames, std::memory_order_relaxed);
+        const std::uint64_t historyWrite =
+            callbackHistoryWrites.load(std::memory_order_relaxed);
+        callbackFrameHistory[historyWrite % kCallbackHistoryCapacity].store(
+            frames, std::memory_order_relaxed);
+        callbackHistoryWrites.store(historyWrite + 1U, std::memory_order_release);
         const auto previousState = transportState.load(std::memory_order_acquire);
         const bool transportStopped = processTransportCommands(blockStart);
         adoptGraphIfReady(blockStart);
@@ -2566,6 +2876,12 @@ struct LiveRuntime::Impl {
         if (validGraph && resuming) {
             synchronizeParameters(*activeGraph, true);
             activeGraph->monitorEngine->stop(false);
+            if (previousState == LiveTransportSnapshot::State::stopped) {
+                for (std::size_t slot = 0; slot < wetLiveStateDirty.size(); ++slot)
+                    if (wetLiveStateDirty[slot] && !hasLiveInputStateForTrack(
+                            static_cast<std::uint32_t>(slot)))
+                        wetLiveStateDirty[slot] = false;
+            }
             if (appendPausedArrangementAllNotesOff(*activeGraph)) {
                 std::fill(activeGraph->pausedLiveChannels.begin(),
                           activeGraph->pausedLiveChannels.end(), 0);
@@ -3900,6 +4216,17 @@ struct LiveRuntime::Impl {
             if (note.active && note.sourceSlot == liveKeyboardSourceSlot) return true;
         return false;
     }
+    [[nodiscard]] bool hasLiveInputStateForTrack(std::uint32_t trackSlot) const noexcept {
+        for (const MidiActiveNote& note : activeMidiNotes)
+            if (note.active && note.trackSlot == trackSlot) return true;
+        for (const MidiSourceClock& source : midiSourceClocks) {
+            for (std::uint8_t channel = 0; channel < 16; ++channel)
+                if (source.sustainDown[channel] &&
+                    source.sustainTrackSlot[channel] == trackSlot)
+                    return true;
+        }
+        return false;
+    }
 
     void armKeyboardAuditionTail() noexcept {
         keyboardAuditionTailActive = true;
@@ -3939,6 +4266,7 @@ struct LiveRuntime::Impl {
             activeGraph->monitorPerformanceEvents.clear();
         }
         keyboardAuditionSilentFrames = 0;
+        wetLiveStateDirty.fill(false);
         keyboardGeneration.fetch_add(1, std::memory_order_acq_rel);
         std::uint64_t released = 0;
         for (std::size_t i = 0; i < activeMidiNotes.size(); ++i) {
@@ -4000,6 +4328,83 @@ struct LiveRuntime::Impl {
             source.watermarkFrame = 0;
             source.sustainDown.fill(false);
             source.sustainTrackSlot.fill(std::numeric_limits<std::uint32_t>::max());
+        }
+    }
+
+    void stopDeletedTrackMidi(Graph& graph, const Graph& candidate,
+                              std::uint64_t frame, std::uint64_t timelineStart,
+                              std::uint64_t blockLoopPass,
+                              std::optional<LoopRegion> loop, bool playing,
+                              std::uint32_t sampleRate) noexcept {
+        std::array<bool, kMidiTrackCapacity> removedTracks{};
+        const auto isRemoved = [&](std::uint32_t slot) noexcept {
+            return slot >= candidate.inputTrackHandles.size() ||
+                !candidate.inputTrackHandles[slot];
+        };
+        for (const MidiActiveNote& note : activeMidiNotes)
+            if (note.active && note.trackSlot < removedTracks.size() &&
+                isRemoved(note.trackSlot))
+                removedTracks[note.trackSlot] = true;
+        for (const MidiSourceClock& source : midiSourceClocks) {
+            for (std::uint8_t channel = 0; channel < 16; ++channel) {
+                const std::uint32_t slot = source.sustainTrackSlot[channel];
+                if (source.sustainDown[channel] && slot < removedTracks.size() &&
+                    isRemoved(slot))
+                    removedTracks[slot] = true;
+            }
+        }
+        const std::uint32_t activeRoute =
+            activeMidiTrackSlot.load(std::memory_order_acquire);
+        if (activeRoute < removedTracks.size() && isRemoved(activeRoute))
+            removedTracks[activeRoute] = true;
+        if (std::none_of(removedTracks.begin(), removedTracks.end(),
+                         [](bool removed) { return removed; }))
+            return;
+
+        const auto [timeline, pass] = transportAtFrame(
+            frame, timelineStart, blockLoopPass, loop, playing);
+        for (std::uint32_t slot = 0; slot < removedTracks.size(); ++slot) {
+            if (!removedTracks[slot]) continue;
+            const TrackHandle mainHandle = slot < graph.inputTrackHandles.size()
+                ? graph.inputTrackHandles[slot] : TrackHandle{};
+            const TrackHandle monitorHandle = slot < graph.monitorInputTrackHandles.size()
+                ? graph.monitorInputTrackHandles[slot] : TrackHandle{};
+            if (mainHandle)
+                (void)graph.engine->release_live_performance_for_track(mainHandle);
+            if (monitorHandle)
+                (void)graph.monitorEngine->release_live_performance_for_track(monitorHandle);
+            if (activeRoute == slot)
+                activeMidiTrackSlot.store(std::numeric_limits<std::uint32_t>::max(),
+                                          std::memory_order_release);
+            wetLiveStateDirty[slot] = false;
+        }
+        for (std::size_t i = 0; i < activeMidiNotes.size(); ++i) {
+            const MidiActiveNote& note = activeMidiNotes[i];
+            if (!note.active || note.trackSlot >= removedTracks.size() ||
+                !removedTracks[note.trackSlot]) continue;
+            const std::uint64_t sequence =
+                midiEventSequence.fetch_add(1, std::memory_order_relaxed) + 1U;
+            QueuedMidiEvent off{frame, sequence, note.token, note.sourceSlot,
+                MidiInputKind::noteOff, note.channel, note.pitch, 0, note.trackSlot};
+            recordMidiForTake(off, note.token, timeline, pass, sampleRate);
+            if (note.sourceSlot == liveKeyboardSourceSlot) armKeyboardAuditionTail();
+            removeActiveMidiNote(static_cast<std::int32_t>(i));
+            midiPanicReleases.fetch_add(1, std::memory_order_relaxed);
+        }
+        for (std::uint32_t sourceSlot = 0; sourceSlot < midiSourceClocks.size(); ++sourceSlot) {
+            MidiSourceClock& source = midiSourceClocks[sourceSlot];
+            for (std::uint8_t channel = 0; channel < 16; ++channel) {
+                const std::uint32_t slot = source.sustainTrackSlot[channel];
+                if (!source.sustainDown[channel] || slot >= removedTracks.size() ||
+                    !removedTracks[slot]) continue;
+                const std::uint64_t sequence =
+                    midiEventSequence.fetch_add(1, std::memory_order_relaxed) + 1U;
+                QueuedMidiEvent pedalOff{frame, sequence, 0, sourceSlot, MidiInputKind::sustain,
+                    channel, 64, 0, slot};
+                recordMidiForTake(pedalOff, 0, timeline, pass, sampleRate);
+                source.sustainDown[channel] = false;
+                source.sustainTrackSlot[channel] = std::numeric_limits<std::uint32_t>::max();
+            }
         }
     }
 
@@ -4083,6 +4488,10 @@ struct LiveRuntime::Impl {
                                  queued.frame, timeline, pass, sampleRate);
             return;
         }
+        if (graph != nullptr && !inputTrack(*graph, route)) {
+            midiInputRejectedEvents.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
         if (kind == MidiInputKind::noteOn) {
             const std::int32_t index = allocateActiveMidiNote();
             if (index < 0) {
@@ -4109,11 +4518,16 @@ struct LiveRuntime::Impl {
             queue.tail = index;
             midiActiveNotes.fetch_add(1, std::memory_order_relaxed);
             if (queued.sourceSlot == liveKeyboardSourceSlot) armKeyboardAuditionTail();
-            if (graph != nullptr && eventMonitor &&
-                !appendPerformance(*graph, route, PerformanceEventKind::noteOn, token,
+            if (graph != nullptr && eventMonitor) {
+                if (!appendPerformance(*graph, route, PerformanceEventKind::noteOn, token,
                     queued.sequence, queued.channel, queued.data1, queued.data2, 0.0F,
-                    queued.sourceSlot))
-                midiPanicPending[queued.sourceSlot].store(true, std::memory_order_release);
+                    queued.sourceSlot)) {
+                    midiPanicPending[queued.sourceSlot].store(true, std::memory_order_release);
+                } else if (route < graph->liveWetTrackSlots.size() &&
+                           graph->liveWetTrackSlots[route]) {
+                    wetLiveStateDirty[route] = true;
+                }
+            }
             QueuedMidiEvent captured = queued;
             captured.kind = kind;
             captured.token = token;
@@ -4143,10 +4557,17 @@ struct LiveRuntime::Impl {
             MidiSourceClock& source = midiSourceClocks[queued.sourceSlot];
             source.sustainDown[queued.channel] = queued.data2 >= 64;
             if (source.sustainDown[queued.channel]) source.sustainTrackSlot[queued.channel] = route;
-            if (graph != nullptr && eventMonitor)
-                (void)appendPerformance(*graph, route, PerformanceEventKind::sustain, 0,
+            if (graph != nullptr && eventMonitor) {
+                if (!appendPerformance(*graph, route, PerformanceEventKind::sustain, 0,
                     queued.sequence, queued.channel, 0, 0,
-                    static_cast<float>(queued.data2) / 127.0F, queued.sourceSlot);
+                    static_cast<float>(queued.data2) / 127.0F, queued.sourceSlot)) {
+                    midiPanicPending[queued.sourceSlot].store(true, std::memory_order_release);
+                } else if (source.sustainDown[queued.channel] &&
+                           route < graph->liveWetTrackSlots.size() &&
+                           graph->liveWetTrackSlots[route]) {
+                    wetLiveStateDirty[route] = true;
+                }
+            }
             recordMidiForTake(queued, 0, timeline, pass, sampleRate);
             return;
         }

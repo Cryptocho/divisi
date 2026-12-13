@@ -84,9 +84,16 @@ constexpr std::uint32_t kMaxFrames = 512;
     return project;
 }
 
-[[nodiscard]] bool processBlock(LiveRuntime& live, std::array<float, kBlock>& left,
-                                std::array<float, kBlock>& right) {
-    return live.process(left.data(), right.data(), kBlock, 48'000);
+template <std::size_t Capacity>
+[[nodiscard]] bool processFrames(LiveRuntime& live, std::array<float, Capacity>& left,
+                                 std::array<float, Capacity>& right, std::uint32_t frames) {
+    return frames <= Capacity && live.process(left.data(), right.data(), frames, 48'000);
+}
+
+template <std::size_t Frames>
+[[nodiscard]] bool processBlock(LiveRuntime& live, std::array<float, Frames>& left,
+                                std::array<float, Frames>& right) {
+    return processFrames(live, left, right, static_cast<std::uint32_t>(Frames));
 }
 
 [[nodiscard]] bool waitForActive(LiveRuntime& live, std::uint64_t request,
@@ -324,6 +331,170 @@ TEST_CASE("late structural edit catches up off-thread without rewinding live tim
     }
     CHECK(adopted);
     CHECK(live.transport().state == LiveTransportSnapshot::State::playing);
+}
+
+TEST_CASE("late graph adoption aligns to a 192-frame callback with a mismatched engine capacity") {
+    LiveRuntime live;
+    REQUIRE(live.publish_committed_snapshot(snapshot(makeLiveProject(1.0), "q192-r1")));
+    const std::uint64_t initialRequest = live.graph_status().request;
+    std::array<float, 192> left{};
+    std::array<float, 192> right{};
+    const auto startupDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    bool started = false;
+    while (std::chrono::steady_clock::now() < startupDeadline) {
+        REQUIRE(processBlock(live, left, right));
+        const LiveGraphStatus status = live.graph_status();
+        if (status.activeRequest == initialRequest && status.activeRevision == "q192-r1") {
+            started = true;
+            break;
+        }
+        std::this_thread::yield();
+    }
+    REQUIRE(started);
+    REQUIRE(live.play());
+    for (int i = 0; i < 8 &&
+         live.transport().state != LiveTransportSnapshot::State::playing; ++i)
+        REQUIRE(processBlock(live, left, right));
+    REQUIRE(live.transport().state == LiveTransportSnapshot::State::playing);
+    for (int i = 0; i < 4; ++i) REQUIRE(processBlock(live, left, right));
+
+    Project candidate = makeLiveProject(1.0);
+    Track* voice = findTrack(candidate, "live.voice");
+    REQUIRE(voice != nullptr);
+    voice->muted = true;
+    REQUIRE(live.publish_committed_snapshot(snapshot(std::move(candidate), "q192-r2")));
+    const std::uint64_t candidateRequest = live.graph_status().request;
+    REQUIRE(waitForCompile(live));
+    const std::uint64_t adoptionsBefore = live.stats().graphAdoptions;
+    std::uint64_t previousFrame = live.transport().timelineFrame;
+    bool adopted = false;
+    std::uint32_t blocks = 0;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (std::chrono::steady_clock::now() < deadline && blocks < 16) {
+        REQUIRE(processBlock(live, left, right));
+        const std::uint64_t frame = live.transport().timelineFrame;
+        CHECK(frame >= previousFrame);
+        CHECK(frame - previousFrame == 192U);
+        previousFrame = frame;
+        ++blocks;
+        const LiveGraphStatus status = live.graph_status();
+        if (status.activeRequest == candidateRequest && status.activeRevision == "q192-r2") {
+            adopted = true;
+            break;
+        }
+    }
+    CHECK(adopted);
+    CHECK(blocks <= 6);
+    CHECK(live.stats().graphAdoptions == adoptionsBefore + 1U);
+}
+
+TEST_CASE("late graph adoption stays aligned through a repeating variable callback quantum") {
+    LiveRuntime live;
+    REQUIRE(live.publish_committed_snapshot(snapshot(makeLiveProject(1.0), "variable-r1")));
+    const std::uint64_t initialRequest = live.graph_status().request;
+    const std::array<std::uint32_t, 3> quanta{64, 128, 256};
+    std::size_t quantumIndex = 0;
+    std::array<float, kMaxFrames> left{};
+    std::array<float, kMaxFrames> right{};
+    const auto processNext = [&]() {
+        const std::uint32_t frames = quanta[quantumIndex % quanta.size()];
+        ++quantumIndex;
+        return processFrames(live, left, right, frames);
+    };
+    const auto startupDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    bool started = false;
+    while (std::chrono::steady_clock::now() < startupDeadline) {
+        REQUIRE(processNext());
+        const LiveGraphStatus status = live.graph_status();
+        if (status.activeRequest == initialRequest && status.activeRevision == "variable-r1") {
+            started = true;
+            break;
+        }
+        std::this_thread::yield();
+    }
+    REQUIRE(started);
+    REQUIRE(live.play());
+    for (int i = 0; i < 8 &&
+         live.transport().state != LiveTransportSnapshot::State::playing; ++i)
+        REQUIRE(processNext());
+    REQUIRE(live.transport().state == LiveTransportSnapshot::State::playing);
+    for (int i = 0; i < 24; ++i) REQUIRE(processNext());
+
+    Project candidate = makeLiveProject(1.0);
+    Track* voice = findTrack(candidate, "live.voice");
+    REQUIRE(voice != nullptr);
+    voice->muted = true;
+    REQUIRE(live.publish_committed_snapshot(snapshot(std::move(candidate), "variable-r2")));
+    const std::uint64_t candidateRequest = live.graph_status().request;
+    REQUIRE(waitForCompile(live));
+    const std::uint64_t adoptionsBefore = live.stats().graphAdoptions;
+    std::uint64_t previousFrame = live.transport().timelineFrame;
+    bool adopted = false;
+    std::uint32_t blocks = 0;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (std::chrono::steady_clock::now() < deadline && blocks < 20) {
+        const std::uint32_t frames = quanta[quantumIndex % quanta.size()];
+        REQUIRE(processNext());
+        const std::uint64_t frame = live.transport().timelineFrame;
+        CHECK(frame >= previousFrame);
+        CHECK(frame - previousFrame == frames);
+        previousFrame = frame;
+        ++blocks;
+        const LiveGraphStatus status = live.graph_status();
+        if (status.activeRequest == candidateRequest && status.activeRevision == "variable-r2") {
+            adopted = true;
+            break;
+        }
+    }
+    CHECK(adopted);
+    CHECK(blocks <= 10);
+    CHECK(live.stats().graphAdoptions == adoptionsBefore + 1U);
+}
+
+TEST_CASE("pause and resume parameter sync stays bounded and applies the latest manual value") {
+    Project project = makeLiveProject(1.0);
+    project.clips.clear();
+    project.patterns.clear();
+    project.modulations.clear();
+    LiveRuntime live;
+    REQUIRE(live.publish_committed_snapshot(snapshot(std::move(project), "sync-r1")));
+    CHECK(waitForActive(live, live.graph_status().request, "sync-r1"));
+    REQUIRE(live.set_midi_monitor_enabled(false));
+    REQUIRE(live.play());
+    const std::uint64_t playRequest = live.graph_status().request;
+    CHECK(waitForActive(live, playRequest, "sync-r1"));
+    REQUIRE(live.transport().state == LiveTransportSnapshot::State::playing);
+
+    const LiveParameterTarget target{"main", ParameterAddress{"live.filter", "cutoff"}};
+    REQUIRE(live.invalidate_agent_target(target, 1));
+    REQUIRE(live.parameter_gesture_begin({target, 1, 6'000.0}));
+    std::array<float, kBlock> left{};
+    std::array<float, kBlock> right{};
+    REQUIRE(processBlock(live, left, right));
+    for (int cycle = 0; cycle < 32; ++cycle) {
+        REQUIRE(live.pause());
+        REQUIRE(processBlock(live, left, right));
+        REQUIRE(live.transport().state == LiveTransportSnapshot::State::paused);
+        REQUIRE(live.play());
+        REQUIRE(processBlock(live, left, right));
+        REQUIRE(live.transport().state == LiveTransportSnapshot::State::playing);
+    }
+    const std::uint64_t droppedBeforeLatest = live.stats().droppedManualEvents;
+    REQUIRE(live.pause());
+    REQUIRE(processBlock(live, left, right));
+    REQUIRE(live.transport().state == LiveTransportSnapshot::State::paused);
+    REQUIRE(live.parameter_gesture_change({target, 1, 9'000.0}));
+    REQUIRE(processBlock(live, left, right));
+    CHECK(live.stats().droppedManualEvents == droppedBeforeLatest);
+
+    const auto parameters = live.parameter_snapshots();
+    const auto cutoff = std::find_if(parameters.begin(), parameters.end(), [&](const auto& item) {
+        return item.target.branch == target.branch &&
+               item.target.address.deviceId == target.address.deviceId &&
+               item.target.address.key == target.address.key;
+    });
+    REQUIRE(cutoff != parameters.end());
+    CHECK(cutoff->effectiveValue == doctest::Approx(9'000.0).epsilon(1e-5));
 }
 TEST_CASE("manual gesture cancel releases override back to active automation") {
     Project project = makeLiveProject(1.0);
@@ -946,6 +1117,606 @@ TEST_CASE("Live probe capture is opt-in, bounded, provenance-pinned, and cancell
     CHECK(cancelledPage.status.endReason == LiveTapCaptureEndReason::cancelled);
     CHECK(cancelledPage.samples.empty());
     REQUIRE(live.release_live_tap_capture(cancelledId));
+}
+
+TEST_CASE("direct synth-only live transfer preserves exact phase through an unrelated graph edit") {
+    const auto makeProject = [] {
+        Project project = makeLiveProject(1.0);
+        project.clips.clear();
+        project.patterns.clear();
+        project.modulations.clear();
+        Track* voice = findTrack(project, "live.voice");
+        if (voice != nullptr) voice->deviceIds = {"live.synth"};
+        std::erase_if(project.devices, [](const Device& device) {
+            return device.id != "live.synth";
+        });
+        for (Device& device : project.devices) device.parameters["release_ms"] = 500.0;
+        return project;
+    };
+    LiveRuntime live;
+    LiveRuntime reference;
+    REQUIRE(live.publish_committed_snapshot(snapshot(makeProject(), "synth-only-r1")));
+    REQUIRE(reference.publish_committed_snapshot(snapshot(makeProject(), "synth-only-r1")));
+    CHECK(waitForActive(live, live.graph_status().request, "synth-only-r1"));
+    CHECK(waitForActive(reference, reference.graph_status().request, "synth-only-r1"));
+    REQUIRE(live.set_active_input_track("live.voice"));
+    REQUIRE(reference.set_active_input_track("live.voice"));
+    REQUIRE(live.play());
+    REQUIRE(reference.play());
+
+    std::array<float, kBlock> left{};
+    std::array<float, kBlock> right{};
+    std::array<float, kBlock> referenceLeft{};
+    std::array<float, kBlock> referenceRight{};
+    REQUIRE(processBlock(live, left, right));
+    REQUIRE(processBlock(reference, referenceLeft, referenceRight));
+    const auto maxDifference = [&] {
+        float value = 0.0F;
+        for (std::size_t i = 0; i < left.size(); ++i) {
+            value = std::max(value, std::abs(left[i] - referenceLeft[i]));
+            value = std::max(value, std::abs(right[i] - referenceRight[i]));
+        }
+        return value;
+    };
+    for (LiveRuntime* target : {&live, &reference}) {
+        const std::uint32_t start =
+            static_cast<std::uint32_t>(target->transport().monotonicFrame);
+        REQUIRE(target->submit_midi_input(
+            midiInput(0, start, 0, 1, MidiInputKind::noteOn, 2, 67, 108)));
+        REQUIRE(target->submit_midi_input(
+            midiInput(0, start, kBlock, 2, MidiInputKind::watermark)));
+    }
+    REQUIRE(processBlock(live, left, right));
+    REQUIRE(processBlock(reference, referenceLeft, referenceRight));
+    CHECK(maxDifference() < 1.0e-6F);
+    CHECK(std::any_of(left.begin(), left.end(), [](float value) {
+        return std::abs(value) > 1.0e-6F;
+    }));
+
+    Project update = makeProject();
+    Device otherSynth = update.devices.front();
+    otherSynth.id = "synth-only.unrelated";
+    Track otherTrack;
+    otherTrack.id = "synth-only.unrelated.track";
+    otherTrack.name = "Unrelated";
+    otherTrack.kind = TrackKind::instrument;
+    otherTrack.order = 1;
+    otherTrack.outputId = "live.master";
+    otherTrack.deviceIds = {otherSynth.id};
+    update.tracks.push_back(std::move(otherTrack));
+    update.devices.push_back(std::move(otherSynth));
+    REQUIRE(live.publish_committed_snapshot(snapshot(std::move(update), "synth-only-r2")));
+    const std::uint64_t request = live.graph_status().request;
+    CHECK(waitForCompile(live));
+    bool adopted = false;
+    for (int block = 0; block < 12; ++block) {
+        REQUIRE(processBlock(live, left, right));
+        REQUIRE(processBlock(reference, referenceLeft, referenceRight));
+        CHECK(maxDifference() < 1.0e-5F);
+        const LiveGraphStatus status = live.graph_status();
+        if (status.activeRequest == request && status.activeRevision == "synth-only-r2") {
+            adopted = true;
+            break;
+        }
+    }
+    CHECK(adopted);
+    CHECK(live.stats().midiActiveNotes == 1);
+
+    for (LiveRuntime* target : {&live, &reference}) {
+        const std::uint32_t releaseFrame =
+            static_cast<std::uint32_t>(target->transport().monotonicFrame);
+        REQUIRE(target->submit_midi_input(
+            midiInput(0, releaseFrame, 0, 3, MidiInputKind::noteOff, 2, 67, 0)));
+        REQUIRE(target->submit_midi_input(
+            midiInput(0, releaseFrame, kBlock, 4, MidiInputKind::watermark)));
+    }
+    REQUIRE(processBlock(live, left, right));
+    REQUIRE(processBlock(reference, referenceLeft, referenceRight));
+    CHECK(maxDifference() < 1.0e-5F);
+    CHECK(live.stats().midiActiveNotes == 0);
+}
+
+TEST_CASE("unrelated structural graph edit keeps live MIDI held until note-off") {
+    const auto makeProject = [] {
+        Project project = makeLiveProject(1.0);
+        project.clips.clear();
+        project.patterns.clear();
+        project.modulations.clear();
+        for (Device& device : project.devices)
+            if (device.id == "live.synth") device.parameters["release_ms"] = 500.0;
+        return project;
+    };
+    LiveRuntime live;
+    LiveRuntime reference;
+    REQUIRE(live.publish_committed_snapshot(snapshot(makeProject(), "held-midi-r1")));
+    REQUIRE(reference.publish_committed_snapshot(snapshot(makeProject(), "held-midi-r1")));
+    CHECK(waitForActive(live, live.graph_status().request, "held-midi-r1"));
+    CHECK(waitForActive(reference, reference.graph_status().request, "held-midi-r1"));
+    REQUIRE(live.set_active_input_track("live.voice"));
+    REQUIRE(reference.set_active_input_track("live.voice"));
+    REQUIRE(live.play());
+    REQUIRE(reference.play());
+
+    std::array<float, kBlock> left{};
+    std::array<float, kBlock> right{};
+    std::array<float, kBlock> referenceLeft{};
+    std::array<float, kBlock> referenceRight{};
+    REQUIRE(processBlock(live, left, right));
+    REQUIRE(processBlock(reference, referenceLeft, referenceRight));
+    const auto peak = [&] {
+        float value = 0.0F;
+        for (std::size_t i = 0; i < left.size(); ++i)
+            value = std::max(value, std::max(std::abs(left[i]), std::abs(right[i])));
+        return value;
+    };
+    const auto maxDifference = [&] {
+        float value = 0.0F;
+        for (std::size_t i = 0; i < left.size(); ++i) {
+            value = std::max(value, std::abs(left[i] - referenceLeft[i]));
+            value = std::max(value, std::abs(right[i] - referenceRight[i]));
+        }
+        return value;
+    };
+    const std::uint32_t start = static_cast<std::uint32_t>(live.transport().monotonicFrame);
+    for (LiveRuntime* target : {&live, &reference}) {
+        REQUIRE(target->submit_midi_input(
+            midiInput(0, start, 0, 1, MidiInputKind::noteOn, 2, 67, 108)));
+        REQUIRE(target->submit_midi_input(
+            midiInput(0, start, kBlock, 2, MidiInputKind::watermark)));
+    }
+    REQUIRE(processBlock(live, left, right));
+    REQUIRE(processBlock(reference, referenceLeft, referenceRight));
+    CHECK(maxDifference() < 1.0e-6F);
+    CHECK(live.stats().midiActiveNotes == 1);
+    REQUIRE(peak() > 1.0e-6F);
+
+    const std::uint32_t sustainFrame =
+        static_cast<std::uint32_t>(live.transport().monotonicFrame);
+    for (LiveRuntime* target : {&live, &reference}) {
+        REQUIRE(target->submit_midi_input(
+            midiInput(0, sustainFrame, 0, 3, MidiInputKind::sustain, 2, 64, 127)));
+        REQUIRE(target->submit_midi_input(
+            midiInput(0, sustainFrame, kBlock, 4, MidiInputKind::watermark)));
+    }
+    REQUIRE(processBlock(live, left, right));
+    REQUIRE(processBlock(reference, referenceLeft, referenceRight));
+    CHECK(maxDifference() < 1.0e-6F);
+    CHECK(live.stats().midiActiveNotes == 1);
+    REQUIRE(peak() > 1.0e-6F);
+
+    Project update = makeProject();
+    Device otherSynth = update.devices.front();
+    otherSynth.id = "unrelated.synth";
+    Track otherTrack;
+    otherTrack.id = "unrelated.track";
+    otherTrack.name = "Unrelated";
+    otherTrack.kind = TrackKind::instrument;
+    otherTrack.order = 1;
+    otherTrack.outputId = "live.master";
+    otherTrack.deviceIds = {otherSynth.id};
+    update.tracks.push_back(std::move(otherTrack));
+    update.devices.push_back(std::move(otherSynth));
+    REQUIRE(live.publish_committed_snapshot(snapshot(std::move(update), "held-midi-r2")));
+    const std::uint64_t request = live.graph_status().request;
+    CHECK(waitForCompile(live));
+
+    bool adopted = false;
+    bool stayedAudible = true;
+    for (int block = 0; block < 12; ++block) {
+        REQUIRE(processBlock(live, left, right));
+        REQUIRE(processBlock(reference, referenceLeft, referenceRight));
+        CHECK(maxDifference() < 1.0e-5F);
+        stayedAudible = stayedAudible && peak() > 1.0e-6F;
+        const LiveGraphStatus status = live.graph_status();
+        if (status.activeRequest == request && status.activeRevision == "held-midi-r2") {
+            adopted = true;
+            break;
+        }
+    }
+    CHECK(adopted);
+    CHECK(stayedAudible);
+    CHECK(live.stats().midiActiveNotes == 1);
+    CHECK(live.transport().timelineFrame > kBlock);
+
+    const std::uint32_t releaseFrame = static_cast<std::uint32_t>(live.transport().monotonicFrame);
+    for (LiveRuntime* target : {&live, &reference}) {
+        REQUIRE(target->submit_midi_input(
+            midiInput(0, releaseFrame, 0, 5, MidiInputKind::noteOff, 2, 67, 0)));
+        REQUIRE(target->submit_midi_input(
+            midiInput(0, releaseFrame, kBlock, 6, MidiInputKind::watermark)));
+    }
+    REQUIRE(processBlock(live, left, right));
+    REQUIRE(processBlock(reference, referenceLeft, referenceRight));
+    CHECK(maxDifference() < 1.0e-5F);
+    CHECK(live.stats().midiActiveNotes == 0);
+    CHECK(live.transport().timelineFrame > kBlock);
+    REQUIRE(peak() > 1.0e-6F);
+
+    const std::uint32_t pedalReleaseFrame =
+        static_cast<std::uint32_t>(live.transport().monotonicFrame);
+    for (LiveRuntime* target : {&live, &reference}) {
+        REQUIRE(target->submit_midi_input(
+            midiInput(0, pedalReleaseFrame, 0, 7, MidiInputKind::sustain, 2, 64, 0)));
+        REQUIRE(target->submit_midi_input(
+            midiInput(0, pedalReleaseFrame, kBlock, 8, MidiInputKind::watermark)));
+    }
+    REQUIRE(processBlock(live, left, right));
+    REQUIRE(processBlock(reference, referenceLeft, referenceRight));
+    CHECK(maxDifference() < 1.0e-5F);
+    CHECK(live.stats().midiActiveNotes == 0);
+}
+
+TEST_CASE("held keyboard voice survives an unrelated graph edit without retrigger") {
+    const auto makeProject = [] {
+        Project project = makeLiveProject(1.0);
+        project.clips.clear();
+        project.patterns.clear();
+        project.modulations.clear();
+        return project;
+    };
+    LiveRuntime live;
+    LiveRuntime reference;
+    REQUIRE(live.publish_committed_snapshot(snapshot(makeProject(), "keyboard-held-r1")));
+    REQUIRE(reference.publish_committed_snapshot(snapshot(makeProject(), "keyboard-held-r1")));
+    CHECK(waitForActive(live, live.graph_status().request, "keyboard-held-r1"));
+    CHECK(waitForActive(reference, reference.graph_status().request, "keyboard-held-r1"));
+    REQUIRE(live.set_active_input_track("live.voice"));
+    REQUIRE(reference.set_active_input_track("live.voice"));
+    REQUIRE(live.play());
+    REQUIRE(reference.play());
+
+    std::array<float, kBlock> left{};
+    std::array<float, kBlock> right{};
+    std::array<float, kBlock> referenceLeft{};
+    std::array<float, kBlock> referenceRight{};
+    REQUIRE(processBlock(live, left, right));
+    REQUIRE(processBlock(reference, referenceLeft, referenceRight));
+    const auto peak = [](const std::array<float, kBlock>& l,
+                         const std::array<float, kBlock>& r) {
+        float value = 0.0F;
+        for (std::size_t i = 0; i < l.size(); ++i)
+            value = std::max(value, std::max(std::abs(l[i]), std::abs(r[i])));
+        return value;
+    };
+    const auto difference = [&] {
+        float value = 0.0F;
+        for (std::size_t i = 0; i < left.size(); ++i) {
+            value = std::max(value, std::abs(left[i] - referenceLeft[i]));
+            value = std::max(value, std::abs(right[i] - referenceRight[i]));
+        }
+        return value;
+    };
+    for (LiveRuntime* target : {&live, &reference})
+        REQUIRE(target->submit_keyboard_note("live.voice", 69, 108, true));
+    REQUIRE(processBlock(live, left, right));
+    REQUIRE(processBlock(reference, referenceLeft, referenceRight));
+    CHECK(difference() < 1.0e-6F);
+    CHECK(live.stats().midiActiveNotes == 1);
+    CHECK(peak(left, right) > 1.0e-6F);
+
+    Project update = makeProject();
+    Device otherSynth = update.devices.front();
+    otherSynth.id = "keyboard.unrelated.synth";
+    Track otherTrack;
+    otherTrack.id = "keyboard.unrelated.track";
+    otherTrack.name = "Unrelated";
+    otherTrack.kind = TrackKind::instrument;
+    otherTrack.order = 1;
+    otherTrack.outputId = "live.master";
+    otherTrack.deviceIds = {otherSynth.id};
+    update.tracks.push_back(std::move(otherTrack));
+    update.devices.push_back(std::move(otherSynth));
+    REQUIRE(live.publish_committed_snapshot(snapshot(std::move(update), "keyboard-held-r2")));
+    CHECK(waitForCompile(live));
+    bool adopted = false;
+    for (int block = 0; block < 12; ++block) {
+        REQUIRE(processBlock(live, left, right));
+        REQUIRE(processBlock(reference, referenceLeft, referenceRight));
+        CHECK(difference() < 1.0e-5F);
+        CHECK(peak(left, right) > 1.0e-6F);
+        if (live.graph_status().activeRevision == "keyboard-held-r2") {
+            adopted = true;
+            break;
+        }
+    }
+    CHECK(adopted);
+    CHECK(live.stats().midiActiveNotes == 1);
+
+    for (LiveRuntime* target : {&live, &reference})
+        REQUIRE(target->release_keyboard_notes());
+    REQUIRE(processBlock(live, left, right));
+    REQUIRE(processBlock(reference, referenceLeft, referenceRight));
+    CHECK(difference() < 1.0e-5F);
+    CHECK(live.stats().midiActiveNotes == 0);
+}
+
+TEST_CASE("deleted MIDI target is safely released on source disconnect") {
+    Project project = makeLiveProject(1.0);
+    project.clips.clear();
+    project.patterns.clear();
+    for (Device& device : project.devices)
+        if (device.id == "live.synth") device.parameters["release_ms"] = 250.0;
+    LiveRuntime live;
+    REQUIRE(live.publish_committed_snapshot(snapshot(std::move(project), "deleted-midi-r1")));
+    CHECK(waitForActive(live, live.graph_status().request, "deleted-midi-r1"));
+    REQUIRE(live.set_active_input_track("live.voice"));
+    REQUIRE(live.play());
+
+    std::array<float, kBlock> left{};
+    std::array<float, kBlock> right{};
+    REQUIRE(processBlock(live, left, right));
+    const std::uint32_t start = static_cast<std::uint32_t>(live.transport().monotonicFrame);
+    REQUIRE(live.submit_midi_input(
+        midiInput(0, start, 0, 1, MidiInputKind::noteOn, 4, 60, 108)));
+    REQUIRE(live.submit_midi_input(
+        midiInput(0, start, kBlock, 2, MidiInputKind::watermark)));
+    REQUIRE(processBlock(live, left, right));
+    REQUIRE(live.stats().midiActiveNotes == 1);
+    const std::uint64_t timelineBefore = live.transport().timelineFrame;
+
+    Project removed = makeLiveProject(1.0);
+    removed.clips.clear();
+    removed.patterns.clear();
+    removed.tracks.erase(std::remove_if(removed.tracks.begin(), removed.tracks.end(),
+        [](const Track& track) { return track.id == "live.voice"; }), removed.tracks.end());
+    removed.devices.clear();
+    removed.modulations.clear();
+    REQUIRE(live.publish_committed_snapshot(snapshot(std::move(removed), "deleted-midi-r2")));
+    CHECK(waitForCompile(live));
+    REQUIRE(live.disconnect_midi_source(0));
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    std::uint64_t previousTimeline = timelineBefore;
+    bool timelineAdvancedNormally = true;
+    bool adopted = false;
+    do {
+        REQUIRE(processBlock(live, left, right));
+        const std::uint64_t timeline = live.transport().timelineFrame;
+        timelineAdvancedNormally = timelineAdvancedNormally && timeline > previousTimeline;
+        previousTimeline = timeline;
+        adopted = live.graph_status().activeRevision == "deleted-midi-r2";
+        if (!adopted) std::this_thread::sleep_for(std::chrono::microseconds(100));
+    } while (!adopted && std::chrono::steady_clock::now() < deadline);
+    CHECK(adopted);
+    CHECK(timelineAdvancedNormally);
+    CHECK(previousTimeline > timelineBefore);
+    CHECK(live.stats().midiActiveNotes == 0);
+    CHECK(live.stats().midiPanicReleases >= 1);
+}
+
+TEST_CASE("wet live voice defers unrelated graph adoption until a safe stop") {
+    const auto makeWetProject = [] {
+        Project project = makeLiveProject(1.0);
+        project.clips.clear();
+        project.patterns.clear();
+        project.modulations.clear();
+        Track* voice = findTrack(project, "live.voice");
+        if (voice != nullptr) voice->deviceIds.push_back("live.delay");
+        Device delay;
+        delay.id = "live.delay";
+        delay.kind = "delay";
+        delay.parameters = {{"time_ms", 1.0}, {"feedback", 0.4}, {"wet", 0.5}};
+        project.devices.push_back(std::move(delay));
+        return project;
+    };
+    LiveRuntime live;
+    LiveRuntime reference;
+    REQUIRE(live.publish_committed_snapshot(snapshot(makeWetProject(), "wet-r1")));
+    REQUIRE(reference.publish_committed_snapshot(snapshot(makeWetProject(), "wet-r1")));
+    CHECK(waitForActive(live, live.graph_status().request, "wet-r1"));
+    CHECK(waitForActive(reference, reference.graph_status().request, "wet-r1"));
+    REQUIRE(live.set_active_input_track("live.voice"));
+    REQUIRE(reference.set_active_input_track("live.voice"));
+    REQUIRE(live.play());
+    REQUIRE(reference.play());
+
+    std::array<float, kBlock> left{};
+    std::array<float, kBlock> right{};
+    std::array<float, kBlock> referenceLeft{};
+    std::array<float, kBlock> referenceRight{};
+    REQUIRE(processBlock(live, left, right));
+    REQUIRE(processBlock(reference, referenceLeft, referenceRight));
+    const auto peak = [&] {
+        float value = 0.0F;
+        for (std::size_t i = 0; i < left.size(); ++i)
+            value = std::max(value, std::max(std::abs(left[i]), std::abs(right[i])));
+        return value;
+    };
+    const auto difference = [&] {
+        float value = 0.0F;
+        for (std::size_t i = 0; i < left.size(); ++i) {
+            value = std::max(value, std::abs(left[i] - referenceLeft[i]));
+            value = std::max(value, std::abs(right[i] - referenceRight[i]));
+        }
+        return value;
+    };
+    const std::uint32_t start = static_cast<std::uint32_t>(live.transport().monotonicFrame);
+    for (LiveRuntime* target : {&live, &reference}) {
+        REQUIRE(target->submit_midi_input(
+            midiInput(0, start, 0, 1, MidiInputKind::noteOn, 2, 60, 108)));
+        REQUIRE(target->submit_midi_input(
+            midiInput(0, start, kBlock, 2, MidiInputKind::watermark)));
+    }
+    REQUIRE(processBlock(live, left, right));
+    REQUIRE(processBlock(reference, referenceLeft, referenceRight));
+    CHECK(difference() < 1.0e-6F);
+    REQUIRE(peak() > 1.0e-6F);
+
+    Project update = makeWetProject();
+    Device otherSynth = update.devices.front();
+    otherSynth.id = "wet.unrelated.synth";
+    Track otherTrack;
+    otherTrack.id = "wet.unrelated.track";
+    otherTrack.name = "Unrelated";
+    otherTrack.kind = TrackKind::instrument;
+    otherTrack.order = 1;
+    otherTrack.outputId = "live.master";
+    otherTrack.deviceIds = {otherSynth.id};
+    update.tracks.push_back(std::move(otherTrack));
+    update.devices.push_back(std::move(otherSynth));
+    REQUIRE(live.publish_committed_snapshot(snapshot(std::move(update), "wet-r2")));
+    CHECK(waitForCompile(live));
+
+    bool stayedOnOldGraph = true;
+    for (int block = 0; block < 12; ++block) {
+        REQUIRE(processBlock(live, left, right));
+        REQUIRE(processBlock(reference, referenceLeft, referenceRight));
+        CHECK(difference() < 1.0e-5F);
+        stayedOnOldGraph = stayedOnOldGraph &&
+            live.graph_status().activeRevision == "wet-r1" && peak() > 1.0e-6F;
+    }
+    CHECK(stayedOnOldGraph);
+    CHECK(live.graph_status().requestedRevision == "wet-r2");
+    CHECK(live.stats().midiActiveNotes == 1);
+
+    const std::uint32_t noteOffFrame =
+        static_cast<std::uint32_t>(live.transport().monotonicFrame);
+    for (LiveRuntime* target : {&live, &reference}) {
+        REQUIRE(target->submit_midi_input(
+            midiInput(0, noteOffFrame, 0, 3, MidiInputKind::noteOff, 2, 60, 0)));
+        REQUIRE(target->submit_midi_input(
+            midiInput(0, noteOffFrame, kBlock, 4, MidiInputKind::watermark)));
+    }
+    REQUIRE(processBlock(live, left, right));
+    REQUIRE(processBlock(reference, referenceLeft, referenceRight));
+    CHECK(difference() < 1.0e-5F);
+    CHECK(live.graph_status().activeRevision == "wet-r1");
+    CHECK(live.stats().midiActiveNotes == 0);
+
+    REQUIRE(live.stop(false));
+    REQUIRE(reference.stop(false));
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    bool adopted = false;
+    do {
+        REQUIRE(processBlock(live, left, right));
+        REQUIRE(processBlock(reference, referenceLeft, referenceRight));
+        adopted = live.graph_status().activeRevision == "wet-r2";
+        if (!adopted) std::this_thread::sleep_for(std::chrono::microseconds(100));
+    } while (!adopted && std::chrono::steady_clock::now() < deadline);
+    CHECK(adopted);
+    CHECK(live.transport().state == LiveTransportSnapshot::State::stopped);
+    CHECK(live.stats().midiActiveNotes == 0);
+}
+
+TEST_CASE("changed filter preroll defers live transfer until explicit stop") {
+    const auto makeProject = [] {
+        Project project = makeLiveProject(1.0);
+        project.clips.clear();
+        project.patterns.clear();
+        project.modulations.clear();
+        for (Device& device : project.devices)
+            if (device.id == "live.synth") device.parameters["release_ms"] = 500.0;
+        return project;
+    };
+    LiveRuntime live;
+    LiveRuntime reference;
+    REQUIRE(live.publish_committed_snapshot(snapshot(makeProject(), "filter-r1")));
+    REQUIRE(reference.publish_committed_snapshot(snapshot(makeProject(), "filter-r1")));
+    CHECK(waitForActive(live, live.graph_status().request, "filter-r1"));
+    CHECK(waitForActive(reference, reference.graph_status().request, "filter-r1"));
+    REQUIRE(live.set_active_input_track("live.voice"));
+    REQUIRE(reference.set_active_input_track("live.voice"));
+    REQUIRE(live.play());
+    REQUIRE(reference.play());
+
+    std::array<float, kBlock> left{};
+    std::array<float, kBlock> right{};
+    std::array<float, kBlock> referenceLeft{};
+    std::array<float, kBlock> referenceRight{};
+    REQUIRE(processBlock(live, left, right));
+    REQUIRE(processBlock(reference, referenceLeft, referenceRight));
+    const auto difference = [&] {
+        float value = 0.0F;
+        for (std::size_t i = 0; i < left.size(); ++i) {
+            value = std::max(value, std::abs(left[i] - referenceLeft[i]));
+            value = std::max(value, std::abs(right[i] - referenceRight[i]));
+        }
+        return value;
+    };
+    const auto peak = [&] {
+        float value = 0.0F;
+        for (std::size_t i = 0; i < left.size(); ++i)
+            value = std::max(value, std::max(std::abs(left[i]), std::abs(right[i])));
+        return value;
+    };
+    for (LiveRuntime* target : {&live, &reference}) {
+        const std::uint32_t start =
+            static_cast<std::uint32_t>(target->transport().monotonicFrame);
+        REQUIRE(target->submit_midi_input(
+            midiInput(0, start, 0, 1, MidiInputKind::noteOn, 2, 60, 108)));
+        REQUIRE(target->submit_midi_input(
+            midiInput(0, start, kBlock, 2, MidiInputKind::watermark)));
+    }
+    REQUIRE(processBlock(live, left, right));
+    REQUIRE(processBlock(reference, referenceLeft, referenceRight));
+    CHECK(difference() < 1.0e-6F);
+    REQUIRE(peak() > 1.0e-6F);
+    CHECK(live.stats().midiActiveNotes == 1);
+
+    Project update = makeProject();
+    Device* filter = findDevice(update, "live.filter");
+    REQUIRE(filter != nullptr);
+    filter->parameters["cutoff"] = 4'000.0;
+    Device otherSynth = update.devices.front();
+    otherSynth.id = "filter.unrelated.synth";
+    Track otherTrack;
+    otherTrack.id = "filter.unrelated.track";
+    otherTrack.name = "Unrelated";
+    otherTrack.kind = TrackKind::instrument;
+    otherTrack.order = 1;
+    otherTrack.outputId = "live.master";
+    otherTrack.deviceIds = {otherSynth.id};
+    update.tracks.push_back(std::move(otherTrack));
+    update.devices.push_back(std::move(otherSynth));
+    REQUIRE(live.publish_committed_snapshot(snapshot(std::move(update), "filter-r2")));
+    CHECK(waitForCompile(live));
+    for (int block = 0; block < 12; ++block) {
+        REQUIRE(processBlock(live, left, right));
+        REQUIRE(processBlock(reference, referenceLeft, referenceRight));
+        CHECK(difference() < 1.0e-5F);
+        CHECK(live.graph_status().activeRevision == "filter-r1");
+        REQUIRE(peak() > 1.0e-6F);
+    }
+    CHECK(live.graph_status().requestedRevision == "filter-r2");
+    CHECK(live.stats().midiActiveNotes == 1);
+
+    for (LiveRuntime* target : {&live, &reference}) {
+        const std::uint32_t noteOffFrame =
+            static_cast<std::uint32_t>(target->transport().monotonicFrame);
+        REQUIRE(target->submit_midi_input(
+            midiInput(0, noteOffFrame, 0, 3, MidiInputKind::noteOff, 2, 60, 0)));
+        REQUIRE(target->submit_midi_input(
+            midiInput(0, noteOffFrame, kBlock, 4, MidiInputKind::watermark)));
+    }
+    REQUIRE(processBlock(live, left, right));
+    REQUIRE(processBlock(reference, referenceLeft, referenceRight));
+    CHECK(difference() < 1.0e-5F);
+    CHECK(live.graph_status().activeRevision == "filter-r1");
+    CHECK(live.stats().midiActiveNotes == 0);
+
+    REQUIRE(live.stop(false));
+    REQUIRE(reference.stop(false));
+    std::uint64_t previousMonotonic = live.transport().monotonicFrame;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    bool adopted = false;
+    do {
+        REQUIRE(processBlock(live, left, right));
+        REQUIRE(processBlock(reference, referenceLeft, referenceRight));
+        const std::uint64_t monotonic = live.transport().monotonicFrame;
+        CHECK(monotonic >= previousMonotonic);
+        previousMonotonic = monotonic;
+        adopted = live.graph_status().activeRevision == "filter-r2";
+        if (!adopted) std::this_thread::sleep_for(std::chrono::microseconds(100));
+    } while (!adopted && std::chrono::steady_clock::now() < deadline);
+    CHECK(adopted);
+    CHECK(live.transport().state == LiveTransportSnapshot::State::stopped);
+    const auto parameters = live.parameter_snapshots();
+    const auto cutoff = std::find_if(parameters.begin(), parameters.end(), [](const auto& item) {
+        return item.target.address.deviceId == "live.filter" &&
+               item.target.address.key == "cutoff";
+    });
+    REQUIRE(cutoff != parameters.end());
+    CHECK(cutoff->baseValue == doctest::Approx(4'000.0).epsilon(1e-5));
 }
 
 TEST_CASE("MIDI monitor can be paused independently and disconnect releases held notes") {

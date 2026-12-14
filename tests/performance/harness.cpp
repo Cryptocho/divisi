@@ -2,6 +2,7 @@
 #include <divisi/live.hpp>
 #include <divisi/observation.hpp>
 #include <divisi/pipewire.hpp>
+#include "../../src/pipewire/timing_histogram.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -308,6 +309,37 @@ struct XrunRecorder {
     }
 };
 
+Json callbackDurationHistogramJson(const divisi::PipeWireStats& stats) {
+    Json buckets = Json::array();
+    std::uint64_t samples = 0;
+    for (std::size_t index = 0; index < stats.callback_duration_buckets.size(); ++index) {
+        const std::uint64_t count = stats.callback_duration_buckets[index];
+        samples += count;
+        if (count == 0) continue;
+        Json bucket{{"index", index}, {"count", count}};
+        if (index < divisi::PipeWireStats::callback_duration_range_buckets) {
+            const std::uint64_t lower =
+                index * divisi::PipeWireStats::callback_duration_bucket_width_ns;
+            bucket["lower_ns"] = lower;
+            bucket["upper_ns"] = lower +
+                divisi::PipeWireStats::callback_duration_bucket_width_ns - 1U;
+        } else {
+            bucket["lower_ns"] = divisi::PipeWireStats::callback_duration_range_buckets *
+                divisi::PipeWireStats::callback_duration_bucket_width_ns;
+            bucket["upper_ns"] = nullptr;
+            bucket["overflow"] = true;
+        }
+        buckets.push_back(std::move(bucket));
+    }
+    return Json{{"sample_count", samples},
+                {"bucket_width_ns", divisi::PipeWireStats::callback_duration_bucket_width_ns},
+                {"range_bucket_count", divisi::PipeWireStats::callback_duration_range_buckets},
+                {"overflow_bucket_index", divisi::PipeWireStats::callback_duration_range_buckets},
+                {"nonzero_buckets", std::move(buckets)},
+                {"count_assignment",
+                 "each sample is assigned by its fine histogram bucket's conservative upper bound; fixed maximum 257 nonzero buckets"}};
+}
+
 struct RealtimePressureFeedback {
     bool pressured{};
     std::uint32_t highP99Ticks{};
@@ -325,14 +357,16 @@ struct RealtimePressureFeedback {
             current.xruns > previous.xruns ||
             current.callback_overruns > previous.callback_overruns ||
             current.pipewire_xruns > previous.pipewire_xruns;
-        const double blockBudget = current.sample_rate == 0 || current.last_block_frames == 0
-            ? 0.0
-            : static_cast<double>(current.last_block_frames) * 1'000'000'000.0 /
-                  current.sample_rate;
-        const bool highP99 = blockBudget > 0.0 &&
-                             current.p99_callback_ns > 0.80 * blockBudget;
-        const bool lowP99 = blockBudget > 0.0 &&
-                            current.p99_callback_ns < 0.60 * blockBudget;
+        const auto highThresholdNs =
+            divisi::pipewire_detail::block_budget_fraction_floor_ns(
+                current.last_block_frames, current.sample_rate, 4U, 5U);
+        const auto lowThresholdNs =
+            divisi::pipewire_detail::block_budget_fraction_ceil_ns(
+                current.last_block_frames, current.sample_rate, 3U, 5U);
+        const bool highP99 = highThresholdNs != 0 &&
+                             current.p99_callback_ns > highThresholdNs;
+        const bool lowP99 = lowThresholdNs != 0 &&
+                            current.p99_callback_ns < lowThresholdNs;
         if (!pressured) {
             if (newCounterEvent) {
                 pressured = true;
@@ -433,6 +467,11 @@ Json realtimeRun(const Arguments& args) {
     const double blockBudgetNs = finalStats.sample_rate == 0 ? 0.0 :
         static_cast<double>(realtimeBlockFrames) * 1'000'000'000.0 / finalStats.sample_rate;
     const double p99Ratio = blockBudgetNs == 0.0 ? 0.0 : finalStats.p99_callback_ns / blockBudgetNs;
+    const auto p99SeventyPercentCeilNs =
+        divisi::pipewire_detail::block_budget_fraction_ceil_ns(
+            realtimeBlockFrames, finalStats.sample_rate, 7U, 10U);
+    const bool p99BelowSeventyPercent = p99SeventyPercentCeilNs != 0 &&
+        finalStats.p99_callback_ns < p99SeventyPercentCeilNs;
     const bool settingsMatch = finalStats.sample_rate == kSampleRate &&
                                finalStats.quantum == kQuantum && realtimeBlockFrames == kQuantum;
     return Json{
@@ -460,10 +499,12 @@ Json realtimeRun(const Arguments& args) {
                              {"p99_9_callback_ms", finalStats.p999_callback_ns / 1'000'000.0},
                              {"max_callback_ns", finalStats.max_callback_ns},
                              {"max_callback_ms", finalStats.max_callback_ns / 1'000'000.0},
-                             {"callback_duration_percentile_semantics", "p99 and p99.9 are conservative upper bounds of histogram bins and may exceed max_callback_ns; max_callback_ns is the maximum observed callback duration."},
+                             {"callback_duration_percentile_semantics", "p99/p99.9 use nearest-rank ceil(p*n), return zero with no callbacks, and return the exact max when their rank is the last sample; otherwise they are conservative histogram upper bounds with <=1/256 rank-value error. Both estimates are capped at max_callback_ns and maintain p99 <= p99.9 <= max."},
+                             {"callback_duration_histogram", callbackDurationHistogramJson(finalStats)},
                              {"block_budget_ns", blockBudgetNs},
                              {"p99_fraction_of_block_budget", p99Ratio},
-                             {"p99_below_70_percent_budget", p99Ratio < 0.70}}},
+                             {"p99_70_percent_threshold_ceil_ns", p99SeventyPercentCeilNs},
+                             {"p99_below_70_percent_budget", p99BelowSeventyPercent}}},
         {"output_device_delay", xrunRecorder.delayJson(finalStats.sample_rate,
                                                         finalStats.device_delay_frames)},
         {"xrun_timestamp_semantics", "counter changes are timestamped at first control-thread poll; each entry includes the poll observation window, not an RT callback event timestamp"},
@@ -1578,6 +1619,17 @@ Json concurrentRun(const Arguments& args) {
         ? finalStats.last_block_frames : finalStats.quantum;
     const double processingBlockBudgetNs = finalStats.sample_rate == 0 ? 0.0 :
         static_cast<double>(processingBlockFrames) * 1'000'000'000.0 / finalStats.sample_rate;
+    const auto p99SeventyPercentCeilNs =
+        divisi::pipewire_detail::block_budget_fraction_ceil_ns(
+            processingBlockFrames, finalStats.sample_rate, 7U, 10U);
+    const bool p99BelowSeventyPercent = p99SeventyPercentCeilNs != 0 &&
+        finalStats.p99_callback_ns < p99SeventyPercentCeilNs;
+    const auto p99PressureOnFloorNs =
+        divisi::pipewire_detail::block_budget_fraction_floor_ns(
+            processingBlockFrames, finalStats.sample_rate, 4U, 5U);
+    const auto p99PressureOffCeilNs =
+        divisi::pipewire_detail::block_budget_fraction_ceil_ns(
+            processingBlockFrames, finalStats.sample_rate, 3U, 5U);
     const double blockBudgetMs = processingBlockBudgetNs / 1'000'000.0;
     const Json latencyMs = percentileSummary(gestures.latenciesNs, "ms", 1'000'000.0);
     const Json latencyFrames = percentileSummary(gestures.frameDeltas, "frames", 1.0);
@@ -1668,12 +1720,13 @@ Json concurrentRun(const Arguments& args) {
                              {"p99_callback_ms", finalStats.p99_callback_ns / 1'000'000.0},
                              {"p99_fraction_of_block_budget", processingBlockBudgetNs == 0.0 ? 0.0 :
                                  finalStats.p99_callback_ns / processingBlockBudgetNs},
-                             {"p99_below_70_percent_budget", processingBlockBudgetNs > 0.0 &&
-                                 finalStats.p99_callback_ns / processingBlockBudgetNs < 0.70},
+                             {"p99_70_percent_threshold_ceil_ns", p99SeventyPercentCeilNs},
+                             {"p99_below_70_percent_budget", p99BelowSeventyPercent},
                              {"p99_9_callback_ns", finalStats.p999_callback_ns},
                              {"p99_9_callback_ms", finalStats.p999_callback_ns / 1'000'000.0},
                              {"max_callback_ns", finalStats.max_callback_ns},
-                             {"callback_duration_percentile_semantics", "p99 and p99.9 are conservative upper bounds of histogram bins and may exceed max_callback_ns; max_callback_ns is the maximum observed callback duration."},
+                             {"callback_duration_percentile_semantics", "p99/p99.9 use nearest-rank ceil(p*n), return zero with no callbacks, and return the exact max when their rank is the last sample; otherwise they are conservative histogram upper bounds with <=1/256 rank-value error. Both estimates are capped at max_callback_ns and maintain p99 <= p99.9 <= max."},
+                             {"callback_duration_histogram", callbackDurationHistogramJson(finalStats)},
                              {"max_callback_ms", finalStats.max_callback_ns / 1'000'000.0}}},
         {"output_device_delay", {{"sample_rate", finalStats.sample_rate},
                                  {"final_frames", finalStats.device_delay_frames},
@@ -1687,11 +1740,14 @@ Json concurrentRun(const Arguments& args) {
         {"xrun_events", xrunEvents},
         {"realtime_pressure_feedback", {
             {"signal_source", "PipeWireOutput::stats() real local/PipeWire xrun counters and p99 callback duration"},
-            {"p99_input_semantics", "conservative callback-duration histogram bucket upper bound; may exceed max_callback_ns"},
+            {"p99_input_semantics", "nearest-rank ceil(p*n) conservative upper bound with <=1/256 rank-value error, capped at exact max_callback_ns; p99 <= p99.9 <= max"},
             {"poll_interval_ms", 40},
             {"block_budget", "last_block_frames / sample_rate"},
-            {"enter_policy", "any xrun/overrun counter delta, or p99 > 80% of block budget for 3 consecutive ticks"},
-            {"recovery_policy", "no new xrun/overrun counter delta and p99 < 60% of block budget for 10 consecutive ticks"},
+            {"pressure_on_p99_threshold_floor_ns", p99PressureOnFloorNs},
+            {"pressure_off_p99_threshold_ceil_ns", p99PressureOffCeilNs},
+            {"threshold_integer_semantics", "on iff p99 > floor(4*frames*1e9/(5*rate)); off iff p99 < ceil(3*frames*1e9/(5*rate))"},
+            {"enter_policy", "any xrun/overrun counter delta immediately, or strict p99 > 80% block budget for 3 consecutive ticks"},
+            {"recovery_policy", "no new xrun/overrun counter delta and strict p99 < 60% block budget for 10 consecutive ticks"},
             {"sampled_ticks", pressureFeedback.sampledTicks},
             {"transition_count", pressureFeedback.transitions},
             {"xrun_counter_triggered_transitions", pressureFeedback.xrunTriggeredTransitions},

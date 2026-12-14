@@ -1,5 +1,6 @@
 #include <divisi/pipewire.hpp>
 #include "block_processor.hpp"
+#include "timing_histogram.hpp"
 
 
 #include <pipewire/pipewire.h>
@@ -11,12 +12,10 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <bit>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <limits>
 #include <mutex>
 #include <string_view>
 
@@ -25,18 +24,12 @@ namespace {
 
 constexpr std::uint32_t kMaximumRate = 384'000;
 constexpr std::uint32_t kMaximumQuantum = 16'384;
-constexpr std::size_t kHistogramBins = 64;
 
 void ensure_pipewire_initialized() {
     static std::once_flag initialized;
     std::call_once(initialized, [] { pw_init(nullptr, nullptr); });
 }
 
-std::size_t histogram_bin(std::uint64_t nanoseconds) noexcept {
-    if (nanoseconds <= 1)
-        return 0;
-    return std::min<std::size_t>(std::bit_width(nanoseconds - 1), kHistogramBins - 1);
-}
 
 } // namespace
 
@@ -63,8 +56,7 @@ struct PipeWireOutput::Impl {
     std::atomic<std::uint64_t> pipewire_xruns{};
     std::atomic<std::uint64_t> unavailable_buffers{};
     std::atomic<std::uint64_t> last_callback_ns{};
-    std::atomic<std::uint64_t> max_callback_ns{};
-    std::array<std::atomic<std::uint64_t>, kHistogramBins> duration_histogram{};
+    pipewire_detail::DurationHistogram duration_histogram;
     std::atomic<std::int64_t> device_delay_frames{};
     std::atomic<const spa_io_clock*> clock_io{};
     std::atomic<bool> callback_failed{};
@@ -82,27 +74,11 @@ struct PipeWireOutput::Impl {
         pipewire_xruns.store(0, std::memory_order_relaxed);
         unavailable_buffers.store(0, std::memory_order_relaxed);
         last_callback_ns.store(0, std::memory_order_relaxed);
-        max_callback_ns.store(0, std::memory_order_relaxed);
         last_block_frames.store(0, std::memory_order_relaxed);
         device_delay_frames.store(0, std::memory_order_relaxed);
-        for (auto& bin : duration_histogram)
-            bin.store(0, std::memory_order_relaxed);
+        duration_histogram.reset();
     }
 
-    std::uint64_t percentile_ns(std::uint64_t percentile, std::uint64_t scale) const noexcept {
-        const auto count = callbacks.load(std::memory_order_relaxed);
-        if (count == 0)
-            return 0;
-        const auto target = (count * percentile + scale - 1) / scale;
-        std::uint64_t accumulated = 0;
-        for (std::size_t bin = 0; bin < duration_histogram.size(); ++bin) {
-            accumulated += duration_histogram[bin].load(std::memory_order_relaxed);
-            if (accumulated >= target)
-                return bin == kHistogramBins - 1 ? std::numeric_limits<std::uint64_t>::max()
-                                                  : (1ULL << bin);
-        }
-        return max_callback_ns.load(std::memory_order_relaxed);
-    }
 
     static void on_state_changed(void* userdata, pw_stream_state, pw_stream_state state,
                                  const char* error) {
@@ -212,10 +188,7 @@ struct PipeWireOutput::Impl {
             self.callbacks.fetch_add(1, std::memory_order_relaxed);
             self.frames_processed.fetch_add(frames, std::memory_order_relaxed);
             self.last_callback_ns.store(elapsed, std::memory_order_relaxed);
-            const auto previous_max = self.max_callback_ns.load(std::memory_order_relaxed);
-            if (elapsed > previous_max)
-                self.max_callback_ns.store(elapsed, std::memory_order_relaxed);
-            self.duration_histogram[histogram_bin(elapsed)].fetch_add(1, std::memory_order_relaxed);
+            self.duration_histogram.record(elapsed);
             self.last_block_frames.store(frames, std::memory_order_relaxed);
             self.quantum.store(frames, std::memory_order_relaxed);
 
@@ -443,6 +416,7 @@ PipeWireState PipeWireOutput::state() const noexcept {
 }
 
 PipeWireStats PipeWireOutput::stats() const noexcept {
+    const auto timing = impl_->duration_histogram.snapshot();
     return PipeWireStats{
         .state = state(),
         .sample_rate = impl_->sample_rate.load(std::memory_order_relaxed),
@@ -455,10 +429,11 @@ PipeWireStats PipeWireOutput::stats() const noexcept {
         .pipewire_xruns = impl_->pipewire_xruns.load(std::memory_order_relaxed),
         .unavailable_buffers = impl_->unavailable_buffers.load(std::memory_order_relaxed),
         .last_callback_ns = impl_->last_callback_ns.load(std::memory_order_relaxed),
-        .max_callback_ns = impl_->max_callback_ns.load(std::memory_order_relaxed),
-        .p99_callback_ns = impl_->percentile_ns(99, 100),
-        .p999_callback_ns = impl_->percentile_ns(999, 1000),
+        .max_callback_ns = timing.max_ns,
+        .p99_callback_ns = timing.p99_ns,
+        .p999_callback_ns = timing.p999_ns,
         .device_delay_frames = impl_->device_delay_frames.load(std::memory_order_relaxed),
+        .callback_duration_buckets = timing.report_buckets,
     };
 }
 

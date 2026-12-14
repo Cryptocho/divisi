@@ -1,5 +1,7 @@
 #pragma once
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -41,8 +43,17 @@ using PipeWireProcessCallback = bool (*)(void* context,
 /// Lock-free counters and timing snapshot. Durations are wall time measured around the
 /// client's process callback. xruns counts local buffer misses, callback failures and
 /// callbacks that exceeded their block budget. pipewire_xruns counts PipeWire-reported
-/// XRUN_RECOVER cycles separately. Percentiles are upper bounds from a fixed logarithmic
-/// histogram. reset_stats() clears the measurement baseline without stopping playback.
+/// XRUN_RECOVER cycles separately. Percentiles use nearest-rank semantics (ceil(p*n))
+/// and conservative upper bounds from a fixed histogram: exact through 255 ns, then
+/// 256 buckets per power of two with error no greater than 1/256 of the true rank
+/// value. When the nearest rank is the last sample (as p99 is below 100 samples and
+/// p99.9 below 1,000), the returned quantile is the exact observed maximum.
+/// Both estimates are capped at max_callback_ns and maintain p99 <= p99.9 <= max.
+/// Live statistics are not transactionally aligned: a callback may race a read.
+/// If reset_stats() overlaps a histogram snapshot, that query returns an empty timing
+/// distribution rather than mixing pre-reset and post-reset generations.
+/// max_callback_ns remains the exact observed maximum. reset_stats() clears this
+/// measurement baseline without stopping playback.
 struct PipeWireStats {
     PipeWireState state{PipeWireState::stopped};
     std::uint32_t sample_rate{};
@@ -59,6 +70,14 @@ struct PipeWireStats {
     std::uint64_t p99_callback_ns{};
     std::uint64_t p999_callback_ns{};
     std::int64_t device_delay_frames{};
+    static constexpr std::uint64_t callback_duration_bucket_width_ns = 32'000;
+    static constexpr std::size_t callback_duration_range_buckets = 256;
+    static constexpr std::size_t callback_duration_bucket_count =
+        callback_duration_range_buckets + 1;
+    /// Fixed-size bounded QA distribution. Slots 0..255 cover successive 32 us
+    /// intervals below 8.192 ms; slot 256 covers the overflow. Each sample is
+    /// assigned by its fine histogram bucket's conservative upper bound.
+    std::array<std::uint64_t, callback_duration_bucket_count> callback_duration_buckets{};
 };
 
 /// Native PipeWire stereo planar-float playback adapter; owns no engine state.

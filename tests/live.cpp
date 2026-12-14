@@ -1372,6 +1372,94 @@ TEST_CASE("Live probe capture is opt-in, bounded, provenance-pinned, and cancell
     REQUIRE(live.release_live_tap_capture(cancelledId));
 }
 
+TEST_CASE("predeclared probe capture follows logical revisions on the same physical graph") {
+    LiveRuntime live;
+    REQUIRE(live.publish_committed_snapshot(snapshot(makeLiveProject(1.0), "tap-logical-r1")));
+    CHECK(waitForActive(live, live.graph_status().request, "tap-logical-r1"));
+    REQUIRE(live.play());
+    CHECK(waitForActive(live, live.graph_status().request, "tap-logical-r1"));
+    std::array<float, kBlock> left{};
+    std::array<float, kBlock> right{};
+    REQUIRE(processBlock(live, left, right));
+
+    const auto captureOneMillisecond = [&](std::string_view revision) {
+        LiveTapCaptureRequest request;
+        request.sourceId = "live.voice";
+        request.expectedProjectId = "live.test.project";
+        request.expectedBranch = "main";
+        request.expectedRevision = std::string(revision);
+        request.durationMs = 1;
+        std::uint64_t captureId = 0;
+        if (!live.begin_live_tap_capture(request, captureId) || captureId == 0) return false;
+        const std::uint64_t requestId = live.graph_status().request;
+        if (!waitForActiveRealtime(live, requestId, revision)) {
+            (void)live.cancel_live_tap_capture(captureId);
+            (void)processBlock(live, left, right);
+            (void)live.release_live_tap_capture(captureId);
+            return false;
+        }
+        LiveTapCapturePage page;
+        bool captured = false;
+        for (int block = 0; block < 8; ++block) {
+            if (!live.read_live_tap_capture(captureId, 0, 4'096, page)) break;
+            if (page.status.state == LiveTapCaptureState::complete) {
+                captured = page.status.capturedFrames == 48 &&
+                           page.samples.size() == 48 &&
+                           page.status.revision == revision;
+                break;
+            }
+            if (!processBlock(live, left, right)) break;
+        }
+        const bool released = live.release_live_tap_capture(captureId);
+        return captured && released;
+    };
+
+    CHECK(captureOneMillisecond("tap-logical-r1"));
+    Project noOp = makeLiveProject(1.0);
+    REQUIRE(live.publish_committed_snapshot(snapshot(std::move(noOp), "tap-logical-r2")));
+    CHECK(waitForActive(live, live.graph_status().request, "tap-logical-r2"));
+    CHECK(captureOneMillisecond("tap-logical-r2"));
+    CHECK(captureOneMillisecond("tap-logical-r2"));
+
+    Project valueChange = makeLiveProject(1.0);
+    findDevice(valueChange, "live.filter")->parameters["cutoff"] = 10'000.0;
+    REQUIRE(live.publish_committed_snapshot(
+        snapshot(std::move(valueChange), "tap-logical-r3")));
+    CHECK(waitForActive(live, live.graph_status().request, "tap-logical-r3"));
+    CHECK(captureOneMillisecond("tap-logical-r3"));
+    CHECK(captureOneMillisecond("tap-logical-r3"));
+
+    LiveTapCaptureRequest longRequest;
+    longRequest.sourceId = "live.voice";
+    longRequest.expectedProjectId = "live.test.project";
+    longRequest.expectedBranch = "main";
+    longRequest.expectedRevision = "tap-logical-r3";
+    longRequest.durationMs = 1'000;
+    std::uint64_t staleCaptureId = 0;
+    REQUIRE(live.begin_live_tap_capture(longRequest, staleCaptureId));
+    REQUIRE(processBlock(live, left, right));
+    Project topologyChange = makeLiveProject(1.0);
+    Device extraSynth = *findDevice(topologyChange, "live.synth");
+    extraSynth.id = "tap-unrelated-synth";
+    Track extraTrack;
+    extraTrack.id = "tap-unrelated-track";
+    extraTrack.name = "Unrelated";
+    extraTrack.kind = TrackKind::instrument;
+    extraTrack.order = 1;
+    extraTrack.outputId = "live.master";
+    extraTrack.deviceIds = {extraSynth.id};
+    topologyChange.tracks.push_back(std::move(extraTrack));
+    topologyChange.devices.push_back(std::move(extraSynth));
+    REQUIRE(live.publish_committed_snapshot(
+        snapshot(std::move(topologyChange), "tap-logical-r4")));
+    const std::uint64_t changedRequest = live.graph_status().request;
+    CHECK(waitForCompile(live));
+    CHECK(waitForActive(live, changedRequest, "tap-logical-r4"));
+    LiveTapCapturePage stalePage;
+    CHECK_FALSE(live.read_live_tap_capture(staleCaptureId, 0, 4'096, stalePage));
+    REQUIRE(live.release_live_tap_capture(staleCaptureId));
+}
+
 TEST_CASE("direct synth-only live transfer preserves exact phase through an unrelated graph edit") {
     const auto makeProject = [] {
         Project project = makeLiveProject(1.0);

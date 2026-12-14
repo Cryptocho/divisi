@@ -1154,6 +1154,7 @@ struct LiveRuntime::Impl {
         auto stored = std::make_shared<const LiveCommittedSnapshot>(std::move(snapshot));
         bool projectChanged = false;
         bool sampleRateChanged = false;
+        bool logicalRevisionChanged = false;
         bool queued = false;
         {
             std::lock_guard lock(workerMutex);
@@ -1162,13 +1163,16 @@ struct LiveRuntime::Impl {
             sampleRateChanged = latestSnapshot != nullptr &&
                 latestSnapshot->compileOptions.engine.sampleRate !=
                     stored->compileOptions.engine.sampleRate;
+            logicalRevisionChanged = latestSnapshot != nullptr &&
+                (latestSnapshot->branch != stored->branch ||
+                 latestSnapshot->revision != stored->revision);
             latestSnapshot = std::move(stored);
             queued = queueBuildLocked(std::nullopt, std::nullopt);
         }
         if (projectChanged || sampleRateChanged) stopAuditionForProjectChange();
         if (projectChanged)
             cancelTapCaptureForChange(LiveTapCaptureEndReason::projectChanged);
-        else if (sampleRateChanged)
+        else if (sampleRateChanged || logicalRevisionChanged)
             cancelTapCaptureForChange(LiveTapCaptureEndReason::revisionChanged);
         return queued;
     }
@@ -2370,7 +2374,7 @@ struct LiveRuntime::Impl {
                              LiveTapCaptureEndReason::projectChanged);
             return nullptr;
         }
-        if (graph->branch != capture->branch || graph->revision != capture->revision) {
+        if (graph->branch != capture->branch) {
             finishTapCapture(graph, *capture, LiveTapCaptureState::cancelled,
                              LiveTapCaptureEndReason::revisionChanged);
             return nullptr;
@@ -4742,7 +4746,7 @@ struct LiveRuntime::Impl {
                         requestedProbeSources.end(), request.sourceId), requestedProbeSources.end());
                 return false;
             }
-            capture->compileRequest.store(predeclared ? status.activeRequest :
+            capture->compileRequest.store(predeclared ? 0 :
                 desiredRequest.load(std::memory_order_acquire), std::memory_order_relaxed);
         }
         capture->id = ++nextTapCaptureId;

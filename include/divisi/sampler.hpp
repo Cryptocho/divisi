@@ -194,6 +194,9 @@ class DrumRack final {
 public:
     explicit DrumRack(const SamplerConfig& config = {}) noexcept : sampler_(config) {}
     [[nodiscard]] bool prepare(const SamplerConfig& config) noexcept { return sampler_.prepare(config); }
+    /// In sampler mode, exact pad keys win and other keys use the nearest mapped pad.
+    /// Drum racks remain exact-key and one-shot behavior is unchanged.
+    void setChromatic(bool enabled) noexcept { chromatic_ = enabled; }
     [[nodiscard]] bool setPad(const DrumPad& pad, SampleData data, const SamplerSlice& slice) noexcept;
     void clearPad(std::uint8_t midiKey) noexcept;
     [[nodiscard]] bool hasPad(std::uint8_t midiKey) const noexcept;
@@ -240,6 +243,7 @@ private:
     struct PadBinding { DrumPad pad{}; bool valid{}; };
     Sampler sampler_{};
     std::array<PadBinding, kDrumRackKeys> pads_{};
+    bool chromatic_{};
 };
 
 [[nodiscard]] std::span<const ParamSpec> samplerParameterSpecs() noexcept;

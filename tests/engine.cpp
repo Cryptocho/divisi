@@ -579,6 +579,73 @@ TEST_CASE("A05: envelope octave modulation is accurate and leaves Sub/gain autom
     CHECK(std::abs(sendEngine->parameter_target(sendCutoff) - 12'000.0 * std::exp2(-3.0 * sendEnvelope)) < 1.0);
 }
 
+TEST_CASE("Engine sampler maps one PCM pad across keys and releases nonlooping notes") {
+    Project project;
+    project.id = "engine.test.single-sampler";
+    project.name = "single-sample chromatic regression";
+    project.sampleRate = 48'000;
+    project.tempoMap = {{MusicalTime{0, 1}, 120.0, {}}};
+    Track master;
+    master.id = "single.master";
+    master.kind = TrackKind::master;
+    master.order = 100;
+    Track samplerTrack;
+    samplerTrack.id = "single.sampler.track";
+    samplerTrack.kind = TrackKind::instrument;
+    samplerTrack.order = 0;
+    samplerTrack.outputId = master.id;
+    samplerTrack.deviceIds = {"single.sampler"};
+    project.tracks = {master, samplerTrack};
+
+    std::vector<Stereo> pcm(120'000, Stereo{0.5F, 0.5F});
+    project.assets.push_back({"single.sample.asset", "single-hash", "audio/wav", "memory:single",
+                              48'000, 2, pcm.size(), {}});
+    const AudioAssetView asset{"single.sample.asset", pcm.data(), pcm.size(), 48'000};
+    Device sampler;
+    sampler.id = "single.sampler";
+    sampler.kind = "sampler";
+    sampler.assetIds = {"single.sample.asset"};
+    SamplePad pad;
+    pad.id = "single.pad";
+    pad.key = 60;
+    pad.assetId = "single.sample.asset";
+    pad.endFrame = pcm.size();
+    pad.rootKey = 60;
+    pad.releaseMs = 5.0;
+    sampler.pads.push_back(pad);
+    project.devices.push_back(sampler);
+
+    Pattern pattern;
+    pattern.id = "single.pattern";
+    pattern.loopDuration = MusicalTime{4, 1};
+    pattern.notes = {
+        makeNote("single.note.root", MusicalTime{0, 1}, MusicalTime{1, 1}, 60),
+        makeNote("single.note.neighbor", MusicalTime{2, 1}, MusicalTime{1, 1}, 61),
+    };
+    project.patterns.push_back(pattern);
+    Clip clip;
+    clip.id = "single.clip";
+    clip.trackId = samplerTrack.id;
+    clip.length = MusicalTime{4, 1};
+    clip.patternId = pattern.id;
+    project.clips.push_back(clip);
+
+    EngineCompileOptions options;
+    options.assets = std::span<const AudioAssetView>(&asset, 1);
+    EngineConfig config;
+    config.maxFrames = 512;
+    std::string error;
+    auto engine = Engine::compile(project, config, options, &error);
+    REQUIRE_MESSAGE(engine != nullptr, error);
+    const auto output = render(*engine, 73'000, config.maxFrames);
+    CHECK(output[0].l == doctest::Approx(0.5F));
+    CHECK(output[24'000].l > 0.0F); // scheduled note-off begins the release tail
+    CHECK(output[24'300].l == 0.0F);
+    CHECK(output[48'000].l == doctest::Approx(0.5F)); // unmapped adjacent key uses the sole pad
+    CHECK(output[72'000].l > 0.0F);
+    CHECK(output[72'300].l == 0.0F);
+}
+
 TEST_CASE("A11: seek with crossing note and reverb tail matches full-render crop") {
     constexpr double bpm = 127.0;
     Project project = makeSynthProject(bpm,

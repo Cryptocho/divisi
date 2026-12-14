@@ -581,12 +581,26 @@ void DrumRack::noteOn(NoteToken token, std::uint8_t midiKey, float velocity) noe
 
 void DrumRack::noteOn(std::uint8_t midiChannel, NoteToken token,
                       std::uint8_t midiKey, float velocity) noexcept {
-    if (midiChannel >= kSamplerMidiChannels) return;
-    const PadBinding& binding = pads_[midiKey];
-    if (!binding.valid) return;
-    sampler_.choke(binding.pad.chokeGroup, midiKey);
-    sampler_.noteOnRouted(midiChannel, token, midiKey, velocity, binding.pad.sliceIndex,
-                          binding.pad.chokeGroup, binding.pad.outputIndex, binding.pad.oneShot);
+    if (midiChannel >= kSamplerMidiChannels ||
+        static_cast<std::size_t>(midiKey) >= pads_.size()) return;
+    const PadBinding* binding = pads_[midiKey].valid ? &pads_[midiKey] : nullptr;
+    if (binding == nullptr && chromatic_) {
+        std::uint16_t bestDistance = std::numeric_limits<std::uint16_t>::max();
+        for (std::size_t key = 0; key < pads_.size(); ++key) {
+            if (!pads_[key].valid) continue;
+            const std::uint16_t distance = static_cast<std::uint16_t>(
+                key > midiKey ? key - midiKey : midiKey - key);
+            if (distance < bestDistance) {
+                bestDistance = distance;
+                binding = &pads_[key];
+            }
+        }
+    }
+    if (binding == nullptr) return;
+    if (!chromatic_) sampler_.choke(binding->pad.chokeGroup, midiKey);
+    sampler_.noteOnRouted(midiChannel, token, midiKey, velocity, binding->pad.sliceIndex,
+                          binding->pad.chokeGroup, binding->pad.outputIndex,
+                          binding->pad.oneShot && !chromatic_);
 }
 
 void DrumRack::render(Stereo* chainOutput, std::span<Stereo*> independentOutputs,
@@ -609,6 +623,7 @@ void DrumRack::copy_state_from(const DrumRack& other) noexcept {
         sampler_.maxVoices() != other.sampler_.maxVoices()) return;
     sampler_.copy_state_from(other.sampler_);
     pads_ = other.pads_;
+    chromatic_ = other.chromatic_;
 }
 
 std::span<const ParamSpec> samplerParameterSpecs() noexcept {

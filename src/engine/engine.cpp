@@ -1377,6 +1377,7 @@ bool Engine::Impl::buildSamplerDevice(
     runtime.laneOutput.assign(runtime.laneTargetTracks.size(), Stereo{});
 
     DrumRack rack{SamplerConfig{config.sampleRate, 16}};
+    rack.setChromatic(model.kind == "sampler");
     if (!rack.prepare(SamplerConfig{config.sampleRate, 16})) {
         error = "failed to prepare sampler device: " + model.id;
         return false;
@@ -1417,7 +1418,7 @@ bool Engine::Impl::buildSamplerDevice(
         drumPad.chokeGroup = pad.chokeGroup.empty() ? 0 : chokeId.at(pad.chokeGroup);
         drumPad.outputIndex = pad.outputTrackId.empty() ? kDrumChainOutput : laneIndex.at(pad.outputTrackId);
         drumPad.sliceIndex = static_cast<std::uint16_t>(index);
-        drumPad.oneShot = !pad.loop;
+        drumPad.oneShot = model.kind == "drums" && !pad.loop;
         if (!rack.setPad(drumPad, SampleData{view.samples, view.frames, view.sampleRate}, slice)) {
             error = "failed to bind sampler pad: " + model.id + "/" + pad.id;
             return false;

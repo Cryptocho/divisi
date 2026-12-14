@@ -329,3 +329,64 @@ TEST_CASE("drum rack forwards channel-specific note and pedal events") {
     rack.allNotesOff(4, true);
     CHECK(rack.inspect().activeVoices == 0);
 }
+
+TEST_CASE("sampler pads play chromatically with exact-key priority, tuning, routing and release") {
+    std::array<Stereo, 2'048> samples{};
+    samples.fill({0.5F, 0.5F});
+    SamplerSlice slice = fullSlice(samples.size());
+    slice.rootKey = 60;
+    slice.tuningCents = 100.0F;
+    slice.releaseMs = 1.0F;
+
+    DrumRack sampler({48'000.0, 4});
+    sampler.setChromatic(true);
+    const DrumPad routedPad{60, 0, 1, 0, true};
+    REQUIRE(sampler.setPad(routedPad, {samples.data(), samples.size(), 48'000}, slice));
+    sampler.noteOn(0, 101, 61, 1.0F); // unmapped key selects the sole sample
+    std::array<Stereo, 2> lanes{};
+    sampler.renderSample(lanes);
+    CHECK(near(lanes[0].l, 0.0F));
+    CHECK(near(lanes[1].l, 0.5F));
+    CHECK(sampler.inspectVoice(0).sliceIndex == 0);
+    CHECK(sampler.inspectVoice(0).outputIndex == 1);
+    CHECK(sampler.inspectVoice(0).sourcePosition == doctest::Approx(std::exp2(2.0 / 12.0)));
+    sampler.noteOn(0, 102, 62, 1.0F);
+    CHECK(sampler.inspect().activeVoices == 2);
+    CHECK(sampler.inspectVoice(1).token == 102);
+    sampler.noteOff(101, 0);
+    sampler.noteOff(102, 0);
+    CHECK(sampler.inspectVoice(0).stage == SamplerEnvelopeStage::release);
+    CHECK(sampler.inspect().releasingVoices == 2);
+    for (int frame = 0; frame < 48; ++frame) {
+        lanes.fill({});
+        sampler.renderSample(lanes);
+    }
+    CHECK(sampler.inspect().activeVoices == 0);
+
+    // Exact key mappings win; unmapped keys choose the nearest anchor, lower key on ties.
+    DrumRack multi({48'000.0, 4});
+    multi.setChromatic(true);
+    SamplerSlice lowSlice = fullSlice(samples.size());
+    SamplerSlice highSlice = lowSlice;
+    highSlice.startFrame = 16;
+    highSlice.endFrame = 512;
+    REQUIRE(multi.setPad({36, 0, 0, 0, false},
+                         {samples.data(), samples.size(), 48'000}, lowSlice));
+    REQUIRE(multi.setPad({60, 0, 0, 1, false},
+                         {samples.data(), samples.size(), 48'000}, highSlice));
+    multi.noteOn(0, 201, 48, 1.0F);
+    multi.noteOn(0, 202, 60, 1.0F);
+    CHECK(multi.inspectVoice(0).sliceIndex == 0);
+    CHECK(multi.inspectVoice(1).sliceIndex == 1);
+    CHECK(multi.inspectVoice(1).sourcePosition == doctest::Approx(16.0));
+    multi.noteOn(0, 203, 200, 1.0F);
+    CHECK(multi.inspect().activeVoices == 2);
+
+    DrumRack drums({48'000.0, 2});
+    REQUIRE(drums.setPad({60, 0, 0, 0, true},
+                         {samples.data(), samples.size(), 48'000}, slice));
+    drums.noteOn(0, 301, 60, 1.0F);
+    drums.noteOff(301, 0);
+    CHECK(drums.inspect().activeVoices == 1);
+    CHECK(drums.inspectVoice(0).stage == SamplerEnvelopeStage::sustain);
+}

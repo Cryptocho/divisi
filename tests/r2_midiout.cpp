@@ -374,6 +374,9 @@ TEST_CASE("R2 SMF chase resets controller state before the first cropped note") 
         cc("cc.stale", MusicalTime{0}, 1, 7, 11),
         bend("bend.stale", MusicalTime{0}, 1, 0x2345),
         bend("bend.other-channel", MusicalTime{0}, 2, 0x1234),
+        cc("rpn.msb", MusicalTime{0}, 1, 101, 0),
+        cc("rpn.lsb", MusicalTime{0}, 1, 100, 0),
+        cc("rpn.data-entry", MusicalTime{0}, 1, 6, 12),
         cc("cc.reset", MusicalTime{1}, 1, 121, 0),
         cc("cc.after-reset", MusicalTime{3, 2}, 1, 7, 33),
     };
@@ -391,10 +394,102 @@ TEST_CASE("R2 SMF chase resets controller state before the first cropped note") 
     REQUIRE(cropped.tracks.size() == 2);
     const std::vector<MidiEvent> expected{
         {0, 0xe2, 0x34, 0x24},
+        {0, 0xb1, 101, 0},
+        {0, 0xb1, 100, 0},
+        {0, 0xb1, 6, 12},
         {0, 0xb1, 121, 0},
         {0, 0xb1, 7, 33},
         {0, 0x91, 60, 127},
         {960, 0x81, 60, 0},
     };
     CHECK(cropped.tracks[1].events == expected);
+}
+
+TEST_CASE("R2 SMF preserves ordered RPN and NRPN streams across cropped windows") {
+    TemporaryDirectory directory;
+    Project project;
+    project.id = "r2.midiout.parameter-stream";
+    project.name = "R2 MIDI parameter stream";
+    project.revisionId = "r2.midiout.parameter-stream.revision";
+    project.sampleRate = 48'000;
+    project.tempoMap = {{MusicalTime{0}, 120.0, {}}};
+    project.timeSignatureMap = {{MusicalTime{0}, 4, 4, {}}};
+
+    Track instrument;
+    instrument.id = "track.parameters";
+    instrument.name = "Parameter stream";
+    instrument.kind = TrackKind::instrument;
+    instrument.order = 0;
+    Track master;
+    master.id = "track.parameters.master";
+    master.kind = TrackKind::master;
+    master.order = 1;
+    project.tracks = {instrument, master};
+
+    Pattern pattern;
+    pattern.id = "pattern.parameter-stream";
+    pattern.loopDuration = MusicalTime{4};
+    pattern.midiControls = {
+        cc("rpn-select-msb", MusicalTime{0}, 1, 101, 0),
+        cc("rpn-select-lsb", MusicalTime{0}, 1, 100, 0),
+        cc("rpn-data-entry", MusicalTime{0}, 1, 6, 12),
+        cc("rpn-null-msb", MusicalTime{0}, 1, 101, 127),
+        cc("rpn-null-lsb", MusicalTime{0}, 1, 100, 127),
+        cc("ordinary-old", MusicalTime{1, 4}, 1, 7, 10),
+        cc("nrpn-select-msb", MusicalTime{1, 2}, 2, 99, 1),
+        cc("nrpn-select-lsb", MusicalTime{1, 2}, 2, 98, 2),
+        cc("nrpn-data-entry", MusicalTime{1, 2}, 2, 6, 55),
+        cc("nrpn-increment", MusicalTime{1, 2}, 2, 96, 1),
+        cc("nrpn-decrement", MusicalTime{1, 2}, 2, 97, 1),
+        cc("ordinary-current", MusicalTime{3, 4}, 1, 7, 20),
+        cc("nrpn-ch1-select-msb", MusicalTime{1}, 1, 99, 1),
+        cc("nrpn-ch1-select-lsb", MusicalTime{1}, 1, 98, 2),
+        cc("nrpn-ch1-data-msb", MusicalTime{1}, 1, 6, 7),
+        cc("nrpn-ch1-data-lsb", MusicalTime{1}, 1, 38, 8),
+        cc("nrpn-ch1-increment", MusicalTime{1}, 1, 96, 1),
+        cc("nrpn-ch1-decrement", MusicalTime{1}, 1, 97, 1),
+        cc("nrpn-null-msb", MusicalTime{3, 2}, 1, 99, 127),
+        cc("nrpn-null-lsb", MusicalTime{3, 2}, 1, 98, 127),
+        bend("bend-at-window-start", MusicalTime{2}, 1, 0x2345),
+    };
+    project.patterns.push_back(pattern);
+    Clip clip;
+    clip.id = "clip.parameter-stream";
+    clip.trackId = instrument.id;
+    clip.length = MusicalTime{4};
+    clip.patternId = pattern.id;
+    project.clips.push_back(clip);
+
+    const ParsedMidi full = export_and_parse(
+        project, directory.path(), "parameter-full", 0, 4, {"track.parameters"});
+    REQUIRE(full.tracks.size() == 2);
+    const std::vector<MidiEvent> expectedFull{
+        {0, 0xb1, 101, 0}, {0, 0xb1, 100, 0}, {0, 0xb1, 6, 12},
+        {0, 0xb1, 101, 127}, {0, 0xb1, 100, 127},
+        {240, 0xb1, 7, 10},
+        {480, 0xb2, 99, 1}, {480, 0xb2, 98, 2}, {480, 0xb2, 6, 55},
+        {480, 0xb2, 96, 1}, {480, 0xb2, 97, 1},
+        {720, 0xb1, 7, 20},
+        {960, 0xb1, 99, 1}, {960, 0xb1, 98, 2}, {960, 0xb1, 6, 7},
+        {960, 0xb1, 38, 8}, {960, 0xb1, 96, 1}, {960, 0xb1, 97, 1},
+        {1'440, 0xb1, 99, 127}, {1'440, 0xb1, 98, 127},
+        {1'920, 0xe1, 0x45, 0x46},
+    };
+    CHECK(full.tracks[1].events == expectedFull);
+
+    const ParsedMidi cropped = export_and_parse(
+        project, directory.path(), "parameter-crop", 2, 3, {"track.parameters"});
+    REQUIRE(cropped.tracks.size() == 2);
+    const std::vector<MidiEvent> expectedCropped{
+        {0, 0xb1, 101, 0}, {0, 0xb1, 100, 0}, {0, 0xb1, 6, 12},
+        {0, 0xb1, 101, 127}, {0, 0xb1, 100, 127},
+        {0, 0xb2, 99, 1}, {0, 0xb2, 98, 2}, {0, 0xb2, 6, 55},
+        {0, 0xb2, 96, 1}, {0, 0xb2, 97, 1},
+        {0, 0xb1, 7, 20},
+        {0, 0xb1, 99, 1}, {0, 0xb1, 98, 2}, {0, 0xb1, 6, 7},
+        {0, 0xb1, 38, 8}, {0, 0xb1, 96, 1}, {0, 0xb1, 97, 1},
+        {0, 0xb1, 99, 127}, {0, 0xb1, 98, 127},
+        {0, 0xe1, 0x45, 0x46},
+    };
+    CHECK(cropped.tracks[1].events == expectedCropped);
 }

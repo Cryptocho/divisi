@@ -639,8 +639,38 @@ void append_meta(SmfEvent& event, std::uint8_t type, std::span<const std::uint8_
         std::uint64_t frame{};
         std::size_t sourceOrder{};
     };
+    struct ChasedOperation {
+        std::size_t trackIndex{};
+        std::uint64_t frame{};
+        std::size_t sourceOrder{};
+        std::uint8_t channel{};
+        std::uint8_t controller{};
+        std::uint16_t value{};
+    };
+
     std::map<ControlKey, ControlValue> chasedControls;
     std::vector<std::vector<SmfEvent>> controlEvents(tracks.size());
+    std::vector<ChasedOperation> chasedParameterStream;
+    const auto pendingChaseEventCount = [&] {
+        return static_cast<std::uint64_t>(chasedControls.size()) +
+               static_cast<std::uint64_t>(chasedParameterStream.size());
+    };
+    const auto ensureChaseCapacity = [&] {
+        if (eventCount >= kMaxMidiEvents ||
+            pendingChaseEventCount() >= kMaxMidiEvents - eventCount) {
+            throw std::length_error("arranged MIDI export exceeded the event limit");
+        }
+    };
+    const auto isParameterStreamController = [](std::uint8_t controller) {
+        switch (controller) {
+        case 6U: case 38U: case 96U: case 97U:
+        case 98U: case 99U: case 100U: case 101U:
+            return true;
+        default:
+            return false;
+        }
+    };
+
     for (std::size_t controlOrder = 0; controlOrder < schedule.midiControls.size(); ++controlOrder) {
         const ScheduledMidiControl& control = schedule.midiControls[controlOrder];
         if (stopToken.stop_requested()) throw std::runtime_error("MIDI export cancelled");
@@ -658,6 +688,8 @@ void append_meta(SmfEvent& event, std::uint8_t type, std::span<const std::uint8_
         const auto kind = static_cast<std::uint8_t>(control.kind);
         const ControlKey key{track->second, kind, control.channel, control.controller};
         if (control.frame < plan.startFrame) {
+            const bool isChasedOperation = isControlChange &&
+                (control.controller == 121U || isParameterStreamController(control.controller));
             if (isControlChange && control.controller == 121U) {
                 for (auto state = chasedControls.begin(); state != chasedControls.end();) {
                     if (std::get<0>(state->first) == track->second &&
@@ -668,12 +700,20 @@ void append_meta(SmfEvent& event, std::uint8_t type, std::span<const std::uint8_
                     }
                 }
             }
-            auto [state, inserted] = chasedControls.try_emplace(
-                key, ControlValue{control.value, control.frame, controlOrder});
-            if (inserted && chasedControls.size() > kMaxMidiEvents - eventCount) {
-                throw std::length_error("arranged MIDI export exceeded the event limit");
+            if (isChasedOperation) {
+                ensureChaseCapacity();
+                chasedParameterStream.push_back({track->second, control.frame, controlOrder,
+                    control.channel, control.controller, control.value});
+            } else {
+                auto state = chasedControls.find(key);
+                if (state == chasedControls.end()) {
+                    ensureChaseCapacity();
+                    state = chasedControls.emplace(
+                        key, ControlValue{control.value, control.frame, controlOrder}).first;
+                } else {
+                    state->second = {control.value, control.frame, controlOrder};
+                }
             }
-            state->second = {control.value, control.frame, controlOrder};
             continue;
         }
 
@@ -694,21 +734,30 @@ void append_meta(SmfEvent& event, std::uint8_t type, std::span<const std::uint8_
                 static_cast<std::uint8_t>((control.value >> 7U) & 0x7fU)};
         }
         controlEvents[track->second].push_back(std::move(event));
-        if (++eventCount > kMaxMidiEvents) {
+        ++eventCount;
+        if (eventCount > kMaxMidiEvents ||
+            pendingChaseEventCount() > kMaxMidiEvents - eventCount) {
             throw std::length_error("arranged MIDI export exceeded the event limit");
         }
     }
-    using ChasedEntry = std::pair<const ControlKey, ControlValue>;
-    std::vector<const ChasedEntry*> chaseEvents;
-    chaseEvents.reserve(chasedControls.size());
-    for (const auto& entry : chasedControls) chaseEvents.push_back(&entry);
-    std::sort(chaseEvents.begin(), chaseEvents.end(), [](const ChasedEntry* a, const ChasedEntry* b) {
-        return std::tie(a->second.frame, a->second.sourceOrder) <
-               std::tie(b->second.frame, b->second.sourceOrder);
-    });
-    for (const ChasedEntry* entry : chaseEvents) {
-        const auto& key = entry->first;
-        const ControlValue& control = entry->second;
+    struct ChasedSmfEvent {
+        std::uint64_t frame{};
+        std::size_t sourceOrder{};
+        std::size_t trackIndex{};
+        SmfEvent event;
+    };
+    std::vector<ChasedSmfEvent> chaseEvents;
+    chaseEvents.reserve(static_cast<std::size_t>(pendingChaseEventCount()));
+    for (const ChasedOperation& operation : chasedParameterStream) {
+        SmfEvent event;
+        event.tick = 0;
+        event.priority = 1U;
+        event.bytes = {static_cast<std::uint8_t>(0xb0U | operation.channel),
+                       operation.controller, static_cast<std::uint8_t>(operation.value)};
+        chaseEvents.push_back({operation.frame, operation.sourceOrder, operation.trackIndex,
+                               std::move(event)});
+    }
+    for (const auto& [key, control] : chasedControls) {
         SmfEvent event;
         event.tick = 0;
         event.priority = 1U;
@@ -723,10 +772,16 @@ void append_meta(SmfEvent& event, std::uint8_t type, std::span<const std::uint8_
                            static_cast<std::uint8_t>(control.value & 0x7fU),
                            static_cast<std::uint8_t>((control.value >> 7U) & 0x7fU)};
         }
-        noteEvents[std::get<0>(key)].push_back(std::move(event));
-        if (++eventCount > kMaxMidiEvents) {
-            throw std::length_error("arranged MIDI export exceeded the event limit");
-        }
+        chaseEvents.push_back({control.frame, control.sourceOrder, std::get<0>(key),
+                               std::move(event)});
+    }
+    std::stable_sort(chaseEvents.begin(), chaseEvents.end(),
+        [](const ChasedSmfEvent& a, const ChasedSmfEvent& b) {
+            return std::tie(a.frame, a.sourceOrder, a.trackIndex) <
+                   std::tie(b.frame, b.sourceOrder, b.trackIndex);
+        });
+    for (ChasedSmfEvent& chased : chaseEvents) {
+        noteEvents[chased.trackIndex].push_back(std::move(chased.event));
     }
     for (std::size_t i = 0; i < controlEvents.size(); ++i) {
         auto& events = controlEvents[i];

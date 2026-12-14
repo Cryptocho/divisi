@@ -6,6 +6,7 @@ import "Style.js" as S
 Rectangle {
     id: root
     required property var studio
+    required property var shortcutsModel
     required property var tracks
     required property var trackColors
     required property var track
@@ -53,7 +54,8 @@ Rectangle {
         Pad {
             objectName: 'source.import'; icon: 'wave'; label: root.width > 225 ? '导入音频' : '导入'
             width: Math.max(68,root.width - 17 - (root.width > 225 ? 149 : 90))
-            hint: '导入音频片段    Ctrl+I'; onClicked: root.actions.present('audio')
+            hint: '导入音频片段    ' + root.shortcutsModel.formatSequence(root.shortcutsModel.sequenceFor('project.audio'))
+            onClicked: root.actions.present('audio')
         }
         Pad {
             objectName: 'source.reference'; icon: 'scope'; label: root.width > 225 ? '参考' : ''

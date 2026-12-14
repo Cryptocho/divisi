@@ -8,7 +8,16 @@ import "../timeline" as Timeline
 Window {
     id: win
     required property var studio
-    title: (studio.projectName || 'Divisi') + (studio.dirty ? ' *' : '') + ' — Divisi'
+    readonly property bool blind: !!studio.review.blind
+    readonly property bool monitoring: !!studio.review.monitorActive
+    readonly property string algorithmProblem: {
+        const raw = blind ? '' : studio.errorText || ''
+        if (!raw.startsWith('unsupported_device_algorithm_version:')) return ''
+        const match = /^unsupported_device_algorithm_version: device '([\s\S]*?)' \(kind '[^']*'\) requested=(\d+) supported=(\d+)/.exec(raw)
+        const device = match ? match[1].replace(/\s+/g,' ') + ' 需要 v' + match[2] + '，当前支持 v' + match[3] : '版本不兼容'
+        return '缺少设备算法：' + device + '。请升级软件或替换设备。'
+    }
+    title: blind ? '盲听 — Divisi' : (studio.projectName || 'Divisi') + (studio.dirty ? ' *' : '') + ' — Divisi'
     // Use the current screen only; virtual desktop width can span several monitors.
     Component.onCompleted: {
         displayMenu.loadSettings()
@@ -28,8 +37,56 @@ Window {
     readonly property string patternId: clip?.pattern_id || ''
     onPatternIdChanged: independent = false
     readonly property bool typing: !!activeFocusItem && 'inputMethodComposing' in activeFocusItem
-    readonly property bool shortcuts: !typing && !confirm.visible && !sources.modal && !displayMenu.visible && !production.keyboardActive
-    readonly property bool extendedDock: ['audio','routing','automation','performance','delivery'].includes(editor)
+    readonly property bool shortcuts: !typing && !blind && !keymap.blockShortcuts && !confirm.visible
+        && !sources.modal && !displayMenu.visible && !production.keyboardActive
+    readonly property bool reviewEditor: ['analysis','compare','access'].includes(editor)
+    readonly property bool extendedDock: reviewEditor || ['audio','routing','automation','performance','delivery'].includes(editor)
+    ShortcutEditor {
+        id: keymap
+        actions: defaults
+        densityScale: win.densityScale
+    }
+    function hint(label,id) {
+        const keys = keymap.sequenceFor(id)
+        return keys ? label + '    ' + keymap.formatSequence(keys) : label
+    }
+    property string followingId: ''
+    property string followingName: ''
+    property real followedSequence: -1
+    property bool applyingFocus: false
+    function stopFollowing() {
+        if (!followingId) return
+        followingId = ''; followingName = ''; followedSequence = -1
+    }
+    function updateFocus() {
+        if (!followingId) return
+        const p = studio.access.presenters.find(item => item.id === followingId)
+        if (blind || !rail.eligible(p) || p.sequence < followedSequence) { stopFollowing(); return }
+        if (p.sequence === followedSequence) return
+        followingName = (p.label || '').replace(/\s+/g,' '); followedSequence = p.sequence
+        applyingFocus = true
+        try {
+            arrange.visibleStartQuarterNotes = p.startQN
+            arrange.pixelsPerQuarter = S.clamp(arrange.width / (p.endQN-p.startQN),4,1024)
+        } finally { applyingFocus = false }
+    }
+    function setViewport(start,scale) {
+        if (blind) return
+        stopFollowing()
+        if (Number.isFinite(scale) && scale > 0) arrange.pixelsPerQuarter = S.clamp(scale*textScale,4,1024)
+        if (Number.isFinite(start)) arrange.visibleStartQuarterNotes = Math.max(0,start)
+    }
+    Connections {
+        target: win.studio.access
+        function onChanged() { win.updateFocus() }
+    }
+    onBlindChanged: {
+        if (!blind) return
+        stopFollowing()
+        desk.ToolTip.toolTip.hide()
+        keymap.close(); displayMenu.close(); confirm.close()
+        reviewPane.forceActiveFocus()
+    }
     property real productionRatio: 0.54
     property real instrumentRatio: 0.56
     Core.Settings {
@@ -85,6 +142,7 @@ Window {
     readonly property bool wide: desk.width >= 1320
     readonly property int top: desk.height < 760 ? 52 : Math.round(60 * densityScale)
     function setWorkspace(index) {
+        if (blind) return
         workspace = index
         collapsed = false
         if (index === 1) {
@@ -94,11 +152,17 @@ Window {
                                || (studio.project.clips || []).find(c => c.pattern_id)
                 if (candidate) studio.selectClip(candidate.id)
             }
+        } else if (index >= 4) {
+            editor = index === 4 ? 'analysis' : 'compare'
+            collaboration = index === 5 && !body.floatingRail
         } else editor = index === 3 ? 'mix' : 'rack'
     }
     function showDock(mode, trackId) {
+        if (blind) return
         if (trackId && trackId !== studio.selectedTrackId) studio.selectTrack(trackId)
-        collapsed = false; workspace = 0
+        collapsed = false
+        workspace = mode === 'analysis' ? 4 : mode === 'access' || mode === 'compare' ? 5 : 0
+        if (body.floatingRail && workspace >= 4) collaboration = false
         if (mode === 'piano') {
             if (!pattern) {
                 const candidate = (studio.project.clips || []).find(c => c.track_id === studio.selectedTrackId && c.pattern_id)
@@ -125,7 +189,7 @@ Window {
     function chooseDevice(trackId,deviceId) {
         studio.selectTrack(trackId)
         editor = 'rack'; collapsed = false
-        if (workspace === 1 || workspace === 3) workspace = 0
+        if (workspace !== 2) workspace = 0
         rack.choose(deviceId)
     }
     function scrollTo(value) { arrange.scrollY = S.clamp(Math.round(value),0,upper.maximum) * textScale }
@@ -134,6 +198,8 @@ Window {
         confirm.ask(label + '？', () => studio.dispatchBatch([operation],label,head,branch))
     }
     function trigger(action) {
+        if (blind) return
+        if (action === 'shortcuts') { keymap.open(); return }
         if (action === 'save' && studio.projectPath) studio.saveProject()
         else if (action === 'new') confirm.ask('新建空白工程？', () => studio.newProject())
         else if (action === 'demo') confirm.ask('打开示例工程？', () => studio.loadDemo())
@@ -154,7 +220,7 @@ Window {
         if (notesTarget) piano.deleteSelection()
         else arrange.deleteSelection()
     }
-    function zoom(factor) { if (notesTarget) piano.zoom(factor); else arrange.zoom(factor) }
+    function zoom(factor) { stopFollowing(); if (notesTarget) piano.zoom(factor); else arrange.zoom(factor) }
     function showBrowser(enabled) {
         if (enabled && upper.width < 830) collaboration = false
         browser = enabled
@@ -184,6 +250,9 @@ Window {
     }
     Connections {
         target: win.studio
+        function onRevisionChanged() { win.stopFollowing() }
+        function onProjectAboutToBeReplaced() { win.stopFollowing() }
+        function onProjectEpochChanged() { win.stopFollowing() }
         function onSelectionChanged() {
             if (win.compose && !win.pattern && win.track) { win.editor = 'rack'; win.workspace = 0 }
         }
@@ -191,44 +260,48 @@ Window {
     Transport {
         parent: desk
         id: transport
+        visible: !win.blind; shortcutsModel: keymap; monitoring: win.monitoring
+        unsupportedAlgorithm: !!win.algorithmProblem
         studio: win.studio; width: parent.width; height: win.top
         onFileAction: action => win.trigger(action)
     }
     Rectangle {
         id: toolbar
+        visible: !win.blind
         parent: desk
         y: transport.height + 1; width: parent.width; height: Math.round(40 * win.densityScale); color: '#1e2228'
         Row {
             id: views
             x: 8; anchors.verticalCenter: parent.verticalCenter; spacing: desk.width < 840 ? 1 : 3
             Pad {
-                icon: 'browser'; checked: library.visible; flat: true; hint: '素材浏览器    B'
+                icon: 'browser'; checked: library.visible; flat: true; hint: win.hint('素材浏览器',objectName)
                 objectName: 'sidebar.browser'
                 onClicked: win.showBrowser(!library.visible)
             }
             Separator {}
             Repeater {
-                model: [['arrange','编曲'], ['piano','作曲'], ['rack','音色'], ['mix','混音']]
+                model: [['arrange','编曲'],['piano','作曲'],['rack','音色'],['mix','混音'],['analyze','分析'],['studio','协作室']]
                 delegate: Pad {
                     required property int index
                     required property var modelData
-                    icon: modelData[0]; label: desk.width < 900 ? '' : modelData[1]; checked: win.workspace === index; flat: true
+                    icon: modelData[0]; label: desk.width < 1150 ? '' : modelData[1]; checked: win.workspace === index; flat: true
+                    accent: index === 5 ? S.lilac : S.amber
                     objectName: 'workspace.' + icon
-                    hint: modelData[1] + '工作区    F' + (index + 1)
+                    hint: win.hint(modelData[1] + '工作区',objectName)
                     onClicked: win.setWorkspace(index)
                 }
             }
             Separator {}
-            Pad { icon: 'pointer'; hint: '选择    V'; checked: win.tool === 'select'; flat: true; onClicked: win.tool = 'select' }
-            Pad { icon: 'pen'; hint: '绘制    D'; checked: win.tool === 'draw'; flat: true; onClicked: win.tool = 'draw' }
-            Pad { icon: 'snap'; hint: '吸附网格    G'; checked: win.magnet; flat: true; onClicked: win.magnet = !win.magnet }
+            Pad { icon: 'pointer'; hint: win.hint('选择','tool.select'); checked: win.tool === 'select'; flat: true; onClicked: win.tool = 'select' }
+            Pad { icon: 'pen'; hint: win.hint('绘制','tool.draw'); checked: win.tool === 'draw'; flat: true; onClicked: win.tool = 'draw' }
+            Pad { icon: 'snap'; hint: win.hint('吸附网格','tool.snap'); checked: win.magnet; flat: true; onClicked: win.magnet = !win.magnet }
             Pad {
                 label: '1/' + win.grid; width: 54; hint: '切换网格精度'; pixels: 12
                 onClicked: { win.grid = win.grid === 64 ? 1 : win.grid * 2; win.magnet = true }
             }
-            Separator {}
-            Pad { icon: 'copy'; flat: true; enabled: win.hasSelection; hint: '复制所选    Ctrl+D'; onClicked: win.duplicate() }
-            Pad { icon: 'delete'; flat: true; enabled: win.hasSelection; hint: '删除所选    Delete'; onClicked: win.remove() }
+            Separator { visible: desk.width >= 875 }
+            Pad { icon: 'copy'; visible: desk.width >= 875; flat: true; enabled: win.hasSelection; hint: win.hint('复制所选','edit.duplicate'); onClicked: win.duplicate() }
+            Pad { icon: 'delete'; visible: desk.width >= 875; flat: true; enabled: win.hasSelection; hint: win.hint('删除所选','edit.delete'); onClicked: win.remove() }
             Separator {}
             Pad { icon: 'minus'; flat: true; hint: '缩小时间线'; onClicked: win.zoom(0.8) }
             Pad { icon: 'plus'; flat: true; hint: '放大时间线'; onClicked: win.zoom(1.25) }
@@ -238,19 +311,83 @@ Window {
             spacing: desk.width < 990 ? 3 : 6
             Row {
                 id: loopRange
+                enabled: !win.monitoring
                 readonly property bool narrow: desk.width < 990
                 spacing: narrow ? 1 : 4
+                // Combine rapid edits against the last requested pair even if
+                // Studio has not echoed the first endpoint yet.
+                property var pendingRange: null
+                function frameAt(qn) {
+                    const rate = win.studio.project.sample_rate || 48000
+                    let cursor = 0, frames = 0, bpm = 120
+                    for (const point of win.studio.project.tempo_map || []) {
+                        const at = S.time(point.at)
+                        if (at >= qn) break
+                        frames += (at - cursor) * 60 * rate / bpm
+                        cursor = at; bpm = point.bpm
+                    }
+                    return Math.round(frames + (qn - cursor) * 60 * rate / bpm)
+                }
+                function setBar(text, first) {
+                    if (!enabled || win.blind) return
+                    const bar = Number(text)
+                    if (!/^\+?\d+(?:\.\d*)?$/.test(text) || !Number.isFinite(bar) || bar < 1) {
+                        rangeTip.show('请输入不小于 1 的小节位置，可用小数。',3200)
+                        return
+                    }
+                    if (!first && bar === 1) {
+                        rangeTip.show('终点不含该小节，必须晚于第 1 小节。',3200)
+                        return
+                    }
+                    let start = pendingRange?.start ?? win.studio.loopStartQuarterNotes
+                    let end = pendingRange?.end ?? win.studio.loopEndQuarterNotes
+                    const length = end > start ? end - start : 4
+                    if (first) {
+                        start = (bar - 1) * 4
+                        if (start >= end) end = start + length
+                    } else {
+                        end = (bar - 1) * 4
+                        if (end <= start) start = Math.max(0,end - length)
+                    }
+                    const a = frameAt(start), b = frameAt(end)
+                    if (!Number.isSafeInteger(a) || !Number.isSafeInteger(b) || start < 0 || end <= start || b <= a) {
+                        rangeTip.show('循环超出有效范围，起止点需至少相隔一帧。',3200)
+                        return
+                    }
+                    rangeTip.close()
+                    pendingRange = (a === frameAt(win.studio.loopStartQuarterNotes) && b === frameAt(win.studio.loopEndQuarterNotes))
+                        ? null : {start:start,end:end,startFrame:a,endFrame:b}
+                    win.studio.setLoop(true,start,end)
+                }
+                Connections {
+                    target: win.studio
+                    function onLoopChanged() {
+                        const p = loopRange.pendingRange
+                        // Live reports frame-rounded positions, including under tempo changes.
+                        if (p && p.startFrame === loopRange.frameAt(win.studio.loopStartQuarterNotes)
+                                && p.endFrame === loopRange.frameAt(win.studio.loopEndQuarterNotes))
+                            loopRange.pendingRange = null
+                    }
+                    function onOperationFinished(ok,error) { if (!ok) loopRange.pendingRange = null }
+                    function onProjectAboutToBeReplaced() { loopRange.pendingRange = null }
+                }
+                ToolTip { id: rangeTip }
+                onVisibleChanged: if (!visible) rangeTip.close()
                 Glyph { visible: !loopRange.narrow; icon: 'loop'; width: 15; anchors.verticalCenter: parent.verticalCenter; tint: win.studio.loopEnabled ? S.amber : S.dim }
                 Entry {
-                    height: 28; width: loopRange.narrow ? 32 : 53; numeric: true; pixels: 12; base: S.recess; tint: S.sub
-                    value: String(1 + win.studio.loopStartQuarterNotes / 4); hint: '双击设置循环起点（小节）'
-                    onCommit: next => win.studio.setLoop(true, Math.max(0,(Number(next) - 1) * 4), win.studio.loopEndQuarterNotes)
+                    objectName: 'loop.startBar'
+                    height: 28; width: loopRange.narrow ? 32 : 53; alignment: Text.AlignHCenter; pixels: 12; base: S.recess; tint: S.sub
+                    value: String(1 + win.studio.loopStartQuarterNotes / 4)
+                    hint: '双击设置起始小节，回车确认。达到或超过原终点时，保持时长向后平移。'
+                    onCommit: next => loopRange.setBar(next,true)
                 }
                 Glyph { icon: 'go'; width: 13; anchors.verticalCenter: parent.verticalCenter; tint: S.dim }
                 Entry {
-                    height: 28; width: loopRange.narrow ? 32 : 53; numeric: true; pixels: 12; base: S.recess; tint: S.sub
-                    value: String(1 + win.studio.loopEndQuarterNotes / 4); hint: '双击设置循环终点（不包含此小节）'
-                    onCommit: next => win.studio.setLoop(true, win.studio.loopStartQuarterNotes, (Number(next) - 1) * 4)
+                    objectName: 'loop.endBar'
+                    height: 28; width: loopRange.narrow ? 32 : 53; alignment: Text.AlignHCenter; pixels: 12; base: S.recess; tint: S.sub
+                    value: String(1 + win.studio.loopEndQuarterNotes / 4)
+                    hint: '双击设置结束小节（不含），回车确认。移到起点前会一并前移起点，最早至第 1 小节。'
+                    onCommit: next => loopRange.setBar(next,false)
                 }
                 Separator {}
             }
@@ -262,7 +399,7 @@ Window {
                 onClicked: displayMenu.open()
             }
             Pad {
-                icon: 'branch'; label: '协作'; accent: S.lilac; checked: win.collaboration; hint: '协作与版本    F6'
+                icon: 'branch'; label: '协作'; accent: S.lilac; checked: win.collaboration; hint: win.hint('协作与版本',objectName)
                 objectName: 'sidebar.collaboration'
                 onClicked: win.collaboration = !win.collaboration
             }
@@ -275,6 +412,7 @@ Window {
         y: toolbar.y + toolbar.height + 1; width: parent.width; height: parent.height - y - footer.height - 1
         Item {
             id: upper
+            visible: !win.blind
             width: body.width - (rail.visible && !body.floatingRail ? rail.width + 1 : 0)
             height: body.height - lower.height - 4
             readonly property int maximum: Math.max(0, win.tracks.length * win.rowSize - height + headers.headerHeight)
@@ -285,6 +423,7 @@ Window {
                 height: parent.height; visible: win.browser
                 studio: win.studio; tracks: win.tracks; trackColors: win.colors; track: win.track
                 actions: sources
+                shortcutsModel: keymap
                 rowHeight: Math.round((desk.width >= 2000 ? 36 : 31) * win.densityScale)
                 onOpenClip: id => win.openClip(id)
                 onSelectDevice: id => win.chooseDevice(win.studio.selectedTrackId,id)
@@ -317,8 +456,14 @@ Window {
                     trackColors: win.colors
                     toolMode: win.tool; snapQuarterNotes: win.snap; independentCopy: win.independent
                     onEditClip: (clipId, scope) => win.openClip(clipId)
-                    onVisibleStartQuarterNotesChanged: if (piano && piano.visible) piano.visibleStartQuarterNotes = visibleStartQuarterNotes
-                    onPixelsPerQuarterChanged: if (piano && piano.visible) piano.pixelsPerQuarter = pixelsPerQuarter
+                    onVisibleStartQuarterNotesChanged: {
+                        if (!win.applyingFocus) win.stopFollowing()
+                        if (piano && piano.visible) piano.visibleStartQuarterNotes = visibleStartQuarterNotes
+                    }
+                    onPixelsPerQuarterChanged: {
+                        if (!win.applyingFocus) win.stopFollowing()
+                        if (piano && piano.visible) piano.pixelsPerQuarter = pixelsPerQuarter
+                    }
                 }
                 TapHandler { onPressedChanged: if (pressed) win.pianoTarget = false }
                 Column {
@@ -348,6 +493,7 @@ Window {
         }
         MouseArea {
             y: upper.height; width: upper.width; height: 4
+            visible: !win.blind
             enabled: !win.collapsed; cursorShape: Qt.SplitVCursor
             hoverEnabled: true; preventStealing: true
             onPositionChanged: event => {
@@ -362,9 +508,10 @@ Window {
             Rectangle { anchors.fill: parent; color: parent.containsMouse ? S.amber : S.edge }
         }
         Item {
+            visible: !win.blind
             id: lower
             anchors.bottom: parent.bottom; width: upper.width
-            readonly property real ratio: win.workspace !== 0 ? 0.6 : win.compose ? win.pianoRatio
+            readonly property real ratio: win.workspace >= 4 ? 0.69 : win.workspace !== 0 ? 0.6 : win.compose ? win.pianoRatio
                 : win.extendedDock ? win.productionRatio : win.editor === 'rack' && rack.dedicated ? win.instrumentRatio : win.lowerRatio
             readonly property bool paired: width >= 2020 && win.tracks.length > 0 && ['rack','mix'].includes(win.editor)
             readonly property int rackWidth: paired ? Math.round(width * (win.editor === 'rack' ? 0.69 : 0.41)) : width
@@ -378,13 +525,14 @@ Window {
                     Repeater {
                         model: [['rack','设备链'],['piano','钢琴卷帘'],['audio','音频','wave'],['mix','混音台'],
                                 ['routing','路由','route'],['automation','自动化','scope'],['performance','演奏','keys'],
-                                ['delivery','交付','export']]
+                                ['delivery','交付','export'],['analysis','分析','analyze'],['compare','对比','compare'],['access','授权','access']]
                         delegate: Pad {
                             required property var modelData
                             objectName: 'dock.' + modelData[0]
                             icon: modelData[2] || modelData[0]; checked: win.editor === modelData[0] && !win.collapsed; flat: true
-                            label: lower.width >= 940 || checked ? modelData[1] : ''
-                            hint: modelData[1] + (({audio:'    F5',routing:'    F7',automation:'    F8',performance:'    F9',delivery:'    F10'})[modelData[0]] || '')
+                            accent: ['access','compare'].includes(modelData[0]) ? S.lilac : S.amber
+                            label: (lower.paired ? lower.rackWidth : lower.width - dockTools.width) >= 935 || checked ? modelData[1] : ''
+                            hint: win.hint(modelData[1],objectName)
                             onClicked: win.showDock(modelData[0])
                         }
                     }
@@ -442,19 +590,17 @@ Window {
                 }
                 ProductionDock {
                     id: production
-                    visible: win.extendedDock; anchors.fill: parent
+                    visible: win.extendedDock && !win.reviewEditor; anchors.fill: parent
                     studio: win.studio; track: win.track; device: rack.device; instance: win.clip
                     accent: win.accent; densityScale: win.densityScale; editor: win.editor; parameterKey: rack.spec?.key || ''
                     timeOrigin: timeline.x; startQN: arrange.visibleStartQuarterNotes
                     pxPerQN: arrange.pixelsPerQuarter / win.textScale; snap: win.snap
                     onNavigate: (trackId,deviceId) => win.chooseDevice(trackId,deviceId)
-                    onViewportRequested: (start, scale) => {
-                        if (Number.isFinite(scale) && scale > 0) arrange.pixelsPerQuarter = scale * win.textScale
-                        if (Number.isFinite(start)) arrange.visibleStartQuarterNotes = Math.max(0,start)
-                    }
+                    onViewportRequested: (start,scale) => win.setViewport(start,scale)
                     onImportRequested: kind => win.trigger(kind)
                 }
                 PhraseInspector {
+                    id: phraseInspector
                     visible: piano.visible
                     width: piano.x - 1; height: parent.height
                     studio: win.studio; instance: win.clip; pattern: win.pattern; accent: win.accent
@@ -478,6 +624,7 @@ Window {
                     // The piano and arrangement share a physical time origin at every UI scale.
                     transformOrigin: Item.TopLeft; scale: 1 / win.textScale
                     keyboardWidth: Math.round(68 * win.textScale)
+                    ghostTrackId: phraseInspector.ghostTrackId; rootPitchClass: phraseInspector.rootPitchClass
                     textScale: win.textScale; densityScale: win.densityScale
                     x: timeline.x - keyboardWidth / win.textScale
                     width: arrange.width + keyboardWidth; height: parent.height * win.textScale
@@ -505,6 +652,26 @@ Window {
                 }
             }
         }
+        ReviewDock {
+            id: reviewPane
+            visible: win.blind || (win.reviewEditor && !win.collapsed)
+            y: win.blind ? -body.y : lower.y + tabs.height + 1
+            width: win.blind ? desk.width : lower.width
+            height: win.blind ? desk.height - footer.height : Math.max(0,lower.height - tabs.height - 1)
+            studio: win.studio; editor: win.editor; densityScale: win.densityScale
+            track: win.track; device: rack.device; instance: win.clip; accent: win.accent
+            staged: rail.preview
+            timeOrigin: timeline.x; startQN: arrange.visibleStartQuarterNotes
+            pxPerQN: arrange.pixelsPerQuarter / win.textScale; snap: win.snap
+            onViewportRequested: (start,scale) => win.setViewport(start,scale)
+            onCompareRequested: win.showDock('compare')
+            onEditReference: clipId => win.openClip(clipId)
+            onInspectBranch: (name,revision) => {
+                if (win.blind) return
+                win.collaboration = true
+                rail.compare({name:name,head_revision:revision})
+            }
+        }
         Rectangle {
             anchors.fill: parent; color: '#6b08090b'
             visible: body.floatingRail && rail.visible
@@ -513,27 +680,77 @@ Window {
         Collaboration {
             id: rail
             anchors.right: parent.right; width: S.clamp(Math.round(desk.width * 0.23),300,430)
-            height: parent.height; visible: win.collaboration; studio: win.studio
+            height: parent.height; visible: win.collaboration && !win.blind; studio: win.studio
+            followingId: win.followingId
+            onFollowRequested: presenter => {
+                if (!eligible(presenter) || win.blind) return
+                win.stopFollowing(); win.followingId = presenter.id; win.updateFocus()
+            }
+            onOpenAccess: win.showDock('access')
+            onShowProposal: win.showDock('compare')
             onDismiss: win.collaboration = false
         }
     }
     Rectangle {
         id: footer
         parent: desk
-        height: 25; width: parent.width; anchors.bottom: parent.bottom; color: '#1a1d22'
+        height: win.monitoring ? 34 : 25
+        width: parent.width; anchors.bottom: parent.bottom; color: win.monitoring ? '#31291f' : '#1a1d22'
         Ink {
             objectName: 'status.message'
             x: 12; width: parent.width - details.width - 42; height: parent.height
-            text: win.studio.errorText || win.studio.statusText
-            color: win.studio.errorText ? S.red : S.sub; font.pixelSize: 11
+            text: win.blind ? '盲听  ·  仅揭晓后显示版本信息' : win.algorithmProblem || win.studio.errorText || win.studio.statusText
+            color: !win.blind && win.studio.errorText ? S.red : S.sub; font.pixelSize: 11
             HoverHandler { id: statusHover }
-            ToolTip.visible: statusHover.hovered && truncated; ToolTip.text: text
+            ToolTip.visible: !win.blind && !win.algorithmProblem && statusHover.hovered && truncated
+            ToolTip.text: text
+            ToolTip {
+                id: algorithmDetail
+                visible: statusHover.hovered && !!win.algorithmProblem
+                text: win.algorithmProblem ? win.studio.errorText : ''
+                width: Math.min(win.width - 48,800 * win.textScale)
+                x: 0; y: -height - 5
+                contentItem: Text {
+                    text: algorithmDetail.text; textFormat: Text.PlainText
+                    wrapMode: Text.Wrap; color: algorithmDetail.palette.toolTipText
+                    font.family: S.face; font.pixelSize: Math.round(13 * win.textScale)
+                }
+            }
         }
         Row {
             id: details
-            anchors.right: parent.right; anchors.rightMargin: 12; height: parent.height; spacing: 18
-            Ink { text: win.tracks.length + ' 轨道    ' + (win.studio.project.clips?.length || 0) + ' 片段'; height: parent.height; color: S.dim; font.pixelSize: 11 }
-            Ink { text: win.studio.project.sample_rate ? (win.studio.project.sample_rate / 1000) + ' kHz' : ''; height: parent.height; color: S.sub; numeric: true; font.pixelSize: 11 }
+            anchors.right: parent.right; anchors.rightMargin: 10; height: parent.height; spacing: 12
+            Pad {
+                objectName: 'follow.stop'; visible: !!win.followingId && !win.blind
+                height: 23; pixels: 12
+                anchors.verticalCenter: parent.verticalCenter; checked: true; accent: S.lilac
+                label: '停止跟随 · ' + win.followingName.slice(0,16)
+                onClicked: win.stopFollowing()
+            }
+            Ink {
+                visible: !win.blind && desk.width >= 1180 && !win.monitoring
+                text: win.tracks.length + ' 轨道    ' + (win.studio.project.clips?.length || 0) + ' 片段'
+                height: parent.height; color: S.dim; font.pixelSize: 11
+            }
+            Ink {
+                objectName: 'monitor.status'
+                readonly property var review: win.studio.review
+                readonly property string revision: win.blind ? '' : review.audibleRevisionId || ''
+                readonly property string member: revision ? (review.audibleBranchName || '') + '  ' + revision.slice(0,10) : ''
+                width: Math.min(implicitWidth,desk.width * 0.32); height: parent.height
+                text: win.monitoring ? review.monitorPaused ? '试听已暂停' : win.blind ? '盲听监听'
+                    : '试听   ' + (member || '等待输出') + (review.requestedSlot !== review.audibleSlot ? '   ·   切换中' : '')
+                    : win.blind ? '盲听 · 未在试听' : revision ? '主输出   ' + member
+                    : win.algorithmProblem ? '当前版本不能播放'
+                    : win.studio.capabilities?.audio === true && win.studio.playing === false ? '主输出就绪' : '暂无音频输出'
+                color: win.monitoring ? S.amber : revision ? S.mint : S.dim; font.pixelSize: 12
+            }
+            Pad {
+                objectName: 'monitor.exit'; visible: win.monitoring; label: '退出试听'; icon: 'stop'
+                anchors.verticalCenter: parent.verticalCenter; checked: true
+                onClicked: win.studio.review.stopMonitor()
+            }
+            Ink { visible: !win.blind && desk.width >= 900; text: win.studio.project.sample_rate ? (win.studio.project.sample_rate / 1000) + ' kHz' : ''; height: parent.height; color: S.sub; numeric: true; font.pixelSize: 11 }
         }
     }
     DockPopup {
@@ -552,34 +769,41 @@ Window {
     component Separator: Rectangle {
         width: 1; height: 17; color: S.line; anchors.verticalCenter: parent.verticalCenter
     }
-    component KeyBinding: Shortcut { enabled: win.shortcuts }
+    component KeyBinding: Shortcut {
+        required property string action
+        property bool permitted: true
+        sequence: keymap.sequenceFor(action)
+        enabled: win.shortcuts && permitted && !!keymap.sequenceFor(action)
+    }
     Shortcut { sequence: 'Escape'; enabled: displayMenu.visible; onActivated: displayMenu.close() }
-    KeyBinding { sequence: 'Space'; onActivated: transport.togglePlay() }
-    KeyBinding { sequence: 'Shift+Space'; onActivated: win.studio.stop() }
-    KeyBinding { sequence: 'L'; onActivated: transport.loop() }
-    KeyBinding { sequence: 'B'; onActivated: win.showBrowser(!library.visible) }
-    KeyBinding { sequence: 'G'; onActivated: win.magnet = !win.magnet }
-    KeyBinding { sequence: 'V'; onActivated: win.tool = 'select' }
-    KeyBinding { sequence: 'D'; onActivated: win.tool = 'draw' }
-    KeyBinding { sequence: 'Ctrl+Z'; onActivated: if (win.studio.canUndo) win.studio.undo() }
-    KeyBinding { sequence: 'Ctrl+Shift+Z'; onActivated: if (win.studio.canRedo) win.studio.redo() }
-    Shortcut { sequence: 'Ctrl+D'; enabled: win.shortcuts && !win.extendedDock; onActivated: win.duplicate() }
-    Shortcut { sequence: 'Delete'; enabled: win.shortcuts && !win.extendedDock; onActivated: win.remove() }
-    KeyBinding { sequence: 'Ctrl+N'; onActivated: win.trigger('new') }
-    KeyBinding { sequence: 'Ctrl+O'; onActivated: win.trigger('open') }
-    KeyBinding { sequence: 'Ctrl+S'; onActivated: win.trigger('save') }
-    KeyBinding { sequence: 'Ctrl+Shift+S'; onActivated: win.trigger('saveAs') }
-    KeyBinding { sequence: 'Ctrl+I'; onActivated: win.trigger('audio') }
-    KeyBinding { sequence: 'R'; onActivated: transport.record() }
-    KeyBinding { sequence: 'Ctrl+F'; onActivated: { win.showBrowser(true); library.focusSearch() } }
-    KeyBinding { sequence: 'F1'; onActivated: win.setWorkspace(0) }
-    KeyBinding { sequence: 'F2'; onActivated: win.setWorkspace(1) }
-    KeyBinding { sequence: 'F3'; onActivated: win.setWorkspace(2) }
-    KeyBinding { sequence: 'F4'; onActivated: win.setWorkspace(3) }
-    KeyBinding { sequence: 'F6'; onActivated: win.collaboration = !win.collaboration }
-    KeyBinding { sequence: 'F5'; onActivated: win.showDock('audio') }
-    KeyBinding { sequence: 'F7'; onActivated: win.showDock('routing') }
-    KeyBinding { sequence: 'F8'; onActivated: win.showDock('automation') }
-    KeyBinding { sequence: 'F9'; onActivated: win.showDock('performance') }
-    KeyBinding { sequence: 'F10'; onActivated: win.showDock('delivery') }
+    KeyBinding { action: 'transport.play'; permitted: transport.canTogglePlay; onActivated: transport.togglePlay() }
+    KeyBinding { action: 'transport.stop'; permitted: !win.monitoring; onActivated: win.studio.stop() }
+    KeyBinding { action: 'transport.loop'; permitted: !win.monitoring; onActivated: transport.loop() }
+    KeyBinding { action: 'sidebar.browser'; onActivated: win.showBrowser(!library.visible) }
+    KeyBinding { action: 'tool.snap'; onActivated: win.magnet = !win.magnet }
+    KeyBinding { action: 'tool.select'; onActivated: win.tool = 'select' }
+    KeyBinding { action: 'tool.draw'; onActivated: win.tool = 'draw' }
+    KeyBinding { action: 'edit.undo'; onActivated: if (win.studio.canUndo) win.studio.undo() }
+    KeyBinding { action: 'edit.redo'; onActivated: if (win.studio.canRedo) win.studio.redo() }
+    KeyBinding { action: 'edit.duplicate'; permitted: !win.extendedDock; onActivated: win.duplicate() }
+    KeyBinding { action: 'edit.delete'; permitted: !win.extendedDock; onActivated: win.remove() }
+    KeyBinding { action: 'project.new'; onActivated: win.trigger('new') }
+    KeyBinding { action: 'project.open'; onActivated: win.trigger('open') }
+    KeyBinding { action: 'project.save'; onActivated: win.trigger('save') }
+    KeyBinding { action: 'project.saveAs'; onActivated: win.trigger('saveAs') }
+    KeyBinding { action: 'project.audio'; onActivated: win.trigger('audio') }
+    KeyBinding { action: 'transport.record'; permitted: !win.monitoring || transport.recording; onActivated: transport.record() }
+    KeyBinding { action: 'source.search'; onActivated: { win.showBrowser(true); library.focusSearch() } }
+    KeyBinding { action: 'workspace.arrange'; onActivated: win.setWorkspace(0) }
+    KeyBinding { action: 'workspace.piano'; onActivated: win.setWorkspace(1) }
+    KeyBinding { action: 'workspace.rack'; onActivated: win.setWorkspace(2) }
+    KeyBinding { action: 'workspace.mix'; onActivated: win.setWorkspace(3) }
+    KeyBinding { action: 'workspace.analyze'; onActivated: win.setWorkspace(4) }
+    KeyBinding { action: 'workspace.studio'; onActivated: win.setWorkspace(5) }
+    KeyBinding { action: 'sidebar.collaboration'; onActivated: win.collaboration = !win.collaboration }
+    KeyBinding { action: 'dock.audio'; onActivated: win.showDock('audio') }
+    KeyBinding { action: 'dock.routing'; onActivated: win.showDock('routing') }
+    KeyBinding { action: 'dock.automation'; onActivated: win.showDock('automation') }
+    KeyBinding { action: 'dock.performance'; onActivated: win.showDock('performance') }
+    KeyBinding { action: 'dock.delivery'; onActivated: win.showDock('delivery') }
 }

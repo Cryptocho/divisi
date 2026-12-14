@@ -2,11 +2,24 @@ pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Controls
 import "Style.js" as S
+import "ChangeLabels.js" as Labels
 
 Rectangle {
     id: root
     required property var studio
     signal dismiss()
+    signal openAccess()
+    signal showProposal()
+    signal followRequested(var presenter)
+    required property string followingId
+    readonly property var preview: tray.preview
+    readonly property var presenters: studio.access.presenters || []
+    readonly property var labels: Labels.create(studio.project,studio.deviceCatalog,changes)
+    function eligible(p) {
+        return !!p?.id && p.epoch === studio.projectEpoch && p.branch === studio.branchName
+            && p.revision === studio.revisionId && Number.isFinite(p.startQN) && Number.isFinite(p.endQN)
+            && p.startQN >= 0 && p.endQN > p.startQN && Number.isFinite(p.sequence)
+    }
     color: '#202329'; clip: true
     property var branches: []
     property string source: ''
@@ -16,12 +29,14 @@ Rectangle {
     property var changes: []
     property var currentChanges: ({})
     property var selection: []
+    property var kept: []
+    property string targetBranch: ''
     property string pending: ''
     property string error: ''
     property string original: ''
     property bool historical: false
     property var targetHistory: []
-    readonly property bool stale: !!source && targetHead !== studio.revisionId
+    readonly property bool stale: !!source && (targetHead !== studio.revisionId || targetBranch !== studio.branchName)
     readonly property bool comparing: !!source
     function request(method, params) {
         pending = method
@@ -30,20 +45,29 @@ Rectangle {
     }
     function refresh() {
         if (!visible || !studio.revisionId) return
-        source = ''; changes = []; selection = []; currentChanges = ({})
+        source = ''; changes = []; selection = []; kept = []; currentChanges = ({})
         historical = false
         request('branches', {})
     }
     function compare(branch) {
+        if (studio.review.blind || !branch?.name || !branch.head_revision) return
+        historical = false
+        targetBranch = studio.branchName
         source = branch.name
         targetHistory = studio.history.map(r => r.revision)
         sourceHead = branch.head_revision
         targetHead = studio.revisionId
-        selection = []; changes = []; currentChanges = ({})
+        const saved = tray.find(source)
+        const prior = saved?.source_revision === sourceHead ? saved.selections : []
+        selection = prior.filter(s => s.decision === 'takeCandidate').map(s => stable(s.selector))
+        kept = prior.filter(s => s.decision === 'keepCurrent').map(s => stable(s.selector))
+        changes = []; currentChanges = ({})
         request('history', {branch:source, limit:1000})
     }
     function inspectRevision(record) {
         historical = true
+        targetBranch = studio.branchName
+        changes = []; selection = []; kept = []; currentChanges = ({})
         source = studio.branchName
         targetHead = studio.revisionId
         sourceHead = record.revision
@@ -60,20 +84,21 @@ Rectangle {
         if (Array.isArray(value)) return '[' + value.map(v => stable(v)).join(',') + ']'
         return '{' + Object.keys(value).sort().map(k => JSON.stringify(k) + ':' + stable(value[k])).join(',') + '}'
     }
-    function describeField(selector, value) {
-        if (selector.entity === 'device' && typeof value === 'number') {
-            const device = S.byId(studio.project.devices, selector.id)
-            const param = studio.deviceCatalog[device?.kind]?.find(p => p.key === selector.key)
-            if (param) return S.fmt(value,param.unit)
-        }
-        return describe(value)
+    function conflict(change) {
+        const local = currentChanges[stable(change.selector)]
+        return !!local && stable(local.after) !== stable(change.after)
     }
-    function title(change) {
-        const s = change.selector
-        const entity = ({device:'设备',modulation:'调制连线',automation:'自动化',track:'轨道',
-                         pattern:'乐句',note:'音符',clip:'片段',send:'发送'})[s.entity] || s.entity
-        const field = s.field === '$entity' ? (change.after === null ? '移除' : '新增') : s.key || s.field
-        return entity + '   ·   ' + field
+    readonly property int undecided: changes.filter(c => conflict(c)
+        && !selection.includes(stable(c.selector)) && !kept.includes(stable(c.selector))).length
+    function stash() {
+        if (stale || pending || historical || undecided) return
+        const decisions = []
+        for (const c of changes) {
+            const key = stable(c.selector)
+            if (selection.includes(key)) decisions.push({selector:c.selector,decision:'takeCandidate'})
+            else if (kept.includes(key)) decisions.push({selector:c.selector,decision:'keepCurrent'})
+        }
+        if (tray.stash(source,sourceHead,ancestor,targetHead,decisions)) refresh()
     }
     function merge() {
         const choices = changes.map(c => ({selector:c.selector,
@@ -82,19 +107,15 @@ Rectangle {
         request('merge', {source_branch:source, source_revision:sourceHead, target_branch:studio.branchName,
                           expected_head:targetHead, base_revision:ancestor, selections:choices})
     }
-    function describe(value) {
-        if (value === undefined || value === null) return '无'
-        if (value?.denominator) return value.numerator + '/' + value.denominator + ' 拍'
-        if (value?.target && value?.source_device_id)
-            return value.source_device_id + ' → ' + value.target.key + '  ' + value.amount
-        return typeof value === 'object' ? JSON.stringify(value) : String(value)
-    }
     function create(revision) {
         original = revision
         branchName.text = ''
         createPopup.open(); branchName.forceActiveFocus()
     }
-    onVisibleChanged: if (visible) refresh()
+    onVisibleChanged: {
+        if (visible) refresh()
+        else { createPopup.close(); followMenu.close() }
+    }
     Connections {
         target: root.studio
         function onProjectPathChanged() { root.refresh() }
@@ -114,7 +135,10 @@ Rectangle {
                 root.branches = result.branches || []
             } else if (method === 'history') {
                 const ids = new Set(root.targetHistory)
-                const common = (result.revisions || []).find(r => ids.has(r.revision))
+                const history = result.revisions || []
+                const sourceAt = history.findIndex(r => r.revision === root.sourceHead)
+                if (sourceAt < 0) { root.error = '未找到固定的候选版本，请重新选择。'; return }
+                const common = history.slice(sourceAt).find(r => ids.has(r.revision))
                 if (!common) { root.error = '当前历史页没有共同祖先，未合并'; return }
                 root.ancestor = common.revision
                 root.showDiff(root.targetHead,0)
@@ -123,7 +147,9 @@ Rectangle {
                 const current = result.candidate_revision === root.targetHead && root.targetHead !== root.sourceHead
                 const incoming = result.changes || []
                 if (current) {
-                    for (const c of incoming) root.currentChanges[root.stable(c.selector)] = c
+                    const updated = Object.assign({},root.currentChanges)
+                    for (const c of incoming) updated[root.stable(c.selector)] = c
+                    root.currentChanges = updated
                 } else if (result.candidate_revision === root.sourceHead) {
                     root.changes = root.changes.concat(incoming)
                 } else return
@@ -135,18 +161,65 @@ Rectangle {
     Row {
         x: 10; y: 7; spacing: 5
         Glyph { icon: 'branch'; tint: S.lilac; anchors.verticalCenter: parent.verticalCenter }
-        Ink { width: root.width - 112; height: 28; text: '协作与版本'; font.weight: Font.DemiBold }
+        Ink { width: root.width - 238; height: 28; text: root.width < 332 ? '协作' : '协作与版本'; font.weight: Font.DemiBold }
+        Pad {
+            objectName: 'follow.menu'; label: '跟随'; width: 56; flat: true; checked: !!root.followingId
+            accent: S.lilac; hint: '选择已获授权的视口发布者'; onClicked: followMenu.open()
+        }
+        Pad {
+            objectName: 'studio.access'; label: '授权'; width: 56; flat: true; tint: S.lilac
+            hint: '本地连接、授权与活动'; onClicked: root.openAccess()
+        }
         Pad { objectName: 'branch.refresh'; icon: 'history'; hint: '刷新分支列表'; flat: true; enabled: !root.pending; onClicked: root.refresh() }
         Pad { icon: 'close'; hint: '关闭协作'; flat: true; onClicked: root.dismiss() }
     }
     Rectangle { y: 41; width: parent.width; height: 1; color: S.line }
+    DockPopup {
+        id: followMenu
+        width: root.width - 16; x: 8; y: 40; margins: 6
+        height: Math.min(310,Math.max(115,66 + root.presenters.length * 52))
+        padding: 10; focus: true
+        background: Rectangle { color: S.panel; border.color: S.line; radius: 5 }
+        Ink { text: '跟随时间视口  ·  手动移动即退出'; color: S.sub; font.pixelSize: 12 }
+        ListView {
+            id: publisherList
+            y: 30; width: parent.width; height: parent.height - y; clip: true; spacing: 2
+            model: followMenu.visible ? root.presenters : []
+            ScrollBar.vertical: ScrollBar { width: 7 }
+            delegate: Pad {
+                id: publisher
+                required property var modelData
+                required property int index
+                width: publisherList.width - 7; height: 49
+                objectName: 'follow.presenter:' + index
+                checked: modelData.id === root.followingId; enabled: root.eligible(modelData); accent: S.lilac
+                onClicked: { root.followRequested(modelData); followMenu.close() }
+                Ink { x: 9; width: parent.width - 18; height: 25; text: publisher.modelData.label; color: publisher.foreground }
+                Ink {
+                    x: 9; y: 24; width: parent.width - 18; height: 22; color: S.sub; font.pixelSize: 11
+                    text: publisher.enabled ? S.bars(publisher.modelData.startQN) + ' – ' + S.bars(publisher.modelData.endQN)
+                        : '分支或版本不同，无法跟随'
+                }
+            }
+        }
+        Ink { visible: !root.presenters.length; y: 38; text: '当前没有获授权的视口发布者'; color: S.dim; font.pixelSize: 12 }
+    }
+    MergeTray {
+        id: tray
+        x: 7; y: 45; width: parent.width - 14
+        studio: root.studio; inspecting: root.comparing || !!root.pending
+        onPreviewReady: root.showProposal()
+        onCommitted: root.refresh()
+        onRevise: item => root.compare({name:item.source_branch,head_revision:item.source_revision})
+    }
     Ink {
         id: message
-        x: 12; y: 45; width: parent.width - 24
+        x: 12; y: tray.y + tray.height; width: parent.width - 24
         height: text ? (root.error ? 52 : 24) : 0; wrapMode: Text.Wrap; font.pixelSize: 12
         color: root.error || root.stale ? S.red : S.sub
         text: root.error || (root.stale ? '当前分支已更新，请重新比较' : root.pending === 'merge'
-            ? '正在合并所选改动…' : root.pending === 'branch' ? '正在创建分支…' : root.pending ? '正在读取工程…' : '')
+            ? '正在合并所选改动…' : root.pending === 'branch' ? '正在创建分支…' : root.pending ? '正在读取工程…'
+            : root.undecided ? '有 ' + root.undecided + ' 项冲突，暂存前请选取或保留当前值' : '')
     }
     Item {
         id: normal
@@ -159,7 +232,7 @@ Rectangle {
         }
         ListView {
             id: branchList
-            y: 36; width: parent.width; height: Math.min(parent.height * 0.38,contentHeight)
+            y: 36; width: parent.width; height: Math.min(Math.max(59,parent.height * 0.43),contentHeight)
             clip: true; model: root.branches; spacing: 2
             ScrollBar.vertical: ScrollBar { width: 6 }
             delegate: Rectangle {
@@ -241,7 +314,7 @@ Rectangle {
         Ink { x: 12; y: 32; height: 24; color: S.sub; font.pixelSize: 11; text: (root.historical ? '版本  ' : '候选  ') + root.sourceHead.slice(0,12) + '     基点  ' + root.ancestor.slice(0,12) }
         ListView {
             id: changeList
-            x: 8; width: parent.width - 16; y: 61; height: parent.height - y - 51
+            x: 8; width: parent.width - 16; y: 61; height: Math.max(0,parent.height - y - 51)
             clip: true; spacing: 4; model: root.changes
             ScrollBar.vertical: ScrollBar { width: 6 }
             delegate: Rectangle {
@@ -250,9 +323,9 @@ Rectangle {
                 readonly property var locator: modelData.selector
                 readonly property string key: root.stable(locator)
                 readonly property var local: root.currentChanges[key]
-                readonly property bool conflict: !!local && root.stable(local.after) !== root.stable(modelData.after)
+                readonly property bool conflict: root.conflict(modelData)
                 readonly property bool take: root.selection.includes(key)
-                width: changeList.width; height: conflict ? 104 : 82; radius: 4
+                width: changeList.width; height: conflict ? 107 : 82; radius: 4
                 color: take ? Qt.tint(S.recess,Qt.alpha(S.lilac,0.12)) : S.recess
                 border.color: conflict ? S.red : take ? S.lilac : S.line
                 Pad {
@@ -260,28 +333,52 @@ Rectangle {
                     objectName: 'change:' + change.key
                     x: 6; y: 6; width: 24; height: 24; checked: change.take; accent: S.lilac
                     icon: change.take ? 'check' : ''; hint: '选择此改动'
-                    onClicked: root.selection = change.take ? root.selection.filter(k => k !== change.key) : root.selection.concat(change.key)
+                    onClicked: {
+                        root.kept = root.kept.filter(k => k !== change.key)
+                        root.selection = change.take ? root.selection.filter(k => k !== change.key) : root.selection.concat(change.key)
+                    }
                 }
-                Ink { x: root.historical ? 10 : 38; y: 6; height: 24; width: parent.width - x - 8; text: root.title(change.modelData); color: change.conflict ? S.red : S.ink }
-                Ink { x: 10; y: 31; width: parent.width - 20; height: 20; text: change.locator.id; color: S.sub; font.pixelSize: 11 }
+                Ink { x: root.historical ? 10 : 38; y: 6; height: 24; width: parent.width - x - 8; text: root.labels.title(change.modelData); color: change.conflict ? S.red : S.ink }
+                Ink {
+                    x: 10; y: 31; width: parent.width - 20; height: 20
+                    text: root.labels.subject(change.locator); color: S.sub; font.pixelSize: 11
+                    HoverHandler { id: subjectHover }
+                    ToolTip.visible: subjectHover.hovered && truncated; ToolTip.text: text
+                }
                 Ink {
                     x: 10; y: 52; width: parent.width - 20; height: 21; color: S.lilac; font.pixelSize: 12
-                    text: root.describeField(change.locator,change.modelData.before) + '  →  ' + root.describeField(change.locator,change.modelData.after)
+                    text: root.labels.describe(change.locator,change.modelData.before) + '  →  ' + root.labels.describe(change.locator,change.modelData.after)
                     HoverHandler { id: detailHover }
                     ToolTip.visible: detailHover.hovered && truncated
                     ToolTip.text: text
                 }
-                Ink { visible: change.conflict; x: 10; y: 74; width: parent.width - 20; height: 21; color: S.red; font.pixelSize: 12; text: '冲突 · 当前值  ' + root.describeField(change.locator,change.local?.after) }
+                Ink { visible: change.conflict; x: 10; y: 75; width: parent.width - 106; height: 24; color: S.red; font.pixelSize: 12; text: '当前值  ' + root.labels.describe(change.locator,change.local?.after) }
+                Pad {
+                    visible: change.conflict && !root.historical; objectName: 'keep:' + change.key
+                    x: parent.width - 94; y: 75; width: 85; height: 25; label: '保留当前'; pixels: 12
+                    checked: root.kept.includes(change.key); accent: S.mint
+                    onClicked: {
+                        root.selection = root.selection.filter(k => k !== change.key)
+                        root.kept = checked ? root.kept.filter(k => k !== change.key) : root.kept.concat(change.key)
+                    }
+                }
             }
             Ink { visible: !root.pending && !root.error && !root.changes.length; anchors.centerIn: parent; text: '没有候选改动'; color: S.dim }
         }
         Pad {
-            x: 10; y: parent.height - 40; width: parent.width - 20; height: 32
+            x: 10; y: parent.height - 40; width: parent.width - (root.historical ? 20 : 115); height: 32
             objectName: 'collaboration.apply'
             checked: true; solid: true; accent: S.lilac
             label: root.historical ? '从此版本创建分支' : '合并所选    ' + root.selection.length + ' / ' + root.changes.length
-            enabled: !root.pending && !root.error && !root.stale && (root.historical || !!root.selection.length)
+            enabled: !root.pending && !root.error && !root.stale && (root.historical || (!!root.selection.length && !tray.count))
             onClicked: if (root.historical) root.create(root.sourceHead); else root.merge()
+        }
+        Pad {
+            objectName: 'collaboration.stash'; visible: !root.historical
+            x: parent.width - 99; y: parent.height - 40; width: 89; height: 32
+            label: tray.find(root.source) ? '更新暂存' : '加入组合'; tint: S.lilac
+            enabled: !root.pending && !root.error && !root.stale && !!root.selection.length && !root.undecided && tray.canAdd(root.source)
+            onClicked: root.stash()
         }
     }
     DockPopup {

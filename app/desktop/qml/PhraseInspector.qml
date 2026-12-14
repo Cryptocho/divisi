@@ -10,6 +10,8 @@ Rectangle {
     required property var pattern
     required property color accent
     property real densityScale: 1
+    property string ghostTrackId: ""
+    property int rootPitchClass: -1
     property var selectedIds: []
     property bool independent: false
     readonly property var notes: pattern?.notes || []
@@ -17,6 +19,29 @@ Rectangle {
     signal chooseNote(string id, real at)
     readonly property var uses: (studio.project.clips || []).filter(c => c.pattern_id === pattern?.id)
         .sort((a,b) => S.time(a.start) - S.time(b.start))
+    readonly property var instrumentTracks: (studio && studio.project && studio.project.tracks
+        ? studio.project.tracks : []).filter(track => track.kind === "instrument" &&
+            String(track.id) !== String(instance?.track_id || ""))
+    readonly property var ghostTrackChoices: [{id:"",label:"幽灵声部：关闭"}].concat(
+        instrumentTracks.map(track => ({id:String(track.id),
+            label:"幽灵声部："+String(track.name || track.id)})))
+    readonly property var rootPitchChoices: [
+        {value:-1,label:"根音：关闭"}, {value:0,label:"根音：C"}, {value:1,label:"根音：C♯"},
+        {value:2,label:"根音：D"}, {value:3,label:"根音：D♯"}, {value:4,label:"根音：E"},
+        {value:5,label:"根音：F"}, {value:6,label:"根音：F♯"}, {value:7,label:"根音：G"},
+        {value:8,label:"根音：G♯"}, {value:9,label:"根音：A"}, {value:10,label:"根音：A♯"},
+        {value:11,label:"根音：B"}
+    ]
+    readonly property int ghostTrackChoiceIndex: {
+        for (var i = 0; i < ghostTrackChoices.length; ++i)
+            if (ghostTrackChoices[i].id === ghostTrackId) return i
+        return 0
+    }
+    readonly property int rootPitchChoiceIndex: {
+        for (var i = 0; i < rootPitchChoices.length; ++i)
+            if (rootPitchChoices[i].value === rootPitchClass) return i
+        return 0
+    }
     readonly property bool narrow: width < 250
     property int repeats: 1
     signal locate(string id, real start)
@@ -37,6 +62,23 @@ Rectangle {
         const ids = []
         for (let i = 0; i < repeats; ++i) ids.push(prefix + i)
         studio.dispatchOperation('clip.repeat',{clip_id:instance.id,scope:'shared',spacing:instance.length,ids:ids})
+    }
+    function clearStaleGhostTrack() {
+        if (!ghostTrackId) return
+        for (var i = 0; i < instrumentTracks.length; ++i)
+            if (String(instrumentTracks[i].id) === ghostTrackId) return
+        ghostTrackId = ""
+    }
+    onInstanceChanged: clearStaleGhostTrack()
+    Component.onCompleted: clearStaleGhostTrack()
+    Connections {
+        target: root.studio
+        ignoreUnknownSignals: true
+        function onProjectChanged() { root.clearStaleGhostTrack() }
+        function onProjectPathChanged() {
+            root.ghostTrackId = ""
+            root.rootPitchClass = -1
+        }
     }
     Flickable {
         anchors.fill: parent; anchors.margins: 8
@@ -79,6 +121,65 @@ Rectangle {
                 Pad {
                     width: grid.cellWidth; height: 23; pixels: 12; glyphSize: 14
                     icon: 'copy'; label: '追加引用'; hint: '在片段末尾追加共享引用'; onClicked: root.copy()
+                }
+            }
+            Grid {
+                columns: root.narrow ? 1 : 2; columnSpacing: 6; rowSpacing: 5
+                ComboBox {
+                    id: ghostTrackPicker
+                    width: grid.cellWidth; height: 24
+                    model: root.ghostTrackChoices; textRole: "label"
+                    currentIndex: root.ghostTrackChoiceIndex
+                    onActivated: function(index) { root.ghostTrackId = root.ghostTrackChoices[index].id }
+                    contentItem: Ink {
+                        x: 8; y: 0; width: Math.max(0, parent.width - 28); height: parent.height
+                        text: ghostTrackPicker.displayText; color: S.sub; font.pixelSize: 11
+                        elide: Text.ElideRight; verticalAlignment: Text.AlignVCenter
+                    }
+                    indicator: Ink {
+                        x: parent.width - width - 6; width: 12; height: parent.height
+                        text: "▾"; color: S.sub; font.pixelSize: 10
+                        horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter
+                    }
+                    background: Rectangle { color: S.recess; border.color: S.line; radius: 3 }
+                    delegate: ItemDelegate {
+                        id: ghostTrackDelegate
+                        required property var modelData
+                        width: ghostTrackPicker.width; height: 24
+                        contentItem: Ink {
+                            text: ghostTrackDelegate.modelData.label; color: S.sub; font.pixelSize: 11
+                            elide: Text.ElideRight; verticalAlignment: Text.AlignVCenter
+                        }
+                        background: Rectangle { color: ghostTrackDelegate.highlighted ? S.line : S.panel }
+                    }
+                }
+                ComboBox {
+                    id: rootPitchPicker
+                    width: grid.cellWidth; height: 24
+                    model: root.rootPitchChoices; textRole: "label"
+                    currentIndex: root.rootPitchChoiceIndex
+                    onActivated: function(index) { root.rootPitchClass = root.rootPitchChoices[index].value }
+                    contentItem: Ink {
+                        x: 8; y: 0; width: Math.max(0, parent.width - 28); height: parent.height
+                        text: rootPitchPicker.displayText; color: S.sub; font.pixelSize: 11
+                        elide: Text.ElideRight; verticalAlignment: Text.AlignVCenter
+                    }
+                    indicator: Ink {
+                        x: parent.width - width - 6; width: 12; height: parent.height
+                        text: "▾"; color: S.sub; font.pixelSize: 10
+                        horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter
+                    }
+                    background: Rectangle { color: S.recess; border.color: S.line; radius: 3 }
+                    delegate: ItemDelegate {
+                        id: rootPitchDelegate
+                        required property var modelData
+                        width: rootPitchPicker.width; height: 24
+                        contentItem: Ink {
+                            text: rootPitchDelegate.modelData.label; color: S.sub; font.pixelSize: 11
+                            elide: Text.ElideRight; verticalAlignment: Text.AlignVCenter
+                        }
+                        background: Rectangle { color: rootPitchDelegate.highlighted ? S.line : S.panel }
+                    }
                 }
             }
             Rectangle { height: 1; width: content.width; color: S.line }

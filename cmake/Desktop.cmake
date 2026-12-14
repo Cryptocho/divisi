@@ -29,7 +29,8 @@ set_target_properties(divisi PROPERTIES AUTOMOC ON)
 target_link_libraries(divisi PRIVATE
     Qt6::Core Qt6::Gui Qt6::Qml Qt6::Quick Qt6::QuickControls2
     Qt6::QuickDialogs2 Qt6::QuickLayouts Qt6::QuickShapes Qt6::Svg divisi_desktop_timeline
-    divisi::audition divisi::authorized_jobs divisi::commands divisi::delivery divisi::demo divisi::effects divisi::gateway
+    divisi::audition divisi::authorized_jobs divisi::commands divisi::delivery
+    divisi::demo divisi::effects divisi::gateway
     divisi::journal divisi::live divisi::media divisi::observation divisi::pipewire
     divisi::sampler divisi::script divisi::session divisi::synth divisi::take
 )
@@ -130,7 +131,6 @@ if(DIVISI_DEV_BRIDGE)
     target_link_libraries(divisi PRIVATE divisi_debug_bridge)
 
     if(BUILD_TESTING)
-        find_program(DIVISI_XVFB_RUN NAMES xvfb-run REQUIRED)
         find_program(DIVISI_BASH NAMES bash REQUIRED)
         add_executable(divisi-debug-fixture tests/debug/bridge_fixture.cpp)
         target_link_libraries(divisi-debug-fixture PRIVATE divisi_debug_bridge Qt6::Qml Qt6::Test)

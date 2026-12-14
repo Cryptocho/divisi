@@ -6,6 +6,14 @@ import "Style.js" as S
 Rectangle {
     id: root
     required property var studio
+    required property var shortcutsModel
+    required property bool monitoring
+    required property bool unsupportedAlgorithm
+    readonly property bool canTogglePlay: available && !monitoring && (studio.playing || !unsupportedAlgorithm)
+    function keyText(id) {
+        const keys = shortcutsModel.sequenceFor(id)
+        return keys ? shortcutsModel.formatSequence(keys) : ''
+    }
     property bool compact: width < 1280
     readonly property bool narrow: width < 1010
     readonly property bool recording: (studio.midiTakes || []).some(t => ['starting','recording','stopping'].includes(t.status))
@@ -21,7 +29,11 @@ Rectangle {
         if (audio && armed) studio.beginMidiTake()
     }
     color: S.panel
-    function togglePlay() { if (studio.playing) studio.pause(); else studio.play() }
+    function togglePlay() {
+        if (!canTogglePlay) return
+        if (studio.playing) studio.pause()
+        else studio.play()
+    }
     function loop() {
         const start = studio.loopStartQuarterNotes
         const end = studio.loopEndQuarterNotes
@@ -52,20 +64,21 @@ Rectangle {
             id: fileOptions
             spacing: 2
             Repeater {
-                model: [ ['new', '新建工程', 'Ctrl+N'], ['open', '打开工程…', 'Ctrl+O'], ['save', '保存', 'Ctrl+S'],
-                         ['saveAs','工程另存为…','Ctrl+Shift+S'], ['audio','导入音频…','Ctrl+I'],
-                         ['reference','导入参考曲…',''], ['kit','安装鼓组…',''], ['repair','修复工程素材…',''],
-                         ['delivery','导出与交付','F10'],
-                         ['demo', '打开示例工程', ''] ]
+                model: [['new','新建工程'],['open','打开工程…'],['save','保存'],['saveAs','工程另存为…'],
+                        ['audio','导入音频…'],['reference','导入参考曲…'],['kit','安装鼓组…'],
+                        ['repair','修复工程素材…'],['delivery','导出与交付'],['shortcuts','快捷键设置…'],['demo','打开示例工程']]
                 delegate: Pad {
                     required property var modelData
                     objectName: 'project.' + modelData[0]
                     width: fileMenu.availableWidth; height: 32; alignLeft: true; flat: true
+                    enabled: !root.recording || !['new','open','saveAs','demo'].includes(modelData[0])
                     label: modelData[1]; tint: S.ink
                     onClicked: { fileMenu.close(); root.fileAction(modelData[0]) }
                     Ink {
                         anchors.right: parent.right; anchors.rightMargin: 8; height: parent.height
-                        text: parent.modelData[2]; font.pixelSize: 11; color: S.dim
+                        width: 108; horizontalAlignment: Text.AlignRight
+                        text: root.keyText(parent.modelData[0] === 'delivery' ? 'dock.delivery' : parent.objectName)
+                        font.pixelSize: 11; color: S.dim
                     }
                 }
             }
@@ -103,29 +116,34 @@ Rectangle {
         Pad {
             icon: root.studio.playing ? 'pause' : 'play'; glyphSize: 22
             width: root.narrow ? 31 : 45; height: 38; checked: root.studio.playing; solid: true; tint: S.amber
-            hint: '播放 / 暂停    Space'; objectName: 'transport.play'
+            enabled: root.canTogglePlay
+            hint: '播放 / 暂停    ' + root.keyText(objectName); objectName: 'transport.play'
             onClicked: root.togglePlay()
         }
         Pad {
             icon: 'stop'; width: root.narrow ? 30 : 38; height: 38; tint: S.ink
             objectName: 'transport.stop'
-            hint: '停止    Shift+Space'; onClicked: root.studio.stop()
+            enabled: !root.monitoring
+            hint: '停止    ' + root.keyText(objectName); onClicked: root.studio.stop()
         }
         Pad {
             icon: 'record'; width: root.narrow ? 29 : 38; height: 38
             objectName: 'transport.record'
             checked: root.recording; tint: S.red; solid: true; accent: S.red
-            hint: (checked ? '结束录音' : root.audio && root.armed ? '录制 MIDI · ' + root.armed.name : '打开演奏面板，选择 MIDI 录音轨道') + '    R'
+            enabled: !root.monitoring || root.recording
+            hint: (checked ? '结束录音' : root.audio && root.armed ? '录制 MIDI · ' + root.armed.name : '打开演奏面板，选择 MIDI 录音轨道') + '    ' + root.keyText(objectName)
             onClicked: root.record()
         }
         Pad {
             icon: 'loop'; checked: root.studio.loopEnabled; width: root.narrow ? 30 : 38; height: 38
             objectName: 'transport.loop'
-            hint: '循环    L'; onClicked: root.loop()
+            enabled: !root.monitoring
+            hint: '循环    ' + root.keyText(objectName); onClicked: root.loop()
         }
         Pad {
             icon: 'metronome'; width: root.narrow ? 29 : 38; height: 38
             objectName: 'transport.metronome'
+            enabled: !root.monitoring
             checked: root.studio.metronomeEnabled
             hint: root.audio ? '节拍器' : '打开演奏面板查看音频设备'
             onClicked: { if (root.audio) root.studio.setMetronomeEnabled(!checked); else root.fileAction('performance') }
@@ -135,6 +153,7 @@ Rectangle {
             Entry {
                 anchors.fill: parent; value: String(root.studio.playheadQuarterNotes / 4 + 1)
                 objectName: 'transport.position'
+                enabled: !root.monitoring
                 display: S.bars(root.studio.playheadQuarterNotes)
                 numeric: true; pixels: root.narrow ? 14 : root.compact ? 16 : 18; tint: S.amber
                 hint: '小节 · 拍 · 分拍    双击定位到小节'
@@ -175,8 +194,8 @@ Rectangle {
             }
         }
         Rectangle { width: 1; height: 27; color: S.line; anchors.verticalCenter: parent.verticalCenter }
-        Pad { objectName: 'edit.undo'; icon: 'undo'; hint: '撤销    Ctrl+Z'; enabled: root.studio.canUndo; flat: true; onClicked: root.studio.undo(); anchors.verticalCenter: parent.verticalCenter }
-        Pad { objectName: 'edit.redo'; icon: 'redo'; hint: '重做    Ctrl+Shift+Z'; enabled: root.studio.canRedo; flat: true; onClicked: root.studio.redo(); anchors.verticalCenter: parent.verticalCenter }
-        Pad { icon: 'save'; hint: '保存工程    Ctrl+S'; flat: true; enabled: root.available; onClicked: root.fileAction('save'); anchors.verticalCenter: parent.verticalCenter }
+        Pad { objectName: 'edit.undo'; icon: 'undo'; hint: '撤销    ' + root.keyText(objectName); enabled: root.studio.canUndo; flat: true; onClicked: root.studio.undo(); anchors.verticalCenter: parent.verticalCenter }
+        Pad { objectName: 'edit.redo'; icon: 'redo'; hint: '重做    ' + root.keyText(objectName); enabled: root.studio.canRedo; flat: true; onClicked: root.studio.redo(); anchors.verticalCenter: parent.verticalCenter }
+        Pad { icon: 'save'; hint: '保存工程    ' + root.keyText('project.save'); flat: true; enabled: root.available; onClicked: root.fileAction('save'); anchors.verticalCenter: parent.verticalCenter }
     }
 }

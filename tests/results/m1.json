@@ -1,0 +1,514 @@
+{
+  "schema_version": 1,
+  "language": "zh-CN",
+  "report": "SPEC.md §§14–15 · M1 候选验收证据",
+  "record_status": "M1 候选证据覆盖生产锁定快照、完整 CTest/workflows、正常 compare、A14 与冷构建；A08 已修复。仅 Wayland/实体硬件量测仍由用户环境补充；不宣称最终 M1 release SHA。",
+  "source_snapshot": "Production source 8e76af4e1df32a72eb895caae743c4be5306e30f；A08 fix 8756003；final performance harness commit 52a8952add1bb14411863f700c9827657efc639e。Main 确认 tracked files clean；此为源码/工具快照，不是最终 release SHA。",
+  "evidence_policy": "期望来自 SPEC，观察仅记录已运行证据；build/ 下为本机忽略证据。重放命令面向干净检出；人工视觉/听感核验不写成自动测试通过。",
+  "fresh_checkout_setup": [
+    "if [ ! -x .venv/bin/python ]; then uv venv .venv; fi",
+    "cmake --preset headless -DDIVISI_BUILD_PRODUCTION_TESTS=ON",
+    "cmake --build --preset headless --parallel 2",
+    "cmake --preset desktop-dev",
+    "cmake --build --preset desktop-dev --parallel 2"
+  ],
+  "acceptance": [
+    {
+      "id": "A01",
+      "name": "原生启动、无 Agent 编辑保存及无头导出",
+      "status": "部分通过",
+      "expected": "Wayland 桌面在关闭 Agent 后仍可播放、编辑、保存；清除显示环境后无头导出成功。",
+      "observed": "无 Agent 的私有 QHD/xcb 会话保存并重开 cutoff=14400 Hz；另一次 XTest 界面测量将 cutoff 12000↔13600 Hz，120/120 次 10 Hz 更新可见、missed/coalesced=0。三连 XGetImage crop 延迟 p50=31.213053、p95=45.653890、max=51.048244 ms。无 Gateway/麦克风；两次 no-Agent WM_DELETE 均 exit 0。清除显示/音频环境后 headless 48 kHz stereo float32 export 768000 帧，峰值约0.8149、RMS约0.2044。真实 Wayland 用户会话未测；Xvfb 与 null sink 不代表硬件。",
+      "test_identifier": "A01 no-Agent QHD save/reopen/headless export；tests/performance/edit_display.py XTEST→XGetImage 120 gestures；OfflineDesk WM_DELETE",
+      "replay_command": "DIVISI_WORKFLOW_BINARY=\"$(pwd)/build/desktop-dev/divisi\" .venv/bin/python -B tests/workflow/no_agent.py && .venv/bin/python -B tests/performance/edit_display.py --run --binary \"$PWD/build/desktop-dev/divisi\" --rate-hz 10 --iterations 120",
+      "fixture_revision": "Production source 8e76af4e1df32a72eb895caae743c4be5306e30f；内置 M1 Melodic Dubstep Drop；QHD 2560×1440 Xvfb/Qt xcb，private null sink。",
+      "local_evidence": ["build/OfflineDesk/20261213T191145Z-1069071/evidence.json", "build/OfflineDesk/20261214T002108Z-1299737/evidence.json", "build/M1-QA/performance/display-120.json"]
+    },
+    {
+      "id": "A02",
+      "name": "Pattern 引用与仅改此处",
+      "status": "通过",
+      "expected": "同一 Pattern 的四个引用随源编辑同步；仅改当前片段只分离一处；撤销后恢复共享。",
+      "observed": "QHD Piano Roll 实测共享 Pattern 音符 116→116.25 QN，四引用同步；双击“仅改此处”只重绑当前 clip；Undo 恢复共享。最新 production sweep 的 A02/all workflow 亦通过（121 steps、0 gaps）。",
+      "test_identifier": "A02 shared Pattern edits propagate; this-copy edits split and rebind atomically；tests/workflow/production.py --phase a02 / --phase all",
+      "replay_command": "build/headless/divisi-tests --test-case='*A02*' && DIVISI_WORKFLOW_BINARY=\"$(pwd)/build/desktop-dev/divisi\" .venv/bin/python -B tests/workflow/production.py --phase all",
+      "fixture_revision": "标准内置 demo upper_saw Pattern 四引用；production source locked 8e76af4e。",
+      "local_evidence": ["build/workflow/20261213T195924Z-1111969/evidence.json", "build/workflow/20261214T003434Z-1311245/evidence.json"]
+    },
+    {
+      "id": "A03",
+      "name": "精确时序",
+      "status": "通过",
+      "expected": "64、128、256 帧块下脉冲位置误差不超过 1 帧；100 次循环无累计偏移或挂音。",
+      "observed": "P0 最终验收运行记录 5 个 doctest 用例、1533251 项断言全部通过，验收记录含 A03 跨块时序与 100 周期循环检查；该运行未打印最大误差的独立数值，因此不声称具体误差值。",
+      "test_identifier": "A03: rational note times are sample-exact at 127 BPM across sub-block sizes；A03: odd 100-cycle loop restores crossing voice and tail across callback wraps",
+      "replay_command": "build/headless/divisi-tests --test-case='A03*'",
+      "fixture_revision": "P0 固定时序/跨界音符与长尾测试夹具；48 kHz、跨处理块；来源阶段 P0，未声明不可见的构建 SHA。",
+      "local_evidence": ["build/p0-final/acceptance.log"]
+    },
+    {
+      "id": "A04",
+      "name": "独立内置合成与效果",
+      "status": "通过",
+      "expected": "无插件目录、断网重开标准工程，各声部可发声且预设/连线可编辑；关闭 Pluck 不改变和弦 MIDI。",
+      "observed": "最新 headless candidate 的 OfflineProof 在无显示、无插件路径、仅 loopback 的 unshare-user-net 隔离中 146/146 检查通过。标准内置 demo 所有源层/总线可发声；Pluck 参数编辑持久化为 1.5、路由持久化至 demo.master、编辑后有声残差 −49.0441265 dBFS（门限 ≥−50 dBFS），Pluck 静音前后和弦 MIDI 一致。Pilot2 QHD 工作流另实测鼓垫与合成器键盘演奏输出路径。",
+      "test_identifier": "OfflineProof export.all_source_layers_audible / export.bus_layers_audible / pluck.preset_parameter_edit_persists / pluck.route_edit_persists / pluck.edited_preset_and_route_audible / midi.pluck_mute_does_not_edit_chord_arrangement；Pilot2 keyboard-audition",
+      "replay_command": ".venv/bin/python -B tests/production/offline.py \"$PWD/build/headless/divisi-cli\" --artifacts-dir \"$PWD/build/M1-QA/OfflineProof\"",
+      "fixture_revision": "标准内置 demo（与雾港私人工程及盲听分开）；48 kHz、120 BPM、32 小节。无显示/插件路径、unshare-user-net 仅 loopback。",
+      "local_evidence": ["build/M1-QA/OfflineProof/offline-evidence.json", "build/workflow/20261213T221624Z-1214903/evidence.json"]
+    },
+    {
+      "id": "A05",
+      "name": "滤波调制",
+      "status": "通过",
+      "expected": "基础 12000 Hz、包络 0.8、深度 −3 octave 时，平滑前值为 12000×2^(−2.4)≈2273.575 Hz（误差 <1 Hz）；Sub 与主和弦音量自动化不变。",
+      "observed": "P0 最终验收含 A05 调制用例并通过；验收运行总体 5 个用例、1533251 项断言零失败。记录未单列该用例的数值误差，不补造更精确读数。",
+      "test_identifier": "A05 filter modulation uses 12 kHz times two to negative three octaves；A05: envelope octave modulation is accurate and leaves Sub/gain automation isolated",
+      "replay_command": "build/headless/divisi-tests --test-case='*A05*'",
+      "fixture_revision": "P0 固定包络/滤波/独立 Sub 夹具；公式输入 12000 Hz、0.8、−3 octave。",
+      "local_evidence": ["build/p0-final/acceptance.log"]
+    },
+    {
+      "id": "A06",
+      "name": "同步观测",
+      "status": "通过",
+      "expected": "同一冲击的音频、波形、包络指标、路由具有相同版本、信号点和采样窗口；提交新版本后旧结果可追溯。",
+      "observed": "production.observations A06 自动集成检查通过。joined QHD125 Analysis 由 Main 手动确认：48 kHz stereo master 离线 [1536000,2304000)，768000 帧、1536000 帧 preroll；marker sample1898057 直接对照 spectrum 与 waveform，route/readouts 属同一 observation ID，并非 route 上的独立 marker frame。主播放停止于选区起点时 Space 不启动；Exit 后 peak=0、时间线不漂移。最终 33-step Analysis workflow 通过；截图为人工核验。",
+      "test_identifier": "production.observations / A06 production observation integration；joined Analysis QHD workflow 33 steps",
+      "replay_command": "cmake --preset full -DDIVISI_BUILD_PRODUCTION_TESTS=ON && cmake --build --preset full --target divisi-observation-acceptance --parallel 2 && DIVISI_REQUIRE_SCRIPT_SANDBOX=1 ctest --preset full -R '^production.observations$' --output-on-failure",
+      "fixture_revision": "A06 独立生成的 48 kHz、768000 帧立体声工程；joined Analysis pinned main observation。",
+      "local_evidence": ["build/M1-QA/ctest-release-rc.log", "build/M1-QA/ctest-headless-rc.log", "build/workflow/20261214T002901Z-1306589/evidence.json", "build/m1-desk/joined-marker-spectrum.png", "build/m1-desk/joined-marker-wave.png", "build/m1-desk/joined-marker-route.png", "build/m1-desk/joined-analysis-audible.png", "build/m1-desk/joined-analysis-exit.png"]
+    },
+    {
+      "id": "A07",
+      "name": "独立试听与视口隔离",
+      "status": "通过",
+      "expected": "主用户循环播放时，Agent 在其他小节独立试听、截图、渲染候选，且用户播放头、选择、缩放、混音与工程图不受影响。",
+      "observed": "最终 tests/workflow/acceptance.py 76 steps passed、0 evidence gaps/optional。sdk_independent_listen_observe_transport_unchanged：Main loop QN64–96 从72.288推进至89.968；off-loop QN[32,34)=[768000,816000)，完成3个音频作业及编曲 PNG；before_user_state==after_user_state。",
+      "test_identifier": "tests/workflow/acceptance.py: sdk_independent_listen_observe_transport_unchanged",
+      "replay_command": "DIVISI_WORKFLOW_BINARY=\"$(pwd)/build/desktop-dev/divisi\" .venv/bin/python -B tests/workflow/acceptance.py",
+      "fixture_revision": "production source 8e76af4e；标准内置 demo，Main loop QN[64,96)，off-loop render QN[32,34)。",
+      "local_evidence": ["build/workflow/20261214T010029Z-1329228/evidence.json"]
+    },
+    {
+      "id": "A08",
+      "name": "手动接管与冲突合并",
+      "status": "通过（normal public workflow + Main 已审阅 7/7 手动队列）",
+      "expected": "9600 Hz 手动接管值不反弹；选择性合并以单个提交更新 graph，单次 Undo 恢复精确 pre-merge；A/B 候选撤销但保留 cutoff。",
+      "observed": "8756003 修正 logical head 与 physical Graph 的区别：parameter-only/no-op 可推进 logical revision 而不交换物理图；后续 structural edit 必须从实际 live Graph 准备。无 hook/seek 的 public compare 281 steps，0 evidence gaps/optional；raw 状态仍为 AUTOMATION_PASSED_REVIEW_REQUIRED，Main 另审阅 7/7 queue（neutral A/B/C，无身份或比较数值泄漏）。六个 selector 合成单一提交，graph waits 观察到实际 active branch/revision；Main 在 seek 前启动播放，时间线前进、peak 非零且 identity 精确。单次 Undo 精确恢复 pre-merge，移除 A/B 并保留 cutoff=9600 Hz；零 render failure/xrun。先前 timeout 已被复测取代。",
+      "test_identifier": "A08 logical-head/physical-Graph fix 8756003；tests/workflow/compare.py --run (281 steps)；seven-state manual review",
+      "replay_command": "DIVISI_WORKFLOW_BINARY=\"$(pwd)/build/desktop-dev/divisi\" .venv/bin/python -B tests/workflow/compare.py --run --screen 2560x1440x24",
+      "fixture_revision": "production source 8e76af4e；examples/drop.py 经 New/kit 生成私有 branch 与新建“雾港 · 熔光 Drop”，非内置 demo、非已交付 BlindCheck；第17小节/64 QN；cutoff=9600 Hz。",
+      "local_evidence": ["build/CompareProof/20261214T003420Z-1310873/evidence.json", "build/M1-QA/native-7-blind.png", "build/CompareProof/20261214T003026Z-1307788/committed-sink-proof.json", "build/M1-QA/commit-pcm-f32le.sha256"]
+    },
+    {
+      "id": "A09",
+      "name": "事务可靠性",
+      "status": "通过",
+      "expected": "重复相同请求仅产生一条操作；越界参数或成环路由整批失败；Agent 断开后主线继续播放。",
+      "observed": "最终 tests/workflow/acceptance.py 76 steps passed、0 evidence gaps/optional。a09_gateway_idempotency_and_atomic_rejection：重复请求返回相同 edit/commit identity，history 1→2；invalid parameter 与 cycle rejection 均保持 head/history 不变。a09_main_continues_playing_after_agent_disconnect：python_sdk_socket_connected=false 时 Main 仍播放于 QN95.136；9600 Hz 手动值保留。Harness exit 143，不冒充 WM_DELETE。",
+      "test_identifier": "tests/workflow/acceptance.py: a09_gateway_idempotency_and_atomic_rejection；a09_main_continues_playing_after_agent_disconnect",
+      "replay_command": "DIVISI_WORKFLOW_BINARY=\"$(pwd)/build/desktop-dev/divisi\" .venv/bin/python -B tests/workflow/acceptance.py",
+      "fixture_revision": "production source 8e76af4e；标准内置 demo；Main playback loop QN[64,96)。",
+      "local_evidence": ["build/workflow/20261214T010029Z-1329228/evidence.json"]
+    },
+    {
+      "id": "A10",
+      "name": "响度匹配与合并试听",
+      "status": "通过",
+      "expected": "同源相差 6 dB 的两个片段匹配后差值 ≤0.2 LU；监听增益不得写入工程或导出。",
+      "observed": "production.observations 通过：原始 A/B 为 6 LU 差异，监听补偿增益分别 0.501187 与 0.251189；Live 输出复测匹配差 −3.07464×10^−7 LU；原始 PCM 导出未改变。",
+      "test_identifier": "production.observations / A10 production loudness comparison integration",
+      "replay_command": "cmake --build build/headless --target divisi-observation-acceptance && ctest --preset headless -R '^production.observations$' --output-on-failure",
+      "fixture_revision": "A10 同一确定性 48 kHz 音频资产，main、−6 dB A 与 0 dB B 三个提交版本；同一选区与种子。",
+      "local_evidence": ["build/M1-QA/ctest-headless.log", "build/p2c-core/Testing/Temporary/LastTest.log"]
+    },
+    {
+      "id": "A11",
+      "name": "局部预滚与从头渲染一致性",
+      "status": "通过",
+      "expected": "同构建、同设置下局部渲染与从头渲染裁切残差 RMS ≤−90 dBFS。",
+      "observed": "OfflineProof 的 A11 比较通过：48 kHz 立体声、[1536000,2304000) 的 768000 帧窗口，比较 1536000 个样本；实际残差 RMS=0、峰值=0（完全相同，不把零值的 dBFS 空值误写成 0 dBFS）。",
+      "test_identifier": "A11.full_vs_local_residual_at_most_minus90dBFS；A11: seek with crossing note and reverb tail matches full-render crop",
+      "replay_command": ".venv/bin/python -B tests/production/offline.py \"$PWD/build/headless/divisi-cli\" --artifacts-dir \"$PWD/build/M1-QA/OfflineProof\" && build/headless/divisi-tests --test-case='A11*'",
+      "fixture_revision": "标准内置 demo 48 kHz/120 BPM，跨界长音与混响尾；固定选区 [1536000,2304000)。注意这不是雾港私人盲听工程。",
+      "local_evidence": ["build/M1-QA/OfflineProof/offline-evidence.json", "build/p0-final/acceptance.log"]
+    },
+    {
+      "id": "A12",
+      "name": "混音、分轨、MIDI 与可移植交付",
+      "status": "通过",
+      "expected": "关闭尾音导出恰为 768000 帧、无参考测试音；分轨对齐；MIDI 回读在声明精度内一致；包可移植。",
+      "observed": "最新 headless OfflineProof 的标准 demo 检查 146/146 通过：48 kHz 立体声区间 [1536000,2304000)，768000 帧、参考轨未导出，stem/MIDI 检查全过。独立雾港交付包重新解包后验证 portable，含 5 个历史 revision、8 个资产；base/A/B 的 WAV+SMF 各自与原试听渲染逐字节相同，GUI Original-only 导出也与解包 main 的 mix+MIDI 一致。其 GUI manifest 的 22 个导出产物构成为 1 mix、1 MIDI、4 bus、1 return、10 dry、5 wet；不是 22 个包内资产。",
+      "test_identifier": "tests/production/offline.py：export.* / midi.* / pack.*；M1-QA harbor fresh unpack and round-trip check",
+      "replay_command": ".venv/bin/python -B tests/production/offline.py \"$PWD/build/headless/divisi-cli\" --artifacts-dir \"$PWD/build/M1-QA/OfflineProof\"",
+      "fixture_revision": "两组不同素材不得混淆：OfflineProof 为标准内置 demo；实际交付是雾港 base/A/B 三分支包与单独的 Original-only GUI 导出。",
+      "local_evidence": ["build/M1-QA/OfflineProof/offline-evidence.json", "build/M1-QA/harbor-reopen.umEkIX/check.log", "build/M1/雾港-原版与AB.divisipack", "build/M1/雾港-原版/manifest.json"]
+    },
+    {
+      "id": "A13",
+      "name": "崩溃恢复与工程包重开",
+      "status": "通过",
+      "expected": "资产写入、提交前、提交后中断后只恢复合法版本；已确认提交可恢复；移走原工程、清缓存后包仍可重开。",
+      "observed": "Production Release CTest 15/15 通过（79.17 s）；unit Doctest 321 ordinary cases / 3,578,399 assertions 通过，私有测试覆盖亦通过。Headless CTest 9/9；A13 Journal recovery cases 与 OfflineProof 仍通过。移除源工程、清缓存后重开包，快照一致、渲染逐样本一致（RMS/peak residual=0）。",
+      "test_identifier": "full Release CTest; Journal A13 recovery boundary/process-exit cases; pack.source_removed_before_restore / pack.private_cache_cleared",
+      "replay_command": "cmake --preset full -DDIVISI_BUILD_PRODUCTION_TESTS=ON && cmake --build --preset full --parallel 2 && DIVISI_REQUIRE_SCRIPT_SANDBOX=1 ctest --preset full --output-on-failure && .venv/bin/python -B tests/production/offline.py \"$PWD/build/full/divisi-cli\" --artifacts-dir \"$PWD/build/M1-QA/OfflineProof\"",
+      "fixture_revision": "production source locked 8e76af4e；标准 demo portable package；source removed/private cache cleared recovery snapshot。",
+      "local_evidence": ["build/M1-QA/ctest-release-rc.log", "build/M1-QA/ctest-headless-rc.log", "build/M1-QA/gateway-headless-final.log", "build/M1-QA/OfflineProof/offline-evidence.json"]
+    },
+    {
+      "id": "A14",
+      "name": "权限与模态协商",
+      "status": "通过",
+      "expected": "只读会话不能写主线、导出到未授权目录或执行脚本；未声明音频输入的客户端观测结果准确标明可用模态。",
+      "observed": "最新 joined strict_full_preset 黑盒运行 100 步、0 optional modes、0 evidence gaps。实际点击 shared reference waveform，校验授权 fresh marker 落入 offset-adjusted range（work beat12345 / reference beat45678）；独立 review loop、revoke/reissue monitor、unshared denial 均通过；无遗留 grant/credential。Harness SIGTERM teardown 不是 WM_DELETE；关闭行为另由 OfflineDesk 生命周期用例验证。",
+      "test_identifier": "P2c A14 strict QHD trusted-UI + SDK/CLI/MCP black-box；tests/workflow/access.py，strict 100 steps",
+      "replay_command": "DIVISI_REQUIRE_SCRIPT_SANDBOX=1 DIVISI_WORKFLOW_BINARY=\"$(pwd)/build/desktop-dev/divisi\" DIVISI_WORKFLOW_STRICT_JOB_SCOPES=1 .venv/bin/python -B tests/workflow/access.py --screen 2560x1440x24",
+      "fixture_revision": "production source locked 8e76af4e；joined QHD UI Gateway + 标准 demo，strict_full_preset，shared-reference marker workflow。",
+      "local_evidence": ["build/access-proof/20261214T003420Z-1310869/evidence.json"]
+    }
+  ],
+  "performance": {
+    "status": "100k QHD view、10/30 分钟 core 长测、100-resource、post-fix 10 秒 smoke、QHD 10 Hz XTest/XGetImage、冷/增量构建均有实测；Wayland/实体硬件仍未测",
+    "large_view": {
+      "expected": "100000 音符、2560×1440 连续平移缩放 60 秒；帧间隔 p95 ≤16.7 ms。",
+      "observed": "已完成一轮 60s 正式 QHD 视图测量：真实 PianoRollCanvas、100000 音符、8–256 px/QN、可见 39–1247 音符且计数 0 不匹配。OpenGL/Mesa llvmpipe：60.007756848s、5241 帧间隔，p95 14.281804、p99 16.580130、最大 30.398372ms，p95 达标；合成 GUI 更新→frameSwapped p95 25.258423ms。Vulkan/Lavapipe：60.011380605s、2677 帧间隔，p95 26.027395、p99 28.428287、最大 41.413730ms，未达 16.7ms；合成 GUI 更新→frameSwapped p95 39.102175ms。代理延迟不是鼠标输入→屏幕、设备端或 swap lag；纯软件渲染。本轮为独立 software-renderer QHD 测量，非实体显示器/硬件测量。",
+      "test_identifier": "tests/performance/view/run.sh；100k QHD OpenGL/Vulkan production PianoRollCanvas",
+      "replay_command": "DIVISI_VIEW_NOTES=100000 DIVISI_VIEW_DURATION=60 bash tests/performance/view/run.sh",
+      "fixture_revision": "同一确定性 100000-note PianoRoll；2560×1440、60 Hz QHD Xvfb；Mesa llvmpipe / Lavapipe。",
+      "local_evidence": ["build/performance/view/runs/m1-qhd-20261213T203438Z-350163/comparison.json", "build/performance/view/runs/m1-qhd-20261213T203438Z-350163/opengl/report.json", "build/performance/view/runs/m1-qhd-20261213T203438Z-350163/vulkan/report.json"]
+    },
+    "headless_core_benchmarks": {
+      "scope": "divisi-performance 的 C++23 Release headless Engine/Media/DSP harness；离线渲染不使用 QML/GPU renderer。Concurrent 模式以独立 PipeWire software null sink 验证实时回调，不接实体声卡。系统检出 amdgpu 驱动但这些 core benchmark 未使用 GPU；PipeWire 1.6.12 / WirePlumber 0.5.20 只用于并发回调场景。",
+      "machine": {
+        "cpu": "AMD Ryzen 5 5500，6 physical / 12 logical cores",
+        "memory_total_kb": 16241988,
+        "concurrent_memory_available_at_start_kb": 10007632,
+        "kernel_release": "6.18.67-gentoo-dist-bin",
+        "compiler": "GCC 16.2.1 20260926",
+        "audio_scope": "48 kHz / 128 frames；concurrent 使用私有 PipeWire null sink，无外部硬件。"
+      },
+      "build_identity": {
+        "core_candidate_commit": "c32b748dbaaa3e11e992f027663356b4041d0fd5",
+        "tracked_worktree_dirty": true,
+        "dirty_scope_note": "构建元数据保留 dirty=true；Main 核验 divisi-performance Ninja target 不含 desktop/workflow 输入且 core source paths clean。不可称为全仓 clean。",
+        "binary_sha256": "2ba1015daa9522f4277613b42213ef06c4f46f4627dff608f1f4c90a37d2e7ff",
+        "harness_source_sha256": "14dd588275093b3bf1b565c9d0c7ec43833a64e5e9466e2b36a67e998d61e2ae",
+        "standard_demo_project_sha256": "97d38a7a29686a05b00afc391e7d6c68256334ec6ab847a67e51ce20e4edf5a5",
+        "standard_demo_source_sha256": "90ab59224019b191aff366a3cc615a2a7ca25eacd376f7ef7c517f44d095c865",
+        "fixture": "标准内置 demo，120 BPM、48 kHz、[64,96) QN；与雾港私人盲听项目不同。"
+      },
+      "clean_replay_setup": [
+        "cmake --preset full",
+        "cmake --build --preset full --target divisi-performance --parallel 2"
+      ],
+      "concurrent_600s": {
+        "status": "通过；完整 600 秒 workload",
+        "actual_seconds": 600.00003057,
+        "warmup_seconds": 10,
+        "workload": "2 offline worker slots；9034 completed renders/verified artifacts、433632000 offline frames、2 cancelled at stop、0 failed；同时 48 kHz/128-frame realtime callbacks。",
+        "live_graph_adoptions": 0,
+        "callbacks": {
+          "p99_upper_bound_ms": 1.048576,
+          "p99_9_upper_bound_ms": 1.048576,
+          "max_ms": 1.328273,
+          "block_budget_ms": 2.666667,
+          "callback_overruns": 0,
+          "pipewire_xruns": 0
+        },
+        "natural_pressure": {
+          "transition_count": 0,
+          "synthetic_xrun_injection_used": false,
+          "explanation": "本 concurrent workload 未自然触发 pressure；不要将独立 pressure smoke 的强制转态写入此结果。"
+        },
+        "parameter_submissions": {
+          "target_hz": 60,
+          "accepted_and_observed": 36000,
+          "missed_or_unobserved": 0,
+          "p95_frame_delta": 128,
+          "processing_block_frames": 128,
+          "p95_applied_latency_ms": 3.653175,
+          "wall_latency_semantics": "parameter snapshot 轮询包含在保守观察上界内；不是物理 GUI drag 或声卡延迟。"
+        },
+        "local_evidence": ["build/M1-QA/performance/concurrent.json"],
+        "replay_command": "DIVISI_PERF_LONG_RUN=1 .venv/bin/python -B tests/performance/run.py --mode concurrent --preset full --binary build/full/divisi-performance --output build/M1-QA/performance/concurrent-replay.json --warmup-seconds 10 --duration-seconds 600"
+      },
+      "realtime_30min": {
+        "status": "通过；private PipeWire virtual null sink scope",
+        "actual_seconds": 1800.000058598,
+        "warmup_seconds": 60,
+        "sample_rate": 48000,
+        "quantum_frames": 128,
+        "callbacks": 675001,
+        "live_graph_adoptions": 0,
+        "stereo_frames": 86400128,
+        "callback_timing": {
+          "p99_histogram_upper_bound_ms": 1.048576,
+          "p99_9_histogram_upper_bound_ms": 1.048576,
+          "fraction_of_128_frame_budget_percent": 39.3216,
+          "maximum_observed_ms": 1.188566
+        },
+        "faults": {"callback_overruns": 0, "local_xruns": 0, "pipewire_xruns": 0, "unavailable_buffers": 0, "render_failures": 0},
+        "reported_output_device_delay_ms": 0,
+        "scope_note": "零设备延迟仅为虚拟 null sink 报告值；不表示实体声卡、扬声器、物理往返或 GUI→屏幕延迟已测。",
+        "build_candidate_commit": "c32b748dbaaa3e11e992f027663356b4041d0fd5",
+        "binary_sha256": "2ba1015daa9522f4277613b42213ef06c4f46f4627dff608f1f4c90a37d2e7ff",
+        "local_evidence": ["build/M1-QA/performance/realtime.json"],
+        "replay_command": "DIVISI_PERF_LONG_RUN=1 .venv/bin/python -B tests/performance/run.py --mode realtime --preset full --binary build/full/divisi-performance --output build/M1-QA/performance/realtime-replay.json --warmup-seconds 60 --duration-seconds 1800"
+      },
+      "resources_100": {
+        "status": "通过；100 候选资源检查，另外包含 queue probe 和 warmup。",
+        "duration_seconds_wall_approx": 1.566,
+        "candidate_snapshots": 100,
+        "warmup_renders": 1,
+        "separate_queue_probe_snapshots": 6,
+        "jobs": {"submitted": 106, "completed": 91, "cancelled": 15, "failed": 0},
+        "graph_counts": {"candidate_lifecycle_created_destroyed": "92/92", "separate_queue_probe_created_destroyed": "1/1", "live_graphs_after_cleanup": 0},
+        "process_after_cleanup": {"children": 0, "fd_before_after": "4→4", "threads_before_after": "1→1"},
+        "cache_after_root_cleanup": {"artifact_count": 0, "artifact_bytes": 0},
+        "rss_kb": {"after_cache_warmup": 25624, "candidate_10_to_80_checkpoints": 26284, "candidate_100": 26296, "after_provider_cleanup": 26364, "last_half_slope_kb_per_candidate": 0.3},
+        "local_evidence": ["build/M1-QA/performance/resources.json"],
+        "replay_command": "DIVISI_PERF_LONG_RUN=1 .venv/bin/python -B tests/performance/run.py --mode resources --preset full --binary build/full/divisi-performance --output build/M1-QA/performance/resources-replay.json --iterations 100"
+      },
+      "pressure_smoke": {
+        "status": "通过；确定性 provider-only smoke，独立于 concurrent 测量。",
+        "observed": "约 0.111 s deterministic smoke；无 PipeWire、无 synthetic xrun。显式 pressure flag 使 workers 2→有效并发 1（1 waiter），解除后恢复至 2；两个 30s 任务在 teardown 时取消，无 partial artifacts。该 pressure transition 是测试输入，不是 concurrent workload 的自然 overload；资源图 2/2 释放。",
+        "local_evidence": ["build/M1-QA/performance/pressure.json"],
+        "replay_command": ".venv/bin/python -B tests/performance/run.py --mode pressure --preset smoke --binary build/full/divisi-performance --output build/M1-QA/performance/pressure-replay.json"
+      },
+      "post_fix_targeted_smoke": {
+        "status": "通过；10 秒/模式，仅目标回归 smoke，不代替正式长测",
+        "source_revision": "production 8e76af4e after Live fix 8756003；与正式长测相同 standard-demo project digest。",
+        "observed": "private PipeWire 48 kHz/128-frame。warmup 2 s 后 concurrent 10.000054925 s/3751 callbacks、realtime 10.000063070 s/3750 callbacks；两者 graph_adoptions=0，p99=1.048576 ms，miss/xrun/unavailable-buffer/render-failure=0。concurrent 600/600 parameter events，p95=128 frames=1 block。后续 Live 改动针对 worker-side graph switching，未出现在稳态计时窗；c32b 的正式 10/30 分钟长测仍单独保留，不能改称为此最新二进制长测。",
+        "test_identifier": "tests/performance/run.py --mode concurrent/realtime --preset smoke; 2 s warmup + 10 s measurement",
+        "replay_command": "cmake --preset full -DDIVISI_BUILD_PRODUCTION_TESTS=ON && cmake --build --preset full --target divisi-performance --parallel 2 && .venv/bin/python -B tests/performance/run.py --mode concurrent --preset smoke --binary build/full/divisi-performance --output build/M1-QA/performance/concurrent-replay.json --warmup-seconds 2 --duration-seconds 10 && .venv/bin/python -B tests/performance/run.py --mode realtime --preset smoke --binary build/full/divisi-performance --output build/M1-QA/performance/realtime-replay.json --warmup-seconds 2 --duration-seconds 10",
+        "local_evidence": ["build/M1-QA/performance/concurrent-rc.json", "build/M1-QA/performance/realtime-rc.json"]
+      }
+    },
+    "earlier_non_acceptance_run": "更早一次受负载 standalone OpenGL 测量 p95=21.49 ms，运行不完整，不满足正式覆盖/时长条件；仅作历史上下文，未替代最终 QHD 数值。",
+    "realtime_48k_128_30min": {
+      "expected": "应用 xrun=0；预热 60 秒后 30 分钟回调 p99 <1.867 ms，并报告 p99.9/max。",
+      "observed": "同一 c32b core candidate 的 private PipeWire null-sink 运行实际 1800.000058598 秒（60 秒预热），48 kHz/128 帧、675001 callbacks、86400128 stereo frames；callback overrun、local/PipeWire xrun、unavailable buffers、render failures 均为 0。p99/p99.9 保守 histogram upper bound 均 1.048576 ms（128 帧预算的 39.3216%），max=1.188566 ms。API 报告的 output delay=0 只代表虚拟 null sink，不代表实体设备/声卡延迟。",
+      "status": "通过（private software null sink；不代表硬件延迟验收）"
+    },
+    "background_concurrency": {
+      "expected": "播放时排队两个离线渲染并连续提交参数 10 分钟；实时路径不等待，限流行为有单独可观察证据。",
+      "observed": "全长 600.00003 秒并发运行中两 job slots 共完成 9034 次渲染、结束时取消 2 次、失败 0；60 Hz 参数事件 36000/36000 应用、无丢失。自然压力过渡为 0；后台限流另外由独立 pressure smoke 显式触发验证。",
+      "status": "通过"
+    },
+    "edit_response": {
+      "expected": "128 帧下控制线程本地参数事件至引擎应用 p95 ≤2 个块；分别记录 GUI→屏幕及设备端延迟。",
+      "observed": "headless core 36000 个 60 Hz 控制参数事件均可观察，p95 帧差128=1块、observer-inclusive p95=3.653175ms。另在私有 QHD Xvfb 以 XTest 10 Hz 截止值拖动，120/120 更新可见、无 missed/coalesced；三连 XGetImage crop 延迟 p50=31.213053、p95=45.653890、max=51.048244ms。后者是 Xvfb pixels，不是实体屏幕、Wayland 或声卡端到端延迟。",
+      "status": "部分通过（core 60 Hz + QHD Xvfb 10 Hz pixel-capture；实体显示/硬件仍未测）"
+    },
+    "qhd_display_edit_10hz": {
+      "status": "measured; isolated Xvfb pixel capture only",
+      "expected": "120 个 10 Hz cutoff gestures 均更新且记录实际 XGetImage-visible latency；不把虚拟显示计作硬件结果。",
+      "observed": "120/120 visible，missed_updates=0、coalesced_or_unobserved=0；XTest gesture→第三个连续匹配 crop，p50=31.213053、p95=45.653890、max=51.048244 ms。WM_DELETE orderly exit=0；no Gateway、Agent SDK 或 mic，private null sink。",
+      "test_identifier": "tests/performance/edit_display.py gui_gesture_to_xvfb_pixels",
+      "replay_command": ".venv/bin/python -B tests/performance/edit_display.py --run --binary \"$PWD/build/desktop-dev/divisi\" --rate-hz 10 --iterations 120",
+      "fixture_revision": "production source 8e76af4e；QHD 2560×1440×24 private Xvfb/Qt xcb；cutoff 12000↔13600 Hz。",
+      "local_evidence": ["build/M1-QA/performance/display-120.json"]
+    },
+    "resource_reclamation": {
+      "expected": "连续创建/丢弃 100 个候选，确认无残留工作进程、常驻图、缓存工件或句柄泄漏。",
+      "observed": "100 snapshots 创建；资源循环 92/92 graph create/destroy，单独 queue probe 再平衡 1/1；子进程 0、FD 4→4、线程 1→1，清理后 cache 0 个工件/0 bytes。warm RSS=25624 KB，candidate 10–80 checkpoints=26284 KB、candidate 100=26296 KB，provider 清理后=26364 KB；last-half slope 0.3 KB/candidate。报告 RSS 趋势，不声称没有分配。",
+      "status": "通过"
+    },
+    "build_benchmark": {
+      "status": "通过；fresh build tree/private empty compiler caches，OS page cache 未重置",
+      "expected": "记录配置、冷构建、no-op、增量构建时间、峰值内存和最终 build tree 体积。",
+      "observed": {
+        "configure_seconds": 1.40538,
+        "cold_build_seconds": 242.026046,
+        "whole_session_rss_sum_peak_bytes": 2450755584,
+        "whole_session_rss_sampling": "50 ms sampled RSS sum；shared pages may be counted more than once。",
+        "wait4_single_high_water_bytes": 1363554304,
+        "noop_build_seconds": 0.018693,
+        "incremental_scope": "app/cli/main.cpp + link",
+        "incremental_build_seconds": 1.827052,
+        "incremental_sampled_peak_rss_bytes": 291639296,
+        "build_tree_logical_bytes": 86045888,
+        "build_tree_allocated_bytes": 86401024,
+        "cold_gcc_warning": "GCC 16.2.1 一条 third-party pocketfft_hdronly.h:3042 maybe-uninitialized warning；clang-tidy 另有 51/51、0 diagnostics。",
+        "executable_smoke": "生成的 Divisi 0.1.0 executable works。"
+      },
+      "test_identifier": "tests/performance/build.py cold/noop/incremental isolated measurement",
+      "replay_command": ".venv/bin/python -B tests/performance/build.py --run --preset full --jobs 3",
+      "fixture_revision": "Production source 8e76af4e + build harness 52a8952；fresh build tree, private empty compiler caches; OS page cache not reset.",
+      "local_evidence": ["build/performance/build/full-9gauerrw/report.json"]
+    }
+  },
+  "candidate_verification": {
+    "headless_candidate_ctest": {
+      "status": "passed; latest headless Release candidate 9/9",
+      "expected": "Configured headless Release CTest suite fully green.",
+      "observed": "最新 headless Release CTest 9/9 通过，73.64 s；包含 private PipeWire/MIDI。",
+      "test_identifier": "CTest headless preset, all 9 registered tests",
+      "replay_command": "cmake --preset headless -DDIVISI_BUILD_PRODUCTION_TESTS=ON && cmake --build --preset headless --parallel 2 && ctest --preset headless --output-on-failure",
+      "fixture_revision": "production source locked 8e76af4e；headless Release。",
+      "local_evidence": ["build/M1-QA/ctest-headless-rc.log"]
+    },
+    "headless_impacted_ctest_update": {
+      "status": "passed; impacted final gate and developer bridge",
+      "observed": "Headless gateway last-gate Doctest 15/15 cases、435/435 assertions；developer bridge 1/1。tidy-release 51/51、0 visible warnings。",
+      "test_identifier": "headless gateway final Doctest + developer bridge + clang-tidy",
+      "replay_command": "cmake --build --preset headless --target divisi-tests --parallel 2 && DIVISI_REQUIRE_SCRIPT_SANDBOX=1 build/headless/divisi-tests --source-file='*gateway.cpp' && ctest --preset desktop-dev -R '^desktop\\.debug_bridge$' --output-on-failure && cmake --build --preset full --target tidy",
+      "fixture_revision": "production source locked 8e76af4e；headless Release。",
+      "local_evidence": ["build/M1-QA/gateway-headless-final.log", "build/M1-QA/tidy-release.log"]
+    },
+    "production_release_ctest": {
+      "status": "passed; Release CTest 15/15",
+      "expected": "Production Release suite passes with required script sandbox.",
+      "observed": "15/15 tests passed，79.17 s；unit Doctest 321 ordinary cases / 3,578,399 assertions 通过，private 3-case/7-case groups 亦通过。",
+      "test_identifier": "CTest full Release all 15 registered tests; production-enabled, script sandbox required",
+      "replay_command": "cmake --preset full -DDIVISI_BUILD_PRODUCTION_TESTS=ON && cmake --build --preset full --parallel 2 && DIVISI_REQUIRE_SCRIPT_SANDBOX=1 ctest --preset full --output-on-failure",
+      "fixture_revision": "production source locked 8e76af4e；Release build.",
+      "local_evidence": ["build/M1-QA/ctest-release-rc.log"]
+    },
+    "final_production_workflows": {
+      "status": "passed; 121-step all + five independent phases; 0 gaps/optional",
+      "observed": "全量覆盖 A02、New→kit→synth→routing→automation→audio→MIDI，121 steps passed；另五个独立 phase 均 passed，无 evidence gaps/optional、无 QML warnings/errors。Harness exit 143、socket 清理；这些 teardown 不冒充 WM_DELETE。",
+      "test_identifier": "tests/workflow/production.py --phase all；new-graph-integrity / audio-timebase / take-disconnect / keyboard-audition / record-stopped + final all",
+      "replay_command": "DIVISI_WORKFLOW_BINARY=\"$(pwd)/build/desktop-dev/divisi\" .venv/bin/python -B tests/workflow/production.py --phase all",
+      "fixture_revision": "production source locked 8e76af4e；QHD private Xvfb/PipeWire。",
+      "local_evidence": ["build/workflow/20261214T003434Z-1311245/evidence.json", "build/workflow/20261214T003514Z-1311246/evidence.json", "build/workflow/20261214T003528Z-1312398/evidence.json", "build/workflow/20261214T003550Z-1312834/evidence.json", "build/workflow/20261214T003610Z-1313441/evidence.json", "build/workflow/20261214T003632Z-1313927/evidence.json"]
+    },
+    "comparison_ui_manual_review": {
+      "automated_status": "Latest normal compare raw status AUTOMATION_PASSED_REVIEW_REQUIRED; 281 steps, 0 gaps/optional, 7 manual-review items. Earlier Pilot2 PARTIAL record remains distinct.",
+      "human_observation": "Main independently reviewed all 7 latest states; labels remain neutral A/B/C with no identity or comparative numeric leak. The separate review does not rewrite the automation status.",
+      "test_identifier": "tests/workflow/compare.py --run + native-7-blind screenshot manual review (7/7)",
+      "fixture_revision": "production source locked 8e76af4e; standard demo normal compare UI.",
+      "local_evidence": ["build/CompareProof/20261214T003420Z-1310873/evidence.json", "build/M1-QA/native-7-blind.png", "build/CompareProof/20261213T223317Z-1229690/evidence.json", "build/m1-desk/p2c2-comparison-seven.png"]
+    },
+    "joined_desktop_qhd125_manual": {
+      "status": "Main 已完成人工 QHD125 检查；A08 修复后 regular public compare 与最新 production workflows 均通过；Wayland/硬件仍单列未测。",
+      "test_identifier": "joined desktop-dev Release QHD125 manual checks; final compare (281 steps); final production sweep; OfflineDesk WM_DELETE",
+      "replay_command": "人工操作需在 QHD125 joined desktop-dev Release 重现；自动 compare/production replay见对应 A08 与 final_production_workflows。",
+      "fixture_revision": "production source locked 8e76af4e；按子检查引用实际 fixture；A08 使用 examples/drop.py 经 New/kit 生成的“雾港 · 熔光 Drop”，与内置 M1 demo 和已交付 BlindCheck 区分。",
+      "checks": [
+        {
+          "id": "unsupported_algorithm_v999",
+          "status": "通过",
+          "expected": "不支持的 filter version 不可静默播放或导出；明确支持 v1。",
+          "observed": "请求 v999、支持 v1；QHD UI 显示本地化拦截，按 Space 后 graph adoptions=0、master peak=0；CLI exit 1 且无导出文件。Main 手动复核截图。",
+          "local_evidence": ["build/M1-QA/unknown-algorithm-key.json", "build/M1-QA/blocked-export.d1rhnN/result.log", "build/m1-desk/joined-unsupported-key.png"]
+        },
+        {
+          "id": "loop_range_double_click_typing",
+          "status": "通过",
+          "expected": "Loop BPM entry 可经 double-click + typing 更新且主控制器显示相同范围。",
+          "observed": "先设 bar 1→5，再将 start 设为 17 时 end 保持 21，最后改 end=25；最终 controller loop QN [64,96)，playhead QN64。",
+          "local_evidence": ["build/M1-QA/loop-125.ndjson"]
+        },
+        {
+          "id": "analysis_marker_and_exit",
+          "status": "通过（Main 手动截图/界面核验）",
+          "expected": "离线 master selection、marker 与各观察视图一致；退出时监听清理且主时间线不漂移。",
+          "observed": "48 kHz stereo [1536000,2304000)，768000 帧、1536000 帧 preroll；Main 直接对照 marker sample1898057 于 spectrum 与 waveform；route/readouts 为同一 observation ID，并非 route 的独立 frame marker。主播放停止于 frame1536000 时 Space 不启动；Analysis Exit 后 peak=0、时间线不漂移。",
+          "local_evidence": ["build/m1-desk/joined-marker-spectrum.png", "build/m1-desk/joined-marker-wave.png", "build/m1-desk/joined-marker-route.png", "build/m1-desk/joined-analysis-audible.png", "build/m1-desk/joined-analysis-exit.png"]
+        },
+        {
+          "id": "one_shot_and_revealed_new",
+          "status": "通过（Main 手动试听；不记录相对偏好）",
+          "expected": "100 ms match-off B/A/Original one-shot 有实际输出，unlock 不动主播放头；New 不继承旧 revealed 音频。",
+          "observed": "B/A/Original 各 meter 非零且 Main 确认有输出；auto-unlock 后主工程 paused frame52096。Reveal C→Original 后 New，旧音频排空；新工程可 Space play、复听并退出。",
+          "local_evidence": ["build/M1-QA/one-shot-100ms-armed.log", "build/M1-QA/new-during-revealed-c.log", "build/M1-QA/relisten-new.log", "build/m1-desk/joined-reveal-c.png"]
+        },
+        {
+          "id": "wm_delete_shutdown",
+          "status": "通过",
+          "expected": "三种关闭时机均正常退出，pending image work 不残留 QML/socket/process group。",
+          "observed": "3/3 exit code 0；关闭耗时 114/4175/114 ms，6 项 image work 当时 pending；无 QML、socket 或 process-group 残留。",
+          "local_evidence": ["build/OfflineDesk/cr-20261213T235648Z-1281330/evidence.json"]
+        },
+        {
+          "id": "saved_working_branch_lifecycle",
+          "status": "通过",
+          "expected": "Save As 与 remote denial 后主线/branch 状态保持正确，窗口通过真实 WM_DELETE 正常退出且无 socket 残留。",
+          "test_identifier": "lifecycle_phase_native_window_close_exit_zero；saved-working-branch 56 steps；analysis-audition-handoff 33 steps",
+          "replay_command": "DIVISI_WORKFLOW_BINARY=\"$(pwd)/build/desktop-dev/divisi\" .venv/bin/python -B tests/workflow/acceptance.py",
+          "observed": "saved-working-branch 56 steps、analysis-audition-handoff 33 steps 均通过；两次均实发 WM_DELETE、exit 0、socket 清理。Branch 场景 remote denial 后 footer 为“工程已就绪”，GUI WAV 与隔离 CLI branch WAV PCM32 精确一致。",
+          "local_evidence": ["build/workflow/20261214T003301Z-1309617/evidence.json", "build/workflow/20261214T002901Z-1306589/evidence.json", "build/M1-QA/branch-identity.9XqBvQ/pcm32-sha256.txt"]
+        }
+      ]
+    },
+    "joined_no_audio_analysis": {
+      "status": "通过（独立 no-audio QHD smoke；非最终全套 QA）",
+      "test_identifier": "Offline Analysis no-output retry; two XTest clicks on 试听; WM_DELETE",
+      "replay_command": "build/full/divisi --demo --no-audio（实际运行于隔离 QHD125，无 DebugBridge、无用户会话）",
+      "fixture_revision": "standard demo offline Analysis，2560×1440、125%；两次真实 XTest 点击 试听。",
+      "expected": "无音频设备时显示 PipeWire 指引，试听点击后保留 Analysis 结果并可重新分析；正常窗口关闭。",
+      "observed": "本地化 PipeWire 指引出现；Main 执行两次真实 XTest 点击 试听，结果保留，重新分析生成新 observation；WM_DELETE exit=0。不是 waveform click，也不是硬件音频验证。",
+      "local_evidence": ["build/M1-QA/release-no-output-retry.png", "build/M1-QA/release-noaudio-completed-again.png"]
+    },
+    "historical_a08_timeouts_superseded": {
+      "status": "SUPERSEDED; A08 fix 8756003 and later public compare passed",
+      "test_identifier": "pre-fix tests/workflow/compare.py Live main graph adoption timeout",
+      "replay_command": "历史失败不应复跑为当前状态；当前正式重放命令见 acceptance.A08。",
+      "fixture_revision": "Earlier pre-fix joined candidate；logical head-only/parameter-only update incorrectly conflated with physical graph adoption。",
+      "observed": "Earlier runs had 1 evidence gap waiting for Live graph adoption. 修复后正常 281-step public workflow 与 Main 的 7/7 manual review 完成；早期失败不再是当前阻塞。",
+      "superseded_by": "build/CompareProof/20261214T003420Z-1310873/evidence.json",
+      "local_evidence": ["build/CompareProof/20261214T000002Z-1284422/evidence.json", "build/CompareProof/20261214T000956Z-1291970/evidence.json", "build/CompareProof/20261214T003420Z-1310873/evidence.json"]
+    }
+  },
+  "listening": {
+    "status": "Main 已完成盲听并揭盲；属于主观、有限输入记录，不是最终硬件听感验收",
+    "attribution_and_limitation": "BlindCheck 原始立体声/单声道文件听感与首选均归 Main（由本会话 OMP 音频文件输入接收）；post-merge 私有 sink 的独立两秒试听也只归 Main。两项均不等于实体监听音箱、设备测量或物理声像验证；盲听 preference 仅见下方原始记录。",
+    "pre_reveal_notes_exact": "听的是 `build/BlindCheck/0{1,2,3}.wav`，再按相同顺序听 `0{1,2,3}-mono.wav`。三段都是第 17–24 小节 16 秒，先做共同响度匹配；通过本会话的音频输入独立听原始立体声文件和显式 L+R 折叠，未使用真实监听音箱，也不把读入方式当作声像的物理验证。\n01：低频一直在底下托着，军鼓划开的地方高频比较收，后半的长音连得稳；没有听见抽空和弦的音量泵。02：低频重量听起来差不多，前半有些位置我觉得亮层回来略快，和 01 非常接近，不能稳定区分两者的回弹先后。03：我最想留这版。上层多一点沙沙的硬边，特别在第 4–8 秒和大约第 12 秒转回去时，主音从和弦上面冒出来，但底鼓没有被顶走。三个折单声道后都还有居中的底音、清楚的军鼓和完整的和弦骨架，03 的粗边还在；没有明显整层抵消。首选 03，01/02 基本并列，听输入无法可靠量化宽度。演示应保留三种可继续比较的版本，不能替制作人决定最后的成品。",
+    "pre_reveal_choice": "03 为首选；01/02 基本并列，无法可靠判断两者回弹先后或量化宽度；建议保留三种版本由制作人决定。",
+    "reveal": {
+      "test_identifier": "BlindCheck blinded stereo + explicit L+R mono listening; reveal.json",
+      "fixture_revision": "雾港私人制作工程的 A/B/原版盲听组，第 17–24 小节，[1536000,2304000)，48 kHz、768000 帧、16 秒；不要与标准内置 demo 混淆。",
+      "anonymous_mapping": {"01": "A", "02": "B", "03": "Original"},
+      "expected": "A/B/Original 在共同目标 −16.9855598888 LUFS 匹配；True Peak 上限 −1.05 dBTP。",
+      "observed": {
+        "matched_lufs_target": -16.9855598888,
+        "matched_lufs_spread_lu": 7.54692308647e-10,
+        "max_matched_true_peak_dbtp": -2.91216357523,
+        "versions": [
+          {"anonymous_id": "01", "identity": "A", "match_gain_db": -0.0428734765495, "matched_lufs": -16.9855598886, "matched_true_peak_dbtp": -2.91216357523},
+          {"anonymous_id": "02", "identity": "B", "match_gain_db": -0.00154309614443, "matched_lufs": -16.9855598893, "matched_true_peak_dbtp": -3.06671288017},
+          {"anonymous_id": "03", "identity": "Original", "match_gain_db": 0, "matched_lufs": -16.9855598888, "matched_true_peak_dbtp": -3.07333468746}
+        ]
+      },
+      "local_evidence": ["build/BlindCheck/reveal.json"]
+    },
+    "private_loopback_check": {
+      "status": "completed; scoped software loopback, not hardware latency/audio acceptance",
+      "expected": "三份独立对照片段为 48 kHz 立体声、96,000 帧（2 秒），有效样本齐全且零 xrun/missing buffer；检查相位对齐和误差，不把回放监听当作版本偏好测试。",
+      "observed": {
+        "capture_scope": "Main 在私有 capture-only null sink 取回三份独立 2 秒输出片段；与雾港 16 秒盲听/偏好组为不同记录。",
+        "format": "每份 48000 Hz、立体声、96000 帧、128-frame quantum、valid 100%",
+        "reliability": "三个片段均 xrun_cycles=0、xrun_frames=0、missing_buffers=0、malformed_buffers=0。",
+        "slot_to_reference": {"slot0": "01/A", "slot1": "03/Original", "slot2": "02/B"},
+        "phase_alignment": "三个 PipeWire start frame 减独立 FFT 对齐偏移均为 110982912 帧。",
+        "residual_rms_dbfs": {"slot0_vs_01_A": -166.993888, "slot1_vs_03_Original": "-Infinity (exact zero samples)", "slot2_vs_02_B": -164.090715},
+        "human_excerpt_note": "Main 通过 OMP 音频输入人工听取这三份独立 2 秒片段，记录听到持续和弦的起伏、其后的 punch 与短促明亮的军鼓点，没有掉音；这些片段不用于重新排序版本。OMP 音频输入不等于实体监听音箱、设备测量或物理声像验证。"
+      },
+      "test_identifier": "private PipeWire loopback capture + aligned FFT/source comparison; build/MonitorProof",
+      "replay_command": "该文件为已完成的本机回环证据；不提供会访问实体音频设备的重放命令。",
+      "fixture_revision": "雾港比较会话中的三个匿名槽位；两秒回环摘录，与 16 秒 BlindCheck 私人项目盲听分别记录。",
+      "local_evidence": ["build/MonitorProof/qhd-s0.log", "build/MonitorProof/qhd-s1.log", "build/MonitorProof/qhd-s2.log", "build/MonitorProof/verify-s0.log", "build/MonitorProof/verify-s1.log", "build/MonitorProof/verify-s2.log", "build/MonitorProof/full-residual-dBFS.txt", "build/m1-desk/p2c2-true-loopback-reveal.png"]
+    },
+    "post_merge_committed_sink_capture": {
+      "status": "captured and PCM-verified; Main personally auditioned; separate from BlindCheck preference",
+      "expected": "Post-commit private sink capture is complete and aligned to committed mix; no dropout; preserve as a separate Main listening record.",
+      "observed": {
+        "capture": "48 kHz stereo, 96000 frames (2 s), valid 100%；xrun cycles/frames=0、missing/malformed buffers=0；capture/alignment exit=0。",
+        "alignment": "FFmpeg-decoded PCM f32le matches the committed branch render exactly at the aligned 第17小节/64 QN window (offset 7552 frames) and differs from pre-merge main.",
+        "human_attribution": "Main personally listened to this committed post-merge private-sink capture. No preference ranking is inferred; software sink is not hardware/physical monitoring."
+      },
+      "test_identifier": "A08 committed-sink capture + aligned PCM32 comparison after single merge and before Undo",
+      "replay_command": "Main-controlled local private-sink evidence; no fresh-checkout command reproduces the extra capture. Public workflow replay is the A08 tests/workflow/compare.py --run command.",
+      "fixture_revision": "examples/drop.py via New→kit generated private branch and fresh “雾港 · 熔光 Drop”, distinct from built-in demo and delivered BlindCheck; capture after six-selector merge before Undo, 第17小节/64 QN, 48 kHz.",
+      "local_evidence": ["build/CompareProof/20261214T003026Z-1307788/committed-sink-proof.json", "build/M1-QA/commit-pcm-f32le.sha256"]
+    },
+    "replay_command": "使用雾港私人项目的三分支可移植包导出 base、drop-harbor-A、drop-harbor-B 到相同 48 kHz、[1536000,2304000) 窗口并制作匿名盲听组；人工听感仅由声明接收音频的听者记录，不由渲染指标推断。"
+  },
+  "pending_final_qa": [
+    "Production source locked at 8e76af4e; Release CTest, regular compare, production workflow sweep, strict A14 and cold build evidence are recorded. No final M1 release SHA is claimed.",
+    "Real Wayland user session and physical audio/display hardware latency remain unmeasured; current Xvfb/XTest and private PipeWire null-sink numbers are scoped software evidence only.",
+    "No current software blocker is recorded. Final user-environment checks, if required, must not be inferred from these isolated runs."
+  ]
+}

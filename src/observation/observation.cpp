@@ -986,8 +986,8 @@ struct IndependentObservationProvider::Impl {
             };
             if (method == "listen") {
                 copyKeys({"signal", "sample_rate", "duration_seconds", "start_seconds", "start_frame",
-                          "gain_db", "format", "track_id", "track_ids", "solo", "bus_id", "device_id",
-                          "stage", "tap_id", "include_reference", "branch", "revision"});
+                          "gain_db", "format", "channel", "track_id", "track_ids", "solo", "bus_id",
+                          "device_id", "stage", "tap_id", "include_reference", "branch", "revision"});
             } else {
                 copyKeys({"view", "width", "height", "start_beat", "duration_beats", "branch", "revision"});
             }
@@ -1088,6 +1088,11 @@ struct IndependentObservationProvider::Impl {
         return enqueueJob(method, params, snapshots, root, client, true);
     }
     [[nodiscard]] std::optional<Json> validateListen(const Json& params, const Project& project) const {
+        if (!objectHasOnlyKeys(params, {"signal", "track_id", "track_ids", "solo", "bus_id",
+                "device_id", "tap_id", "stage", "start_frame", "start_seconds", "duration_seconds",
+                "sample_rate", "gain_db", "format", "include_reference", "channel", "branch", "revision"})) {
+            return failure("INVALID_PARAMS", "listen contains an unknown key or is not an object");
+        }
         if (params.contains("signal") && !params.at("signal").is_string()) {
             return failure("INVALID_PARAMS", "signal must be a string");
         }
@@ -1096,10 +1101,20 @@ struct IndependentObservationProvider::Impl {
             signal != "bus" && signal != "device" && signal != "tap") {
             return failure("INVALID_PARAMS", "signal must be master, track, tracks, solo, bus, device, or tap");
         }
-        for (const std::string_view key : {"track_id", "bus_id", "device_id", "tap_id", "stage"}) {
-            if (params.contains(std::string(key)) && !params.at(std::string(key)).is_string()) {
-                return failure("INVALID_PARAMS", std::string(key) + " must be a string");
+        for (const std::string_view key : {"track_id", "bus_id", "device_id", "tap_id", "stage", "branch", "revision"}) {
+            if (params.contains(std::string(key)) &&
+                (!params.at(std::string(key)).is_string() || params.at(std::string(key)).get<std::string>().empty())) {
+                return failure("INVALID_PARAMS", std::string(key) + " must be a non-empty string");
             }
+        }
+        if (params.contains("revision") && stringValue(params, "revision") != project.revisionId) {
+            return failure("INVALID_PARAMS", "requested revision does not match the authorized snapshot");
+        }
+        if (params.contains("solo") && !params.at("solo").is_boolean()) {
+            return failure("INVALID_PARAMS", "solo must be boolean");
+        }
+        if (params.contains("include_reference") && !params.at("include_reference").is_boolean()) {
+            return failure("INVALID_PARAMS", "include_reference must be boolean");
         }
         const auto sampleRate = unsignedInteger(params, "sample_rate");
         if (params.contains("sample_rate") && !sampleRate) {
@@ -1141,17 +1156,50 @@ struct IndependentObservationProvider::Impl {
         if (params.contains("format") && !params.at("format").is_string()) {
             return failure("INVALID_PARAMS", "format must be a string");
         }
-        const std::string format = stringValue(params, "format", "float32");
         try {
-            (void)parseEncoding(format);
+            (void)parseEncoding(stringValue(params, "format", "float32"));
         } catch (const std::exception& error) {
             return failure("INVALID_PARAMS", error.what());
         }
-        if (signal == "track") {
-            const auto id = stringValue(params, "track_id");
-            const Track* track = findTrack(project, id);
-            if (id.empty() || track == nullptr) return failure("INVALID_PARAMS", "track_id must identify a project track");
+        if (params.contains("channel") && !params.at("channel").is_string()) {
+            return failure("INVALID_PARAMS", "channel must be a string");
+        }
+        const std::string channel = stringValue(params, "channel", "stereo");
+        if (channel != "stereo" && channel != "left" && channel != "right" &&
+            channel != "mid" && channel != "side" && channel != "mono") {
+            return failure("INVALID_PARAMS", "channel must be stereo, left, right, mid, side, or mono");
+        }
+
+        const bool trackId = params.contains("track_id");
+        const bool trackIds = params.contains("track_ids");
+        const bool busId = params.contains("bus_id");
+        const bool deviceId = params.contains("device_id");
+        const bool tapId = params.contains("tap_id");
+        const bool hasStage = params.contains("stage");
+        const bool hasSolo = params.contains("solo");
+        const auto noOtherSelector = [&](bool track, bool tracks, bool bus, bool device, bool tap,
+                                         bool solo, bool stage) {
+            return trackId == track && trackIds == tracks && busId == bus &&
+                   deviceId == device && tapId == tap && (!hasSolo || solo) && (!hasStage || stage);
+        };
+        if (signal == "master") {
+            if (!noOtherSelector(false, false, false, false, false, false, false)) {
+                return failure("INVALID_PARAMS", "master signal does not accept track, bus, device, tap, solo, or stage selectors");
+            }
+        } else if (signal == "track") {
+            if (!noOtherSelector(true, false, false, false, false, true, false)) {
+                return failure("INVALID_PARAMS", "track signal requires only track_id and optional solo");
+            }
+            const Track* track = findTrack(project, stringValue(params, "track_id"));
+            if (!track || track->kind == TrackKind::bus || track->kind == TrackKind::master ||
+                (track->kind == TrackKind::reference && !boolean(params, "include_reference", false))) {
+                return failure("INVALID_PARAMS", "track_id must identify an audible project track");
+            }
         } else if (signal == "tracks" || signal == "solo") {
+            if (!noOtherSelector(false, true, false, false, false, true, false) ||
+                (hasSolo && !boolean(params, "solo", false))) {
+                return failure("INVALID_PARAMS", "tracks/solo signal requires track_ids and cannot disable solo");
+            }
             const auto found = params.find("track_ids");
             if (found == params.end() || !found->is_array() || found->empty() || found->size() > 64) {
                 return failure("INVALID_PARAMS", "track_ids must contain 1..64 track IDs");
@@ -1159,33 +1207,60 @@ struct IndependentObservationProvider::Impl {
             std::set<std::string, std::less<>> unique;
             for (const auto& item : *found) {
                 if (!item.is_string()) return failure("INVALID_PARAMS", "track_ids entries must be strings");
-                const auto id = item.get<std::string>();
-                if (!findTrack(project, id) || !unique.insert(id).second) {
-                    return failure("INVALID_PARAMS", "track_ids must identify unique project tracks");
+                const std::string id = item.get<std::string>();
+                const Track* track = findTrack(project, id);
+                if (!track || !unique.insert(id).second || track->kind == TrackKind::bus ||
+                    track->kind == TrackKind::master ||
+                    (track->kind == TrackKind::reference && !boolean(params, "include_reference", false))) {
+                    return failure("INVALID_PARAMS", "track_ids must identify unique audible project tracks");
                 }
             }
         } else if (signal == "bus") {
-            const auto id = stringValue(params, "bus_id");
-            const Track* track = findTrack(project, id);
-            if (!track || track->kind != TrackKind::bus) return failure("INVALID_PARAMS", "bus_id must identify a bus track");
-        } else if (signal == "device") {
-            const auto id = stringValue(params, "device_id");
-            const Device* device = findDevice(project, id);
-            if (!device) return failure("INVALID_PARAMS", "device_id must identify a project device");
-            const std::string stage = stringValue(params, "stage", "after");
-            if (stage != "after") return failure("UNSUPPORTED_TAP", "only the device post-processing tap is available");
-        } else if (signal == "tap") {
-            const auto id = stringValue(params, "tap_id");
-            bool exists = id == "master" || findTrack(project, id) != nullptr || findDevice(project, id) != nullptr;
-            if (id.empty() || !exists) return failure("INVALID_PARAMS", "tap_id must identify master, a track, or a device");
-            if (stringValue(params, "stage", "after") != "after") {
-                return failure("UNSUPPORTED_TAP", "only post-processing engine taps are available");
+            if (!noOtherSelector(false, false, true, false, false, true, false)) {
+                return failure("INVALID_PARAMS", "bus signal requires only bus_id and optional solo");
             }
+            const Track* track = findTrack(project, stringValue(params, "bus_id"));
+            if (!track || track->kind != TrackKind::bus) {
+                return failure("INVALID_PARAMS", "bus_id must identify a bus track");
+            }
+        } else if (signal == "device") {
+            if (!noOtherSelector(false, false, false, true, false, true, true)) {
+                return failure("INVALID_PARAMS", "device signal requires device_id, optional stage, and optional solo");
+            }
+            if (!findDevice(project, stringValue(params, "device_id"))) {
+                return failure("INVALID_PARAMS", "device_id must identify a project device");
+            }
+            const std::string stage = stringValue(params, "stage", "after");
+            if (stage != "before" && stage != "after") {
+                return failure("UNSUPPORTED_TAP", "device stage must be before or after");
+            }
+        } else {
+            if (!noOtherSelector(false, false, false, false, true, false, true)) {
+                return failure("INVALID_PARAMS", "tap signal requires only tap_id and optional stage");
+            }
+            const std::string id = stringValue(params, "tap_id");
+            const bool isDevice = findDevice(project, id) != nullptr;
+            const bool exists = id == "master" || findTrack(project, id) != nullptr || isDevice;
+            if (!exists) return failure("INVALID_PARAMS", "tap_id must identify master, a track, or a device");
+            const std::string stage = stringValue(params, "stage", "after");
+            if (stage != "before" && stage != "after") {
+                return failure("UNSUPPORTED_TAP", "tap stage must be before or after");
+            }
+            if (stage == "before" && !isDevice) {
+                return failure("INVALID_PARAMS", "stage before is only valid for a device tap");
+            }
+        }
+        if (params.contains("branch") && stringValue(params, "branch").empty()) {
+            return failure("INVALID_PARAMS", "branch must be a non-empty string");
         }
         return std::nullopt;
     }
 
-    [[nodiscard]] std::optional<Json> validateObserve(const Json& params, const Project&) const {
+    [[nodiscard]] std::optional<Json> validateObserve(const Json& params, const Project& project) const {
+        if (!objectHasOnlyKeys(params, {"view", "width", "height", "start_beat", "duration_beats",
+                                        "branch", "revision"})) {
+            return failure("INVALID_PARAMS", "observe contains an unknown key or is not an object");
+        }
         if (params.contains("view") && !params.at("view").is_string()) {
             return failure("INVALID_PARAMS", "view must be a string");
         }
@@ -1199,11 +1274,9 @@ struct IndependentObservationProvider::Impl {
             height > options.maximumImageDimension || width > options.maximumImagePixels / height) {
             return failure("INVALID_PARAMS", "image dimensions exceed the configured safe range");
         }
-        if (params.contains("width") && !unsignedInteger(params, "width")) {
-            return failure("INVALID_PARAMS", "width must be a positive integer");
-        }
-        if (params.contains("height") && !unsignedInteger(params, "height")) {
-            return failure("INVALID_PARAMS", "height must be a positive integer");
+        if ((params.contains("width") && !unsignedInteger(params, "width")) ||
+            (params.contains("height") && !unsignedInteger(params, "height"))) {
+            return failure("INVALID_PARAMS", "width and height must be positive integers");
         }
         const auto start = number(params, "start_beat");
         if (params.contains("start_beat") && (!start || *start < 0.0)) {
@@ -1213,8 +1286,18 @@ struct IndependentObservationProvider::Impl {
         if (params.contains("duration_beats") && (!duration || *duration <= 0.0 || *duration > 1024.0)) {
             return failure("INVALID_PARAMS", "duration_beats must be finite and within 0..1024");
         }
+        for (const std::string_view key : {"branch", "revision"}) {
+            if (params.contains(std::string(key)) &&
+                (!params.at(std::string(key)).is_string() || params.at(std::string(key)).get<std::string>().empty())) {
+                return failure("INVALID_PARAMS", std::string(key) + " must be a non-empty string");
+            }
+        }
+        if (params.contains("revision") && stringValue(params, "revision") != project.revisionId) {
+            return failure("INVALID_PARAMS", "requested revision does not match the authorized snapshot");
+        }
         return std::nullopt;
     }
+
     [[nodiscard]] bool objectHasOnlyKeys(const Json& object,
                                         std::initializer_list<std::string_view> keys) const {
         if (!object.is_object()) return false;
@@ -1577,28 +1660,7 @@ struct IndependentObservationProvider::Impl {
             }
         } else if (selected.kind == "bus") {
             selected.tapId = stringValue(signal, "bus_id");
-            if (boolean(signal, "solo", false)) {
-                std::unordered_map<std::string, std::vector<std::string>> incoming;
-                for (const auto& source : project.tracks) {
-                    if (!source.outputId.empty()) incoming[source.outputId].push_back(source.id);
-                    for (const auto& send : source.sends) {
-                        if (!send.sidechain) incoming[send.targetTrackId].push_back(source.id);
-                    }
-                }
-                std::set<std::string, std::less<>> visited;
-                std::vector<std::string> pending{selected.tapId};
-                while (!pending.empty()) {
-                    std::string target = std::move(pending.back());
-                    pending.pop_back();
-                    if (!visited.insert(target).second) continue;
-                    if (const auto found = incoming.find(target); found != incoming.end()) {
-                        for (const auto& sourceId : found->second) pending.push_back(sourceId);
-                    } else if (findTrack(project, target)) {
-                        selected.soloTrackIds.push_back(target);
-                    }
-                }
-                if (selected.soloTrackIds.empty()) selected.soloTrackIds.push_back(selected.tapId);
-            }
+            if (boolean(signal, "solo", false)) selected.soloTrackIds.push_back(selected.tapId);
         } else if (selected.kind == "device") {
             const std::string deviceId = stringValue(signal, "device_id");
             selected.tapId = stringValue(signal, "stage") == "before" ? deviceId + "/dry" : deviceId;
@@ -3035,44 +3097,21 @@ struct IndependentObservationProvider::Impl {
             for (const auto& item : params.at("track_ids")) soloIds.push_back(item.get<std::string>());
         } else if (signal == "bus") {
             tapId = stringValue(params, "bus_id");
-            if (boolean(params, "solo", false)) {
-                // Select upstream audio sources so the core engine's forward solo propagation
-                // retains the requested bus input while detector dependencies remain active.
-                std::unordered_map<std::string, std::vector<std::string>> incoming;
-                for (const auto& source : project.tracks) {
-                    if (!source.outputId.empty()) incoming[source.outputId].push_back(source.id);
-                    for (const auto& send : source.sends) {
-                        if (!send.sidechain) incoming[send.targetTrackId].push_back(source.id);
-                    }
-                }
-                std::set<std::string, std::less<>> visited;
-                std::vector<std::string> pending{tapId};
-                while (!pending.empty()) {
-                    std::string target = std::move(pending.back());
-                    pending.pop_back();
-                    if (!visited.insert(target).second) continue;
-                    if (const auto found = incoming.find(target); found != incoming.end()) {
-                        for (const auto& sourceId : found->second) pending.push_back(sourceId);
-                    } else if (findTrack(project, target)) {
-                        soloIds.push_back(target);
-                    }
-                }
-                if (soloIds.empty()) soloIds.push_back(tapId);
-            }
+            if (boolean(params, "solo", false)) soloIds.push_back(tapId);
         } else if (signal == "device") {
-            tapId = stringValue(params, "device_id");
+            const std::string deviceId = stringValue(params, "device_id");
+            tapId = stringValue(params, "stage", "after") == "before" ? deviceId + "/dry" : deviceId;
             if (boolean(params, "solo", false)) {
-                const Device* device = findDevice(project, tapId);
                 for (const auto& track : project.tracks) {
-                    if (std::find(track.deviceIds.begin(), track.deviceIds.end(), tapId) != track.deviceIds.end()) {
+                    if (std::find(track.deviceIds.begin(), track.deviceIds.end(), deviceId) != track.deviceIds.end()) {
                         soloIds.push_back(track.id);
-                        (void)device;
                         break;
                     }
                 }
             }
         } else if (signal == "tap") {
-            tapId = stringValue(params, "tap_id");
+            const std::string selectedTap = stringValue(params, "tap_id");
+            tapId = stringValue(params, "stage", "after") == "before" ? selectedTap + "/dry" : selectedTap;
         }
 
         rejectObservationCacheAssets(project, job->root);
@@ -3119,6 +3158,7 @@ struct IndependentObservationProvider::Impl {
             updateProgress(job, 0.1 + 0.2 * static_cast<double>(processed) / std::max<std::uint64_t>(1, startFrame));
         }
 
+        const std::string channel = stringValue(params, "channel", "stereo");
         std::uint64_t rendered = 0;
         while (rendered < frameCount) {
             if (job->stopSource.stop_requested()) throw std::runtime_error("cancelled");
@@ -3129,8 +3169,19 @@ struct IndependentObservationProvider::Impl {
             if (tapFrames.size() != frames) throw std::runtime_error("engine tap did not provide the requested block");
             std::array<Stereo, kRenderBlockFrames> output{};
             for (std::uint32_t index = 0; index < frames; ++index) {
-                const double l = static_cast<double>(tapFrames[index].l) * gain;
-                const double r = static_cast<double>(tapFrames[index].r) * gain;
+                const Stereo source = tapFrames[index];
+                Stereo converted{};
+                if (channel == "left") converted = {source.l, source.l};
+                else if (channel == "right") converted = {source.r, source.r};
+                else if (channel == "mid" || channel == "mono") {
+                    const float mid = (source.l + source.r) * 0.5F;
+                    converted = {mid, mid};
+                } else if (channel == "side") {
+                    const float side = (source.l - source.r) * 0.5F;
+                    converted = {side, side};
+                } else converted = source;
+                const double l = static_cast<double>(converted.l) * gain;
+                const double r = static_cast<double>(converted.r) * gain;
                 if (!std::isfinite(l) || !std::isfinite(r)) throw std::runtime_error("engine tap produced non-finite audio");
                 output[index] = {static_cast<float>(l), static_cast<float>(r)};
             }
@@ -3151,6 +3202,8 @@ struct IndependentObservationProvider::Impl {
             Json{{"format", format}, {"sample_rate", sampleRate}});
         const Artifact& artifact = job->artifacts.back();
         Json result = provenance(*job, sampleRate, startFrame, endFrame, tapId, "audio/wav", gainDb);
+        result["channel"] = channel;
+        result["channel_layout"] = channel == "stereo" ? "stereo" : "dual_mono";
         result["pre_roll_frames"] = startFrame;
         result["frame_count"] = frameCount;
         result["format"] = format;

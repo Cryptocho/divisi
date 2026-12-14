@@ -149,10 +149,15 @@ TEST_CASE("offline listen publishes a bounded WAV with immutable revision proven
     const ClientContext client = observer("listen-client");
 
     const auto rogueOutput = repository.path() / "caller-output.wav";
-    const Json accepted = provider.submit(
+    const Json rogue = provider.submit(
         "listen", {{"signal", "master"}, {"duration_seconds", 0.12},
                    {"sample_rate", 48'000}, {"format", "float32"}, {"gain_db", -3.0},
                    {"output_path", rogueOutput.string()}},
+        project, repository.path(), client);
+    CHECK(rogue.at("error").at("code") == "INVALID_PARAMS");
+    const Json accepted = provider.submit(
+        "listen", {{"signal", "master"}, {"duration_seconds", 0.12},
+                   {"sample_rate", 48'000}, {"format", "float32"}, {"gain_db", -3.0}},
         project, repository.path(), client);
     REQUIRE(accepted.value("accepted", false));
     CHECK(accepted.at("observation_id") == accepted.at("job_id"));
@@ -317,6 +322,66 @@ TEST_CASE("listen validates signal taps and safe render controls") {
     CHECK(missingKey.at("error").at("code") == "INVALID_PARAMS");
     CHECK(missingKey.at("error").at("message").get<std::string>().find("idempotency_key") !=
           std::string::npos);
+}
+
+TEST_CASE("listen and observe reject unknown fields and contradictory selectors") {
+    TemporaryRepository repository;
+    IndependentObservationProvider provider;
+    const Project project = make_demo_project(DemoVariant::dry, false);
+    const ClientContext client = observer("strict-fields-client");
+
+    const Json unknownObserve = provider.submit(
+        "observe", {{"view", "arrangement"}, {"output_path", "/tmp/not-a-control"}},
+        project, repository.path(), client);
+    CHECK(unknownObserve.at("error").at("code") == "INVALID_PARAMS");
+    const Json contradictoryMaster = provider.submit(
+        "listen", {{"signal", "master"}, {"track_id", kDemoMidSawTrackId}},
+        project, repository.path(), client);
+    CHECK(contradictoryMaster.at("error").at("code") == "INVALID_PARAMS");
+    const Json contradictoryTrack = provider.submit(
+        "listen", {{"signal", "track"}, {"track_id", kDemoMidSawTrackId},
+                   {"bus_id", kDemoChordBusTrackId}},
+        project, repository.path(), client);
+    CHECK(contradictoryTrack.at("error").at("code") == "INVALID_PARAMS");
+    const Json unsupportedChannel = provider.submit(
+        "listen", {{"signal", "master"}, {"channel", "surround"}},
+        project, repository.path(), client);
+    CHECK(unsupportedChannel.at("error").at("code") == "INVALID_PARAMS");
+    const Json staleRevision = provider.submit(
+        "observe", {{"view", "arrangement"}, {"revision", "stale"}},
+        project, repository.path(), client);
+    CHECK(staleRevision.at("error").at("code") == "INVALID_PARAMS");
+}
+
+TEST_CASE("listen mono is a dual-mono fold-down of the selected stereo tap") {
+    TemporaryRepository repository;
+    IndependentObservationProvider provider;
+    const Project project = make_demo_project(DemoVariant::dry, false);
+    const ClientContext client = observer("mono-listen-client");
+    const Json stereoAccepted = provider.submit(
+        "listen", {{"signal", "master"}, {"duration_seconds", 0.1},
+                   {"sample_rate", 48'000}, {"format", "float32"}, {"channel", "stereo"}},
+        project, repository.path(), client);
+    REQUIRE(stereoAccepted.value("accepted", false));
+    const Json monoAccepted = provider.submit(
+        "listen", {{"signal", "master"}, {"duration_seconds", 0.1},
+                   {"sample_rate", 48'000}, {"format", "float32"}, {"channel", "mono"}},
+        project, repository.path(), client);
+    REQUIRE(monoAccepted.value("accepted", false));
+    const Json stereoResult = waitFor(provider, stereoAccepted, project, repository.path(), client);
+    const Json monoResult = waitFor(provider, monoAccepted, project, repository.path(), client);
+    CHECK(monoResult.at("channel") == "mono");
+    CHECK(monoResult.at("channel_layout") == "dual_mono");
+    const auto stereo = decode_audio_file(stereoResult.at("media").at("path").get<std::string>());
+    const auto mono = decode_audio_file(monoResult.at("media").at("path").get<std::string>());
+    REQUIRE(stereo);
+    REQUIRE(mono);
+    REQUIRE(stereo->samples.size() == mono->samples.size());
+    for (std::size_t index = 0; index < stereo->samples.size(); ++index) {
+        const float expected = (stereo->samples[index].l + stereo->samples[index].r) * 0.5F;
+        CHECK(mono->samples[index].l == doctest::Approx(expected).epsilon(1e-6));
+        CHECK(mono->samples[index].r == doctest::Approx(expected).epsilon(1e-6));
+    }
 }
 
 TEST_CASE("image and audio chunks require their own negotiated modalities and never leak inline paths") {
@@ -522,6 +587,8 @@ TEST_CASE("bus solo keeps a sidechain-only source active while isolating its aud
     CHECK(soloResult.at("signal_point").get<std::string>() == std::string(kDemoChordBusTrackId));
     std::vector<std::string> selectedTracks = soloResult.at("selected_tracks").get<std::vector<std::string>>();
     CHECK(std::find(selectedTracks.begin(), selectedTracks.end(), std::string(kDemoKickTrackId)) ==
+          selectedTracks.end());
+    CHECK(std::find(selectedTracks.begin(), selectedTracks.end(), std::string(kDemoChordBusTrackId)) !=
           selectedTracks.end());
     CHECK(readBytes(fullResult.at("media").at("path").get<std::string>()) ==
           readBytes(soloResult.at("media").at("path").get<std::string>()));

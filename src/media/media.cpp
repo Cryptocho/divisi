@@ -15,6 +15,7 @@
 #include <limits>
 #include <exception>
 #include <string>
+#include <set>
 #include <utility>
 #include <system_error>
 #include <cstring>
@@ -394,10 +395,77 @@ MediaResult<AudioBuffer> decode_audio_file(const std::filesystem::path& path,
     std::unique_ptr<SNDFILE, FileCloser> file(raw);
     return decode_sndfile(file.get(), info, path, options);
 }
+NonReferenceAudioProjection
+make_non_reference_audio_projection(const Project& source) {
+    const bool hasReferences = std::any_of(source.tracks.begin(), source.tracks.end(),
+        [](const Track& track) { return track.kind == TrackKind::reference; });
+    std::optional<Project> projected;
+    if (hasReferences) projected.emplace(source);
+
+    std::set<std::string, std::less<>> referenceTrackIds;
+    std::set<std::string, std::less<>> referenceDeviceIds;
+    std::set<std::string, std::less<>> retainedDeviceIds;
+    std::set<std::string, std::less<>> retainedAssetIds;
+    for (const Track& track : source.tracks) {
+        if (track.kind == TrackKind::reference) {
+            referenceTrackIds.insert(track.id);
+            referenceDeviceIds.insert(track.deviceIds.begin(), track.deviceIds.end());
+        } else {
+            retainedDeviceIds.insert(track.deviceIds.begin(), track.deviceIds.end());
+        }
+    }
+    for (const Clip& clip : source.clips) {
+        const Track* track = findTrack(source, clip.trackId);
+        if (track != nullptr && track->kind != TrackKind::reference && !clip.assetId.empty()) {
+            retainedAssetIds.insert(clip.assetId);
+        }
+    }
+    for (const Device& device : source.devices) {
+        if (!retainedDeviceIds.contains(device.id)) continue;
+        retainedAssetIds.insert(device.assetIds.begin(), device.assetIds.end());
+        for (const SamplePad& pad : device.pads) {
+            if (!pad.assetId.empty()) retainedAssetIds.insert(pad.assetId);
+        }
+    }
+
+    if (projected) {
+        for (Track& track : projected->tracks) {
+            if (track.kind == TrackKind::reference) {
+                track.deviceIds.clear();
+                track.solo = false;
+            }
+        }
+        projected->clips.erase(std::remove_if(projected->clips.begin(), projected->clips.end(),
+            [&referenceTrackIds](const Clip& clip) {
+                return referenceTrackIds.contains(clip.trackId);
+            }), projected->clips.end());
+        projected->devices.erase(std::remove_if(projected->devices.begin(), projected->devices.end(),
+            [&referenceDeviceIds](const Device& device) {
+                return referenceDeviceIds.contains(device.id);
+            }), projected->devices.end());
+        projected->automation.erase(std::remove_if(projected->automation.begin(), projected->automation.end(),
+            [&referenceDeviceIds](const Automation& automation) {
+                return referenceDeviceIds.contains(automation.target.deviceId);
+            }), projected->automation.end());
+        projected->modulations.erase(std::remove_if(projected->modulations.begin(), projected->modulations.end(),
+            [&referenceDeviceIds](const Modulation& modulation) {
+                return referenceDeviceIds.contains(modulation.target.deviceId);
+            }), projected->modulations.end());
+    }
+
+    std::vector<Asset> assets;
+    for (const Asset& asset : source.assets) {
+        if (retainedAssetIds.contains(asset.id)) assets.push_back(asset);
+    }
+    return NonReferenceAudioProjection{
+        std::move(projected), std::move(assets),
+        std::vector<std::string>(retainedDeviceIds.begin(), retainedDeviceIds.end())};
+}
 
 MediaResult<DecodedAssets> load_project_assets(
-    const Project& project, const std::filesystem::path& projectRoot,
+    std::span<const Asset> assets, const std::filesystem::path& projectRoot,
     const AssetLoadOptions& options) {
+
     if (!projectRoot.is_absolute() || options.maxFramesPerAsset == 0 ||
         options.maxTotalFrames == 0) {
         return std::unexpected(make_error(
@@ -422,9 +490,9 @@ MediaResult<DecodedAssets> load_project_assets(
     };
 
     DecodedAssets result;
-    result.reserve(project.assets.size());
+    result.reserve(assets.size());
     std::uint64_t totalFrames = 0;
-    for (const Asset& asset : project.assets) {
+    for (const Asset& asset : assets) {
         if (asset.id.empty() || asset.uri.empty() || result.contains(asset.id)) {
             return std::unexpected(make_error(
                 MediaError::Code::invalid_argument,
@@ -518,6 +586,11 @@ MediaResult<DecodedAssets> load_project_assets(
         result.emplace(asset.id, std::move(*decoded));
     }
     return result;
+}
+MediaResult<DecodedAssets> load_project_assets(
+    const Project& project, const std::filesystem::path& projectRoot,
+    const AssetLoadOptions& options) {
+    return load_project_assets(std::span<const Asset>(project.assets), projectRoot, options);
 }
 
 std::vector<AudioAssetView> make_audio_asset_views(const DecodedAssets& assets) {

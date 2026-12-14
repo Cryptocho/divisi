@@ -72,6 +72,24 @@ struct AssetLoadOptions {
 
 using DecodedAssets = std::unordered_map<std::string, AudioBuffer>;
 
+/// Render view for the eligible non-reference graph. `project` is populated only
+/// when reference tracks need graph projection; dependency/provenance lists are
+/// always present and avoid loading unrelated stale assets.
+struct NonReferenceAudioProjection {
+    std::optional<Project> project;
+    std::vector<Asset> assets;
+    std::vector<std::string> deviceIds;
+};
+
+[[nodiscard]] NonReferenceAudioProjection
+make_non_reference_audio_projection(const Project& project);
+
+/// Decode a selected asset set under the same root/path/hash/security checks as
+/// project loading. Useful when rendering a graph projection.
+[[nodiscard]] MediaResult<DecodedAssets> load_project_assets(
+    std::span<const Asset> assets, const std::filesystem::path& projectRoot,
+    const AssetLoadOptions& options = {});
+
 /// Resolve each Asset.uri against an existing absolute project root, decode it,
 /// and index by stable Asset::id. Non-empty contentHash must be Journal's bare
 /// lowercase 64-hex SHA-256 and is verified before decode; empty legacy hashes

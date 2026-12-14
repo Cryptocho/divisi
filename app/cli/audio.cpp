@@ -29,11 +29,14 @@ void print_level(std::string_view label, double amplitude) {
 int audio_command(const Options& options) {
     const auto range = select_frames(options);
     const auto source = open_project_source(options);
-    const auto assets = load_project_assets(source.project, std::filesystem::absolute(source.root));
+    const auto projection = make_non_reference_audio_projection(source.project);
+    const Project& renderProject = projection.project ? *projection.project : source.project;
+    const auto assets = load_project_assets(std::span<const Asset>(projection.assets),
+                                            std::filesystem::absolute(source.root));
     if (!assets) throw std::runtime_error(assets.error().message);
     const auto assetViews = make_audio_asset_views(*assets);
     std::string graphError;
-    auto engine = Engine::compile(source.project,
+    auto engine = Engine::compile(renderProject,
         EngineConfig{.sampleRate = double(source.project.sampleRate)},
         EngineCompileOptions{.assets = assetViews}, &graphError);
     if (!engine) {

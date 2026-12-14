@@ -882,6 +882,65 @@ def run_suite(cli: Path, artifacts_root: Path) -> dict[str, Any]:
         evidence["audio_comparisons"]["delivered_mix_vs_committed_snapshot_json"] = json_comparison
         check_residual(evidence, "render.export_matches_committed_snapshot_json", json_comparison, -90.0)
 
+        # A private JSON project gives the reference track a missing managed asset
+        # without changing the repository under test. The render should still use
+        # every eligible asset and ignore only this excluded reference dependency.
+        reference_audio_track = next((track for track in project["tracks"]
+                                      if track["id"] == REFERENCE_ID), None)
+        need(reference_audio_track is not None, "offline fixture has no reference track")
+        source_clip = next((clip for clip in project["clips"]
+                            if clip["track_id"] == REFERENCE_ID), None)
+        need(source_clip is not None, "offline fixture has no reference clip for media render")
+        reference_render_root = project_dir / "reference-only-render"
+        reference_asset_root = reference_render_root / "assets"
+        reference_asset_root.mkdir(parents=True, exist_ok=False)
+        reference_render_project = json.loads(json.dumps(project))
+        existing_hashes = {asset.get("content_hash", "") for asset in project.get("assets", [])}
+        missing_hash = hashlib.sha256(b"offline missing reference-only media").hexdigest()
+        while missing_hash in existing_hashes:
+            missing_hash = hashlib.sha256(missing_hash.encode("ascii")).hexdigest()
+        for asset in reference_render_project.get("assets", []):
+            asset_hash = asset["content_hash"]
+            original_uri = Path(asset["uri"])
+            original_asset = original_uri if original_uri.is_absolute() else source / original_uri
+            if not original_asset.is_file():
+                original_asset = source / "assets" / asset_hash
+            need(original_asset.is_file(), f"fixture source asset is missing: {original_asset}")
+            shutil.copyfile(original_asset, reference_asset_root / asset_hash)
+            asset["uri"] = f"assets/{asset_hash}"
+        missing_asset = {
+            "id": "offline.reference.missing-asset", "content_hash": missing_hash,
+            "media_type": "audio/wav", "uri": f"assets/{missing_hash}",
+            "sample_rate": project["sample_rate"], "channels": 2, "frames": 8192,
+        }
+        reference_render_project.setdefault("assets", []).append(missing_asset)
+        missing_clip = dict(source_clip)
+        missing_clip.update({"id": "offline.reference.missing-clip", "track_id": REFERENCE_ID,
+                             "pattern_id": "", "asset_id": missing_asset["id"],
+                             "source_start_frame": 0, "source_end_frame": 8192})
+        reference_render_project["clips"].append(missing_clip)
+        reference_project_path = reference_render_root / "reference-render.json"
+        reference_project_path.write_text(json.dumps(reference_render_project, ensure_ascii=False) + "\n",
+                                          encoding="utf-8")
+        missing_ref_render = reference_render_root / "missing-reference.wav"
+        runner.run("render_with_missing_reference_only_asset",
+                   ["render", "--project", reference_project_path, "--start-frame", 0,
+                    "--frames", 2_048, "--out", missing_ref_render], timeout=120)
+        missing_ref_metrics = wav_metrics(missing_ref_render)
+        check_true(evidence, "render.missing_reference_only_asset_is_ignored",
+                   missing_ref_metrics["frames"] == 2_048 and missing_ref_metrics["peak"] > 0.0,
+                   str(missing_ref_metrics))
+        corrupt_ref_path = reference_asset_root / missing_hash
+        corrupt_ref_path.write_bytes(b"corrupt reference-only audio")
+        corrupt_ref_render = reference_render_root / "corrupt-reference.wav"
+        runner.run("render_with_corrupt_reference_only_asset",
+                   ["render", "--project", reference_project_path, "--start-frame", 0,
+                    "--frames", 2_048, "--out", corrupt_ref_render], timeout=120)
+        corrupt_ref_metrics = wav_metrics(corrupt_ref_render)
+        check_true(evidence, "render.corrupt_reference_only_asset_is_ignored",
+                   corrupt_ref_metrics["frames"] == 2_048 and corrupt_ref_metrics["peak"] > 0.0,
+                   str(corrupt_ref_metrics))
+
         altered_reference = change_reference(project)
         ref_path = project_dir / "reference-altered.json"
         ref_path.write_text(json.dumps(altered_reference, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

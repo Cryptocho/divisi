@@ -1257,6 +1257,10 @@ struct IndependentObservationProvider::Impl {
             if (!findDevice(project, stringValue(params, "device_id"))) {
                 return failure("INVALID_PARAMS", "device_id must identify a project device");
             }
+            if (!boolean(params, "include_reference", false) &&
+                isReferenceSourceId(project, stringValue(params, "device_id"))) {
+                return failure("INVALID_PARAMS", "reference device selectors require include_reference=true");
+            }
             const std::string stage = stringValue(params, "stage", "after");
             if (stage != "before" && stage != "after") {
                 return failure("UNSUPPORTED_TAP", "device stage must be before or after");
@@ -1269,6 +1273,9 @@ struct IndependentObservationProvider::Impl {
             const bool isDevice = findDevice(project, id) != nullptr;
             const bool exists = id == "master" || findTrack(project, id) != nullptr || isDevice;
             if (!exists) return failure("INVALID_PARAMS", "tap_id must identify master, a track, or a device");
+            if (!boolean(params, "include_reference", false) && isReferenceSourceId(project, id)) {
+                return failure("INVALID_PARAMS", "reference tap selectors require include_reference=true");
+            }
             const std::string stage = stringValue(params, "stage", "after");
             if (stage != "before" && stage != "after") {
                 return failure("UNSUPPORTED_TAP", "tap stage must be before or after");
@@ -1462,6 +1469,22 @@ struct IndependentObservationProvider::Impl {
         }
         if (params.contains("include_reference") && !params.at("include_reference").is_boolean()) {
             return failure("INVALID_PARAMS", "include_reference must be boolean");
+        }
+        if (!boolean(params, "include_reference", false)) {
+            const std::string selectorKind = stringValue(params.at("signal"), "kind");
+            if ((selectorKind == "device" &&
+                 isReferenceSourceId(project, stringValue(params.at("signal"), "device_id"))) ||
+                (selectorKind == "probe" &&
+                 isReferenceSourceId(project, stringValue(params.at("signal"), "probe_id")))) {
+                return failure("INVALID_PARAMS", "reference signal selectors require include_reference=true");
+            }
+            if (params.contains("taps") && params.at("taps").is_array()) {
+                for (const Json& tap : params.at("taps")) {
+                    if (tap.is_string() && isReferenceSourceId(project, tap.get<std::string>())) {
+                        return failure("INVALID_PARAMS", "reference probe selectors require include_reference=true");
+                    }
+                }
+            }
         }
 
         const auto validateNames = [](const Json& array, std::initializer_list<std::string_view> allowed,
@@ -1719,6 +1742,42 @@ struct IndependentObservationProvider::Impl {
         }
         return selected;
     }
+    [[nodiscard]] bool isReferenceSourceId(const Project& project, std::string_view id) const {
+        const std::size_t slash = id.find('/');
+        const std::string_view base = id.substr(0, slash);
+        const Track* track = findTrack(project, base);
+        if (track != nullptr && track->kind == TrackKind::reference) return true;
+        for (const Track& candidate : project.tracks) {
+            if (candidate.kind == TrackKind::reference &&
+                std::find(candidate.deviceIds.begin(), candidate.deviceIds.end(), base) !=
+                    candidate.deviceIds.end()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    [[nodiscard]] bool selectsReferenceSource(const Project& project,
+                                               const SignalSelection& selected,
+                                               const Json& params) const {
+        if (isReferenceSourceId(project, selected.tapId) ||
+            (selected.probe && isReferenceSourceId(project, selected.probeId))) return true;
+        for (const std::string& id : selected.soloTrackIds) {
+            if (isReferenceSourceId(project, id)) return true;
+        }
+        if (params.contains("taps")) {
+            for (const Json& item : params.at("taps")) {
+                if (item.is_string() && isReferenceSourceId(project, item.get<std::string>())) return true;
+            }
+        }
+        return false;
+    }
+    void validateSourceSnapshot(const Project& project) const {
+        const ValidationResult validation = validate(project);
+        if (validation.ok()) return;
+        const ValidationIssue& issue = validation.issues.front();
+        throw std::runtime_error("offline graph compile failed: " + issue.path + ": " + issue.message);
+    }
 
     [[nodiscard]] std::vector<std::uint64_t> previewOffsets(std::uint64_t frameCount,
                                                              std::size_t requested) const {
@@ -1834,8 +1893,19 @@ struct IndependentObservationProvider::Impl {
         const SignalSelection selected = chooseSignal(params, project);
 
         rejectObservationCacheAssets(project, job->root);
-        auto decoded = load_project_assets(project, job->root,
-            AssetLoadOptions{0U, options.maxFramesPerAsset, totalAssetFrameLimit, false});
+        validateSourceSnapshot(project);
+        const bool includeReferences = boolean(params, "include_reference", false);
+        std::optional<NonReferenceAudioProjection> projection;
+        if (!includeReferences && !selectsReferenceSource(project, selected, params)) {
+            projection = make_non_reference_audio_projection(project);
+        }
+        const Project& renderProject = projection && projection->project
+            ? *projection->project : project;
+        const AssetLoadOptions assetOptions{
+             0U, options.maxFramesPerAsset, totalAssetFrameLimit, false};
+        auto decoded = projection
+            ? load_project_assets(std::span<const Asset>(projection->assets), job->root, assetOptions)
+            : load_project_assets(project, job->root, assetOptions);
         if (!decoded) throw std::runtime_error("asset preparation failed: " + errorText(decoded.error()));
         rendered.decodedAssets = std::move(*decoded);
         rendered.assetViews = make_audio_asset_views(rendered.decodedAssets);
@@ -1864,7 +1934,7 @@ struct IndependentObservationProvider::Impl {
         for (const auto& id : probeIds) probeViews.emplace_back(id);
         EngineCompileOptions compileOptions;
         compileOptions.soloTrackIds = soloViews;
-        compileOptions.includeReferenceTracks = boolean(params, "include_reference", false);
+        compileOptions.includeReferenceTracks = includeReferences;
         compileOptions.assets = rendered.assetViews;
         compileOptions.probeSources = probeViews;
         EngineConfig config;
@@ -1872,7 +1942,7 @@ struct IndependentObservationProvider::Impl {
         config.maxFrames = kRenderBlockFrames;
         config.seed = unsignedInteger(params, "seed").value_or(EngineConfig{}.seed);
         std::string compileError;
-        rendered.engine = Engine::compile(project, config, compileOptions, &compileError);
+        rendered.engine = Engine::compile(renderProject, config, compileOptions, &compileError);
         if (!rendered.engine) throw std::runtime_error("offline graph compile failed: " + compileError);
         if (!cooperate(job)) throw std::runtime_error("cancelled");
 
@@ -3161,8 +3231,23 @@ struct IndependentObservationProvider::Impl {
         }
 
         rejectObservationCacheAssets(project, job->root);
-        auto decoded = load_project_assets(project, job->root,
-            AssetLoadOptions{0U, options.maxFramesPerAsset, options.maxTotalAssetFrames, false});
+        validateSourceSnapshot(project);
+        const bool includeReferences = boolean(params, "include_reference", false);
+        const bool explicitReference = isReferenceSourceId(project, tapId) ||
+            std::any_of(soloIds.begin(), soloIds.end(), [this, &project](const std::string& id) {
+                return isReferenceSourceId(project, id);
+            });
+        std::optional<NonReferenceAudioProjection> projection;
+        if (!includeReferences && !explicitReference) {
+            projection = make_non_reference_audio_projection(project);
+        }
+        const Project& renderProject = projection && projection->project
+            ? *projection->project : project;
+        const AssetLoadOptions assetOptions{
+            0U, options.maxFramesPerAsset, options.maxTotalAssetFrames, false};
+        auto decoded = projection
+            ? load_project_assets(std::span<const Asset>(projection->assets), job->root, assetOptions)
+            : load_project_assets(project, job->root, assetOptions);
         if (!decoded) throw std::runtime_error("asset preparation failed: " + errorText(decoded.error()));
         auto assets = make_audio_asset_views(*decoded);
         std::vector<std::string_view> soloViews;
@@ -3170,7 +3255,7 @@ struct IndependentObservationProvider::Impl {
         for (const auto& id : soloIds) soloViews.emplace_back(id);
         EngineCompileOptions compileOptions;
         compileOptions.soloTrackIds = soloViews;
-        compileOptions.includeReferenceTracks = boolean(params, "include_reference", false);
+        compileOptions.includeReferenceTracks = includeReferences;
         compileOptions.assets = assets;
         updateProgress(job, 0.08);
 
@@ -3178,7 +3263,7 @@ struct IndependentObservationProvider::Impl {
         config.sampleRate = static_cast<double>(sampleRate);
         config.maxFrames = kRenderBlockFrames;
         std::string compileError;
-        auto engine = Engine::compile(project, config, compileOptions, &compileError);
+        auto engine = Engine::compile(renderProject, config, compileOptions, &compileError);
         if (!engine) throw std::runtime_error("offline graph compile failed: " + compileError);
         const TapHandle tap = engine->find_tap(tapId);
         if (!tap) throw std::runtime_error("requested engine tap is unavailable: " + tapId);

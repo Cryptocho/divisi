@@ -455,6 +455,25 @@ TEST_CASE("delivery fails atomically when a required mix asset is missing") {
     }
 }
 
+TEST_CASE("delivery ignores missing unreferenced asset metadata without reference tracks") {
+    TemporaryDirectory directory;
+    Project project = audio_project(directory.root());
+    std::filesystem::remove(directory.root() / project.assets[1].uri);
+    project.clips.erase(std::remove_if(project.clips.begin(), project.clips.end(),
+        [](const Clip& clip) { return clip.id == "clip.reference"; }), project.clips.end());
+    project.tracks.erase(std::remove_if(project.tracks.begin(), project.tracks.end(),
+        [](const Track& track) { return track.id == "track.reference"; }), project.tracks.end());
+
+    ExportPlan plan;
+    plan.destination = directory.root() / "unreferenced-stale-asset";
+    plan.endFrame = 2'048;
+    plan.blockFrames = 128;
+    const auto exported = export_snapshot(project, directory.root(), plan);
+    REQUIRE(exported);
+    REQUIRE(exported->manifest.assets.size() == 1);
+    CHECK(exported->manifest.assets.front().id == "asset.main");
+}
+
 TEST_CASE("delivery retains an asset shared by eligible and excluded reference clips") {
     TemporaryDirectory directory;
     Project project = audio_project(directory.root());

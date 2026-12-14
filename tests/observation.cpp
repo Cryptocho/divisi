@@ -19,6 +19,7 @@
 #include <iomanip>
 #include <limits>
 #include <memory>
+#include <numbers>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -99,6 +100,76 @@ private:
         value << std::setw(2) << static_cast<unsigned int>(digest[index]);
     }
     return value.str();
+}
+[[nodiscard]] Asset make_observation_asset(const std::filesystem::path& root,
+                                           std::string id, double frequency) {
+    constexpr std::uint32_t sampleRate = 8'000;
+    constexpr std::size_t frames = 8'192;
+    std::vector<Stereo> samples(frames);
+    for (std::size_t index = 0; index < samples.size(); ++index) {
+        const float sample = 0.4F * static_cast<float>(std::sin(
+            2.0 * std::numbers::pi * frequency * static_cast<double>(index) / sampleRate));
+        samples[index] = {sample, sample};
+    }
+    const auto staged = root / (id + ".wav");
+    const auto written = write_wav(staged, samples, sampleRate, WavEncoding::float32);
+    if (!written) throw std::runtime_error("could not write observation test audio");
+    const std::string hash = sha256Hex(readBytes(staged));
+    const auto assets = root / "assets";
+    std::filesystem::create_directories(assets);
+    std::filesystem::rename(staged, assets / hash);
+    return Asset{std::move(id), hash, "audio/wav", "assets/" + hash,
+                 sampleRate, 2, frames, {}};
+}
+
+[[nodiscard]] Project referenceAudioProject(const std::filesystem::path& root) {
+    Project project;
+    project.id = "observation.reference-audio";
+    project.name = "Reference-media projection";
+    project.revisionId = "observation-reference-media-v1";
+    project.sampleRate = 8'000;
+
+    Track main;
+    main.id = "observation.main";
+    main.kind = TrackKind::audio;
+    main.order = 0;
+    main.outputId = "observation.master";
+    Track reference;
+    reference.id = "observation.reference";
+    reference.kind = TrackKind::reference;
+    reference.order = 1;
+    reference.deviceIds = {"observation.reference.sampler"};
+    Track master;
+    master.id = "observation.master";
+    master.kind = TrackKind::master;
+    master.order = 2;
+    project.tracks = {main, reference, master};
+
+    const Asset mainAsset = make_observation_asset(root, "main-source", 440.0);
+    const Asset referenceAsset = make_observation_asset(root, "reference-source", 880.0);
+    project.assets = {mainAsset, referenceAsset};
+    Device referenceSampler;
+    referenceSampler.id = "observation.reference.sampler";
+    referenceSampler.kind = "sampler";
+    referenceSampler.assetIds = {referenceAsset.id};
+    SamplePad referencePad;
+    referencePad.id = "observation.reference.pad";
+    referencePad.assetId = referenceAsset.id;
+    referencePad.endFrame = referenceAsset.frames;
+    referenceSampler.pads.push_back(referencePad);
+    project.devices.push_back(referenceSampler);
+    Clip mainClip;
+    mainClip.id = "observation.main-clip";
+    mainClip.trackId = main.id;
+    mainClip.length = MusicalTime{2, 1};
+    mainClip.assetId = mainAsset.id;
+    Clip referenceClip;
+    referenceClip.id = "observation.reference-clip";
+    referenceClip.trackId = reference.id;
+    referenceClip.length = MusicalTime{2, 1};
+    referenceClip.assetId = referenceAsset.id;
+    project.clips = {mainClip, referenceClip};
+    return project;
 }
 [[nodiscard]] std::vector<unsigned char> decodeBase64(std::string_view text) {
     if (text.empty() || text.size() % 4 != 0) throw std::runtime_error("invalid base64 test chunk");
@@ -191,6 +262,149 @@ TEST_CASE("offline listen publishes a bounded WAV with immutable revision proven
     }
     CHECK(decodedPeak > 0.001);
     CHECK_FALSE(std::filesystem::exists(rogueOutput));
+}
+
+TEST_CASE("non-reference observation workflows ignore missing and corrupt reference-only media") {
+    TemporaryRepository repository;
+    IndependentObservationProvider provider;
+    Project project = referenceAudioProject(repository.path());
+    const std::filesystem::path referencePath = repository.path() / project.assets[1].uri;
+    const std::vector<unsigned char> originalReferenceBytes = readBytes(referencePath);
+    REQUIRE(originalReferenceBytes.size() > 44);
+    std::filesystem::remove(referencePath);
+    const ClientContext client = observer("reference-media-projection-client");
+
+    const Json listenAccepted = provider.submit("listen",
+        {{"signal", "master"}, {"duration_seconds", 0.256}, {"sample_rate", 8'000}},
+        project, repository.path(), client);
+    REQUIRE(listenAccepted.value("accepted", false));
+    const Json listenResult = waitFor(provider, listenAccepted, project, repository.path(), client);
+    const auto listenWav = decode_audio_file(listenResult.at("media").at("path").get<std::string>());
+    REQUIRE(listenWav);
+    REQUIRE_FALSE(listenWav->samples.empty());
+    CHECK(listenWav->samples[1].l != doctest::Approx(0.0F));
+
+    const Json observeAccepted = provider.submit("observe", {{"width", 320}, {"height", 200}},
+                                                 project, repository.path(), client);
+    REQUIRE(observeAccepted.value("accepted", false));
+    CHECK(waitFor(provider, observeAccepted, project, repository.path(), client)
+              .at("media").at("mime_type") == "image/png");
+
+    const Json analyzeParams{
+        {"idempotency_key", "reference-media-analyze-missing"},
+        {"branch", "main"}, {"revision", project.revisionId},
+        {"start_frame", 0}, {"end_frame", 4'096}, {"sample_rate", 8'000},
+        {"signal", {{"kind", "master"}}}, {"outputs", Json::array({"metrics"})},
+    };
+    const Json analyzeAccepted = provider.submit("analyze", analyzeParams, project,
+                                                  repository.path(), client);
+    REQUIRE(analyzeAccepted.value("accepted", false));
+    const Json analyzeResult = waitFor(provider, analyzeAccepted, project, repository.path(), client);
+    CHECK(analyzeResult.at("metrics").at("peak").get<double>() > 0.0);
+
+    Project candidate = project;
+    candidate.revisionId = "observation-reference-media-v2";
+    const std::array<Project, 2> snapshots{project, candidate};
+    const Json compareParams{
+        {"idempotency_key", "reference-media-compare"},
+        {"members", Json::array({
+            Json{{"member_id", "reference"}, {"branch", "main"},
+                 {"revision", project.revisionId}, {"preview", false}, {"committed", true}},
+            Json{{"member_id", "candidate"}, {"branch", "main"},
+                 {"revision", candidate.revisionId}, {"preview", false}, {"committed", true}},
+        })},
+        {"start_frame", 0}, {"end_frame", 4'096}, {"sample_rate", 8'000},
+        {"signal", {{"kind", "master"}}}, {"outputs", Json::array({"metrics"})},
+    };
+    const Json compareAccepted = provider.submitGroup("compare", compareParams, snapshots,
+                                                       repository.path(), client);
+    REQUIRE(compareAccepted.value("accepted", false));
+    CHECK(waitFor(provider, compareAccepted, project, repository.path(), client)
+              .at("members").size() == 2);
+
+    const Json includeReferencesAccepted = provider.submit("listen",
+        {{"signal", "master"}, {"duration_seconds", 0.256}, {"sample_rate", 8'000},
+         {"include_reference", true}},
+        project, repository.path(), client);
+    REQUIRE(includeReferencesAccepted.value("accepted", false));
+    CHECK_THROWS((void)waitFor(provider, includeReferencesAccepted, project, repository.path(), client));
+
+    {
+        std::ofstream corrupted(referencePath, std::ios::binary | std::ios::trunc);
+        REQUIRE(corrupted);
+        corrupted << "corrupt reference media";
+    }
+    const Json analyzeCorruptAccepted = provider.submit("analyze",
+        Json{{"idempotency_key", "reference-media-analyze-corrupt"},
+             {"branch", "main"}, {"revision", project.revisionId},
+             {"start_frame", 0}, {"end_frame", 4'096}, {"sample_rate", 8'000},
+             {"signal", {{"kind", "master"}}}, {"outputs", Json::array({"metrics"})}},
+        project, repository.path(), client);
+    REQUIRE(analyzeCorruptAccepted.value("accepted", false));
+    CHECK(waitFor(provider, analyzeCorruptAccepted, project, repository.path(), client)
+              .at("metrics").at("peak").get<double>() > 0.0);
+
+    const Json explicitReferenceTrack = provider.submit("listen",
+        {{"signal", "track"}, {"track_id", "observation.reference"}, {"solo", false},
+         {"duration_seconds", 0.256}, {"sample_rate", 8'000}},
+        project, repository.path(), client);
+    CHECK(explicitReferenceTrack.at("error").at("code") == "INVALID_PARAMS");
+    const Json explicitReferenceDevice = provider.submit("listen",
+        {{"signal", "device"}, {"device_id", "observation.reference.sampler"},
+         {"duration_seconds", 0.256}, {"sample_rate", 8'000}},
+        project, repository.path(), client);
+    CHECK(explicitReferenceDevice.at("error").at("code") == "INVALID_PARAMS");
+    const Json explicitReferenceTap = provider.submit("listen",
+        {{"signal", "tap"}, {"tap_id", "observation.reference"},
+         {"duration_seconds", 0.256}, {"sample_rate", 8'000}},
+        project, repository.path(), client);
+    CHECK(explicitReferenceTap.at("error").at("code") == "INVALID_PARAMS");
+    const Json explicitReferenceProbe = provider.submit("analyze",
+        Json{{"idempotency_key", "reference-media-explicit-probe"},
+             {"branch", "main"}, {"revision", project.revisionId},
+             {"start_frame", 0}, {"end_frame", 4'096}, {"sample_rate", 8'000},
+             {"signal", {{"kind", "master"}}}, {"outputs", Json::array({"metrics"})},
+             {"taps", Json::array({"observation.reference.sampler/out"})}},
+        project, repository.path(), client);
+    CHECK(explicitReferenceProbe.at("error").at("code") == "INVALID_PARAMS");
+
+    {
+        std::ofstream restored(referencePath, std::ios::binary | std::ios::trunc);
+        REQUIRE(restored);
+        restored.write(reinterpret_cast<const char*>(originalReferenceBytes.data()),
+                       static_cast<std::streamsize>(originalReferenceBytes.size()));
+    }
+    Project shared = project;
+    Clip* referenceClip = findClip(shared, "observation.reference-clip");
+    REQUIRE(referenceClip != nullptr);
+    referenceClip->assetId = shared.assets[0].id;
+    const Json sharedAccepted = provider.submit("listen",
+        {{"signal", "master"}, {"duration_seconds", 0.256}, {"sample_rate", 8'000}},
+        shared, repository.path(), client);
+    REQUIRE(sharedAccepted.value("accepted", false));
+    CHECK(waitFor(provider, sharedAccepted, shared, repository.path(), client)
+              .at("frame_count") == 2'048);
+
+    Project isolatedSolo = project;
+    Track* referenceTrack = findTrack(isolatedSolo, "observation.reference");
+    REQUIRE(referenceTrack != nullptr);
+    referenceTrack->solo = true;
+    const Json soloAnalyzeAccepted = provider.submit("analyze",
+        Json{{"idempotency_key", "reference-media-solo-isolation"},
+             {"branch", "main"}, {"revision", isolatedSolo.revisionId},
+             {"start_frame", 0}, {"end_frame", 4'096}, {"sample_rate", 8'000},
+             {"signal", {{"kind", "master"}}}, {"outputs", Json::array({"metrics"})}},
+        isolatedSolo, repository.path(), client);
+    REQUIRE(soloAnalyzeAccepted.value("accepted", false));
+    CHECK(waitFor(provider, soloAnalyzeAccepted, isolatedSolo, repository.path(), client)
+              .at("metrics").at("peak").get<double>() > 0.0);
+
+    std::filesystem::remove(repository.path() / project.assets[0].uri);
+    const Json requiredAssetAccepted = provider.submit("listen",
+        {{"signal", "master"}, {"duration_seconds", 0.256}, {"sample_rate", 8'000}},
+        project, repository.path(), client);
+    REQUIRE(requiredAssetAccepted.value("accepted", false));
+    CHECK_THROWS((void)waitFor(provider, requiredAssetAccepted, project, repository.path(), client));
 }
 
 TEST_CASE("headless arrangement observation writes an inspectable Cairo PNG") {

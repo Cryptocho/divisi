@@ -79,11 +79,12 @@ struct GestureParameterSpec {
 
 constexpr std::size_t kMaximumGestureAutomationSamples = 4096;
 constexpr std::int64_t kGestureTimeDenominator = 1'000'000'000;
+constexpr std::int64_t kMaximumGestureWholeQuarterNotes =
+    std::numeric_limits<std::int64_t>::max() / kGestureTimeDenominator;
 
 [[nodiscard]] std::optional<MusicalTime> gestureTime(double quarterNotes) {
     if (!std::isfinite(quarterNotes) || quarterNotes < 0.0 ||
-        quarterNotes > static_cast<double>(std::numeric_limits<std::int64_t>::max() /
-                                           kGestureTimeDenominator)) return std::nullopt;
+        quarterNotes > static_cast<double>(kMaximumGestureWholeQuarterNotes)) return std::nullopt;
     return MusicalTime(static_cast<std::int64_t>(std::llround(
         quarterNotes * static_cast<double>(kGestureTimeDenominator))),
         kGestureTimeDenominator);
@@ -1427,7 +1428,7 @@ std::pair<GestureToken, SessionResult> Session::beginGesture(
             const auto frame = gestureFrame(
                 *automationAtQuarterNotes, automationSampleRate, automationTempoBpm);
             if (!frame) return {{}, failure("INVALID_EDIT", "automation capture position is invalid")};
-            captureFrame = *frame;
+            captureFrame = frame;
             const auto lane = std::find_if(project.automation.begin(), project.automation.end(),
                 [&](const Automation& value) { return value.id == automationLaneId; });
             if (lane == project.automation.end() || lane->target != target) {
@@ -1448,7 +1449,7 @@ std::pair<GestureToken, SessionResult> Session::beginGesture(
                     return {{}, failure("AUTOMATION_CAPTURE_UNSUPPORTED",
                         "曲线存在无法区分的引擎采样帧点；为保护曲线形状，当前不能写入")};
                 }
-                previousLaneFrame = *pointFrame;
+                previousLaneFrame = pointFrame;
             }
             const auto laneStartFrame = lane->points.size() >= 2
                 ? gestureFrame(lane->points.front().at.quarterNotes(), automationSampleRate, automationTempoBpm)

@@ -2,6 +2,7 @@
 
 #include <doctest/doctest.h>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <limits>
@@ -21,6 +22,17 @@ namespace {
         im -= samples[i] * std::sin(phase);
     }
     return 2.0 * std::hypot(re, im) / static_cast<double>(samples.size());
+}
+
+[[nodiscard]] double folded_alias_energy(const std::vector<float>& samples, double frequency, double sample_rate) {
+    double energy{};
+    for (int harmonic = 3; harmonic <= 21; harmonic += 2) {
+        double folded = std::fmod(static_cast<double>(harmonic) * frequency, sample_rate);
+        if (folded > sample_rate * 0.5) folded = sample_rate - folded;
+        const double amplitude = sinusoid_bin(samples, folded, sample_rate);
+        energy += amplitude * amplitude;
+    }
+    return std::sqrt(energy);
 }
 
 } // namespace
@@ -358,8 +370,10 @@ TEST_CASE("Delay, EQ, compressor and limiter have deterministic fixed-input beha
     Limiter limiter; limiter.prepare(48000.0);
     CHECK(limiter.set_parameter(ParameterId::limiter_ceiling_db, -6.0F));
     out = limiter.process({2.0F, -2.0F});
-    CHECK(out.l == doctest::Approx(std::pow(10.0F, -6.0F / 20.0F)).epsilon(1e-5));
-    CHECK(out.r == doctest::Approx(-out.l).epsilon(1e-5));
+    const float ceiling = std::pow(10.0F, -6.0F / 20.0F);
+    CHECK(out.l == doctest::Approx(ceiling).epsilon(1e-5));
+    CHECK(out.r == doctest::Approx(-out.l).epsilon(1e-6));
+    CHECK(out.l > 0.0F);
 }
 
 TEST_CASE("Compressor has an exact low-level threshold, meters gain and honors sidechain makeup and release") {
@@ -398,6 +412,118 @@ TEST_CASE("Compressor has an exact low-level threshold, meters gain and honors s
     CHECK(compressor.gain_reduction_db() < held_reduction);
     CHECK(20.0F * std::log10(out.l / 0.25F) ==
           doctest::Approx(6.0F - compressor.gain_reduction_db()).epsilon(0.01));
+}
+
+TEST_CASE("Limiter is stereo-linked, peak-safe, latency-free and recovers its gain envelope") {
+    using namespace divisi;
+    constexpr double rate = 48000.0;
+    const float ceiling = std::pow(10.0F, -6.0F / 20.0F);
+    Limiter limiter;
+    limiter.prepare(rate);
+    CHECK(limiter.set_parameter(ParameterId::limiter_ceiling_db, -6.0F));
+    const Stereo transparent = limiter.process({0.8F * ceiling, -ceiling});
+    CHECK(transparent.l == doctest::Approx(0.8F * ceiling).epsilon(1e-6));
+    CHECK(transparent.r == doctest::Approx(-ceiling).epsilon(1e-6));
+
+    const Stereo first = limiter.process({2.0F, 0.5F});
+    CHECK(first.l > 0.0F); // first impulse is processed without added latency
+    CHECK(std::abs(first.l) <= ceiling);
+    CHECK(std::abs(first.r) <= ceiling);
+    CHECK(first.r / first.l == doctest::Approx(0.25F).epsilon(1e-6));
+
+    Limiter checkpoint;
+    checkpoint.prepare(rate);
+    checkpoint.copy_state_from(limiter);
+    const Stereo recovered_once = limiter.process({0.1F, -0.1F});
+    const Stereo copied_once = checkpoint.process({0.1F, -0.1F});
+    CHECK(recovered_once.l == doctest::Approx(copied_once.l).epsilon(1e-6));
+    CHECK(std::abs(recovered_once.l) < 0.1F);
+
+    for (int i = 0; i < 2400; ++i) {
+        const Stereo silent = limiter.process({});
+        CHECK(silent.l == 0.0F);
+        CHECK(silent.r == 0.0F);
+    }
+    const Stereo mid_release = limiter.process({0.1F, -0.1F});
+    CHECK(mid_release.l > 0.05F);
+    CHECK(mid_release.l < 0.1F);
+    CHECK(std::abs(mid_release.l) <= ceiling);
+
+    for (int i = 0; i < 48000; ++i) (void)limiter.process({});
+    const Stereo fully_released = limiter.process({0.1F, -0.1F});
+    CHECK(fully_released.l == doctest::Approx(0.1F).epsilon(1e-4));
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const Stereo bad = limiter.process({nan, std::numeric_limits<float>::infinity()});
+    CHECK(finite(bad));
+    CHECK(limiter.fault_code() == EffectFaultCode::non_finite_input);
+    limiter.reset();
+    for (int i = 0; i < 1000; ++i) CHECK(finite(limiter.process({})));
+    CHECK_FALSE(limiter.faulted());
+
+    Limiter at_24_khz;
+    Limiter at_48_khz;
+    at_24_khz.prepare(24000.0);
+    at_48_khz.prepare(48000.0);
+    CHECK(at_24_khz.set_parameter(ParameterId::limiter_ceiling_db, -6.0F));
+    CHECK(at_48_khz.set_parameter(ParameterId::limiter_ceiling_db, -6.0F));
+    (void)at_24_khz.process({2.0F, 0.0F});
+    (void)at_48_khz.process({2.0F, 0.0F});
+    for (int i = 0; i < 1200; ++i) (void)at_24_khz.process({});
+    for (int i = 0; i < 2400; ++i) (void)at_48_khz.process({});
+    CHECK(at_24_khz.process({0.1F, 0.0F}).l ==
+          doctest::Approx(at_48_khz.process({0.1F, 0.0F}).l).epsilon(1e-4));
+}
+
+TEST_CASE("Limiter release reaches exact unity after two seconds at 48 and 192 kHz") {
+    using namespace divisi;
+    const auto recovered_after_two_seconds = [](double sample_rate) {
+        Limiter limiter;
+        limiter.prepare(sample_rate);
+        CHECK(limiter.set_parameter(ParameterId::limiter_ceiling_db, -6.0F));
+        (void)limiter.process({2.0F, 0.0F});
+        const int silence_samples = static_cast<int>(sample_rate * 2.0);
+        for (int i = 0; i < silence_samples; ++i) (void)limiter.process({});
+        return limiter.process({0.1F, 0.0F}).l;
+    };
+    CHECK(recovered_after_two_seconds(48000.0) == 0.1F);
+    CHECK(recovered_after_two_seconds(192000.0) == 0.1F);
+}
+
+TEST_CASE("Limiter substantially reduces 10 kHz folded harmonics versus hard clipping") {
+    using namespace divisi;
+    constexpr double rate = 48000.0;
+    constexpr double frequency = 10000.0;
+    constexpr int sample_count = 4800;
+    const float ceiling = std::pow(10.0F, -6.0F / 20.0F);
+    Limiter limiter;
+    limiter.prepare(rate);
+    CHECK(limiter.set_parameter(ParameterId::limiter_ceiling_db, -6.0F));
+    for (int i = 0; i < sample_count; ++i) {
+        const float sample = std::sin(2.0 * std::numbers::pi * frequency * i / rate);
+        (void)limiter.process({sample, sample});
+    }
+
+    std::vector<float> limited;
+    std::vector<float> clipped;
+    limited.reserve(sample_count);
+    clipped.reserve(sample_count);
+    for (int i = 0; i < sample_count; ++i) {
+        const float sample = std::sin(2.0 * std::numbers::pi * frequency * (i + sample_count) / rate);
+        const Stereo out = limiter.process({sample, sample});
+        CHECK(std::abs(out.l) <= ceiling);
+        limited.push_back(out.l);
+        clipped.push_back(std::clamp(sample, -ceiling, ceiling));
+    }
+    const double limited_alias = folded_alias_energy(limited, frequency, rate);
+    const double clipped_alias = folded_alias_energy(clipped, frequency, rate);
+    const double limited_fundamental = sinusoid_bin(limited, frequency, rate);
+    const double clipped_fundamental = sinusoid_bin(clipped, frequency, rate);
+    const double alias_ratio = limited_alias / clipped_alias;
+    const double fundamental_ratio = limited_fundamental / clipped_fundamental;
+    CHECK(clipped_alias > 0.01);
+    CHECK(limited_fundamental > 0.4);
+    CHECK(fundamental_ratio > 0.75);
+    CHECK(alias_ratio < 0.25);
 }
 
 TEST_CASE("Tempo delay keeps legacy milliseconds and produces exact beat-synced echoes") {

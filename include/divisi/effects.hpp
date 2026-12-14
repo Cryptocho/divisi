@@ -413,7 +413,10 @@ public:
     void copy_state_from(const Limiter& other) noexcept;
     [[nodiscard]] Stereo process(Stereo input, const Stereo* sidechain = nullptr) noexcept;
 private:
+    double sample_rate_{48000.0};
     float ceiling_{0.89125094F};
+    float release_coefficient_{0.99973965F};
+    float gain_envelope_{1.0F};
 };
 
 class StereoWidth : public EffectFaultStatus {

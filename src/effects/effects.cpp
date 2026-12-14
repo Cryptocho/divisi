@@ -984,7 +984,11 @@ void Delay::copy_state_from(const Delay& other) noexcept {
     tempo_bpm_ = other.tempo_bpm_;
     EffectFaultStatus::operator=(other);
 }
-void Limiter::prepare(double sample_rate) noexcept { (void)safe_rate(sample_rate); clear_fault(); }
+void Limiter::prepare(double sample_rate) noexcept {
+    sample_rate_ = safe_rate(sample_rate);
+    release_coefficient_ = coeff_for_ms(80.0F, sample_rate_);
+    reset();
+}
 bool Limiter::set_parameter(ParameterId id, float value) noexcept {
     if (id != ParameterId::limiter_ceiling_db || !finite(value)) return false;
     ceiling_ = db_to_gain(std::clamp(value, -24.0F, 0.0F));
@@ -993,11 +997,35 @@ bool Limiter::set_parameter(ParameterId id, float value) noexcept {
 Stereo Limiter::process(Stereo input, const Stereo*) noexcept {
     if (!finite(input.l) || !finite(input.r)) flag_fault(EffectFaultCode::non_finite_input);
     input = clean(input);
-    return {std::clamp(input.l, -ceiling_, ceiling_), std::clamp(input.r, -ceiling_, ceiling_)};
+
+    const float detector = peak(input);
+    const float target_gain = detector > ceiling_ ? ceiling_ / detector : 1.0F;
+    if (target_gain < gain_envelope_) {
+        gain_envelope_ = target_gain;
+    } else if (target_gain - gain_envelope_ <= 1.0e-6F) {
+        gain_envelope_ = target_gain;
+    } else {
+        const float released_gain = target_gain + release_coefficient_ * (gain_envelope_ - target_gain);
+        // Snap a stalled one-pole tail once its increment falls below float precision.
+        gain_envelope_ = released_gain > gain_envelope_ ? released_gain : target_gain;
+    }
+
+    const float safety_gain = detector > ceiling_ ? std::nextafter(ceiling_ / detector, 0.0F) : 1.0F;
+    const float gain = std::min(gain_envelope_, safety_gain);
+    const Stereo out{input.l * gain, input.r * gain};
+    if (!finite(out.l) || !finite(out.r)) {
+        gain_envelope_ = 1.0F;
+        flag_fault(EffectFaultCode::non_finite_output);
+        return {};
+    }
+    return out;
 }
-void Limiter::reset() noexcept { clear_fault(); }
+void Limiter::reset() noexcept { gain_envelope_ = 1.0F; clear_fault(); }
 void Limiter::copy_state_from(const Limiter& other) noexcept {
+    sample_rate_ = other.sample_rate_;
     ceiling_ = other.ceiling_;
+    release_coefficient_ = other.release_coefficient_;
+    gain_envelope_ = other.gain_envelope_;
     EffectFaultStatus::operator=(other);
 }
 

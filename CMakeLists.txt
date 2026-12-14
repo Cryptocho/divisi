@@ -178,6 +178,7 @@ if(BUILD_TESTING)
         tests/demo.cpp
         tests/media.cpp
         tests/pipewire.cpp
+        tests/r2_midiout.cpp
         tests/pipewire/midi.cpp
         tests/commands.cpp
         tests/commands_catalog.cpp

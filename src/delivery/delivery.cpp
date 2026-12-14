@@ -624,7 +624,7 @@ void append_meta(SmfEvent& event, std::uint8_t type, std::span<const std::uint8_
         const auto velocity = static_cast<std::uint8_t>(std::clamp<long>(
             std::lround(note.velocity * 127.0), 1L, 127L));
         auto& events = noteEvents[track->second];
-        SmfEvent on{onTick, 1U, note.clipId, note.noteId, note.repetition,
+        SmfEvent on{onTick, 2U, note.clipId, note.noteId, note.repetition,
                     {static_cast<std::uint8_t>(0x90U | note.channel), note.pitch, velocity}};
         SmfEvent off{offTick, 0U, note.clipId, note.noteId, note.repetition,
                      {static_cast<std::uint8_t>(0x80U | note.channel), note.pitch, 0U}};
@@ -633,6 +633,108 @@ void append_meta(SmfEvent& event, std::uint8_t type, std::span<const std::uint8_
         eventCount += 2;
         if (eventCount > kMaxMidiEvents) throw std::length_error("arranged MIDI export exceeds the event limit");
     }
+    using ControlKey = std::tuple<std::size_t, std::uint8_t, std::uint8_t, std::uint8_t>;
+    struct ControlValue {
+        std::uint16_t value{};
+        std::uint64_t frame{};
+        std::size_t sourceOrder{};
+    };
+    std::map<ControlKey, ControlValue> chasedControls;
+    std::vector<std::vector<SmfEvent>> controlEvents(tracks.size());
+    for (std::size_t controlOrder = 0; controlOrder < schedule.midiControls.size(); ++controlOrder) {
+        const ScheduledMidiControl& control = schedule.midiControls[controlOrder];
+        if (stopToken.stop_requested()) throw std::runtime_error("MIDI export cancelled");
+        const auto track = trackIndex.find(control.trackId);
+        if (track == trackIndex.end() || control.frame >= plan.endFrame) continue;
+
+        const bool isControlChange = control.kind == MidiControlKind::controlChange;
+        const bool isPitchBend = control.kind == MidiControlKind::pitchBend;
+        if (control.channel > 15U ||
+            (!isControlChange && !isPitchBend) ||
+            (isControlChange && (control.controller > 127U || control.value > 127U)) ||
+            (isPitchBend && (control.controller != 0U || control.value > 16'383U))) {
+            throw std::invalid_argument("compiled MIDI control contains an invalid channel, kind, controller, or value");
+        }
+        const auto kind = static_cast<std::uint8_t>(control.kind);
+        const ControlKey key{track->second, kind, control.channel, control.controller};
+        if (control.frame < plan.startFrame) {
+            if (isControlChange && control.controller == 121U) {
+                for (auto state = chasedControls.begin(); state != chasedControls.end();) {
+                    if (std::get<0>(state->first) == track->second &&
+                        std::get<2>(state->first) == control.channel) {
+                        state = chasedControls.erase(state);
+                    } else {
+                        ++state;
+                    }
+                }
+            }
+            auto [state, inserted] = chasedControls.try_emplace(
+                key, ControlValue{control.value, control.frame, controlOrder});
+            if (inserted && chasedControls.size() > kMaxMidiEvents - eventCount) {
+                throw std::length_error("arranged MIDI export exceeded the event limit");
+            }
+            state->second = {control.value, control.frame, controlOrder};
+            continue;
+        }
+
+        const long double eventBeat = std::clamp(control.quarter, originBeat, endBeat);
+        SmfEvent event;
+        event.tick = timeline.tick(eventBeat, originBeat, plan.midiPpqn);
+        // Match engine ordering at a shared tick: note-off, controls, then note-on.
+        event.priority = 1U;
+        if (isControlChange) {
+            event.bytes = {
+                static_cast<std::uint8_t>(0xb0U | control.channel),
+                control.controller,
+                static_cast<std::uint8_t>(control.value)};
+        } else {
+            event.bytes = {
+                static_cast<std::uint8_t>(0xe0U | control.channel),
+                static_cast<std::uint8_t>(control.value & 0x7fU),
+                static_cast<std::uint8_t>((control.value >> 7U) & 0x7fU)};
+        }
+        controlEvents[track->second].push_back(std::move(event));
+        if (++eventCount > kMaxMidiEvents) {
+            throw std::length_error("arranged MIDI export exceeded the event limit");
+        }
+    }
+    using ChasedEntry = std::pair<const ControlKey, ControlValue>;
+    std::vector<const ChasedEntry*> chaseEvents;
+    chaseEvents.reserve(chasedControls.size());
+    for (const auto& entry : chasedControls) chaseEvents.push_back(&entry);
+    std::sort(chaseEvents.begin(), chaseEvents.end(), [](const ChasedEntry* a, const ChasedEntry* b) {
+        return std::tie(a->second.frame, a->second.sourceOrder) <
+               std::tie(b->second.frame, b->second.sourceOrder);
+    });
+    for (const ChasedEntry* entry : chaseEvents) {
+        const auto& key = entry->first;
+        const ControlValue& control = entry->second;
+        SmfEvent event;
+        event.tick = 0;
+        event.priority = 1U;
+        const auto channel = std::get<2>(key);
+        const auto controller = std::get<3>(key);
+        const auto kind = std::get<1>(key);
+        if (kind == static_cast<std::uint8_t>(MidiControlKind::controlChange)) {
+            event.bytes = {static_cast<std::uint8_t>(0xb0U | channel), controller,
+                           static_cast<std::uint8_t>(control.value)};
+        } else {
+            event.bytes = {static_cast<std::uint8_t>(0xe0U | channel),
+                           static_cast<std::uint8_t>(control.value & 0x7fU),
+                           static_cast<std::uint8_t>((control.value >> 7U) & 0x7fU)};
+        }
+        noteEvents[std::get<0>(key)].push_back(std::move(event));
+        if (++eventCount > kMaxMidiEvents) {
+            throw std::length_error("arranged MIDI export exceeded the event limit");
+        }
+    }
+    for (std::size_t i = 0; i < controlEvents.size(); ++i) {
+        auto& events = controlEvents[i];
+        auto& notes = noteEvents[i];
+        notes.insert(notes.end(), std::make_move_iterator(events.begin()),
+                     std::make_move_iterator(events.end()));
+    }
+
 
     std::vector<SmfEvent> conductorEvents;
     const auto addTempo = [&](long double beat, double bpm) {

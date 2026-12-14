@@ -345,10 +345,13 @@ struct RuntimeParameter {
     double maximum{1.0};
     double smoothingMs{};
     double smoothingCoefficient{};
+    double smoothedBaseValue{std::numeric_limits<double>::quiet_NaN()};
+    double manualReleaseOffset{std::numeric_limits<double>::quiet_NaN()};
     double smoothedValue{std::numeric_limits<double>::quiet_NaN()};
     bool readOnly{};
     bool sampleDriven{};
     bool smoothingActive{};
+    bool manualReleaseSmoothing{};
     std::size_t legacyParentIndex{kInvalid};
     std::vector<std::uint32_t> legacyChildren;
     bool liveOverride{};
@@ -2980,27 +2983,68 @@ void Engine::Impl::updateParameter(std::size_t parameterIndex, std::uint64_t atF
         if (parameter.lastApplied == stableValue && parameter.targetNow == stableValue &&
             (parameter.smoothingCoefficient == 0.0 || !parameter.smoothingActive)) return;
     }
-    double base = legacyFollow ? parameters[parameter.legacyParentIndex].targetNow
+    const double base = legacyFollow ? parameters[parameter.legacyParentIndex].targetNow
         : (parameter.liveOverride ? parameter.liveValue : automationValue(parameter, atFrame));
     parameter.baseNow = clampParameter(parameter, base);
-    double target = parameter.baseNow;
-    for (const std::size_t modulationIndex : parameter.modulations) {
-        const ModulationRuntime& modulation = modulations[modulationIndex];
-        const RuntimeDevice& sourceDevice = devices[modulation.sourceDevice];
-        double source = modulation.sourcePortIndex < sourceDevice.globalSourceValues.size()
-            ? sourceDevice.globalSourceValues[modulation.sourcePortIndex] : 0.0;
-        if (modulation.bipolar) source = source * 2.0 - 1.0;
-        if (modulation.mapping == ModulationMap::octave) {
-            target *= std::exp2(modulation.amount * source);
-        } else {
-            target += modulation.amount * source;
+
+    auto applyModulations = [&](double value) noexcept {
+        for (const std::size_t modulationIndex : parameter.modulations) {
+            const ModulationRuntime& modulation = modulations[modulationIndex];
+            const RuntimeDevice& sourceDevice = devices[modulation.sourceDevice];
+            double source = modulation.sourcePortIndex < sourceDevice.globalSourceValues.size()
+                ? sourceDevice.globalSourceValues[modulation.sourcePortIndex] : 0.0;
+            if (modulation.bipolar) source = source * 2.0 - 1.0;
+            if (modulation.mapping == ModulationMap::octave)
+                value *= std::exp2(modulation.amount * source);
+            else
+                value += modulation.amount * source;
         }
-    }
-    parameter.targetNow = clampParameter(parameter, target);
+        return value;
+    };
+    parameter.targetNow = clampParameter(parameter, applyModulations(parameter.baseNow));
     double appliedValue = parameter.targetNow;
-    // Automation/modulation already carry sample-accurate trajectories; applying
-    // catalog smoothing again changes legacy P0 playback curves.
-    if (parameter.smoothingCoefficient > 0.0 && !parameter.sampleDriven) {
+
+    if (parameter.smoothingCoefficient > 0.0 && parameter.sampleDriven &&
+        parameter.liveOverride) {
+        // Smooth the manual base only. Automation is bypassed by the override,
+        // and the current modulation trajectory remains sample-accurate.
+        if (!std::isfinite(parameter.smoothedBaseValue))
+            parameter.smoothedBaseValue = parameter.baseNow;
+        else
+            parameter.smoothedBaseValue = parameter.baseNow +
+                (parameter.smoothedBaseValue - parameter.baseNow) *
+                    parameter.smoothingCoefficient;
+        appliedValue = clampParameter(parameter,
+            applyModulations(parameter.smoothedBaseValue));
+        const double threshold = std::max(1.0e-12, std::abs(parameter.baseNow) * 1.0e-9);
+        if (std::abs(parameter.smoothedBaseValue - parameter.baseNow) <= threshold) {
+            parameter.smoothedBaseValue = parameter.baseNow;
+            appliedValue = parameter.targetNow;
+            parameter.smoothingActive = false;
+        } else {
+            parameter.smoothingActive = true;
+        }
+        parameter.smoothedValue = appliedValue;
+    } else if (parameter.smoothingCoefficient > 0.0 && parameter.sampleDriven &&
+               parameter.manualReleaseSmoothing) {
+        if (!std::isfinite(parameter.manualReleaseOffset)) {
+            parameter.manualReleaseOffset = std::isfinite(parameter.smoothedBaseValue)
+                ? parameter.smoothedBaseValue - parameter.baseNow : 0.0;
+        }
+        parameter.manualReleaseOffset *= parameter.smoothingCoefficient;
+        parameter.smoothedBaseValue = parameter.baseNow + parameter.manualReleaseOffset;
+        const double threshold = std::max(1.0e-12, std::abs(parameter.baseNow) * 1.0e-9);
+        if (std::abs(parameter.manualReleaseOffset) <= threshold) {
+            parameter.smoothedBaseValue = parameter.baseNow;
+            parameter.manualReleaseSmoothing = false;
+            parameter.manualReleaseOffset = std::numeric_limits<double>::quiet_NaN();
+        }
+        appliedValue = parameter.manualReleaseSmoothing
+            ? clampParameter(parameter, applyModulations(parameter.smoothedBaseValue))
+            : parameter.targetNow;
+        parameter.smoothedValue = appliedValue;
+        parameter.smoothingActive = parameter.manualReleaseSmoothing;
+    } else if (parameter.smoothingCoefficient > 0.0 && !parameter.sampleDriven) {
         if (!std::isfinite(parameter.smoothedValue)) parameter.smoothedValue = parameter.targetNow;
         else parameter.smoothedValue = parameter.targetNow +
             (parameter.smoothedValue - parameter.targetNow) * parameter.smoothingCoefficient;
@@ -3010,11 +3054,14 @@ void Engine::Impl::updateParameter(std::size_t parameterIndex, std::uint64_t atF
             parameter.smoothedValue = parameter.targetNow;
             appliedValue = parameter.targetNow;
             parameter.smoothingActive = false;
-        } else if (!parameter.sampleDriven) {
+        } else {
             activateSmoothing(parameterIndex);
         }
     } else {
         parameter.smoothedValue = parameter.targetNow;
+        parameter.smoothedBaseValue = std::numeric_limits<double>::quiet_NaN();
+        parameter.manualReleaseOffset = std::numeric_limits<double>::quiet_NaN();
+        parameter.manualReleaseSmoothing = false;
         parameter.smoothingActive = false;
     }
     if (parameter.lastApplied != appliedValue) (void)applyParameter(parameterIndex, appliedValue);
@@ -3192,10 +3239,13 @@ void Engine::Impl::applyPendingControls() noexcept {
             event.parameter >= parameters.size()) continue;
         RuntimeParameter& parameter = parameters[event.parameter];
         if (event.setBaseValue) {
+            const bool smoothBaseTransition = parameter.sampleDriven &&
+                parameter.smoothingCoefficient > 0.0;
             parameter.initialValue = clampParameter(parameter, event.value);
             if (parameter.legacyParentIndex != kInvalid) {
                 parameter.legacyParentIndex = kInvalid;
-                parameter.sampleDriven = !parameter.automation.empty() || !parameter.modulations.empty();
+                parameter.sampleDriven = !parameter.automation.empty() ||
+                                         !parameter.modulations.empty();
             }
             for (const std::uint32_t childIndex : parameter.legacyChildren) {
                 RuntimeParameter& child = parameters[childIndex];
@@ -3207,20 +3257,48 @@ void Engine::Impl::applyPendingControls() noexcept {
             parameter.liveOverride = false;
             parameter.liveValue = 0.0;
             parameter.lastReleaseOrder = event.order;
+            if (smoothBaseTransition) {
+                if (!std::isfinite(parameter.smoothedBaseValue))
+                    parameter.smoothedBaseValue = parameter.baseNow;
+                parameter.manualReleaseOffset = std::numeric_limits<double>::quiet_NaN();
+                parameter.manualReleaseSmoothing = true;
+            } else {
+                parameter.smoothedBaseValue = std::numeric_limits<double>::quiet_NaN();
+                parameter.manualReleaseSmoothing = false;
+                parameter.manualReleaseOffset = std::numeric_limits<double>::quiet_NaN();
+            }
             if (!parameter.sampleDriven) {
-                parameter.baseNow = parameter.initialValue;
-                parameter.targetNow = parameter.initialValue;
-                parameter.smoothedValue = parameter.initialValue;
-                parameter.smoothingActive = false;
-                (void)applyParameter(event.parameter, parameter.initialValue);
-                publishParameter(event.parameter);
+                if (smoothBaseTransition) {
+                    parameter.smoothedValue = std::isfinite(parameter.lastApplied)
+                        ? parameter.lastApplied : parameter.initialValue;
+                    parameter.smoothingActive = false;
+                    parameter.smoothedBaseValue = std::numeric_limits<double>::quiet_NaN();
+                    parameter.manualReleaseOffset = std::numeric_limits<double>::quiet_NaN();
+                    parameter.manualReleaseSmoothing = false;
+                    activateSmoothing(event.parameter);
+                } else {
+                    parameter.baseNow = parameter.initialValue;
+                    parameter.targetNow = parameter.initialValue;
+                    parameter.smoothedValue = parameter.initialValue;
+                    parameter.smoothingActive = false;
+                    (void)applyParameter(event.parameter, parameter.initialValue);
+                    publishParameter(event.parameter);
+                }
             }
             continue;
         }
         if (event.releaseOverride) {
+            const bool wasOverridden = parameter.liveOverride;
+            const bool hadTransition = parameter.manualReleaseSmoothing;
             parameter.liveOverride = false;
             parameter.liveValue = 0.0;
             parameter.lastReleaseOrder = event.order;
+            parameter.manualReleaseSmoothing = parameter.sampleDriven &&
+                parameter.smoothingCoefficient > 0.0 && (wasOverridden || hadTransition);
+            if (!parameter.manualReleaseSmoothing)
+                parameter.smoothedBaseValue = std::numeric_limits<double>::quiet_NaN();
+            if (!parameter.manualReleaseSmoothing)
+                parameter.manualReleaseOffset = std::numeric_limits<double>::quiet_NaN();
             if (!parameter.sampleDriven) {
                 if (parameter.smoothingCoefficient > 0.0) activateSmoothing(event.parameter);
                 else updateParameter(event.parameter, timelineFrame);
@@ -3229,6 +3307,11 @@ void Engine::Impl::applyPendingControls() noexcept {
         }
         // A cancel invalidates older gesture samples already queued for later frames.
         if (event.order <= parameter.lastReleaseOrder) continue;
+        if (parameter.sampleDriven && parameter.smoothingCoefficient > 0.0 &&
+            !parameter.liveOverride && !parameter.manualReleaseSmoothing)
+            parameter.smoothedBaseValue = parameter.baseNow;
+        parameter.manualReleaseOffset = std::numeric_limits<double>::quiet_NaN();
+        parameter.manualReleaseSmoothing = false;
         parameter.liveOverride = true;
         parameter.liveValue = clampParameter(parameter, event.value);
         if (!parameter.sampleDriven) {
@@ -3806,6 +3889,9 @@ bool Engine::Impl::resetState() noexcept {
         parameter.liveValue = 0.0;
         parameter.lastReleaseOrder = 0;
         parameter.lastApplied = std::numeric_limits<double>::quiet_NaN();
+        parameter.smoothedBaseValue = std::numeric_limits<double>::quiet_NaN();
+        parameter.manualReleaseOffset = std::numeric_limits<double>::quiet_NaN();
+        parameter.manualReleaseSmoothing = false;
         parameter.smoothedValue = parameter.initialValue;
         parameter.smoothingActive = false;
         parameter.baseNow = parameter.initialValue;
@@ -4002,6 +4088,9 @@ void Engine::Impl::restoreCheckpoint() noexcept {
             parameter.baseNow = value;
             parameter.targetNow = value;
             parameter.smoothedValue = value;
+            parameter.smoothedBaseValue = std::numeric_limits<double>::quiet_NaN();
+            parameter.manualReleaseOffset = std::numeric_limits<double>::quiet_NaN();
+            parameter.manualReleaseSmoothing = false;
             parameter.smoothingActive = false;
             (void)applyParameter(index, value);
             publishParameter(index);

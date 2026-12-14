@@ -871,6 +871,179 @@ TEST_CASE("Engine sampler maps one PCM pad across keys and releases nonlooping n
     CHECK(output[72'300].l == 0.0F);
 }
 
+TEST_CASE("sample-driven parameters smooth manual steps without smearing automation or modulation") {
+    Project automated = makeSynthProject(120.0,
+        {makeNote("smooth.automation.note", MusicalTime{0, 1}, MusicalTime{8, 1}, 60)});
+    Device filter;
+    filter.id = "smooth.automation.filter";
+    filter.kind = "filter";
+    filter.parameters = {{"cutoff", 12'000.0}};
+    automated.devices.push_back(filter);
+    automated.tracks[1].deviceIds.push_back(filter.id);
+    Automation constant;
+    constant.id = "smooth.constant.automation";
+    constant.target = {filter.id, "cutoff"};
+    constant.interpolation = "linear";
+    constant.points = {{MusicalTime{0, 1}, 12'000.0, {}},
+                       {MusicalTime{8, 1}, 12'000.0, {}}};
+    automated.automation.push_back(constant);
+    Project plain = automated;
+    plain.automation.clear();
+
+    EngineConfig config;
+    config.maxFrames = 256;
+    auto automationEngine = Engine::compile(automated, config);
+    auto plainEngine = Engine::compile(plain, config);
+    REQUIRE(automationEngine);
+    REQUIRE(plainEngine);
+    const ParameterHandle automatedCutoff =
+        automationEngine->find_parameter(filter.id, "cutoff");
+    const ParameterHandle plainCutoff = plainEngine->find_parameter(filter.id, "cutoff");
+    REQUIRE(automatedCutoff);
+    REQUIRE(plainCutoff);
+    CHECK(residualRms(render(*automationEngine, 2'048, config.maxFrames),
+                      render(*plainEngine, 2'048, config.maxFrames)) == 0.0);
+    REQUIRE(automationEngine->enqueue_parameter(automatedCutoff, 2'048, 3'000.0));
+    REQUIRE(plainEngine->enqueue_parameter(plainCutoff, 2'048, 3'000.0));
+    const auto automatedStep = render(*automationEngine, 2'048, config.maxFrames);
+    const auto plainStep = render(*plainEngine, 2'048, config.maxFrames);
+    CHECK(residualRms(automatedStep, plainStep) == 0.0);
+    CHECK(automationEngine->parameter_target(automatedCutoff) == doctest::Approx(3'000.0));
+    REQUIRE(automationEngine->enqueue_release_override(automatedCutoff, 4'096));
+    REQUIRE(plainEngine->enqueue_release_override(plainCutoff, 4'096));
+    const auto automatedReturn = render(*automationEngine, 2'048, config.maxFrames);
+    const auto plainReturn = render(*plainEngine, 2'048, config.maxFrames);
+    CHECK(residualRms(automatedReturn, plainReturn) == 0.0);
+    CHECK(automationEngine->parameter_target(automatedCutoff) == doctest::Approx(12'000.0));
+
+    // With no live override, a moving automation curve remains sample-exact and
+    // independent of host block size.
+    Project ramp = automated;
+    ramp.automation.front().points = {{MusicalTime{0, 1}, 12'000.0, {}},
+                                      {MusicalTime{4, 1}, 6'000.0, {}}};
+    auto rampLargeBlocks = Engine::compile(ramp, config);
+    auto rampSmallBlocks = Engine::compile(ramp, config);
+    REQUIRE(rampLargeBlocks);
+    REQUIRE(rampSmallBlocks);
+    const auto largeBlockPcm = render(*rampLargeBlocks, 4'096, 256);
+    const auto smallBlockPcm = render(*rampSmallBlocks, 4'096, 64);
+    CHECK(residualRms(largeBlockPcm, smallBlockPcm) == 0.0);
+    CHECK(rampLargeBlocks->parameter_target(
+              rampLargeBlocks->find_parameter(filter.id, "cutoff")) ==
+          doctest::Approx(12'000.0 - 6'000.0 * 4'095.0 / 96'000.0).epsilon(1.0e-8));
+
+    SidechainFixture modulated = makeSidechainProject(true);
+    SidechainFixture unmodulated = makeSidechainProject(false);
+    findDevice(modulated.project, "test.envelope")->parameters["attack_ms"] = 0.1;
+    findDevice(unmodulated.project, "test.envelope")->parameters["attack_ms"] = 0.1;
+    const double modulationFactor = std::exp2(-3.0 * 0.8);
+    findDevice(unmodulated.project, "test.filter")->parameters["cutoff"] =
+        12'000.0 * modulationFactor;
+    const std::array<std::string_view, 1> sawSolo{"test.saw"};
+    EngineCompileOptions modulatedOptions;
+    modulatedOptions.soloTrackIds = sawSolo;
+    modulatedOptions.assets = std::span<const AudioAssetView>(&modulated.assetView, 1);
+    EngineCompileOptions plainOptions;
+    plainOptions.soloTrackIds = sawSolo;
+    plainOptions.assets = std::span<const AudioAssetView>(&unmodulated.assetView, 1);
+    std::string error;
+    auto modulatedEngine = Engine::compile(modulated.project, config, modulatedOptions, &error);
+    REQUIRE_MESSAGE(modulatedEngine != nullptr, error);
+    auto unmodulatedEngine = Engine::compile(unmodulated.project, config, plainOptions, &error);
+    REQUIRE_MESSAGE(unmodulatedEngine != nullptr, error);
+    const ParameterHandle modulatedCutoff = modulatedEngine->find_parameter("test.filter", "cutoff");
+    const ParameterHandle plainModCutoff = unmodulatedEngine->find_parameter("test.filter", "cutoff");
+    REQUIRE(modulatedCutoff);
+    REQUIRE(plainModCutoff);
+    (void)render(*modulatedEngine, 2'048, config.maxFrames);
+    (void)render(*unmodulatedEngine, 2'048, config.maxFrames);
+    CHECK(modulatedEngine->modulation_source_value("test.envelope") ==
+          doctest::Approx(0.8).epsilon(1.0e-6));
+    CHECK(std::abs(modulatedEngine->parameter_target(modulatedCutoff) -
+                   12'000.0 * modulationFactor) < 0.1);
+    REQUIRE(modulatedEngine->enqueue_parameter(modulatedCutoff, 2'048, 3'000.0));
+    REQUIRE(unmodulatedEngine->enqueue_parameter(plainModCutoff, 2'048,
+                                                  3'000.0 * modulationFactor));
+    const auto modulatedStep = render(*modulatedEngine, 2'048, config.maxFrames);
+    const auto unmodulatedStep = render(*unmodulatedEngine, 2'048, config.maxFrames);
+    CHECK(residualRms(modulatedStep, unmodulatedStep) < 1.0e-4);
+    CHECK(std::abs(modulatedEngine->parameter_target(modulatedCutoff) -
+                   3'000.0 * modulationFactor) < 0.1);
+    REQUIRE(modulatedEngine->enqueue_release_override(modulatedCutoff, 4'096));
+    REQUIRE(unmodulatedEngine->enqueue_release_override(plainModCutoff, 4'096));
+    const auto modulatedReturn = render(*modulatedEngine, 2'048, config.maxFrames);
+    const auto unmodulatedReturn = render(*unmodulatedEngine, 2'048, config.maxFrames);
+    CHECK(residualRms(modulatedReturn, unmodulatedReturn) < 1.0e-4);
+    // Releasing onto a moving automation curve decays the manual residual over
+    // the curve instead of jumping to it; the durable base commit keeps the glide.
+    Project gainProject;
+    gainProject.id = "smooth.moving.release";
+    gainProject.name = "moving automation release regression";
+    gainProject.sampleRate = 48'000;
+    gainProject.tempoMap = {{MusicalTime{0, 1}, 120.0, {}}};
+    Track gainMaster;
+    gainMaster.id = "smooth.gain.master";
+    gainMaster.kind = TrackKind::master;
+    gainMaster.order = 100;
+    Track audio;
+    audio.id = "smooth.gain.audio";
+    audio.kind = TrackKind::audio;
+    audio.order = 0;
+    audio.outputId = gainMaster.id;
+    audio.deviceIds = {"smooth.gain"};
+    gainProject.tracks = {gainMaster, audio};
+    Device gain;
+    gain.id = "smooth.gain";
+    gain.kind = "gain";
+    gain.parameters = {{"gain_db", 0.0}};
+    gainProject.devices.push_back(gain);
+    std::vector<Stereo> constantPcm(48'000, Stereo{0.2F, 0.2F});
+    gainProject.assets.push_back({"smooth.gain.asset", "smooth-gain-hash", "audio/wav",
+                                  "memory:gain", 48'000, 2, constantPcm.size(), {}});
+    const AudioAssetView gainAsset{"smooth.gain.asset", constantPcm.data(),
+                                   constantPcm.size(), 48'000};
+    Clip gainClip;
+    gainClip.id = "smooth.gain.clip";
+    gainClip.trackId = audio.id;
+    gainClip.length = MusicalTime{8, 1};
+    gainClip.assetId = "smooth.gain.asset";
+    gainClip.sourceEndFrame = constantPcm.size();
+    gainClip.loop = true;
+    gainProject.clips.push_back(gainClip);
+    Automation movingGain;
+    movingGain.id = "smooth.gain.automation";
+    movingGain.target = {gain.id, "gain_db"};
+    movingGain.interpolation = "linear";
+    movingGain.points = {{MusicalTime{0, 1}, 0.0, {}},
+                         {MusicalTime{4, 1}, -12.0, {}}};
+    gainProject.automation.push_back(movingGain);
+    EngineCompileOptions gainOptions;
+    gainOptions.assets = std::span<const AudioAssetView>(&gainAsset, 1);
+    auto gestureGain = Engine::compile(gainProject, config, gainOptions, &error);
+    auto automationGain = Engine::compile(gainProject, config, gainOptions, &error);
+    REQUIRE(gestureGain);
+    REQUIRE(automationGain);
+    const ParameterHandle gestureGainHandle =
+        gestureGain->find_parameter(gain.id, "gain_db");
+    const ParameterHandle automationGainHandle =
+        automationGain->find_parameter(gain.id, "gain_db");
+    REQUIRE(gestureGainHandle);
+    REQUIRE(automationGainHandle);
+    CHECK(residualRms(render(*gestureGain, 2'048, config.maxFrames),
+                      render(*automationGain, 2'048, config.maxFrames)) == 0.0);
+    REQUIRE(gestureGain->enqueue_parameter(gestureGainHandle, 2'048, -12.0));
+    (void)render(*gestureGain, 2'048, config.maxFrames);
+    (void)render(*automationGain, 2'048, config.maxFrames);
+    REQUIRE(gestureGain->enqueue_release_override(gestureGainHandle, 4'096));
+    REQUIRE(gestureGain->enqueue_base_parameter(gestureGainHandle, 4'096, -12.0));
+    const auto movingReturn = render(*gestureGain, 12'000, config.maxFrames);
+    const auto exactReturn = render(*automationGain, 12'000, config.maxFrames);
+    CHECK(std::abs(gestureGain->parameter_target(gestureGainHandle) -
+                   (-12.0 * 16'095.0 / 96'000.0)) < 1.0e-7);
+    CHECK(std::abs(movingReturn.front().l - exactReturn.front().l) > 0.05F);
+    CHECK(std::abs(movingReturn.back().l - exactReturn.back().l) < 1.0e-6F);
+}
+
 TEST_CASE("A11: seek with crossing note and reverb tail matches full-render crop") {
     constexpr double bpm = 127.0;
     Project project = makeSynthProject(bpm,

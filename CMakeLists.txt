@@ -56,8 +56,8 @@ target_link_libraries(divisi_engine PUBLIC divisi::model PRIVATE
 divisi_library(demo src/demo/demo.cpp)
 target_link_libraries(divisi_demo PUBLIC divisi::model)
 
-divisi_library(media src/media/media.cpp)
-target_link_libraries(divisi_media PUBLIC divisi::engine PRIVATE PkgConfig::SndFile OpenSSL::Crypto)
+divisi_library(media src/media/media.cpp src/media/elastic.cpp)
+target_link_libraries(divisi_media PUBLIC divisi::engine PRIVATE PkgConfig::SndFile OpenSSL::Crypto Threads::Threads)
 
 divisi_library(pipewire src/pipewire/pipewire.cpp src/pipewire/midi.cpp)
 target_link_libraries(divisi_pipewire PRIVATE PkgConfig::PipeWire Threads::Threads)
@@ -191,6 +191,7 @@ if(BUILD_TESTING)
         tests/p3_engine_clock.cpp
         tests/p3_io_clock.cpp
         tests/p3_time_ops.cpp
+        tests/p3_elastic.cpp
         tests/r2_mididata.cpp
         tests/live.cpp
         tests/r2_midiperform.cpp
@@ -222,12 +223,15 @@ if(BUILD_TESTING)
     )
     divisi_target_options(divisi-tests)
     add_test(NAME unit COMMAND divisi-tests
-        "--test-case-exclude=PipeWire*,TimelineClock*,P3 time ops:*")
+        "--test-case-exclude=PipeWire*,TimelineClock*,P3 time ops:*,P3 elastic:*")
     add_test(NAME p3.clock COMMAND divisi-tests "--test-case=TimelineClock*")
     set_tests_properties(p3.clock PROPERTIES LABELS "unit;headless;clock" TIMEOUT 30
         FAIL_REGULAR_EXPRESSION "test cases: *0 ")
     add_test(NAME p3.time_ops COMMAND divisi-tests "--test-case=P3 time ops:*")
     set_tests_properties(p3.time_ops PROPERTIES LABELS "unit;headless;time" TIMEOUT 30
+        FAIL_REGULAR_EXPRESSION "test cases: *0 ")
+    add_test(NAME p3.elastic COMMAND divisi-tests "--test-case=P3 elastic:*")
+    set_tests_properties(p3.elastic PROPERTIES LABELS "unit;headless;elastic" TIMEOUT 60
         FAIL_REGULAR_EXPRESSION "test cases: *0 ")
     if(DIVISI_BUILD_PRODUCTION_TESTS)
         set_property(TARGET divisi-observation-acceptance PROPERTY EXCLUDE_FROM_ALL FALSE)

@@ -3,6 +3,7 @@
 #include <nlohmann/json_fwd.hpp>
 
 #include <compare>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -53,6 +54,22 @@ struct TimeSignaturePoint {
 };
 
 enum class TrackKind { instrument, audio, bus, master, reference };
+
+/// Immutable PRE-fader rendered binding; sourceRevision is provenance only.
+struct TrackFreeze {
+    std::uint32_t schemaVersion{1};
+    std::uint32_t algorithmVersion{1};
+    Id assetId;
+    std::string contentHash;
+    std::string sourceRevision;
+    std::string dependencyHash;
+    std::uint32_t sampleRate{0};
+    std::uint64_t seed{0};
+    std::uint64_t programEndFrame{0};
+    std::uint64_t tailFrames{0};
+    bool tailTruncated{false};
+    bool operator==(const TrackFreeze&) const = default;
+};
 
 struct Send {
     Id id;
@@ -105,6 +122,7 @@ struct Track {
     double faderDb{0.0};
     double pan{0.0}; // -1 = left, +1 = right
     std::optional<std::string> color; // optional UI color, e.g. "#RRGGBB"
+    std::optional<TrackFreeze> preFaderFreeze;
 };
 
 struct Device {
@@ -177,6 +195,22 @@ struct Pattern {
 };
 
 enum class ClipTimebase { musical, absolute };
+struct PlaybackWindow {
+    std::uint64_t startFrame{0};
+    std::uint64_t endFrame{0};
+    bool operator==(const PlaybackWindow&) const = default;
+};
+
+/// One take's verified absolute project-frame windows and frozen old-clip origin.
+struct ClipPlaybackMask {
+    std::uint32_t schemaVersion{1};
+    std::string takeId;
+    std::uint32_t sampleRate{0};
+    std::optional<std::uint64_t> anchorFrame;
+    std::string anchorSeconds;
+    std::vector<PlaybackWindow> windows;
+    bool operator==(const ClipPlaybackMask&) const = default;
+};
 
 struct Clip {
     Id id;
@@ -195,6 +229,7 @@ struct Clip {
     MusicalTime sourceOffset{}; // musical source position, independent of timeline start
     std::uint64_t absoluteFrameAnchor{0};
     std::uint64_t absoluteDurationFrames{0};
+    std::vector<ClipPlaybackMask> playbackMask;
 };
 
 struct ParameterAddress {
@@ -269,6 +304,35 @@ struct Project {
     std::vector<Asset> assets;
     JsonExtensions extensions;
 };
+
+
+inline constexpr std::uint64_t maxPlaybackMaskFrame = 10000000000000ULL;
+inline constexpr std::size_t maxPlaybackMaskWindowsPerClip = 4096;
+inline constexpr std::size_t maxPlaybackMaskWindowsPerProject = 65536;
+inline constexpr std::size_t maxPlaybackMaskGroupsPerClip = 1024;
+inline constexpr std::size_t maxPlaybackMaskGroupsPerProject = 65536;
+inline constexpr std::uint64_t maxTrackFreezeFrames = 50000000;
+
+/// On-wire format version; Project::schemaVersion remains repository baseline 1.
+[[nodiscard]] std::uint32_t snapshotSchemaVersion(const Project& project) noexcept;
+
+/// Construct a provenance-bound group from exact absolute project-frame spans.
+/// The spans are sorted and overlapping/adjacent intervals are unioned.
+[[nodiscard]] ClipPlaybackMask makeClipPlaybackMask(
+    const Project& project, const Clip& oldClip, std::string takeId,
+    std::vector<PlaybackWindow> absoluteProjectWindows);
+
+/// Project one group to its local timeline at renderRate. Zero-width projected
+/// intervals are omitted; no current Clip start or frame+offset arithmetic used.
+[[nodiscard]] std::vector<PlaybackWindow> projectClipPlaybackMask(
+    const ClipPlaybackMask& mask, std::uint32_t renderRate);
+
+/// Project and union all groups attached to a Clip into local render-rate windows.
+[[nodiscard]] std::vector<PlaybackWindow> projectClipPlaybackMasks(
+    const Clip& clip, std::uint32_t renderRate);
+
+/// Throws std::invalid_argument for unsupported/ambiguous group data.
+void validateClipPlaybackMask(const ClipPlaybackMask& mask);
 
 struct ValidationIssue {
     std::string path;

@@ -30,8 +30,8 @@ function(divisi_library name)
     divisi_target_options(divisi_${name})
 endfunction()
 
-divisi_library(model src/model/model.cpp src/model/json.cpp src/model/timeline_clock.cpp)
-target_link_libraries(divisi_model PUBLIC nlohmann_json::nlohmann_json)
+divisi_library(model src/model/model.cpp src/model/json.cpp src/model/timeline_clock.cpp src/model/freeze.cpp)
+target_link_libraries(divisi_model PUBLIC nlohmann_json::nlohmann_json PRIVATE OpenSSL::Crypto)
 
 divisi_library(synth
     src/synth/synth.cpp src/synth/synth_parameters.cpp src/synth/synth_modulation.cpp
@@ -74,7 +74,6 @@ target_link_libraries(divisi_history PUBLIC divisi::model)
 
 divisi_library(take src/take/take.cpp)
 target_link_libraries(divisi_take PUBLIC divisi::model)
-
 divisi_library(recording src/recording/audio_take.cpp src/recording/audio_storage.cpp)
 target_link_libraries(divisi_recording PRIVATE OpenSSL::Crypto nlohmann_json::nlohmann_json Threads::Threads)
 
@@ -98,7 +97,7 @@ target_link_libraries(divisi_live PUBLIC divisi::audition divisi::engine divisi:
 divisi_library(session
     src/session/session.cpp src/session/protocol.cpp src/session/assets.cpp
     src/session/device_assets.cpp src/session/kit.cpp src/session/save_as.cpp
-    src/session/audio_recording.cpp src/session/elastic_edit.cpp)
+    src/session/audio_recording.cpp src/session/elastic_edit.cpp src/session/freeze_edit.cpp)
 target_link_libraries(divisi_session PUBLIC divisi::model PRIVATE
     divisi::authorized_jobs divisi::catalog divisi::commands divisi::demo divisi::engine divisi::history divisi::journal
     divisi::live divisi::media divisi::recording divisi::sampler divisi::synth Threads::Threads)
@@ -185,8 +184,6 @@ if(BUILD_TESTING)
         tests/pipewire.cpp
         tests/r2_midiout.cpp
         tests/pipewire/midi.cpp
-        tests/pipewire/audio_input.cpp
-        tests/pipewire/live_audio_capture.cpp
         tests/commands.cpp
         tests/commands_catalog.cpp
         tests/commands_p2.cpp
@@ -206,6 +203,8 @@ if(BUILD_TESTING)
         tests/live.cpp
         tests/p3_capture.cpp
         tests/r2_midiperform.cpp
+        tests/pipewire/audio_input.cpp
+        tests/pipewire/live_audio_capture.cpp
         tests/take.cpp
         tests/analysis.cpp
         tests/audition.cpp
@@ -227,17 +226,17 @@ if(BUILD_TESTING)
     target_include_directories(divisi-tests PRIVATE "${PROJECT_SOURCE_DIR}/app/cli")
     target_link_libraries(divisi-tests PRIVATE
         doctest::doctest divisi::model divisi::synth divisi::effects divisi::engine
-        divisi::demo divisi::media divisi::pipewire divisi_cli_options Threads::Threads
+        divisi::demo divisi::media divisi::pipewire PkgConfig::PipeWire divisi_cli_options Threads::Threads
         divisi::commands divisi::journal divisi::history divisi::live
         divisi::authorized_jobs divisi::session divisi::observation divisi::observation_views divisi::gateway
         divisi::audition divisi::script
         divisi::analysis divisi::sampler divisi::catalog divisi::delivery divisi::take
-        PkgConfig::Cairo PkgConfig::PipeWire LibArchive::LibArchive OpenSSL::Crypto ${divisi_sqlite_target}
+        PkgConfig::Cairo LibArchive::LibArchive OpenSSL::Crypto ${divisi_sqlite_target}
         divisi::recording
     )
     divisi_target_options(divisi-tests)
     add_test(NAME unit COMMAND divisi-tests
-        "--test-case-exclude=PipeWire*,TimelineClock*,P3 time ops:*,P3 elastic:*,P3 audio storage:*,p3_audio_take_*,P3 elastic edit:*,p3-audio-recording*")
+        "--test-case-exclude=PipeWire*,TimelineClock*,P3 time ops:*,P3 elastic:*,P3 audio storage:*,P3 elastic edit:*,p3_audio_take_*,p3-audio-recording*")
     add_test(NAME p3.clock COMMAND divisi-tests "--test-case=TimelineClock*")
     set_tests_properties(p3.clock PROPERTIES LABELS "unit;headless;clock" TIMEOUT 30
         FAIL_REGULAR_EXPRESSION "test cases: *0 ")

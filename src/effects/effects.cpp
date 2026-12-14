@@ -108,8 +108,9 @@ const std::array<ParamSpec, 6> delay_params{{
     {"sync", "Tempo Sync", "bool", 0.0, 1.0, 0.0, true, false, false, ParamMapping::linear, ParamValueType::toggle, 0.0},
     {"division_beats", "Beat Division", "quarter-note beats", 0.0625, 16.0, 1.0, true, false, false, ParamMapping::logarithmic, ParamValueType::continuous, 0.0},
 }};
-const std::array<ParamSpec, 1> limiter_params{{
+const std::array<ParamSpec, 2> limiter_params{{
     {"ceiling_db", "Ceiling", "dB", -24.0, 0.0, -1.0, true, false, false, ParamMapping::linear, ParamValueType::continuous, 1.0},
+    {"lookahead_frames", "Lookahead", "frames", 0.0, 2048.0, 0.0, false, true, false, ParamMapping::linear, ParamValueType::discrete, 0.0},
 }};
 const std::array<ParamSpec, 1> width_params{{
     {"width", "Width", "ratio", 0.0, 2.0, 1.0, true, false, false, ParamMapping::linear, ParamValueType::continuous, 5.0},
@@ -234,6 +235,7 @@ constexpr std::array<ModulationSourceSpec, 3> modulation_sources{{
         return true;
     case EffectKind::limiter:
         if (key == "ceiling_db") result = ParameterId::limiter_ceiling_db;
+        else if (key == "lookahead_frames") result = ParameterId::limiter_lookahead_frames;
         else return false;
         return true;
     case EffectKind::stereo_width:
@@ -1020,7 +1022,10 @@ bool Limiter::prepare(double sample_rate, std::uint32_t lookahead_frames) noexce
     return true;
 }
 bool Limiter::set_parameter(ParameterId id, float value) noexcept {
-    if (id != ParameterId::limiter_ceiling_db || !finite(value)) return false;
+    // Lookahead changes alter prepared buffers and graph latency; only prepare()
+    // may change it, never the live parameter path.
+    if (id == ParameterId::limiter_lookahead_frames ||
+        id != ParameterId::limiter_ceiling_db || !finite(value)) return false;
     ceiling_ = db_to_gain(std::clamp(value, -24.0F, 0.0F));
     return true;
 }
@@ -1033,6 +1038,10 @@ void Limiter::update_peak_tree(std::size_t slot, float value) noexcept {
     }
 }
 Stereo Limiter::process_lookahead(Stereo input) noexcept {
+    return process_window(input, lookahead_frames_ + 1U);
+}
+Stereo Limiter::process_window(Stereo input, std::uint32_t frames) noexcept {
+    if (lookahead_frames_ == 0) return process(input);
     if (!finite(input.l) || !finite(input.r)) flag_fault(EffectFaultCode::non_finite_input);
     input = clean(input);
 
@@ -1044,9 +1053,35 @@ Stereo Limiter::process_lookahead(Stereo input) noexcept {
 
     if (buffered_frames_ <= lookahead_frames_) return {};
 
-    // Once full, write_index_ points at the oldest input in the D+1 frame window.
+    // The write cursor now identifies the delayed output frame. Restrict the
+    // detector to a circular prefix so a loop-end fence cannot see next-loop
+    // samples already present in the lookahead history.
+    const std::size_t window_size = std::min<std::size_t>(
+        lookahead_ring_.size(), std::max<std::uint32_t>(frames, 1U));
+    const auto range_peak = [this](std::size_t first, std::size_t last) noexcept {
+        std::size_t left = tree_leaf_base_ + first;
+        std::size_t right = tree_leaf_base_ + last;
+        float result = 0.0F;
+        while (left < right) {
+            if ((left & 1U) != 0U) result = std::max(result, peak_tree_[left++]);
+            if ((right & 1U) != 0U) result = std::max(result, peak_tree_[--right]);
+            left /= 2;
+            right /= 2;
+        }
+        return result;
+    };
+    float detector = 0.0F;
+    if (window_size == lookahead_ring_.size()) {
+        detector = peak_tree_[1];
+    } else {
+        const std::size_t first_count =
+            std::min(window_size, lookahead_ring_.size() - write_index_);
+        detector = range_peak(write_index_, write_index_ + first_count);
+        if (first_count < window_size)
+            detector = std::max(detector, range_peak(0, window_size - first_count));
+    }
+
     const BufferedFrame& delayed = lookahead_ring_[write_index_];
-    const float detector = peak_tree_[1];
     const float target_gain = detector > delayed.ceiling ? delayed.ceiling / detector : 1.0F;
     if (target_gain < gain_envelope_) {
         gain_envelope_ = target_gain;
@@ -1054,7 +1089,6 @@ Stereo Limiter::process_lookahead(Stereo input) noexcept {
         gain_envelope_ = target_gain;
     } else {
         const float released_gain = target_gain + release_coefficient_ * (gain_envelope_ - target_gain);
-        // Snap a stalled one-pole tail once its increment falls below float precision.
         gain_envelope_ = released_gain > gain_envelope_ ? released_gain : target_gain;
     }
 
@@ -1098,6 +1132,9 @@ Stereo Limiter::process(Stereo input, const Stereo*) noexcept {
         return {};
     }
     return out;
+}
+void Limiter::restore_gain_envelope(float value) noexcept {
+    gain_envelope_ = finite(value) ? std::clamp(value, 0.0F, 1.0F) : 1.0F;
 }
 void Limiter::reset() noexcept {
     gain_envelope_ = 1.0F;

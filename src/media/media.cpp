@@ -427,6 +427,12 @@ make_non_reference_audio_projection(const Project& source) {
             if (!pad.assetId.empty()) retainedAssetIds.insert(pad.assetId);
         }
     }
+    for (const Track& track : source.tracks) {
+        if (track.kind != TrackKind::reference && track.preFaderFreeze &&
+            !track.preFaderFreeze->assetId.empty()) {
+            retainedAssetIds.insert(track.preFaderFreeze->assetId);
+        }
+    }
 
     if (projected) {
         for (Track& track : projected->tracks) {
@@ -889,8 +895,10 @@ MediaResult<OfflineRenderResult> render_offline(
         }
         const TapHandle handle = engine.find_tap(id);
         if (!handle) {
-            return std::unexpected(make_error(MediaError::Code::unknown_tap,
-                                              "unknown engine tap: " + std::string(id)));
+            return std::unexpected(make_error(
+                MediaError::Code::unknown_tap,
+                "unknown engine tap: " + std::string(id) +
+                    " (a precompiled frozen graph may require original-source recompilation for this source tap)"));
         }
         tapRequests.push_back(TapRequest{id, handle, capture, stream});
         return {};
@@ -926,6 +934,8 @@ MediaResult<OfflineRenderResult> render_offline(
     }
 
     OfflineRenderResult result;
+    result.delayCompensationFrames = engine.latency_frames();
+
     if (options.captureSamples) {
         result.samples.reserve(static_cast<std::size_t>(outputBound));
     }
@@ -964,10 +974,23 @@ MediaResult<OfflineRenderResult> render_offline(
     if (auto fault = drainFaults()) return std::unexpected(std::move(*fault));
 
 
-    engine.clear_loop();
-    if (!engine.reset()) {
-        return std::unexpected(make_error(MediaError::Code::graph_error,
-                                          "Engine reset failed before offline render"));
+    if (!engine.clear_loop()) {
+        return std::unexpected(make_error(
+            MediaError::Code::graph_error,
+            "Engine could not safely clear its loop before offline render; a precompiled frozen graph may require original-source recompilation"));
+    }
+    if (options.endFrame == 0) {
+        if (!engine.reset()) {
+            return std::unexpected(make_error(MediaError::Code::graph_error,
+                                              "Engine reset failed before empty offline render"));
+        }
+        // There is no non-empty [0,E) fence to prepare. An empty selection
+        // admits no arrangement input, including any reset-time lookahead.
+        engine.stop(false);
+    } else if (!engine.prepare_playback(0, options.endFrame)) {
+        return std::unexpected(make_error(
+            MediaError::Code::graph_error,
+            "Engine failed to prepare the finite offline fence; the precompiled graph may require original-source recompilation for this frozen-program range"));
     }
 
     const std::uint32_t blockFrames = std::min(options.blockFrames, engine.max_frames());

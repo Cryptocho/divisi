@@ -226,6 +226,28 @@ std::uint64_t TimelineClock::frame_at_qn(long double qn) const {
     if (!frame) throw std::overflow_error("TimelineClock QN is outside the representable frame range");
     return *frame;
 }
+long double TimelineClock::seconds_at(const MusicalTime& time) const {
+    if (!validTime(time)) {
+        throw std::invalid_argument("TimelineClock time must be a normalized nonnegative rational");
+    }
+    const long double qn = qnValue(time);
+    const auto found = std::lower_bound(tempoSegments_.begin(), tempoSegments_.end(), qn,
+        [](const TempoSegment& segment, long double value) { return segment.qn < value; });
+    if (found != tempoSegments_.end() && found->qn == qn) return found->seconds;
+    const auto& segment = tempo_segment_at_qn(qn);
+    const long double seconds = segment.seconds +
+        (qn - segment.qn) * 60.0L / static_cast<long double>(segment.bpm);
+    if (!std::isfinite(seconds) || seconds < 0.0L) {
+        throw std::overflow_error("TimelineClock time is outside the representable seconds range");
+    }
+    return seconds;
+}
+
+std::optional<std::uint64_t> TimelineClock::frame_at_seconds(
+    long double seconds, std::uint32_t sampleRate) noexcept {
+    if (sampleRate == 0) return std::nullopt;
+    return roundedFrame(seconds, sampleRate);
+}
 
 std::optional<std::uint64_t> TimelineClock::frame_at_qn_rt(long double qn) const noexcept {
     return frame_for_qn(qn);

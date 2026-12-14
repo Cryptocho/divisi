@@ -15,6 +15,7 @@ Item {
         String(studio.project?.id || ""), Number(studio.projectEpoch || 0)
     ])
     readonly property bool selectedInstrument: !!track && track.kind === 'instrument'
+    readonly property bool selectedSourceFrozen: !!track?.pre_fader_freeze
     readonly property bool audioReady: !!studio.capabilities?.audio && !studio.audioOutputError
     readonly property bool selectedArmed: selectedInstrument && studio.armedMidiTrackId === track.id
     readonly property bool midiMonitoring: !!studio.midiMonitorEnabled
@@ -23,8 +24,18 @@ Item {
     readonly property var activeTake: takes.find(t => ['starting', 'recording', 'stopping'].includes(t.status)) || null
     readonly property var retainedTakes: takes.filter(t => !['starting', 'recording', 'stopping'].includes(t.status))
     readonly property string keyboardTargetTrackId: activeTake?.track_id || track?.id || ''
+    readonly property string keyboardNoteTargetTrackId:
+        selectedArmed || (activeTake && studio.armedMidiTrackId === activeTake.track_id)
+            ? String(studio.armedMidiTrackId || '') : keyboardTargetTrackId
+    readonly property bool keyboardTargetFrozen: trackFrozen(keyboardTargetTrackId) ||
+        trackFrozen(keyboardNoteTargetTrackId)
+    readonly property bool armedSourceFrozen: trackFrozen(studio.armedMidiTrackId)
+    readonly property string sourceFreezeNotice: keyboardTargetFrozen
+        ? '当前键盘 / Take 目标已冻结；请在混音器该轨道点击「解冻」后再输入。'
+        : selectedSourceFrozen ? '所选音源已冻结；请在混音器该轨道点击「解冻」后再编辑。'
+        : armedSourceFrozen ? '已布置的 MIDI 目标已冻结；外部输入监听已停用，请在混音器解冻。' : ''
     readonly property bool drumTarget: {
-        const owner = (studio.project.tracks || []).find(item => item.id === keyboardTargetTrackId)
+        const owner = (studio.project.tracks || []).find(item => item.id === keyboardNoteTargetTrackId)
         const devices = studio.project.devices || []
         return (owner?.device_ids || []).some(deviceId =>
             devices.some(device => device.id === deviceId && device.kind === 'drums'))
@@ -34,8 +45,8 @@ Item {
     readonly property string keyboardRangeLabel: noteName(keyboardBaseNote) + '–' + noteName(keyboardBaseNote + 23)
     readonly property string midiTargetLabel: studio.armedMidiTrackId ? trackName(studio.armedMidiTrackId)
         : selectedInstrument ? (track.name || track.id) : '请先选择乐器轨道'
-    readonly property bool keyboardTargetInstrument: !!studio.project?.tracks?.find(item => item.id === keyboardTargetTrackId && item.kind === 'instrument')
-    readonly property bool canPlayKeyboard: audioReady && keyboardTargetInstrument
+    readonly property bool keyboardTargetInstrument: !!studio.project?.tracks?.find(item => item.id === keyboardNoteTargetTrackId && item.kind === 'instrument')
+    readonly property bool canPlayKeyboard: audioReady && keyboardTargetInstrument && !keyboardTargetFrozen
     readonly property bool keyboardApiAvailable: typeof studio.keyboardMidiNote === 'function' &&
                                                  typeof studio.auditionMidiNote === 'function' &&
                                                  typeof studio.releaseKeyboardMidiNotes === 'function'
@@ -89,6 +100,18 @@ Item {
         const tracks = studio.project.tracks || []
         const found = tracks.find(item => item.id === trackId)
         return found?.name || trackId || '未知轨道'
+    }
+    function trackById(trackId) {
+        return (studio.project.tracks || []).find(item => item.id === trackId) || null
+    }
+    function trackFrozen(trackId) {
+        return !!trackById(trackId)?.pre_fader_freeze
+    }
+    function enforceFrozenMidiInput() {
+        if (armedSourceFrozen && midiMonitoring)
+            studio.setMidiMonitorEnabled(false)
+        if (keyboardTargetFrozen && keyboard)
+            keyboard.resetCapture()
     }
     function noteName(pitch) {
         const names = ['C', 'C♯', 'D', 'D♯', 'E', 'F', 'F♯', 'G', 'G♯', 'A', 'A♯', 'B']
@@ -206,8 +229,14 @@ Item {
         discardRequestId = takeId
         discardDialog.open()
     }
+    function armSelectedTrack() {
+        const current = trackById(track?.id || '')
+        if (!current || String(studio.selectedTrackId || '') !== current.id ||
+            current.pre_fader_freeze || !selectedInstrument || activeTake) return
+        studio.armMidiTake(current.id)
+    }
     function performKeyboardNote(pitch, velocity, pressed) {
-        if (!keyboardApiAvailable || !canPlayKeyboard) return
+        if (!keyboardApiAvailable || !canPlayKeyboard || keyboardTargetFrozen) return
         if (selectedArmed || (activeTake && studio.armedMidiTrackId === activeTake.track_id))
             studio.keyboardMidiNote(pitch, velocity, pressed)
         else studio.auditionMidiNote(keyboardTargetTrackId, pitch, velocity, pressed)
@@ -233,17 +262,30 @@ Item {
         keyboardOctaveOffset = 0
         if (keyboard) keyboard.releaseAll()
     }
+    onSelectedSourceFrozenChanged: {
+        if (keyboardTargetFrozen && keyboard) keyboard.resetCapture()
+        enforceFrozenMidiInput()
+    }
+    onKeyboardTargetFrozenChanged: if (keyboard) keyboard.resetCapture()
+    onArmedSourceFrozenChanged: enforceFrozenMidiInput()
     Connections {
         target: root.studio
         function onSelectionChanged() { if (keyboard) keyboard.releaseAll() }
-        function onMidiStateChanged() { if (!root.canPlayKeyboard && keyboard) keyboard.resetCapture() }
+        function onMidiStateChanged() {
+            root.enforceFrozenMidiInput()
+            if (!root.canPlayKeyboard && keyboard) keyboard.resetCapture()
+        }
         function onCapabilitiesChanged() { if (!root.canPlayKeyboard && keyboard) keyboard.resetCapture() }
-        function onProjectChanged() { if (!root.keyboardTargetInstrument && keyboard) keyboard.resetCapture() }
+        function onProjectChanged() {
+            root.enforceFrozenMidiInput()
+            if (!root.keyboardTargetInstrument && keyboard) keyboard.resetCapture()
+        }
     }
 
     Component.onCompleted: {
         studio.refreshAudioOutputDevices()
         studio.refreshMidiInputDevices()
+        enforceFrozenMidiInput()
     }
 
     Flickable {
@@ -314,6 +356,27 @@ Item {
                         HoverHandler { id: hover }
                     }
                 }
+            }
+            Rectangle {
+                objectName: 'performance.frozenSourceNotice'
+                width: parent.width
+                height: root.sourceFreezeNotice ? Math.round(29 * root.densityScale) : 0
+                visible: !!root.sourceFreezeNotice
+                radius: 4
+                color: '#30271e'
+                border.width: 1; border.color: '#745631'
+                Ink {
+                    anchors.fill: parent; anchors.leftMargin: 8; anchors.rightMargin: 8
+                    text: root.sourceFreezeNotice
+                    color: '#e7c99d'; font.pixelSize: 11
+                    verticalAlignment: Text.AlignVCenter; elide: Text.ElideRight
+                }
+            }
+            LatencyControl {
+                objectPrefix: 'performance.latency'
+                studio: root.studio
+                densityScale: root.densityScale
+                width: parent.width
             }
 
             Rectangle {
@@ -482,20 +545,25 @@ Item {
                     Pad {
                         objectName: 'performance.arm'
                         height: parent.height
-                        label: root.selectedArmed ? '已布置' : '布置所选乐器'
-                        icon: root.selectedArmed ? 'check' : 'keys'
-                        checked: root.selectedArmed; accent: root.accent; pixels: 11
-                        enabled: root.audioReady && root.selectedInstrument && !root.activeTake
-                        hint: '将 MIDI 输入目标设为当前选中的乐器轨道'
-                        onClicked: root.studio.armMidiTake(root.track.id)
+                        label: root.selectedSourceFrozen ? '已冻结' : root.selectedArmed ? '已布置' : '布置所选乐器'
+                        icon: root.selectedSourceFrozen ? 'diamond' : root.selectedArmed ? 'check' : 'keys'
+                        checked: root.selectedArmed && !root.selectedSourceFrozen
+                        accent: root.accent; pixels: 11
+                        enabled: root.audioReady && root.selectedInstrument && !root.selectedSourceFrozen && !root.activeTake
+                        hint: root.selectedSourceFrozen ? '冻结来源不接受 MIDI 输入；请在混音器解冻后再布置'
+                            : '将 MIDI 输入目标设为当前选中的乐器轨道'
+                        onClicked: root.armSelectedTrack()
                     }
                     Pad {
                         objectName: 'performance.monitor'
                         height: parent.height
                         label: root.midiMonitoring ? '监听已开' : '监听'
                         icon: 'scope'; checked: root.midiMonitoring; pixels: 11
-                        enabled: root.audioReady && !root.activeTake && (root.selectedArmed || root.midiMonitoring)
-                        hint: '监听已布置轨道上的外部实时 MIDI 输入；电脑键盘试听独立控制'
+                        enabled: root.audioReady && !root.activeTake &&
+                            (root.midiMonitoring || (root.selectedArmed && !root.selectedSourceFrozen))
+                        hint: root.armedSourceFrozen
+                            ? '已布置目标已冻结，监听会关闭；解冻后可重新监听'
+                            : '监听已布置轨道上的外部实时 MIDI 输入；电脑键盘试听独立控制'
                         onClicked: root.studio.setMidiMonitorEnabled(!root.midiMonitoring)
                     }
                     Pad {
@@ -525,7 +593,7 @@ Item {
                             objectName: 'performance.keyboard.octave.down'
                             width: Math.round(26 * root.densityScale); height: Math.round(22 * root.densityScale)
                             icon: 'minus'; pixels: 12; accent: root.accent
-                            enabled: root.keyboardTargetInstrument && root.keyboardBaseNote >= 12
+                            enabled: root.keyboardTargetInstrument && !root.keyboardTargetFrozen && root.keyboardBaseNote >= 12
                             hint: '键盘音域下移一个八度'
                             onClicked: root.keyboardOctaveOffset -= 1
                         }
@@ -539,12 +607,15 @@ Item {
                             objectName: 'performance.keyboard.octave.up'
                             width: Math.round(26 * root.densityScale); height: Math.round(22 * root.densityScale)
                             icon: 'plus'; pixels: 12; accent: root.accent
-                            enabled: root.keyboardTargetInstrument && root.keyboardBaseNote + 35 <= 127
+                            enabled: root.keyboardTargetInstrument && !root.keyboardTargetFrozen && root.keyboardBaseNote + 35 <= 127
                             hint: '键盘音域上移一个八度'
                             onClicked: root.keyboardOctaveOffset += 1
                         }
                         Ink {
-                            text: root.canPlayKeyboard && root.keyboardApiAvailable ? '鼠标按住或开启电脑键盘演奏 · 可随同 Take 录入' : '等待音频与可演奏的乐器轨道'
+                            text: root.keyboardTargetFrozen ? '音源已冻结；请在混音器解冻后输入'
+                                : root.canPlayKeyboard && root.keyboardApiAvailable
+                                    ? '鼠标按住或开启电脑键盘演奏 · 可随同 Take 录入'
+                                    : '等待音频与可演奏的乐器轨道'
                             width: parent.width - x - 4; height: parent.height
                             color: S.sub; font.pixelSize: 11; elide: Text.ElideRight
                             verticalAlignment: Text.AlignVCenter
@@ -651,17 +722,25 @@ Item {
                                     visible: !takeRow.modelData.submission_attempted &&
                                              ['ready', 'incomplete', 'stale'].includes(takeRow.modelData.status) &&
                                              root.hasTakeContent(takeRow.modelData)
-                                    hint: root.acceptHint(takeRow.modelData)
-                                    onClicked: root.studio.acceptTake(takeRow.modelData.id)
+                                    enabled: !root.trackFrozen(takeRow.modelData.track_id)
+                                    hint: root.trackFrozen(takeRow.modelData.track_id)
+                                        ? '来源轨道已冻结；请在混音器解冻后再提交此 Take'
+                                        : root.acceptHint(takeRow.modelData)
+                                    onClicked: if (!root.trackFrozen(takeRow.modelData.track_id))
+                                        root.studio.acceptTake(takeRow.modelData.id)
                                 }
                                 Pad {
                                     objectName: 'performance.take.retry.' + takeRow.modelData.id
                                     height: parent.height; pixels: 10
                                     label: '重试原提交'
                                     visible: !!takeRow.modelData.submission_attempted
-                                    enabled: takeRow.modelData.status !== 'committing'
-                                    hint: '在冻结的录音基线上显式重试，不自动重基线'
-                                    onClicked: root.studio.retryTake(takeRow.modelData.id)
+                                    enabled: takeRow.modelData.status !== 'committing' &&
+                                        !root.trackFrozen(takeRow.modelData.track_id)
+                                    hint: root.trackFrozen(takeRow.modelData.track_id)
+                                        ? '来源轨道已冻结；请在混音器解冻后再重试此 Take'
+                                        : '在冻结的录音基线上显式重试，不自动重基线'
+                                    onClicked: if (!root.trackFrozen(takeRow.modelData.track_id))
+                                        root.studio.retryTake(takeRow.modelData.id)
                                 }
                                 Pad {
                                     objectName: 'performance.take.discard.' + takeRow.modelData.id

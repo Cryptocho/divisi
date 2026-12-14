@@ -223,6 +223,17 @@ void materializeAutomationParameter(Device& device, const ParamSpec& spec) {
     }
     device.parameters.try_emplace(spec.key, initialValue);
 }
+void materializeDeviceDefaults(std::map<std::string, double, std::less<>>& parameters,
+                               std::string_view kind) {
+    for (const auto& spec : catalog_parameters(kind)) {
+        // Keep a zero-frame limiter lookahead sparse so old and new default
+        // projects share the same serialized representation.
+        if (kind == "limiter" && spec.key == "lookahead_frames" &&
+            spec.defaultValue == 0.0)
+            continue;
+        parameters.emplace(spec.key, spec.defaultValue);
+    }
+}
 
 bool hasId(const Project& p, std::string_view id, const Pattern* replacingControls = nullptr) {
     if (p.id == id) return true;
@@ -875,7 +886,7 @@ void applyP2DeviceOperation(Project& p, const Json& op, std::string_view kind) {
         if (!d.pads.empty() && !samplerKind(newKind))
             fail("fields.kind", "dependency_exists", "remove sampler/drum pads before changing to a non-sampler device kind");
         std::map<std::string, double, std::less<>> parameters;
-        for (const auto& spec : catalog_parameters(newKind)) parameters.emplace(spec.key, spec.defaultValue);
+        materializeDeviceDefaults(parameters, newKind);
         if (!reset) {
             for (const auto& [key, value] : d.parameters) {
                 const auto* oldSpec = catalog_parameter(d.kind, key);
@@ -907,7 +918,7 @@ void applyP2DeviceOperation(Project& p, const Json& op, std::string_view kind) {
         }
         if (presetId == "default") {
             d.parameters.clear();
-            for (const auto& spec : catalog_parameters(d.kind)) d.parameters.emplace(spec.key, spec.defaultValue);
+            materializeDeviceDefaults(d.parameters, d.kind);
         }
         if (const auto* values = lookup(payload, {"parameters"})) {
             if (!values->is_object()) fail("preset.parameters", "invalid_type", "preset parameters must be an object");
@@ -1315,7 +1326,7 @@ void applyOne(Project& p, const Json& op) {
         d.sidechainTrackId = optionalText(body, {"sidechain_track_id", "sidechainTrackId"}, {}, "device.sidechain_track_id");
         d.sidechainPreFader = optionalBool(body, {"sidechain_pre_fader", "sidechainPreFader"}, true, "device.sidechain_pre_fader");
         if (!d.sidechainTrackId.empty() && !findTrack(p, d.sidechainTrackId)) fail("device.sidechain_track_id", "invalid_reference", "unknown sidechain track ID: " + d.sidechainTrackId);
-        for (const auto& spec : catalog_parameters(d.kind)) d.parameters.emplace(spec.key, spec.defaultValue);
+        materializeDeviceDefaults(d.parameters, d.kind);
         if (const auto* params = lookup(body, {"parameters"})) {
             if (!params->is_object()) fail("device.parameters", "invalid_type", "parameters must be an object of parameter values");
             const Json units = body.value("parameter_units", Json::object());

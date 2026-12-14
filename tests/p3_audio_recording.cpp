@@ -225,8 +225,14 @@ struct ScratchRoot {
     if (!engine) throw std::runtime_error("test engine compile failed: " + error);
     std::vector<float> left(frames);
     std::vector<float> right(frames);
-    if (!engine->render(left.data(), right.data(), static_cast<std::uint32_t>(frames)))
-        throw std::runtime_error("test engine render failed");
+    const auto maxBlockFrames = static_cast<std::size_t>(engine->max_frames());
+    for (std::size_t offset = 0; offset < frames;) {
+        const auto blockFrames = static_cast<std::uint32_t>(
+            std::min(maxBlockFrames, frames - offset));
+        if (!engine->render(left.data() + offset, right.data() + offset, blockFrames))
+            throw std::runtime_error("test engine render failed");
+        offset += blockFrames;
+    }
     std::vector<Stereo> result;
     result.reserve(frames);
     for (std::size_t index = 0; index < frames; ++index)
@@ -250,7 +256,7 @@ struct ScratchRoot {
 
 } // namespace
 
-TEST_CASE("p3-audio-recording: pure placement preflight checks stale identity, rates, routes and punch phases") {
+TEST_CASE("p3-audio-recording: pure placement preflight checks stale identity, routes and punch masks") {
     Project project = audioProject({"audio.one", "audio.two"});
     project.revisionId = "revision.base";
     AudioTakeRequest request = takeRequest(project, "00000000-0000-4000-8000-000000000001",
@@ -285,7 +291,7 @@ TEST_CASE("p3-audio-recording: pure placement preflight checks stale identity, r
     old.absoluteFrameAnchor = 0;
     old.absoluteDurationFrames = 16;
     project.clips.push_back(old);
-    CHECK(validate_audio_take_placement(project, request).value_or("").find("looped source") != std::string::npos);
+    CHECK_FALSE(validate_audio_take_placement(project, request).has_value());
 
     project.clips.back().loop = false;
     CHECK_FALSE(validate_audio_take_placement(project, request).has_value());
@@ -317,8 +323,7 @@ TEST_CASE("p3-audio-recording: pure placement preflight checks stale identity, r
         "00000000-0000-4000-8000-000000000002", 8, 16,
         {{"audio.main", 0, std::nullopt}}, AudioTakeMode::punch);
     const auto mixedError = validate_audio_take_placement(mixedRate, mixedRequest);
-    REQUIRE(mixedError.has_value());
-    CHECK(mixedError->find("non-integral split phases") != std::string::npos);
+    CHECK_FALSE(mixedError.has_value());
 }
 
 TEST_CASE("p3-audio-recording: preflight accounts for media limits and identical routed PCM dedup") {
@@ -656,7 +661,7 @@ TEST_CASE("p3-audio-recording: recovered partial take needs both confirmations a
     CHECK_FALSE(std::filesystem::exists(unpackRoot / "recordings"));
 }
 
-TEST_CASE("p3-audio-recording: punch preserves original PCM outside valid spans and retains interpolation phase and mix") {
+TEST_CASE("p3-audio-recording: punch masks preserve source, overlap, audible gaps and clip order") {
     ScratchRoot scratch("punch");
     auto project = audioProject();
     auto audioTrack = std::find_if(project.tracks.begin(), project.tracks.end(), [](const Track& item) {
@@ -683,6 +688,7 @@ TEST_CASE("p3-audio-recording: punch preserves original PCM outside valid spans 
     const Project importedProject = session->snapshot(user);
     REQUIRE(importedProject.clips.size() == 1);
     const auto originalAssetId = importedProject.clips.front().assetId;
+    const auto originalClipId = importedProject.clips.front().id;
     const auto beforeAudio = renderProject(importedProject, session->projectRoot(), 32, "audio.main");
     const double trackGain = std::pow(10.0, -6.0 / 20.0);
 
@@ -701,52 +707,217 @@ TEST_CASE("p3-audio-recording: punch preserves original PCM outside valid spans 
         }(), false, false));
     REQUIRE(accepted.ok);
 
-    const Project after = session->snapshot(user);
-    const auto committedAudioTrack = std::find_if(after.tracks.begin(), after.tracks.end(),
+    const Project afterFirst = session->snapshot(user);
+    const auto committedAudioTrack = std::find_if(afterFirst.tracks.begin(), afterFirst.tracks.end(),
         [](const Track& track) { return track.id == "audio.main"; });
-    REQUIRE(committedAudioTrack != after.tracks.end());
+    REQUIRE(committedAudioTrack != afterFirst.tracks.end());
     CHECK(committedAudioTrack->faderDb == doctest::Approx(-6.0));
     CHECK(committedAudioTrack->pan == doctest::Approx(0.0));
-    std::vector<const Clip*> oldParts;
-    const Clip* recorded = nullptr;
-    for (const auto& clip : after.clips) {
-        if (clip.assetId == originalAssetId) oldParts.push_back(&clip);
-        if (clip.extensions.rawValues.contains("audio_take_provenance")) recorded = &clip;
-    }
-    REQUIRE(oldParts.size() == 2);
-    REQUIRE(recorded != nullptr);
-    std::sort(oldParts.begin(), oldParts.end(), [](const Clip* a, const Clip* b) {
-        return a->absoluteFrameAnchor < b->absoluteFrameAnchor;
-    });
-    CHECK(oldParts[0]->absoluteFrameAnchor == 0);
-    CHECK(oldParts[0]->absoluteDurationFrames == 8);
-    CHECK(oldParts[0]->sourceStartFrame == 0);
-    CHECK(oldParts[0]->sourceEndFrame == 9); // Preserve the right interpolation neighbour.
-    CHECK(oldParts[1]->absoluteFrameAnchor == 16);
-    CHECK(oldParts[1]->absoluteDurationFrames == 16);
-    CHECK(oldParts[1]->sourceStartFrame == 16);
-    CHECK(oldParts[1]->sourceEndFrame == 32);
-    CHECK(recorded->absoluteFrameAnchor == 8);
-    CHECK(recorded->absoluteDurationFrames == 8);
+    const auto oldClipAfterFirst = std::find_if(afterFirst.clips.begin(), afterFirst.clips.end(),
+        [&](const Clip& clip) { return clip.id == originalClipId; });
+    REQUIRE(oldClipAfterFirst != afterFirst.clips.end());
+    CHECK(oldClipAfterFirst->assetId == originalAssetId);
+    CHECK(oldClipAfterFirst->absoluteFrameAnchor == 0);
+    CHECK(oldClipAfterFirst->absoluteDurationFrames == 32);
+    CHECK(oldClipAfterFirst->sourceStartFrame == 0);
+    CHECK(oldClipAfterFirst->sourceEndFrame == 32);
+    CHECK(oldClipAfterFirst->playbackMask.size() == 1);
+    REQUIRE(oldClipAfterFirst->playbackMask.front().windows.size() == 1);
+    CHECK(oldClipAfterFirst->playbackMask.front().takeId == request.takeId);
+    CHECK(oldClipAfterFirst->playbackMask.front().anchorFrame == 0);
+    CHECK(oldClipAfterFirst->playbackMask.front().sampleRate == 48'000);
+    CHECK(oldClipAfterFirst->playbackMask.front().windows.front() == PlaybackWindow{8, 16});
+    const auto firstRecorded = std::find_if(afterFirst.clips.begin(), afterFirst.clips.end(),
+        [&](const Clip& clip) { return clip.extensions.rawValues.contains("audio_take_provenance"); });
+    REQUIRE(firstRecorded != afterFirst.clips.end());
+    CHECK(firstRecorded->absoluteFrameAnchor == 8);
+    CHECK(firstRecorded->absoluteDurationFrames == 8);
 
-    const auto afterAudio = renderProject(after, session->projectRoot(), 32, "audio.main");
-    for (std::size_t frame = 0; frame < 8; ++frame) {
-        CHECK(afterAudio[frame].l == doctest::Approx(beforeAudio[frame].l));
-        CHECK(afterAudio[frame].r == doctest::Approx(beforeAudio[frame].r));
+    const auto afterFirstAudio = renderProject(afterFirst, session->projectRoot(), 32, "audio.main");
+    for (std::size_t frame = 0; frame < 32; ++frame) {
+        const float expected = (frame >= 8 && frame < 16)
+            ? punch[frame - 8] * static_cast<float>(trackGain)
+            : original[frame] * static_cast<float>(trackGain);
+        CHECK(afterFirstAudio[frame].l == doctest::Approx(expected));
+        CHECK(afterFirstAudio[frame].r == doctest::Approx(expected));
     }
-    for (std::size_t frame = 8; frame < 16; ++frame) {
-        const float expected = punch[frame - 8] * static_cast<float>(trackGain);
-        CHECK(afterAudio[frame].l == doctest::Approx(expected));
-        CHECK(afterAudio[frame].r == doctest::Approx(expected));
+
+    const Project beforeGapTake = session->snapshot(user);
+    auto gapRequest = takeRequest(beforeGapTake, "00000000-0000-4000-8000-000000000042",
+        20, 28, {{"audio.main", 1, std::nullopt}}, AudioTakeMode::punch);
+    const auto gapInput = rangeValues(8, 0.7F, 0.01F);
+    const auto gapCapture = captureTake(*session, user, gapRequest, gapInput, gapInput,
+                                        1, false, 4);
+    CHECK(gapCapture.state == AudioTakeState::finalized);
+    const auto pendingGap = session->listRecoverableAudioTakes(user, "main");
+    REQUIRE(pendingGap.ok);
+    REQUIRE(pendingGap.takes.size() == 1);
+    REQUIRE(pendingGap.takes.front().partial);
+    REQUIRE(pendingGap.takes.front().gaps.size() == 1);
+    const auto acceptedGap = session->acceptAudioTake(
+        user, acceptRequest(pendingGap.takes.front(), true, false));
+    REQUIRE(acceptedGap.ok);
+
+    const Project afterGap = session->snapshot(user);
+    const auto oldClipAfterGap = std::find_if(afterGap.clips.begin(), afterGap.clips.end(),
+        [&](const Clip& clip) { return clip.id == originalClipId; });
+    REQUIRE(oldClipAfterGap != afterGap.clips.end());
+    CHECK(oldClipAfterGap->playbackMask.size() == 2);
+    REQUIRE(oldClipAfterGap->playbackMask[1].windows.size() == 1);
+    CHECK(oldClipAfterGap->playbackMask[1].takeId == gapRequest.takeId);
+    CHECK(oldClipAfterGap->playbackMask[1].windows.front() == PlaybackWindow{20, 24});
+    const auto afterGapAudio = renderProject(afterGap, session->projectRoot(), 32, "audio.main");
+    for (std::size_t frame = 0; frame < 32; ++frame) {
+        const float recorded = frame >= 20 && frame < 24
+            ? gapInput[frame - 20]
+            : frame >= 8 && frame < 16 ? punch[frame - 8] : original[frame];
+        const float expected = recorded * static_cast<float>(trackGain);
+        CHECK(afterGapAudio[frame].l == doctest::Approx(expected));
+        CHECK(afterGapAudio[frame].r == doctest::Approx(expected));
     }
-    for (std::size_t frame = 16; frame < 32; ++frame) {
-        const float expected = original[frame] * static_cast<float>(trackGain);
-        CHECK(afterAudio[frame].l == doctest::Approx(expected));
-        CHECK(afterAudio[frame].r == doctest::Approx(expected));
+
+    REQUIRE(session->canUndo(user, "main"));
+    REQUIRE(session->undo(user, "main").ok);
+    const Project afterUndo = session->snapshot(user);
+    const auto oldClipAfterUndo = std::find_if(afterUndo.clips.begin(), afterUndo.clips.end(),
+        [&](const Clip& clip) { return clip.id == originalClipId; });
+    REQUIRE(oldClipAfterUndo != afterUndo.clips.end());
+    CHECK(oldClipAfterUndo->playbackMask.size() == 1);
+    const auto undoAudio = renderProject(afterUndo, session->projectRoot(), 32, "audio.main");
+    for (std::size_t frame = 0; frame < 32; ++frame) {
+        CHECK(undoAudio[frame].l == doctest::Approx(afterFirstAudio[frame].l));
+        CHECK(undoAudio[frame].r == doctest::Approx(afterFirstAudio[frame].r));
+    }
+    REQUIRE(session->canRedo(user, "main"));
+    REQUIRE(session->redo(user, "main").ok);
+    const Project afterRedo = session->snapshot(user);
+    const auto oldClipAfterRedo = std::find_if(afterRedo.clips.begin(), afterRedo.clips.end(),
+        [&](const Clip& clip) { return clip.id == originalClipId; });
+    REQUIRE(oldClipAfterRedo != afterRedo.clips.end());
+    CHECK(oldClipAfterRedo->playbackMask.size() == 2);
+    const auto redoAudio = renderProject(afterRedo, session->projectRoot(), 32, "audio.main");
+    for (std::size_t frame = 0; frame < 32; ++frame) {
+        CHECK(redoAudio[frame].l == doctest::Approx(afterGapAudio[frame].l));
+        CHECK(redoAudio[frame].r == doctest::Approx(afterGapAudio[frame].r));
+    }
+
+    const auto packFile = scratch.path / "mask-current.divisipack";
+    const auto packed = createPack(session->projectRoot(), packFile);
+    CHECK_FALSE(packed.includesHistory);
+    CHECK(packed.includedRevisions.empty());
+    REQUIRE(packed.sourceRevisions.size() == 1);
+    CHECK(packed.sourceRevisions.front() == afterRedo.revisionId);
+    const auto unpackRoot = scratch.path / "mask-unpacked.divisi";
+    const auto unpacked = unpackPack(packFile, unpackRoot);
+    CHECK(unpacked.projectId == afterRedo.id);
+    CHECK(unpacked.includedRevisions.size() == 1);
+    auto reopened = Session::open(unpackRoot, testOptions());
+    const Project roundtrip = reopened->snapshot(user);
+    CHECK(snapshotSchemaVersion(roundtrip) == 2);
+    const auto roundtripOld = std::find_if(roundtrip.clips.begin(), roundtrip.clips.end(),
+        [&](const Clip& clip) { return clip.id == originalClipId; });
+    REQUIRE(roundtripOld != roundtrip.clips.end());
+    CHECK(roundtripOld->playbackMask.size() == 2);
+    CHECK_FALSE(std::filesystem::exists(unpackRoot / "recordings"));
+    const auto roundtripAudio = renderProject(roundtrip, unpackRoot, 32, "audio.main");
+    for (std::size_t frame = 0; frame < 32; ++frame) {
+        CHECK(roundtripAudio[frame].l == doctest::Approx(afterGapAudio[frame].l));
+        CHECK(roundtripAudio[frame].r == doctest::Approx(afterGapAudio[frame].r));
     }
 }
 
-TEST_CASE("p3-audio-recording: absolute punch remainder uses current tempo after a tempo edit") {
+TEST_CASE("p3-audio-recording: mixed-rate loop punch masks preserve original PCM") {
+    ScratchRoot scratch("mixed-rate-loop-punch");
+    auto session = createSession(scratch.path / "project.divisi", audioProject());
+    const auto user = ClientContext::trustedStudio();
+
+    const auto original = rangeValues(92, 0.03F, 0.001F);
+    const auto sourcePath = scratch.path / "mixed-rate-loop.wav";
+    REQUIRE(write_wav(sourcePath, monoFrames(original), 44'100,
+                      WavEncoding::float32).has_value());
+    AudioClipImportRequest import;
+    import.sourcePath = sourcePath;
+    import.branch = "main";
+    import.expectedHead = session->state(user).headRevision;
+    import.trackId = "audio.main";
+    import.sourceEndFrame = original.size();
+    REQUIRE(session->importAudioClip(user, import).ok);
+
+    const Project imported = session->snapshot(user);
+    REQUIRE(imported.clips.size() == 1);
+    const Clip importedClip = imported.clips.front();
+    const auto sourceAsset = std::find_if(imported.assets.begin(), imported.assets.end(),
+        [&](const Asset& asset) { return asset.id == importedClip.assetId; });
+    REQUIRE(sourceAsset != imported.assets.end());
+    CHECK(sourceAsset->sampleRate == 44'100);
+    CHECK(sourceAsset->frames == original.size());
+
+    constexpr std::uint64_t loopEndFrame = 401;
+    REQUIRE(importedClip.absoluteDurationFrames < loopEndFrame);
+    const TimelineClock clock(imported, imported.sampleRate);
+    const auto loopEnd = clock.time_at_frame(loopEndFrame);
+    REQUIRE(loopEnd.has_value());
+    const auto loopRevision = commitOps(*session, user, imported.revisionId,
+        Json::array({Json{{"op", "clip.update"}, {"clip_id", importedClip.id},
+            {"fields", {{"loop", true}, {"absolute_duration_frames", loopEndFrame},
+                {"length", {{"numerator", loopEnd->numerator},
+                            {"denominator", loopEnd->denominator}}}}}}}),
+        "mixed-rate-loop-setup");
+    REQUIRE_FALSE(loopRevision.empty());
+
+    const Project looped = session->snapshot(user);
+    const auto loopedClip = std::find_if(looped.clips.begin(), looped.clips.end(),
+        [&](const Clip& clip) { return clip.id == importedClip.id; });
+    REQUIRE(loopedClip != looped.clips.end());
+    CHECK(loopedClip->loop);
+    CHECK(loopedClip->absoluteDurationFrames == loopEndFrame);
+    const auto beforeAudio = renderProject(looped, session->projectRoot(),
+                                           loopEndFrame, "audio.main");
+    CHECK(std::abs(beforeAudio[150].l) > 0.001F);
+    CHECK(std::abs(beforeAudio[250].l) > 0.001F);
+
+    constexpr std::uint64_t punchStart = 137;
+    constexpr std::uint64_t punchEnd = 233;
+    auto request = takeRequest(looped, "00000000-0000-4000-8000-000000000062",
+        punchStart, punchEnd, {{"audio.main", 0, std::nullopt}}, AudioTakeMode::punch);
+    CHECK_FALSE(validate_audio_take_placement(looped, request).has_value());
+    const auto punch = rangeValues(punchEnd - punchStart, 0.5F, 0.001F);
+    const auto captured = captureTake(*session, user, request, punch, punch);
+    CHECK(captured.state == AudioTakeState::finalized);
+    const auto pending = session->listRecoverableAudioTakes(user, "main");
+    REQUIRE(pending.ok);
+    REQUIRE(pending.takes.size() == 1);
+    REQUIRE(session->acceptAudioTake(user,
+        acceptRequest(pending.takes.front(), false, false)).ok);
+
+    const Project after = session->snapshot(user);
+    const auto preserved = std::find_if(after.clips.begin(), after.clips.end(),
+        [&](const Clip& clip) { return clip.id == importedClip.id; });
+    REQUIRE(preserved != after.clips.end());
+    CHECK(preserved->assetId == importedClip.assetId);
+    CHECK(preserved->sourceStartFrame == importedClip.sourceStartFrame);
+    CHECK(preserved->sourceEndFrame == importedClip.sourceEndFrame);
+    CHECK(preserved->loop);
+    REQUIRE(preserved->playbackMask.size() == 1);
+    CHECK(preserved->playbackMask.front().sampleRate == after.sampleRate);
+    CHECK(preserved->playbackMask.front().anchorFrame == 0);
+    REQUIRE(preserved->playbackMask.front().windows.size() == 1);
+    CHECK(preserved->playbackMask.front().windows.front() ==
+          PlaybackWindow{punchStart, punchEnd});
+
+    const auto afterAudio = renderProject(after, session->projectRoot(),
+                                          loopEndFrame, "audio.main");
+    for (std::size_t frame = 0; frame < loopEndFrame; ++frame) {
+        const bool punched = frame >= punchStart && frame < punchEnd;
+        const float expected = punched ? punch[frame - punchStart] : beforeAudio[frame].l;
+        CHECK(afterAudio[frame].l == doctest::Approx(expected));
+        CHECK(afterAudio[frame].r == doctest::Approx(
+            punched ? punch[frame - punchStart] : beforeAudio[frame].r));
+    }
+}
+
+
+TEST_CASE("p3-audio-recording: absolute punch masks use the original frame anchor after tempo edits") {
     ScratchRoot scratch("absolute-tempo-punch");
     auto session = createSession(scratch.path / "project.divisi", audioProject());
     const auto user = ClientContext::trustedStudio();
@@ -799,16 +970,34 @@ TEST_CASE("p3-audio-recording: absolute punch remainder uses current tempo after
     REQUIRE(accepted.ok);
 
     const Project after = session->snapshot(user);
-    const auto remainder = std::find_if(after.clips.begin(), after.clips.end(),
-        [&](const Clip& clip) { return clip.assetId == originalAssetId; });
-    REQUIRE(remainder != after.clips.end());
-    CHECK(remainder->absoluteFrameAnchor == 36'288);
-    CHECK(remainder->absoluteDurationFrames == 11'712);
-    CHECK(remainder->sourceStartFrame == 12'288);
-    CHECK(remainder->sourceEndFrame == 24'000);
-    const TimelineClock currentClock(after, after.sampleRate);
-    CHECK(currentClock.frame_at(remainder->start) == 36'288);
-    CHECK(currentClock.frame_at(remainder->start + remainder->length) == 48'000);
+    const auto preserved = std::find_if(after.clips.begin(), after.clips.end(),
+        [&](const Clip& clip) { return clip.id == beforeTempoEdit.clips.front().id; });
+    REQUIRE(preserved != after.clips.end());
+    CHECK(preserved->assetId == originalAssetId);
+    CHECK(preserved->absoluteFrameAnchor == 24'000);
+    CHECK(preserved->absoluteDurationFrames == 24'000);
+    CHECK(preserved->sourceStartFrame == 0);
+    CHECK(preserved->sourceEndFrame == 24'000);
+    REQUIRE(preserved->playbackMask.size() == 1);
+    CHECK(preserved->playbackMask.front().anchorFrame == 24'000);
+    REQUIRE(preserved->playbackMask.front().windows.size() == 1);
+    CHECK(preserved->playbackMask.front().windows.front() == PlaybackWindow{24'000, 36'288});
+    const auto recorded = std::find_if(after.clips.begin(), after.clips.end(),
+        [&](const Clip& clip) { return clip.extensions.rawValues.contains("audio_take_provenance"); });
+    REQUIRE(recorded != after.clips.end());
+    CHECK(recorded->absoluteFrameAnchor == 24'000);
+    CHECK(recorded->absoluteDurationFrames == 12'288);
+
+    const auto beforeAudio = renderProject(afterTempoEdit, session->projectRoot(), 60'000, "audio.main");
+    const auto afterAudio = renderProject(after, session->projectRoot(), 60'000, "audio.main");
+    for (std::size_t frame = 0; frame < 60'000; ++frame) {
+        float expected = beforeAudio[frame].l;
+        if (frame >= 24'000 && frame < 36'288)
+            expected = input[frame - 24'000];
+        CHECK(afterAudio[frame].l == doctest::Approx(expected));
+        CHECK(afterAudio[frame].r == doctest::Approx(
+            frame >= 24'000 && frame < 36'288 ? input[frame - 24'000] : beforeAudio[frame].r));
+    }
 }
 
 TEST_CASE("p3-audio-recording: contiguous storage segments become one editable clip without losing PCM") {

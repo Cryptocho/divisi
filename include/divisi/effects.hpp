@@ -60,10 +60,11 @@ enum class ParameterId : std::uint16_t {
     delay_feedback = 0x0802,
     delay_wet = 0x0803,
     delay_ping_pong = 0x0804,
-    limiter_ceiling_db = 0x0901,
-    stereo_width = 0x0a01,
     delay_sync = 0x0805,
     delay_division_beats = 0x0806,
+    limiter_ceiling_db = 0x0901,
+    limiter_lookahead_frames = 0x0902,
+    stereo_width = 0x0a01,
     lfo_enabled = 0x0b01,
     lfo_sync = 0x0b02,
     lfo_rate_hz = 0x0b03,
@@ -419,7 +420,13 @@ public:
     /// Copies state when latency and buffer layout match; incompatible instances are unchanged.
     void copy_state_from(const Limiter& other) noexcept;
     [[nodiscard]] Stereo process(Stereo input, const Stereo* sidechain = nullptr) noexcept;
+    /// Processes a lookahead frame while limiting its detector window to at
+    /// most `frames` frames beginning with the delayed output frame.
+    [[nodiscard]] Stereo process_window(Stereo input, std::uint32_t frames) noexcept;
     [[nodiscard]] std::uint32_t latency_frames() const noexcept { return lookahead_frames_; }
+    [[nodiscard]] float gain_envelope() const noexcept { return gain_envelope_; }
+    /// Restores gain state without clearing the prepared lookahead history.
+    void restore_gain_envelope(float value) noexcept;
 private:
     struct BufferedFrame {
         Stereo input{};

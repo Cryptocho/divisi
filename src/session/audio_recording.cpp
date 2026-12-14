@@ -13,7 +13,6 @@
 #include <functional>
 #include <limits>
 #include <map>
-#include <numeric>
 #include <optional>
 #include <set>
 #include <stdexcept>
@@ -401,180 +400,54 @@ struct StagedDirectory {
     return range.end > range.start;
 }
 
-[[nodiscard]] std::optional<std::uint64_t> sourceFrameAt(
-    std::uint64_t timelineFrame, std::uint64_t clipStart,
-    std::uint64_t sourceStart, std::uint32_t sourceRate,
-    std::uint32_t projectRate) noexcept {
-    if (timelineFrame < clipStart || sourceRate == 0 || projectRate == 0) return std::nullopt;
-    const std::uint64_t delta = timelineFrame - clipStart;
-    const std::uint64_t divisor = std::gcd(sourceRate, projectRate);
-    const std::uint64_t numeratorFactor = sourceRate / divisor;
-    const std::uint64_t denominatorFactor = projectRate / divisor;
-    if (delta % denominatorFactor != 0) return std::nullopt;
-    const std::uint64_t wholeUnits = delta / denominatorFactor;
-    if (wholeUnits > (std::numeric_limits<std::uint64_t>::max() - sourceStart) /
-                         numeratorFactor) return std::nullopt;
-    return sourceStart + wholeUnits * numeratorFactor;
-}
-
-[[nodiscard]] bool setClipFrameInterval(Clip& clip, FrameRange range,
-                                        const Clip& originalClip, FrameRange originalRange,
-                                        const TimelineClock& clock) {
-    if (range.start >= range.end) return false;
-    try {
-        const auto startAtFrame = clock.time_at_frame(range.start);
-        const auto endAtFrame = clock.time_at_frame(range.end);
-        if (!startAtFrame || !endAtFrame || *endAtFrame <= *startAtFrame) return false;
-        if (clip.timebase == ClipTimebase::absolute) {
-            clip.start = *startAtFrame;
-            clip.length = *endAtFrame - *startAtFrame;
-            clip.absoluteFrameAnchor = range.start;
-            clip.absoluteDurationFrames = range.end - range.start;
-            return true;
-        }
-        const MusicalTime originalEnd = originalClip.start + originalClip.length;
-        clip.start = range.start == originalRange.start ? originalClip.start : *startAtFrame;
-        const MusicalTime end = range.end == originalRange.end ? originalEnd : *endAtFrame;
-        if (end <= clip.start) return false;
-        clip.length = end - clip.start;
-        return true;
-    } catch (...) {
-        return false;
-    }
-}
-
-[[nodiscard]] bool applyPunchPreflight(
+[[nodiscard]] bool applyPunchMasks(
     Project& candidate, const Project& before,
     const std::map<std::string, std::vector<FrameRange>, std::less<>>& validRanges,
-    const TimelineClock& clock, std::string& error,
-    const std::function<std::string(std::string_view)>& makeId) {
-    std::map<std::string, std::uint32_t, std::less<>> sourceRates;
-    for (const auto& asset : before.assets) sourceRates.emplace(asset.id, asset.sampleRate);
-    std::vector<Clip> kept;
-    kept.reserve(candidate.clips.size() + 8);
-    std::set<std::string, std::less<>> usedIds;
-    collectIds(before, usedIds);
+    const TimelineClock& clock, std::string_view takeId, std::string& error) {
+    if (candidate.clips.size() != before.clips.size()) {
+        error = "Punch mask preflight cannot match the frozen project clip list.";
+        return false;
+    }
+    for (std::size_t index = 0; index < before.clips.size(); ++index) {
+        const Clip& original = before.clips[index];
+        if (original.assetId.empty() || !original.patternId.empty()) continue;
+        const auto routeRanges = validRanges.find(original.trackId);
+        if (routeRanges == validRanges.end()) continue;
 
-    for (const auto& clip : before.clips) {
-        const auto ranges = validRanges.find(clip.trackId);
-        if (clip.assetId.empty() || ranges == validRanges.end()) {
-            kept.push_back(clip);
-            continue;
-        }
-        FrameRange original;
-        if (!frameRangeForClip(clip, clock, original)) {
+        FrameRange clipRange;
+        if (!frameRangeForClip(original, clock, clipRange)) {
             error = "Punch cannot safely inspect an existing audio clip's timeline range.";
             return false;
         }
-        std::vector<FrameRange> remainders;
-        std::uint64_t cursor = original.start;
-        bool touched = false;
-        for (const auto& valid : ranges->second) {
-            if (valid.end <= original.start || valid.start >= original.end) continue;
-            touched = true;
-            const auto cutStart = std::max(valid.start, original.start);
-            const auto cutEnd = std::min(valid.end, original.end);
-            if (cutStart > cursor) remainders.push_back({cursor, cutStart});
-            cursor = std::max(cursor, cutEnd);
+        std::vector<PlaybackWindow> windows;
+        for (const auto& span : routeRanges->second) {
+            if (span.end <= clipRange.start || span.start >= clipRange.end) continue;
+            const auto start = std::max(span.start, clipRange.start);
+            const auto end = std::min(span.end, clipRange.end);
+            if (start < end) windows.push_back({start, end});
         }
-        if (!touched) {
-            kept.push_back(clip);
-            continue;
-        }
-        if (cursor < original.end) remainders.push_back({cursor, original.end});
-        if (remainders.empty()) continue;
-        if (clip.loop) {
-            error = "Punch overlaps a looping source whose original loop period cannot be preserved by an exact split. Render/flatten that loop or move the punch range before arming.";
-            return false;
-        }
+        if (windows.empty()) continue;
 
-        const auto rateIt = sourceRates.find(clip.assetId);
-        if (rateIt == sourceRates.end() || rateIt->second == 0) {
-            error = "Punch cannot preserve an overlapping clip with missing source-rate metadata.";
+        try {
+            auto mask = makeClipPlaybackMask(
+                before, original, std::string(takeId), std::move(windows));
+            Clip& target = candidate.clips[index];
+            target.playbackMask.push_back(std::move(mask));
+            (void)projectClipPlaybackMasks(target, before.sampleRate);
+        } catch (const std::exception& exception) {
+            error = std::string("Punch playback mask cannot be represented safely: ") +
+                exception.what();
             return false;
-        }
-        const auto asset = std::find_if(before.assets.begin(), before.assets.end(),
-            [&](const Asset& value) { return value.id == clip.assetId; });
-        if (asset == before.assets.end()) {
-            error = "Punch cannot preserve an overlapping clip whose asset is missing.";
-            return false;
-        }
-        const std::uint64_t originalSourceEnd = clip.sourceEndFrame == 0
-            ? asset->frames : clip.sourceEndFrame;
-        if (clip.sourceStartFrame >= originalSourceEnd || originalSourceEnd > asset->frames) {
-            error = "Punch cannot preserve an overlapping clip with an invalid source range.";
-            return false;
-        }
-
-        for (std::size_t pieceIndex = 0; pieceIndex < remainders.size(); ++pieceIndex) {
-            const auto piece = remainders[pieceIndex];
-            Clip preserved = clip;
-            std::uint64_t sourceStart = clip.sourceStartFrame;
-            std::uint64_t sourceEnd = originalSourceEnd;
-            if (piece.start > original.start) {
-                const auto phase = sourceFrameAt(piece.start, original.start, clip.sourceStartFrame,
-                                                 rateIt->second, before.sampleRate);
-                if (!phase) {
-                    error = "Punch split would change this clip's sample phase. Shorten or move the punch boundary to an exact source-frame phase, then retry.";
-                    return false;
-                }
-                sourceStart = *phase;
-            }
-            if (piece.end < original.end) {
-                const auto phase = sourceFrameAt(piece.end, original.start, clip.sourceStartFrame,
-                                                 rateIt->second, before.sampleRate);
-                if (!phase) {
-                    error = "Punch split would change this clip's sample phase. Shorten or move the punch boundary to an exact source-frame phase, then retry.";
-                    return false;
-                }
-                // Keep the original right interpolation neighbour on the last
-                // retained sample; the timeline interval itself still ends at
-                // the exact punch boundary.
-                sourceEnd = std::min(originalSourceEnd,
-                    *phase < originalSourceEnd ? *phase + 1U : *phase);
-            }
-            if (sourceStart >= sourceEnd) continue;
-            preserved.sourceStartFrame = sourceStart;
-            preserved.sourceEndFrame = sourceEnd;
-            if (!setClipFrameInterval(preserved, piece, clip, original, clock)) {
-                error = "Punch split cannot be represented by the current project timeline clock.";
-                return false;
-            }
-            if (pieceIndex != 0) {
-                preserved.id = makeId("clip");
-                usedIds.insert(preserved.id);
-            }
-            kept.push_back(std::move(preserved));
         }
     }
-    candidate.clips = std::move(kept);
+    const auto validation = validate(candidate);
+    if (!validation.ok()) {
+        error = validation.issues.empty()
+            ? "Punch playback-mask candidate failed project validation."
+            : validation.issues.front().message;
+        return false;
+    }
     return true;
-}
-
-[[nodiscard]] std::optional<std::string> validateArbitraryPunchPhases(
-    const Project& project, const std::set<std::string, std::less<>>& routeIds,
-    FrameRange requested, const TimelineClock& clock) {
-    for (const auto& clip : project.clips) {
-        if (clip.assetId.empty() || !routeIds.contains(clip.trackId)) continue;
-        FrameRange range;
-        if (!frameRangeForClip(clip, clock, range))
-            return "Punch cannot safely inspect an overlapping audio clip's timeline range.";
-        if (range.end <= requested.start || range.start >= requested.end) continue;
-        if (clip.loop)
-            return "Punch may be interrupted at any frame, but an overlapping looped source cannot retain its exact period after split. Render/flatten it or move the punch range before arming.";
-        const auto asset = std::find_if(project.assets.begin(), project.assets.end(),
-            [&](const Asset& value) { return value.id == clip.assetId; });
-        if (asset == project.assets.end() || asset->sampleRate == 0 || project.sampleRate == 0)
-            return "Punch overlaps a clip with missing source-rate metadata; relink or repair it before arming.";
-        const auto divisor = std::gcd(asset->sampleRate, project.sampleRate);
-        if (project.sampleRate / divisor > 1U) {
-            return "Punch may be interrupted at any frame, but an overlapping " +
-                std::to_string(asset->sampleRate) + " Hz source in a " +
-                std::to_string(project.sampleRate) +
-                " Hz project has non-integral split phases. Convert the source to the project rate or move the punch range before arming.";
-        }
-    }
-    return std::nullopt;
 }
 
 [[nodiscard]] std::optional<std::string> assetFrameBudgetError(
@@ -728,30 +601,17 @@ std::optional<std::string> validate_audio_take_placement(
     try {
         TimelineClock clock(project, project.sampleRate);
         const FrameRange requested{request.startFrame, request.endFrame};
-        if (const auto unsupported = validateArbitraryPunchPhases(project, routeIds,
-                                                                  requested, clock))
-            return unsupported;
         std::map<std::string, std::vector<FrameRange>, std::less<>> validRanges;
         for (const auto& route : request.routes)
             validRanges[route.trackId].push_back(requested);
         Project candidate = project;
-        std::set<std::string, std::less<>> generatedIds;
-        collectIds(project, generatedIds);
-        std::uint64_t nextId = 0;
-        const auto makeId = [&generatedIds, &nextId](std::string_view prefix) {
-            while (true) {
-                std::string id = "audio-preflight-" + std::string(prefix) + "-" +
-                    std::to_string(nextId++);
-                if (generatedIds.insert(id).second) return id;
-            }
-        };
         std::string error;
-        if (!applyPunchPreflight(candidate, project, validRanges, clock, error, makeId))
+        if (!applyPunchMasks(candidate, project, validRanges, clock, request.takeId, error))
             return error;
     } catch (const std::exception&) {
-        return "The current tempo map cannot safely represent the requested punch placement.";
+        return "The current tempo map or clip anchor cannot safely represent the requested punch mask.";
     } catch (...) {
-        return "The requested punch placement could not be validated safely.";
+        return "The requested punch-mask placement could not be validated safely.";
     }
     return std::nullopt;
 }
@@ -964,9 +824,9 @@ SessionResult Session::acceptAudioTake(const ClientContext& client,
         if (report.mode == AudioTakeMode::punch) {
             std::string punchError;
             const auto validRanges = validRangesByTrack(report);
-            if (!applyPunchPreflight(candidate, before, validRanges, clock,
-                                     punchError, makeUniqueId)) return finish(failure(
-                "PUNCH_SPLIT_UNSUPPORTED", std::move(punchError), branch, before.revisionId));
+            if (!applyPunchMasks(candidate, before, validRanges, clock,
+                                 report.takeId, punchError)) return finish(failure(
+                "PUNCH_MASK_UNSUPPORTED", std::move(punchError), branch, before.revisionId));
         }
 
         const auto projectRoot = impl_->repository->root();
@@ -1127,7 +987,8 @@ SessionResult Session::acceptAudioTake(const ClientContext& client,
             branch, before.revisionId));
 
         auto result = impl_->commitCandidate(client, branch, request.expectedHead,
-            std::move(candidate), before, acceptedLabel(report.takeId));
+            std::move(candidate), before, acceptedLabel(report.takeId), {}, true,
+            false, {}, "edit", {}, VerifiedMutationCapability::verifiedRecording);
         if (!result.ok) return finish(std::move(result));
         result.assetIds.assign(committedAssetIds.begin(), committedAssetIds.end());
         if (!committedClipIds.empty()) result.clipId = committedClipIds.front();

@@ -16,8 +16,14 @@ Rectangle {
     readonly property bool isFilter: device?.kind === 'filter'
     readonly property bool dedicated: S.instrument(device?.kind) || device?.kind === 'lfo'
     readonly property bool collapsible: dedicated && width < 1020
+    readonly property bool sourceFrozen: !!track?.pre_fader_freeze
     property bool showInspector: false
-    readonly property var specs: (studio.deviceCatalog[device?.kind] || []).filter(p => !p.read_only && !p.readOnly)
+    readonly property var specs: (studio.deviceCatalog[device?.kind] || [])
+        .filter(p => !p.read_only && !p.readOnly &&
+            !(device?.kind === 'limiter' && p.key === 'lookahead_frames'))
+        .map(p => sourceFrozen ? Object.assign({}, p, {
+            read_only: true, readOnly: true, automatable: false, modulatable: false
+        }) : p)
     readonly property var spec: specs[selectedParam] || specs[0]
     readonly property string address: spec && device ? device.id + '/' + spec.key : ''
     readonly property var activeDial: knobs.count
@@ -118,10 +124,23 @@ Rectangle {
         const dial = knobs.count > idx ? knobs.itemAt(idx) as Knob : null
         return dial?.value ?? S.parameterBase(device?.parameters,specs[idx])
     }
+    function disarmFrozenSourceWrite() {
+        if (!studio.automationWriteArmed) return
+        const target = String(studio.automationWriteTarget || '').split('/')[0]
+        const owner = (studio.project.tracks || []).find(item =>
+            (item.device_ids || []).includes(target))
+        if (target && owner?.pre_fader_freeze)
+            studio.setAutomationWriteArmed(false, '')
+    }
     onDeviceChanged: if (device?.id !== oldDevice) {
         oldDevice = device?.id || ''
         selectedParam = 0; showInspector = false
         if (dials) dials.contentX = 0
+    }
+    onSourceFrozenChanged: {
+        if (sourceFrozen && activeDial?.dragging) activeDial.finish(true)
+        disarmFrozenSourceWrite()
+        if (sourceFrozen && shelf.visible) shelf.close()
     }
     property string oldDevice: ''
     Connections {
@@ -133,12 +152,14 @@ Rectangle {
             if (root.studio.automationWriteArmed)
                 root.studio.setAutomationWriteArmed(false, '')
         }
+        function onProjectChanged() { root.disarmFrozenSourceWrite() }
     }
     DeviceChain {
         id: chain
         width: root.chainWidth; height: parent.height; heading: root.heading
         studio: root.studio; track: root.track; devices: root.devices; device: root.device
         accent: root.trackColor; densityScale: root.densityScale
+        enabled: !root.sourceFrozen
         onChoose: id => root.choose(id)
         onAddKind: kind => root.addKind(kind)
         onRequestRemoval: (id,kind) => root.requestRemoval(id,kind)
@@ -150,6 +171,7 @@ Rectangle {
         id: shelf
         studio: root.studio; device: root.device
         accent: root.trackColor; densityScale: root.densityScale
+        enabled: !root.sourceFrozen
     }
     Ink {
         visible: !root.track
@@ -157,12 +179,14 @@ Rectangle {
     }
     Pad {
         visible: !root.device && !!root.track
+        enabled: !root.sourceFrozen
         anchors.centerIn: parent; icon: 'plus'; label: '添加设备'
         onClicked: chain.openCatalog()
     }
     Item {
         id: editor
         visible: !!root.device
+        enabled: !root.sourceFrozen
         x: chain.width + 1; width: parent.width - x - (modulation.visible ? root.modWidth + 1 : 0)
         readonly property bool stacked: height >= 398 && (plot.visible || envelope.visible)
         height: parent.height
@@ -268,7 +292,8 @@ Rectangle {
             visible: !root.dedicated
             x: (plot.visible || envelope.visible) && !editor.stacked ? plot.x + plot.width + 6 : 8
             y: editor.stacked ? plot.y + plot.height + 6 : root.heading
-            width: parent.width - x - 8; height: parent.height - y
+            width: parent.width - x - 8
+            height: Math.max(0, parent.height - y - (latency.visible ? latency.height + 6 : 0))
             contentWidth: cells.width; contentHeight: cells.height
             clip: true; boundsBehavior: Flickable.StopAtBounds
             ScrollBar.horizontal: ScrollBar { height: 8; policy: dials.contentWidth > dials.width ? ScrollBar.AlwaysOn : ScrollBar.AlwaysOff }
@@ -304,10 +329,20 @@ Rectangle {
                 }
             }
         }
+        LatencyControl {
+            id: latency
+            objectPrefix: 'device.latency'
+            visible: root.device?.kind === 'limiter' && !root.dedicated
+            x: 8; y: parent.height - height - 6
+            width: Math.max(0, parent.width - 16)
+            studio: root.studio; track: root.track; device: root.device
+            densityScale: root.densityScale; editable: true
+        }
     }
     Rectangle {
         id: modulation
         visible: !!root.spec && (!root.collapsible || root.showInspector)
+        enabled: !root.sourceFrozen
         anchors.right: parent.right
         width: root.modWidth; height: parent.height
         color: '#1d2127'
@@ -471,6 +506,22 @@ Rectangle {
                     font.pixelSize: 11; numeric: true
                 }
             }
+        }
+    }
+    Rectangle {
+        objectName: 'device.frozenSourceNotice'
+        visible: root.sourceFrozen
+        z: 8
+        x: 8; y: 3; width: Math.max(0, parent.width - 16); height: Math.round(28 * root.densityScale)
+        radius: 4
+        color: '#30271e'
+        border.width: 1; border.color: '#745631'
+        Ink {
+            objectName: 'device.frozenSourceNotice.text'
+            anchors.fill: parent; anchors.leftMargin: 9; anchors.rightMargin: 9
+            text: '冻结来源已锁定 · 需编辑音源时，请在混音器该轨道选择「解冻」'
+            color: '#e7c99d'; font.pixelSize: 11
+            verticalAlignment: Text.AlignVCenter; elide: Text.ElideRight
         }
     }
 }

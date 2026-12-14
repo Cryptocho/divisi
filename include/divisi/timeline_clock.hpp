@@ -42,6 +42,11 @@ public:
     /// throw std::invalid_argument or std::overflow_error.
     [[nodiscard]] std::uint64_t frame_at(const MusicalTime& time) const;
     [[nodiscard]] std::uint64_t frame_at_qn(long double qn) const;
+    /// Exact pre-rounding musical position on this clock's tempo map.
+    [[nodiscard]] long double seconds_at(const MusicalTime& time) const;
+    /// Nearest-frame conversion matching frame_at/frame_at_qn rounding.
+    [[nodiscard]] static std::optional<std::uint64_t> frame_at_seconds(
+        long double seconds, std::uint32_t sampleRate) noexcept;
     [[nodiscard]] std::optional<MusicalTime> time_at_frame(std::uint64_t frame) const;
     [[nodiscard]] BarPosition bar_at_qn(long double qn) const;
     [[nodiscard]] long double qn_at_bar(long double oneBasedBar) const;

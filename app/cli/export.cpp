@@ -96,6 +96,9 @@ int export_group(const Options& options) {
               << " (" << manifest.artifacts.size() << " artifacts, manifest v" << manifest.formatVersion << ")\n"
               << "Selection [" << manifest.startFrame << ',' << manifest.endFrame << "), tail "
               << manifest.tailFrames << " frames, " << manifest.sampleRate << " Hz\n";
+    if (manifest.audioRenderedFromOriginalSources) {
+        std::cout << "Audio rendered from original sources for frozen-track compatibility.\n";
+    }
     return std::cout ? 0 : 1;
 }
 

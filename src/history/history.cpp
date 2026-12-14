@@ -75,7 +75,7 @@ std::set<std::string, std::less<>> knownFields(ChangeEntity entity) {
     case ChangeEntity::output: return {"id", "name", "channels"};
     case ChangeEntity::track:
         return {"id", "name", "kind", "order", "enabled", "muted", "solo", "output_id", "device_ids",
-                "sends", "fader_db", "pan", "color"};
+                "sends", "fader_db", "pan", "color", "pre_fader_freeze"};
     case ChangeEntity::send:
         return {"id", "target_track_id", "gain", "pre_fader", "sidechain"};
     case ChangeEntity::device:
@@ -93,7 +93,7 @@ std::set<std::string, std::less<>> knownFields(ChangeEntity entity) {
     case ChangeEntity::clip:
         return {"id", "track_id", "start", "length", "timebase", "pattern_id", "asset_id",
                 "source_start_frame", "source_end_frame", "loop", "transpose", "gain", "source_offset",
-                "absolute_frame_anchor", "absolute_duration_frames"};
+                "absolute_frame_anchor", "absolute_duration_frames", "playback_mask"};
     case ChangeEntity::automation: return {"id", "target", "interpolation", "points"};
     case ChangeEntity::modulation:
         return {"id", "source_device_id", "source_port", "target", "amount", "bipolar", "mapping"};
@@ -233,7 +233,8 @@ void diffObject(std::vector<Change>& changes, ChangeEntity entity, const std::st
                 const std::string& parent, const Json& before, const Json& after) {
     const auto known = knownFields(entity);
     for (const auto& field : known) {
-        if (field == "id" || field == "at" || field == "revision_id" || field == "parent_revision_id") continue;
+        if (field == "id" || field == "at" || field == "schema_version" ||
+            field == "revision_id" || field == "parent_revision_id") continue;
         if (entity == ChangeEntity::project &&
             (field == "tempo_map" || field == "time_signature_map" || field == "outputs" ||
              field == "tracks" || field == "devices" || field == "patterns" || field == "clips" ||
@@ -711,6 +712,225 @@ bool selectionDecision(const MergeOptions& options, const ChangeSelector& addres
     return options.selectAll;
 }
 
+std::string clipTakeId(const Json& clip) {
+    const auto provenance = clip.find("audio_take_provenance");
+    if (provenance == clip.end()) return {};
+    Json decoded;
+    const Json* value = &*provenance;
+    if (value->is_string()) {
+        try {
+            decoded = Json::parse(value->get<std::string>());
+            value = &decoded;
+        } catch (const std::exception&) {
+            return {};
+        }
+    }
+    if (!value->is_object() || !value->contains("take_id") ||
+        !value->at("take_id").is_string()) return {};
+    return value->at("take_id").get<std::string>();
+}
+
+std::set<std::string, std::less<>> maskTakeIds(const std::optional<Json>& value) {
+    std::set<std::string, std::less<>> result;
+    if (!value || !value->is_array()) return result;
+    for (const auto& group : *value) {
+        if (!group.is_object() || !group.contains("take_id") ||
+            !group.at("take_id").is_string()) continue;
+        const auto id = group.at("take_id").get<std::string>();
+        if (!id.empty()) result.insert(id);
+    }
+    return result;
+}
+
+void collectClipAsset(const Json& clip, std::set<std::string, std::less<>>& ids) {
+    if (!clip.is_object() || !clip.contains("asset_id") || !clip.at("asset_id").is_string()) return;
+    const auto id = clip.at("asset_id").get<std::string>();
+    if (!id.empty()) ids.insert(id);
+}
+
+std::string freezeAssetId(const Json& track) {
+    if (!track.is_object() || !track.contains("pre_fader_freeze") ||
+        !track.at("pre_fader_freeze").is_object()) return {};
+    const Json& freeze = track.at("pre_fader_freeze");
+    return freeze.value("asset_id", std::string{});
+}
+
+void addAtomicConflict(MergeResult& result, const Change& change, std::string reason) {
+    const auto existing = std::find_if(result.conflicts.begin(), result.conflicts.end(),
+        [&](const MergeConflict& conflict) {
+            return conflict.selector == change.selector && conflict.reason == reason;
+        });
+    if (existing == result.conflicts.end()) {
+        result.conflicts.push_back({change.selector, change.before, std::nullopt, change.after,
+                                    std::move(reason)});
+    }
+}
+
+void requireAtomicSelection(const std::set<std::size_t>& members,
+                            const std::vector<Change>& changes,
+                            const MergeOptions& options,
+                            std::vector<bool>& forcedDependency,
+                            MergeResult& result, const std::string& reason) {
+    bool selectedAny = false;
+    bool explicitlyKept = false;
+    for (const auto index : members) {
+        SelectionDecision decision = SelectionDecision::takeCandidate;
+        bool explicitChoice = false;
+        const bool selected = selectionDecision(options, changes[index].selector,
+                                                decision, explicitChoice);
+        selectedAny = selectedAny || selected;
+        explicitlyKept = explicitlyKept ||
+            (explicitChoice && decision == SelectionDecision::keepCurrent);
+    }
+    if (!selectedAny) return;
+    if (explicitlyKept) {
+        for (const auto index : members) addAtomicConflict(result, changes[index], reason);
+        return;
+    }
+    for (const auto index : members) forcedDependency[index] = true;
+}
+
+void collectTakeGroups(const std::vector<Change>& changes,
+                       std::map<std::string, std::set<std::size_t>, std::less<>>& groups,
+                       std::map<std::string, std::set<std::string, std::less<>>, std::less<>>& assets) {
+    for (std::size_t i = 0; i < changes.size(); ++i) {
+        const Change& change = changes[i];
+        if (change.selector.entity == ChangeEntity::clip &&
+            change.selector.field == "playback_mask") {
+            for (const auto& id : maskTakeIds(change.before)) groups[id].insert(i);
+            for (const auto& id : maskTakeIds(change.after)) groups[id].insert(i);
+        } else if (change.selector.entity == ChangeEntity::clip &&
+                   change.selector.field == "$entity") {
+            for (const auto* clip : {change.before ? &*change.before : nullptr,
+                                     change.after ? &*change.after : nullptr}) {
+                if (!clip || !clip->is_object()) continue;
+                const std::string id = clipTakeId(*clip);
+                if (id.empty()) continue;
+                groups[id].insert(i);
+                collectClipAsset(*clip, assets[id]);
+            }
+        }
+    }
+    for (const auto& [takeId, ids] : assets) {
+        const auto group = groups.find(takeId);
+        if (group == groups.end()) continue;
+        for (std::size_t i = 0; i < changes.size(); ++i) {
+            if (changes[i].selector.entity == ChangeEntity::asset &&
+                ids.contains(changes[i].selector.id)) group->second.insert(i);
+        }
+    }
+}
+
+void collectFreezeGroups(const std::vector<Change>& changes,
+                         std::map<std::string, std::set<std::size_t>, std::less<>>& groups,
+                         std::map<std::string, std::set<std::string, std::less<>>, std::less<>>& assets) {
+    for (std::size_t i = 0; i < changes.size(); ++i) {
+        const Change& change = changes[i];
+        if (change.selector.entity != ChangeEntity::track) continue;
+        std::string assetId;
+        if (change.selector.field == "pre_fader_freeze" && change.after &&
+            change.after->is_object()) {
+            assetId = change.after->value("asset_id", std::string{});
+        } else if (change.selector.field == "$entity" && change.after &&
+                   change.after->is_object()) {
+            assetId = freezeAssetId(*change.after);
+        }
+        if (assetId.empty()) continue;
+        groups[change.selector.id].insert(i);
+        assets[change.selector.id].insert(std::move(assetId));
+    }
+    for (const auto& [trackId, ids] : assets) {
+        const auto group = groups.find(trackId);
+        if (group == groups.end()) continue;
+        for (std::size_t i = 0; i < changes.size(); ++i) {
+            if (changes[i].selector.entity == ChangeEntity::asset &&
+                ids.contains(changes[i].selector.id)) group->second.insert(i);
+        }
+    }
+}
+
+bool isClipSourceEndpoint(const Change& change) {
+    return change.selector.entity == ChangeEntity::clip &&
+        (change.selector.field == "source_start_frame" ||
+         change.selector.field == "source_end_frame");
+}
+
+bool isClipPlaybackMask(const Change& change) {
+    return change.selector.entity == ChangeEntity::clip &&
+           change.selector.field == "playback_mask";
+}
+
+bool sameClip(const ChangeSelector& left, const ChangeSelector& right) {
+    return left.entity == ChangeEntity::clip && right.entity == ChangeEntity::clip &&
+           left.id == right.id && left.parentId == right.parentId;
+}
+
+void addPlaybackMaskRaceConflicts(const std::vector<Change>& candidateChanges,
+                                  const std::vector<Change>& currentChanges,
+                                  const std::vector<std::set<std::size_t>>& takeGroups,
+                                  const MergeOptions& options,
+                                  const std::vector<bool>& forcedDependency,
+                                  MergeResult& result) {
+    for (std::size_t i = 0; i < candidateChanges.size(); ++i) {
+        SelectionDecision decision = SelectionDecision::takeCandidate;
+        bool explicitChoice = false;
+        const bool selected = selectionDecision(options, candidateChanges[i].selector,
+                                                decision, explicitChoice);
+        if ((!selected && !forcedDependency[i]) ||
+            (explicitChoice && decision == SelectionDecision::keepCurrent)) continue;
+        const Change& candidate = candidateChanges[i];
+        for (const Change& current : currentChanges) {
+            if (!sameClip(candidate.selector, current.selector)) continue;
+            const bool race =
+                (isClipPlaybackMask(candidate) && isClipSourceEndpoint(current)) ||
+                (isClipSourceEndpoint(candidate) && isClipPlaybackMask(current));
+            if (!race) continue;
+            if (isClipPlaybackMask(candidate)) {
+                bool foundGroup = false;
+                for (const auto& group : takeGroups) {
+                    if (!group.contains(i)) continue;
+                    foundGroup = true;
+                    for (const auto member : group) {
+                        addAtomicConflict(result, candidateChanges[member],
+                                          "playback_mask_source_boundary_conflict");
+                    }
+                }
+                if (!foundGroup) {
+                    addAtomicConflict(result, candidate,
+                                      "playback_mask_source_boundary_conflict");
+                }
+            } else {
+                addAtomicConflict(result, candidate,
+                                  "playback_mask_source_boundary_conflict");
+            }
+        }
+    }
+}
+
+// Trusted merge patching only: public decode remains strict and never repairs a supplied version.
+void deriveSnapshotSchemaVersion(Json& root) {
+    bool hasFeatures = false;
+    if (root.contains("clips") && root.at("clips").is_array()) {
+        for (const auto& clip : root.at("clips")) {
+            if (clip.is_object() && clip.contains("playback_mask") &&
+                clip.at("playback_mask").is_array() && !clip.at("playback_mask").empty()) {
+                hasFeatures = true;
+                break;
+            }
+        }
+    }
+    if (!hasFeatures && root.contains("tracks") && root.at("tracks").is_array()) {
+        for (const auto& track : root.at("tracks")) {
+            if (track.is_object() && track.contains("pre_fader_freeze") &&
+                !track.at("pre_fader_freeze").is_null()) {
+                hasFeatures = true;
+                break;
+            }
+        }
+    }
+    root["schema_version"] = hasFeatures ? 2 : 1;
+}
+
 void addValidationErrors(MergeResult& result, const ValidationResult& validation) {
     const ChangeSelector address{ChangeEntity::project, "project", "$validation", {}, {}, std::nullopt, std::nullopt};
     for (const auto& issue : validation.issues) {
@@ -881,6 +1101,28 @@ MergeResult merge(const Project& base, const Project& current, const Project& ca
         }
     }
     std::vector<bool> forcedDependency(result.candidateChanges.size(), false);
+    std::map<std::string, std::set<std::size_t>, std::less<>> takeGroups;
+    std::map<std::string, std::set<std::string, std::less<>>, std::less<>> takeAssets;
+    collectTakeGroups(result.candidateChanges, takeGroups, takeAssets);
+    std::vector<std::set<std::size_t>> takeGroupMembers;
+    takeGroupMembers.reserve(takeGroups.size());
+    for (const auto& [takeId, members] : takeGroups) {
+        (void)takeId;
+        takeGroupMembers.push_back(members);
+        requireAtomicSelection(members, result.candidateChanges, options,
+                               forcedDependency, result, "partial_audio_take_selection");
+    }
+    std::map<std::string, std::set<std::size_t>, std::less<>> freezeGroups;
+    std::map<std::string, std::set<std::string, std::less<>>, std::less<>> freezeAssets;
+    collectFreezeGroups(result.candidateChanges, freezeGroups, freezeAssets);
+    for (const auto& [trackId, members] : freezeGroups) {
+        (void)trackId;
+        requireAtomicSelection(members, result.candidateChanges, options,
+                               forcedDependency, result, "partial_freeze_asset_selection");
+    }
+    addPlaybackMaskRaceConflicts(result.candidateChanges, currentChanges,
+                                 takeGroupMembers, options, forcedDependency, result);
+
 
     // A copied Pattern is an entity-level dependency of a clip rebind. If the
     // source pattern changed on the current branch since the fork, report a
@@ -1064,6 +1306,13 @@ MergeResult merge(const Project& base, const Project& current, const Project& ca
         } else if (address.entity == ChangeEntity::clip && address.field == "asset_id" &&
                    change.after && change.after->is_string()) {
             addAssetUse(change.after->get<std::string>(), {}, false, address);
+        } else if (address.entity == ChangeEntity::track &&
+                   address.field == "pre_fader_freeze" && change.after &&
+                   change.after->is_object()) {
+            addAssetUse(change.after->value("asset_id", std::string{}), {}, false, address);
+        } else if (address.entity == ChangeEntity::track && address.field == "$entity" &&
+                   change.after && change.after->is_object()) {
+            addAssetUse(freezeAssetId(*change.after), {}, false, address);
         } else if (address.entity == ChangeEntity::device && address.field == "asset_ids" &&
                    change.after && change.after->is_boolean() && change.after->get<bool>()) {
             addAssetUse(address.key, address.id, false, address);
@@ -1249,6 +1498,7 @@ MergeResult merge(const Project& base, const Project& current, const Project& ca
 
 
     try {
+        deriveSnapshotSchemaVersion(merged);
         Project applied = divisi::fromJson(merged);
         const auto validation = validate(applied);
         if (!validation.ok()) {
@@ -1395,6 +1645,14 @@ MergeResult mergeContributions(const Project& current,
                 } else if (address.field == "asset_id" && change.after && change.after->is_string()) {
                     add(change.after->get<std::string>(), address);
                 }
+            } else if (address.entity == ChangeEntity::track &&
+                       address.field == "pre_fader_freeze" && change.after &&
+                       change.after->is_object()) {
+                add(change.after->value("asset_id", std::string{}), address);
+            } else if (address.entity == ChangeEntity::track &&
+                       address.field == "$entity" && change.after &&
+                       change.after->is_object()) {
+                add(freezeAssetId(*change.after), address);
             } else if (address.entity == ChangeEntity::device && address.field == "asset_ids" &&
                        change.after && change.after->is_boolean() && change.after->get<bool>()) {
                 add(address.key, address);

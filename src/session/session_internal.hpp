@@ -16,6 +16,15 @@
 #include <vector>
 
 namespace divisi {
+/// Private commit authority. Transport data/labels cannot construct this enum;
+/// callers must validate the corresponding typed operation before use.
+enum class VerifiedMutationCapability : std::uint8_t {
+    none,
+    verifiedFreeze,
+    verifiedRecording,
+    verifiedHistory,
+};
+
 
 struct Session::Impl {
     struct SourcePin {
@@ -170,7 +179,9 @@ struct Session::Impl {
                                                 bool allowMerge = false,
                                                 std::string_view completingGesture = {},
                                                 std::string historyAction = "edit",
-                                                std::string historyTarget = {});
+                                                std::string historyTarget = {},
+                                                VerifiedMutationCapability capability =
+                                                    VerifiedMutationCapability::none);
     [[nodiscard]] std::set<ParameterAddress> semanticallyChangedTargets(
         const Project& before, const Project& after) const;
     [[nodiscard]] std::pair<std::string, std::uint64_t> generationFor(
@@ -194,5 +205,14 @@ struct Session::Impl {
     [[nodiscard]] SessionResult undoOrRedo(const ClientContext& client,
                                            std::string_view branch, bool isRedo);
 };
+[[nodiscard]] std::optional<std::string> frozenSourceMutationConflict(
+    const Project& before, const Project& after);
+[[nodiscard]] std::optional<std::string> frozenParameterMutationConflict(
+    const Project& project, const ParameterAddress& target);
+[[nodiscard]] std::optional<std::string> playbackMaskMutationConflict(
+    const Project& before, const Project& after);
+[[nodiscard]] bool verifiedProtectedHistoryMerge(
+    const Repository& repository, const Project& before, const Project& after,
+    const std::vector<std::string>& additionalParents);
 
 } // namespace divisi

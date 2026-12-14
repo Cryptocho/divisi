@@ -75,6 +75,8 @@ struct LiveGraphStatus {
     std::string activeBranch;
     std::string activeRevision;
     std::string error;
+    bool renderingOriginalSources{};
+    std::uint32_t delayCompensationFrames{};
 };
 
 struct LiveModulationSourceSnapshot {
@@ -104,6 +106,7 @@ struct LiveTapSnapshot {
     std::string nodeId;
     std::uint64_t firstFrame{};
     std::vector<Stereo> samples;
+    std::uint32_t delayCompensationFrames{};
 };
 
 enum class LiveTakeCaptureKind : std::uint8_t {
@@ -256,6 +259,7 @@ struct LiveTapCaptureStatus {
     std::uint64_t droppedFrames{};
     bool truncated{};
     std::vector<LiveCapturedOverride> activeOverrides;
+    std::uint32_t delayCompensationFrames{};
 };
 
 struct LiveTapCapturePage {

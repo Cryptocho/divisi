@@ -121,6 +121,10 @@ struct ExportManifest {
     /// Machine-readable causes when the selected WAV set cannot sum to the mix.
     std::vector<std::string> nonAdditiveReasons;
     bool referenceTracksIncluded{false};
+    /// True only when an audio artifact was rendered from original frozen-track sources.
+    bool audioRenderedFromOriginalSources{false};
+    /// Actual intrinsic graph delay already compensated in rendered audio; zero without audio.
+    std::uint32_t delayCompensationFrames{0};
 };
 
 struct ExportProgress {

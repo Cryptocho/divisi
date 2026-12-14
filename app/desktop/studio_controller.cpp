@@ -1,5 +1,6 @@
 #include "studio_controller.hpp"
 #include "audio_workspace.hpp"
+#include "freeze_workspace.hpp"
 #include "timeline/project_clock.hpp"
 #include "delivery_controller.hpp"
 #include "access_controller.hpp"
@@ -108,6 +109,31 @@ QJsonObject emptyAudioBakeState() {
         {QStringLiteral("recipe"), QJsonObject{}},
         {QStringLiteral("progress"), -1.0},
         {QStringLiteral("cancellable"), false},
+    };
+}
+QJsonObject emptyTrackFreezeState() {
+    return {
+        {QStringLiteral("busy"), false},
+        {QStringLiteral("cancellable"), false},
+        {QStringLiteral("track_id"), QString{}},
+        {QStringLiteral("status"), QStringLiteral("就绪")},
+        {QStringLiteral("error"), QString{}},
+        {QStringLiteral("progress"), -1.0},
+    };
+}
+
+QJsonObject emptyLiveGraphStatus() {
+    return {
+        {QStringLiteral("compiling"), false},
+        {QStringLiteral("active_project_id"), QString{}},
+        {QStringLiteral("active_branch"), QString{}},
+        {QStringLiteral("active_revision"), QString{}},
+        {QStringLiteral("requested_project_id"), QString{}},
+        {QStringLiteral("requested_branch"), QString{}},
+        {QStringLiteral("requested_revision"), QString{}},
+        {QStringLiteral("delay_compensation_frames"), 0},
+        {QStringLiteral("rendering_original_sources"), false},
+        {QStringLiteral("sample_rate"), 0},
     };
 }
 
@@ -675,6 +701,8 @@ struct StudioController::State {
     QJsonObject engineStats;
     QJsonArray midiTakes;
     QJsonObject audioRecording;
+    QJsonObject trackFreeze;
+    QJsonObject liveGraphStatus;
     QJsonObject audioBake;
     QJsonArray assetStatuses;
     QJsonArray midiInputDevices;
@@ -854,6 +882,8 @@ struct StudioController::Worker {
     std::unique_ptr<divisi::Session> session;
     std::unique_ptr<divisi::LiveRuntime> live;
     std::unique_ptr<AudioWorkspace> audioWorkspace;
+    std::unique_ptr<TrackFreezeWorkspace> freezeWorkspace;
+    bool freezeWorkspaceAttached{};
     std::string audioSessionIdentity;
     bool audioWorkspaceAttached{};
     bool audioWorkspaceTransition{};
@@ -1296,6 +1326,114 @@ struct StudioController::Worker {
     void updateAudioWorkspaceContext() {
         if (audioWorkspace) audioWorkspace->updateHostContext(audioWorkspaceHostContext());
     }
+    [[nodiscard]] QJsonObject liveGraphStatusProjection() const {
+        if (!live) return emptyLiveGraphStatus();
+        try {
+            const divisi::LiveGraphStatus graph = live->graph_status();
+            const divisi::LiveTransportSnapshot transport = live->transport();
+            return {
+                {QStringLiteral("compiling"), graph.compiling},
+                {QStringLiteral("active_project_id"), qString(graph.activeProjectId)},
+                {QStringLiteral("active_branch"), qString(graph.activeBranch)},
+                {QStringLiteral("active_revision"), qString(graph.activeRevision)},
+                {QStringLiteral("requested_project_id"), qString(graph.requestedProjectId)},
+                {QStringLiteral("requested_branch"), qString(graph.requestedBranch)},
+                {QStringLiteral("requested_revision"), qString(graph.requestedRevision)},
+                {QStringLiteral("delay_compensation_frames"),
+                    static_cast<qint64>(graph.delayCompensationFrames)},
+                {QStringLiteral("rendering_original_sources"), graph.renderingOriginalSources},
+                {QStringLiteral("sample_rate"), static_cast<qint64>(transport.sampleRate)},
+            };
+        } catch (...) {
+            return emptyLiveGraphStatus();
+        }
+    }
+
+    [[nodiscard]] bool trackFreezeBusy() const {
+        return freezeWorkspace && freezeWorkspaceAttached &&
+            freezeWorkspace->trackFreeze().value(QStringLiteral("busy")).toBool(false);
+    }
+
+    [[nodiscard]] bool audioBakeBusy() const {
+        return audioWorkspace && audioWorkspaceAttached &&
+            audioWorkspace->audioBake().value(QStringLiteral("busy")).toBool(false);
+    }
+
+    void updateFreezeWorkspaceContext() {
+        if (freezeWorkspace) freezeWorkspace->updateHostContext(audioWorkspaceHostContext());
+    }
+
+    void mountFreezeWorkspace(divisi::Session* mountedSession) {
+        if (!freezeWorkspace || !mountedSession) return;
+        AudioWorkspaceHostContext host = audioWorkspaceHostContext();
+        host.session = mountedSession;
+        host.sessionIdentity = audioSessionIdentity;
+        host.epoch = projectEpoch;
+        host.replacingOrShuttingDown =
+            owner && owner->shuttingDown_.load(std::memory_order_acquire);
+        if (freezeWorkspaceAttached) freezeWorkspace->reset(std::move(host));
+        else {
+            freezeWorkspace->attach(std::move(host));
+            freezeWorkspaceAttached = true;
+        }
+    }
+
+    void unmountFreezeWorkspace() {
+        if (!freezeWorkspace || !freezeWorkspaceAttached) return;
+        audioWorkspaceTransition = true;
+        try {
+            freezeWorkspace->reset({});
+            freezeWorkspaceAttached = false;
+        } catch (...) {
+            audioWorkspaceTransition = false;
+            throw;
+        }
+        audioWorkspaceTransition = false;
+    }
+
+    void dispatchTrackFreezeAction(const QString& action, const QJsonObject& options) {
+        if (!freezeWorkspace || !freezeWorkspaceAttached) {
+            fail(QStringLiteral("Studio 冻结工作区尚未就绪"));
+            return;
+        }
+        if (action != QStringLiteral("freeze") &&
+            action != QStringLiteral("unfreeze") &&
+            action != QStringLiteral("cancel")) {
+            fail(QStringLiteral("冻结操作无效"));
+            return;
+        }
+        updateFreezeWorkspaceContext();
+        if (action == QStringLiteral("cancel")) {
+            const QJsonObject current = freezeWorkspace->trackFreeze();
+            if (!current.value(QStringLiteral("busy")).toBool(false) ||
+                !current.value(QStringLiteral("cancellable")).toBool(false)) {
+                fail(QStringLiteral("当前没有可取消的冻结任务"));
+                return;
+            }
+        } else {
+            if (audioRecordingActive() || audioBakeBusy()) {
+                fail(QStringLiteral("音频录制或处理进行中，不能同时冻结或解冻轨道"));
+                return;
+            }
+            if (deferredTransportAction || deferredLiveActivationPending || demoTransportPending) {
+                fail(QStringLiteral("传输或工程切换尚未稳定，暂不能冻结轨道"));
+                return;
+            }
+        }
+        const AudioWorkspaceResult result = freezeWorkspace->dispatch(action, options);
+        updateFreezeWorkspaceContext();
+        if (!result.accepted) {
+            const QString error = result.error.isEmpty()
+                ? QStringLiteral("冻结工作区未接受此操作") : result.error;
+            lastError = error;
+            postResult(false, error);
+            publishState(false, result.projectChanged);
+            return;
+        }
+        lastError.clear();
+        postResult(true, {});
+        publishState(false, result.projectChanged);
+    }
 
     void mountAudioWorkspace(divisi::Session* mountedSession) {
         if (!audioWorkspace || !mountedSession) return;
@@ -1350,6 +1488,13 @@ struct StudioController::Worker {
             return;
         }
         updateAudioWorkspaceContext();
+        const bool startsCapture = recording && action == QStringLiteral("start");
+        const bool startsBake = !recording &&
+            (action == QStringLiteral("stretch") || action == QStringLiteral("restore"));
+        if (trackFreezeBusy() && (startsCapture || startsBake)) {
+            fail(QStringLiteral("冻结任务处理中，不能同时开始音频录制或处理"));
+            return;
+        }
         if (recording && action == QStringLiteral("start") &&
             (deferredTransportAction || deferredLiveActivationPending || demoTransportPending)) {
             const QString error = QStringLiteral("传输或实时工程切换尚未稳定，暂不能启动音频录制");
@@ -3264,6 +3409,9 @@ struct StudioController::Worker {
             ? audioWorkspace->audioRecording() : emptyAudioRecordingState();
         state.audioBake = audioWorkspace && audioWorkspaceAttached
             ? audioWorkspace->audioBake() : emptyAudioBakeState();
+        state.trackFreeze = freezeWorkspace && freezeWorkspaceAttached
+            ? freezeWorkspace->trackFreeze() : emptyTrackFreezeState();
+        state.liveGraphStatus = liveGraphStatusProjection();
         state.assetStatuses = assetStatuses;
         state.midiInputDevices = midiInputDevices;
         state.midiInputDeviceId = midiInputDeviceId;
@@ -3895,20 +4043,28 @@ struct StudioController::Worker {
         pollTapJobs();
         pollAuditionStatus();
         updateRealtimePressure();
-        bool audioStatePublished = false;
+        bool workspaceProjectChanged = false;
+        bool workspaceUserVisibleChanged = false;
         if (audioWorkspace && audioWorkspaceAttached) {
             updateAudioWorkspaceContext();
             const AudioWorkspaceResult result = audioWorkspace->tick();
             updateAudioWorkspaceContext();
-            if (result.projectChanged) {
-                publishState(false, true);
-                audioStatePublished = true;
-            } else if (result.userVisibleChanged) {
-                publishState(false);
-                audioStatePublished = true;
-            }
+            workspaceProjectChanged = workspaceProjectChanged || result.projectChanged;
+            workspaceUserVisibleChanged = workspaceUserVisibleChanged ||
+                                          result.userVisibleChanged;
         }
-        if (!audioStatePublished && shouldPublishVisualState()) publishState(false);
+        if (freezeWorkspace && freezeWorkspaceAttached) {
+            updateFreezeWorkspaceContext();
+            const AudioWorkspaceResult result = freezeWorkspace->tick();
+            updateFreezeWorkspaceContext();
+            workspaceProjectChanged = workspaceProjectChanged || result.projectChanged;
+            workspaceUserVisibleChanged = workspaceUserVisibleChanged ||
+                                          result.userVisibleChanged;
+        }
+        if (workspaceProjectChanged || workspaceUserVisibleChanged)
+            publishState(false, workspaceProjectChanged);
+        else if (shouldPublishVisualState())
+            publishState(false);
     }
 
     void subscribeSession() {
@@ -4346,6 +4502,7 @@ struct StudioController::Worker {
         if (session && subscription) session->unsubscribe(subscription);
         subscription = 0;
         mountAudioWorkspace(candidate.get());
+        mountFreezeWorkspace(candidate.get());
         session = std::move(candidate);
         if (!sameContent && live) {
             if (live->transport().state == divisi::LiveTransportSnapshot::State::playing &&
@@ -4570,6 +4727,7 @@ struct StudioController::Worker {
             observations = std::make_shared<divisi::IndependentObservationProvider>();
             live = std::make_unique<divisi::LiveRuntime>();
             audioWorkspace = std::make_unique<AudioWorkspace>();
+            freezeWorkspace = std::make_unique<TrackFreezeWorkspace>();
             if (!options.projectPath.isEmpty()) openPath(options.projectPath, true);
             else createDemoProject();
             refreshAudioOutputDevices();
@@ -5193,6 +5351,7 @@ struct StudioController::Worker {
             savedBranch != qString(savedState.activeBranch) ||
             savedRevision != qString(savedState.headRevision)) {
             mountAudioWorkspace(session.get());
+            mountFreezeWorkspace(session.get());
             subscribeSession();
             fail(QStringLiteral("另存为已完成，但Session返回的分支/版本与保存结果不一致"));
             publishState(false, true);
@@ -5212,6 +5371,7 @@ struct StudioController::Worker {
                 throw std::runtime_error("另存为重开未恢复Session确认的分支与版本");
             return reopened;
         };
+        unmountFreezeWorkspace();
         unmountAudioWorkspace();
         session.reset(); // Release the single repository writer before reopening with a fresh provider.
         std::shared_ptr<divisi::IndependentObservationProvider> nextObservations;
@@ -5245,6 +5405,7 @@ struct StudioController::Worker {
             previousObservations != observations)
             previousObservations->shutdown();
         mountAudioWorkspace(session.get());
+        mountFreezeWorkspace(session.get());
         subscribeSession();
         clearMidiArm();
         cachedProject = {};
@@ -5621,6 +5782,7 @@ struct StudioController::Worker {
         const auto result = session->selectBranch(name.toStdString(), client);
         if (!result.ok) { fail(errorMessage(result)); return; }
         updateAudioWorkspaceContext();
+        updateFreezeWorkspaceContext();
         if (audioWorkspace && audioWorkspaceAttached) {
             (void)audioWorkspace->dispatch(QStringLiteral("recording.refreshTakes"), QJsonObject{});
             updateAudioWorkspaceContext();
@@ -7506,6 +7668,14 @@ struct StudioController::Worker {
         }
     }
     void cleanup(const QStringList& releaseClients = {}) {
+        if (freezeWorkspace) {
+            audioWorkspaceTransition = true;
+            updateFreezeWorkspaceContext();
+            freezeWorkspace->close();
+            freezeWorkspaceAttached = false;
+            freezeWorkspace.reset();
+            audioWorkspaceTransition = false;
+        }
         if (audioWorkspace) {
             audioWorkspaceTransition = true;
             updateAudioWorkspaceContext();
@@ -7566,6 +7736,8 @@ StudioController::StudioController(LaunchOptions options, QObject* parent)
     synthModulationSourceCatalog_ = createSynthModulationSourceCatalog();
     audioRecording_ = emptyAudioRecordingState();
     audioBake_ = emptyAudioBakeState();
+    trackFreeze_ = emptyTrackFreezeState();
+    liveGraphStatus_ = emptyLiveGraphStatus();
     delivery_ = new DeliveryController(this);
     musicTime_ = new ProjectMusicTime(this);
     review_ = new ReviewController(this);
@@ -7975,6 +8147,11 @@ void StudioController::audioBakeAction(const QString& action, const QJsonObject&
             false, QStringLiteral("bake.") + action, options);
     });
 }
+void StudioController::trackFreezeAction(const QString& action, const QJsonObject& options) {
+    invokeWorker([action, options](Worker& worker) {
+        worker.dispatchTrackFreezeAction(action, options);
+    });
+}
 void StudioController::armMidiTake(const QString& trackId) {
     invokeWorker([trackId](Worker& worker) { worker.armMidiTrack(trackId); });
 }
@@ -8373,6 +8550,8 @@ DIVISI_GETTER(capabilities, capabilities_, QJsonObject)
 DIVISI_GETTER(midiTakes, midiTakes_, QJsonArray)
 DIVISI_GETTER(audioRecording, audioRecording_, QJsonObject)
 DIVISI_GETTER(audioBake, audioBake_, QJsonObject)
+DIVISI_GETTER(trackFreeze, trackFreeze_, QJsonObject)
+DIVISI_GETTER(liveGraphStatus, liveGraphStatus_, QJsonObject)
 DIVISI_GETTER(assetStatuses, assetStatuses_, QJsonArray)
 DIVISI_GETTER(midiInputDevices, midiInputDevices_, QJsonArray)
 DIVISI_GETTER(midiInputDeviceId, midiInputDeviceId_, QString)
@@ -8428,6 +8607,8 @@ void StudioController::applyState(State state) {
     const bool midiTakesChanged = midiTakes_ != state.midiTakes;
     const bool audioRecordingChanged = audioRecording_ != state.audioRecording;
     const bool audioBakeChanged = audioBake_ != state.audioBake;
+    const bool trackFreezeChanged = trackFreeze_ != state.trackFreeze;
+    const bool liveGraphStatusChanged = liveGraphStatus_ != state.liveGraphStatus;
     const bool midiDevicesChanged = midiInputDevices_ != state.midiInputDevices ||
         midiInputDeviceId_ != state.midiInputDeviceId ||
         midiInputDeviceName_ != state.midiInputDeviceName ||
@@ -8468,6 +8649,8 @@ void StudioController::applyState(State state) {
     midiTakes_ = std::move(state.midiTakes);
     audioRecording_ = std::move(state.audioRecording);
     audioBake_ = std::move(state.audioBake);
+    trackFreeze_ = std::move(state.trackFreeze);
+    liveGraphStatus_ = std::move(state.liveGraphStatus);
     assetStatuses_ = std::move(state.assetStatuses);
     midiInputDevices_ = std::move(state.midiInputDevices);
     midiInputDeviceId_ = std::move(state.midiInputDeviceId);
@@ -8546,6 +8729,8 @@ void StudioController::applyState(State state) {
     if (midiTakesChanged) emit this->midiTakesChanged();
     if (audioRecordingChanged) emit this->audioRecordingChanged();
     if (audioBakeChanged) emit this->audioBakeChanged();
+    if (trackFreezeChanged) emit this->trackFreezeChanged();
+    if (liveGraphStatusChanged) emit this->liveGraphStatusChanged();
     if (assetStatusesChanged) emit this->assetStatusesChanged();
     if (midiDevicesChanged) emit this->midiDevicesChanged();
     if (audioDevicesChanged) emit this->audioDevicesChanged();

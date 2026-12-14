@@ -5,7 +5,7 @@
 #include <divisi/demo.hpp>
 #include <divisi/engine.hpp>
 #include <divisi/live.hpp>
-#include <divisi/model.hpp>
+#include <divisi/freeze.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -692,9 +692,32 @@ SessionResult Session::Impl::commitCandidate(const ClientContext& client,
                                              bool allowMerge,
                                              std::string_view completingGesture,
                                              std::string historyAction,
-                                             std::string historyTarget) {
+                                             std::string historyTarget,
+                                             VerifiedMutationCapability capability) {
     if (!canWrite(client, branch) && !(allowMerge && canMerge(client, branch))) {
         return failure("PERMISSION_DENIED", "client cannot write or merge into this branch");
+    }
+    const bool verifiedMerge = allowMerge && !additionalParents.empty() &&
+        verifiedProtectedHistoryMerge(*repository, before, candidate, additionalParents);
+    if (capability != VerifiedMutationCapability::verifiedFreeze &&
+        capability != VerifiedMutationCapability::verifiedHistory && !verifiedMerge) {
+        if (const auto conflict = frozenSourceMutationConflict(before, candidate)) {
+            auto result = failure("FROZEN_SOURCE_LOCKED",
+                                  "track " + *conflict +
+                                      " has a pre-fader freeze; explicitly unfreeze it before changing its source closure");
+            result.branch = std::string(branch);
+            result.revisionId = std::string(expectedHead);
+            return result;
+        }
+    }
+    if (capability != VerifiedMutationCapability::verifiedRecording &&
+        capability != VerifiedMutationCapability::verifiedHistory && !verifiedMerge) {
+        if (const auto conflict = playbackMaskMutationConflict(before, candidate)) {
+            auto result = failure("PLAYBACK_MASK_LOCKED", *conflict);
+            result.branch = std::string(branch);
+            result.revisionId = std::string(expectedHead);
+            return result;
+        }
     }
     std::optional<LiveEditChange> scopedChange;
     if (client.liveEditScope) {
@@ -1438,6 +1461,11 @@ std::pair<GestureToken, SessionResult> Session::beginGesture(
             return {{}, failure("INVALID_REQUEST", "automation capture requires both a lane and an absolute time")};
         const auto address = formatParameterAddress(target);
         auto project = impl_->loadAuthorized(client, branch);
+        if (const auto conflict = frozenParameterMutationConflict(project, target)) {
+            return {{}, failure("FROZEN_SOURCE_LOCKED",
+                "parameter belongs to the source closure of frozen track " + *conflict +
+                "; explicitly unfreeze it before editing")};
+        }
         const auto parameter = resolvedParameterValue(project, target);
         if (!parameter) return {{}, failure("INVALID_EDIT", "gesture target does not exist")};
         const auto spec = parameterSpec(project, target);
@@ -2006,7 +2034,8 @@ SessionResult Session::Impl::undoOrRedo(const ClientContext& client,
                                   current,
                                   std::string(isRedo ? "Redo " : "Undo ") + editRevision.label,
                                   {}, false, false, {},
-                                  isRedo ? "redo" : "undo", editRevisionId);
+                                  isRedo ? "redo" : "undo", editRevisionId,
+                                  VerifiedMutationCapability::verifiedHistory);
     if (!commit.ok) return commit;
     sourceStack.pop_back();
     destinationStack.push_back(editRevisionId);

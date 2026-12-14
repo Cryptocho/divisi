@@ -1,4 +1,5 @@
 #include <divisi/delivery.hpp>
+#include <divisi/freeze.hpp>
 #include <divisi/timeline_clock.hpp>
 
 #include <nlohmann/json.hpp>
@@ -783,6 +784,7 @@ void append_meta(SmfEvent& event, std::uint8_t type, std::span<const std::uint8_
     result["delivery_algorithm_version"] = manifest.deliveryAlgorithmVersion;
     result["project_id"] = manifest.projectId;
     result["project_schema_version"] = manifest.projectSchemaVersion;
+    result["snapshot_schema_version"] = manifest.projectSchemaVersion;
     result["revision_id"] = manifest.revisionId;
     result["render_seed"] = manifest.renderSeed;
     result["start_frame"] = manifest.startFrame;
@@ -797,9 +799,11 @@ void append_meta(SmfEvent& event, std::uint8_t type, std::span<const std::uint8_
     result["tail_rms"] = manifest.tailStats.rms;
     result["tail_peak"] = manifest.tailStats.peak;
     result["sample_rate"] = manifest.sampleRate;
+    result["delay_compensation_frames"] = manifest.delayCompensationFrames;
     result["midi_ppqn"] = manifest.midiPpqn;
     result["wav_encoding"] = manifest.wavEncoding;
     result["reference_tracks_included"] = manifest.referenceTracksIncluded;
+    result["audio_rendered_from_original_sources"] = manifest.audioRenderedFromOriginalSources;
     result["stems_reconstruct_mix"] = manifest.stemsReconstructMix;
     result["reconstruction_note"] = manifest.reconstructionNote;
     result["non_additive_reasons"] = manifest.nonAdditiveReasons;
@@ -1104,9 +1108,14 @@ ExportResultValue export_snapshot(const Project& project,
         compileOptions.assets = assetViews;
         const std::uint64_t seed = plan.seed;
         EngineConfig engineConfig{static_cast<double>(sampleRate), plan.blockFrames, seed};
-        std::string graphError;
         const Project& renderProject = exportProjection.project
             ? *exportProjection.project : project;
+        const std::optional<std::uint64_t> exclusiveEnd = hasAudio
+            ? std::optional<std::uint64_t>{plan.endFrame} : std::nullopt;
+        const bool useOriginalSources = requiresOriginalFreezeSources(
+            renderProject, sampleRate, seed, exclusiveEnd, hasAudio && plan.dryStems);
+        compileOptions.renderOriginalSources = useOriginalSources;
+        std::string graphError;
         auto engine = Engine::compile(renderProject, engineConfig, compileOptions, &graphError);
         if (!engine) {
             return error_result(DeliveryError::Code::graphError,
@@ -1179,7 +1188,7 @@ ExportResultValue export_snapshot(const Project& project,
         ExportManifest manifest;
         manifest.projectId = safe_utf8(project.id);
         manifest.revisionId = safe_utf8(project.revisionId);
-        manifest.projectSchemaVersion = project.schemaVersion;
+        manifest.projectSchemaVersion = snapshotSchemaVersion(project);
         manifest.renderSeed = seed;
         manifest.startFrame = plan.startFrame;
         manifest.endFrame = plan.endFrame;
@@ -1189,6 +1198,8 @@ ExportResultValue export_snapshot(const Project& project,
         manifest.tail = plan.tail;
         manifest.tail.maxFrames = maximumTailFrames;
         manifest.sampleRate = sampleRate;
+        manifest.delayCompensationFrames = rendered.delayCompensationFrames;
+        manifest.audioRenderedFromOriginalSources = hasAudio && useOriginalSources;
         manifest.midiPpqn = plan.midiPpqn;
         manifest.wavEncoding = encoding_name(plan.wavEncoding);
         manifest.referenceTracksIncluded = false;

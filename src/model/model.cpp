@@ -1,6 +1,9 @@
 #include <divisi/model.hpp>
+#include <divisi/timeline_clock.hpp>
 
 #include <nlohmann/json.hpp>
+#include <array>
+#include <charconv>
 
 #include <algorithm>
 #include <cmath>
@@ -123,6 +126,52 @@ void checkAddress(ValidationResult& result, const ParameterAddress& address,
     }
 }
 
+std::string canonicalSeconds(long double seconds) {
+    std::array<char, 256> buffer{};
+    const auto result = std::to_chars(
+        buffer.data(), buffer.data() + buffer.size(), seconds,
+        std::chars_format::general, std::numeric_limits<long double>::max_digits10);
+    if (result.ec != std::errc{}) throw std::overflow_error("cannot serialize musical anchor seconds");
+    return {buffer.data(), result.ptr};
+}
+
+long double parseCanonicalSeconds(std::string_view text) {
+    if (text.empty()) throw std::invalid_argument("musical anchor seconds are empty");
+    long double seconds = 0.0L;
+    const auto parsed = std::from_chars(text.data(), text.data() + text.size(), seconds,
+                                        std::chars_format::general);
+    if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size() ||
+        !std::isfinite(seconds) || seconds < 0.0L || canonicalSeconds(seconds) != text) {
+        throw std::invalid_argument("musical anchor seconds must be canonical locale-free decimal");
+    }
+    return seconds;
+}
+
+bool validSha256(std::string_view hash) noexcept {
+    return hash.size() == 64 && std::all_of(hash.begin(), hash.end(), [](char value) {
+        return (value >= '0' && value <= '9') || (value >= 'a' && value <= 'f');
+    });
+}
+
+std::vector<PlaybackWindow> mergeWindows(std::vector<PlaybackWindow> windows) {
+    std::sort(windows.begin(), windows.end(), [](const auto& lhs, const auto& rhs) {
+        return lhs.startFrame < rhs.startFrame ||
+               (lhs.startFrame == rhs.startFrame && lhs.endFrame < rhs.endFrame);
+    });
+    std::vector<PlaybackWindow> merged;
+    merged.reserve(windows.size());
+    for (const auto& window : windows) {
+        if (window.endFrame <= window.startFrame) {
+            throw std::invalid_argument("playback mask window must be a non-empty [start,end) interval");
+        }
+        if (!merged.empty() && window.startFrame <= merged.back().endFrame) {
+            merged.back().endFrame = std::max(merged.back().endFrame, window.endFrame);
+        } else {
+            merged.push_back(window);
+        }
+    }
+    return merged;
+}
 } // namespace
 
 MusicalTime::MusicalTime(std::int64_t n, std::int64_t d) {
@@ -187,6 +236,130 @@ MusicalTime MusicalTime::operator-(const MusicalTime& other) const {
     const auto divisor = gcdWide(static_cast<UWide>(n < 0 ? -n : n), static_cast<UWide>(d));
     return {checkedInt64(n / static_cast<Wide>(divisor)),
             checkedInt64(d / static_cast<Wide>(divisor))};
+}
+
+std::uint32_t snapshotSchemaVersion(const Project& project) noexcept {
+    const bool hasPlaybackMask = std::any_of(project.clips.begin(), project.clips.end(),
+        [](const Clip& clip) { return !clip.playbackMask.empty(); });
+    const bool hasFreeze = std::any_of(project.tracks.begin(), project.tracks.end(),
+        [](const Track& track) { return track.preFaderFreeze.has_value(); });
+    return hasPlaybackMask || hasFreeze ? 2U : 1U;
+}
+
+void validateClipPlaybackMask(const ClipPlaybackMask& mask) {
+    if (mask.schemaVersion != 1) throw std::invalid_argument("unsupported playback-mask schema version");
+    if (!validId(mask.takeId) || mask.takeId.size() > 256) {
+        throw std::invalid_argument("playback-mask take ID must be nonempty, slash-free, and bounded");
+    }
+    if (mask.sampleRate == 0 || mask.sampleRate > 768000) {
+        throw std::invalid_argument("playback-mask sample rate is outside the supported range");
+    }
+    if (mask.anchorFrame.has_value() == !mask.anchorSeconds.empty()) {
+        throw std::invalid_argument("playback-mask must have exactly one absolute or musical anchor");
+    }
+    if (!mask.anchorSeconds.empty()) {
+        if (mask.anchorSeconds.size() > 128) {
+            throw std::invalid_argument("playback-mask musical anchor text exceeds the supported bound");
+        }
+        const auto seconds = parseCanonicalSeconds(mask.anchorSeconds);
+        const auto atProjectRate = TimelineClock::frame_at_seconds(seconds, mask.sampleRate);
+        if (!atProjectRate || *atProjectRate > maxPlaybackMaskFrame) {
+            throw std::invalid_argument("playback-mask musical anchor exceeds the supported time range");
+        }
+    }
+    if (mask.anchorFrame && *mask.anchorFrame > maxPlaybackMaskFrame) {
+        throw std::invalid_argument("playback-mask absolute anchor exceeds the supported time range");
+    }
+    if (mask.windows.empty() || mask.windows.size() > maxPlaybackMaskWindowsPerClip) {
+        throw std::invalid_argument("playback-mask window count is empty or exceeds the limit");
+    }
+    std::uint64_t previousEnd = 0;
+    bool first = true;
+    for (const auto& window : mask.windows) {
+        if (window.startFrame >= window.endFrame || window.endFrame > maxPlaybackMaskFrame) {
+            throw std::invalid_argument("playback-mask window must be nonempty and within the supported time range");
+        }
+        if (!first && window.startFrame < previousEnd) {
+            throw std::invalid_argument("playback-mask windows must be sorted and disjoint");
+        }
+        first = false;
+        previousEnd = window.endFrame;
+    }
+}
+
+ClipPlaybackMask makeClipPlaybackMask(
+    const Project& project, const Clip& oldClip, std::string takeId,
+    std::vector<PlaybackWindow> absoluteProjectWindows) {
+    if (project.sampleRate == 0 || project.sampleRate > 768000) {
+        throw std::invalid_argument("project sample rate is outside the supported mask range");
+    }
+    if (oldClip.assetId.empty() || !oldClip.patternId.empty()) {
+        throw std::invalid_argument("playback masks can only bind to audio clips");
+    }
+    if (absoluteProjectWindows.empty() ||
+        absoluteProjectWindows.size() > maxPlaybackMaskWindowsPerClip) {
+        throw std::invalid_argument("playback-mask input window count is empty or exceeds the limit");
+    }
+
+    ClipPlaybackMask result;
+    result.takeId = std::move(takeId);
+    result.sampleRate = project.sampleRate;
+    if (oldClip.timebase == ClipTimebase::absolute) {
+        result.anchorFrame = oldClip.absoluteFrameAnchor;
+    } else if (oldClip.timebase == ClipTimebase::musical) {
+        const TimelineClock clock(project, project.sampleRate);
+        result.anchorSeconds = canonicalSeconds(clock.seconds_at(oldClip.start));
+    } else {
+        throw std::invalid_argument("clip has an unsupported timebase");
+    }
+    result.windows = mergeWindows(std::move(absoluteProjectWindows));
+    validateClipPlaybackMask(result);
+    return result;
+}
+
+std::vector<PlaybackWindow> projectClipPlaybackMask(
+    const ClipPlaybackMask& mask, std::uint32_t renderRate) {
+    validateClipPlaybackMask(mask);
+    if (renderRate == 0 || renderRate > 768000) {
+        throw std::invalid_argument("render sample rate is outside the supported mask range");
+    }
+    std::optional<std::uint64_t> anchor;
+    if (mask.anchorFrame) {
+        anchor = TimelineClock::scale_frame(*mask.anchorFrame, mask.sampleRate, renderRate);
+    } else {
+        anchor = TimelineClock::frame_at_seconds(parseCanonicalSeconds(mask.anchorSeconds), renderRate);
+    }
+    if (!anchor) throw std::overflow_error("playback-mask anchor cannot be represented at render rate");
+
+    std::vector<PlaybackWindow> projected;
+    projected.reserve(mask.windows.size());
+    for (const auto& window : mask.windows) {
+        const auto start = TimelineClock::scale_frame(window.startFrame, mask.sampleRate, renderRate);
+        const auto end = TimelineClock::scale_frame(window.endFrame, mask.sampleRate, renderRate);
+        if (!start || !end) throw std::overflow_error("playback-mask endpoint cannot be represented at render rate");
+        const std::uint64_t localStart = *start > *anchor ? *start - *anchor : 0;
+        const std::uint64_t localEnd = *end > *anchor ? *end - *anchor : 0;
+        if (localStart < localEnd) projected.push_back({localStart, localEnd});
+    }
+    return mergeWindows(std::move(projected));
+}
+
+std::vector<PlaybackWindow> projectClipPlaybackMasks(
+    const Clip& clip, std::uint32_t renderRate) {
+    if (clip.playbackMask.size() > maxPlaybackMaskGroupsPerClip) {
+        throw std::invalid_argument("clip playback-mask group count exceeds the limit");
+    }
+    std::size_t sourceWindows = 0;
+    std::vector<PlaybackWindow> projected;
+    for (const auto& mask : clip.playbackMask) {
+        if (mask.windows.size() > maxPlaybackMaskWindowsPerClip - sourceWindows) {
+            throw std::invalid_argument("clip playback-mask window count exceeds the limit");
+        }
+        sourceWindows += mask.windows.size();
+        auto group = projectClipPlaybackMask(mask, renderRate);
+        projected.insert(projected.end(), group.begin(), group.end());
+    }
+    return mergeWindows(std::move(projected));
 }
 
 ValidationResult validate(const Project& project) {
@@ -297,6 +470,31 @@ ValidationResult validate(const Project& project) {
             checkId(result, ids, send.id, sendPath + ".id");
             if (!finite(send.gain) || send.gain < 0.0) issue(result, sendPath + ".gain", "invalid_gain", "send gain must be finite and non-negative");
             checkExtensions(result, send.extensions, sendPath + ".$extensions");
+        }
+        if (track.preFaderFreeze) {
+            const auto& freeze = *track.preFaderFreeze;
+            const auto freezePath = path + ".preFaderFreeze";
+            if (freeze.schemaVersion != 1) {
+                issue(result, freezePath + ".schemaVersion", "unsupported_freeze_schema", "only freeze schema version 1 is supported");
+            }
+            if (freeze.algorithmVersion != 1) {
+                issue(result, freezePath + ".algorithmVersion", "unsupported_freeze_algorithm", "only freeze algorithm version 1 is supported");
+            }
+            if (!validId(freeze.assetId) || freeze.assetId.size() > 256) issue(result, freezePath + ".assetId", "invalid_asset_id", "freeze asset ID must be nonempty, slash-free, and bounded");
+            if (!validSha256(freeze.contentHash)) issue(result, freezePath + ".contentHash", "invalid_content_hash", "freeze content hash must be lowercase SHA-256");
+            if (!validId(freeze.sourceRevision) || freeze.sourceRevision.size() > 256) issue(result, freezePath + ".sourceRevision", "invalid_revision_id", "freeze source revision must be nonempty, slash-free, and bounded");
+            if (!validSha256(freeze.dependencyHash)) issue(result, freezePath + ".dependencyHash", "invalid_dependency_hash", "freeze dependency hash must be lowercase SHA-256");
+            if (freeze.sampleRate == 0 || freeze.sampleRate > 768000) {
+                issue(result, freezePath + ".sampleRate", "invalid_sample_rate", "freeze sample rate is outside the supported range");
+            }
+            if (freeze.programEndFrame == 0 ||
+                freeze.tailFrames > std::numeric_limits<std::uint64_t>::max() - freeze.programEndFrame ||
+                freeze.programEndFrame + freeze.tailFrames > maxTrackFreezeFrames) {
+                issue(result, freezePath, "invalid_freeze_frame_range", "freeze frames must be positive, bounded, and non-overflowing");
+            }
+            if (track.kind != TrackKind::audio && track.kind != TrackKind::instrument) {
+                issue(result, freezePath, "invalid_freeze_track", "only audio or instrument tracks can have a PRE-fader freeze");
+            }
         }
         checkExtensions(result, track.extensions, path + ".$extensions");
     }
@@ -441,6 +639,23 @@ ValidationResult validate(const Project& project) {
         if (asset.channels && !asset.sampleRate) issue(result, path + ".sampleRate", "invalid_asset_metadata", "assets with channels must specify a sample rate");
         checkExtensions(result, asset.extensions, path + ".$extensions");
     }
+    for (std::size_t i = 0; i < project.tracks.size(); ++i) {
+        const auto& track = project.tracks[i];
+        if (!track.preFaderFreeze) continue;
+        const auto& freeze = *track.preFaderFreeze;
+        const std::string freezePath = "tracks[" + std::to_string(i) + "].preFaderFreeze";
+        const auto asset = std::find_if(project.assets.begin(), project.assets.end(),
+            [&](const Asset& value) { return value.id == freeze.assetId; });
+        if (asset == project.assets.end()) {
+            issue(result, freezePath + ".assetId", "missing_freeze_asset", "freeze binding references a missing managed asset");
+        } else if (freeze.tailFrames <= std::numeric_limits<std::uint64_t>::max() - freeze.programEndFrame) {
+            const auto frames = freeze.programEndFrame + freeze.tailFrames;
+            if (asset->contentHash != freeze.contentHash || asset->sampleRate != freeze.sampleRate ||
+                asset->channels != 2 || asset->frames != frames) {
+                issue(result, freezePath, "freeze_asset_mismatch", "freeze asset hash, rate, stereo layout, or frame count does not match its binding");
+            }
+        }
+    }
 
     // References can be validated after all declarations have been collected.
     for (std::size_t i = 0; i < project.tracks.size(); ++i) {
@@ -453,6 +668,8 @@ ValidationResult validate(const Project& project) {
             if (!trackIds.contains(send.targetTrackId)) issue(result, path + ".sends[" + std::to_string(j) + "].targetTrackId", "missing_track", "send target track does not exist");
         }
     }
+    std::size_t totalMaskGroups = 0;
+    std::size_t totalMaskWindows = 0;
     for (std::size_t i = 0; i < project.clips.size(); ++i) {
         const auto& clip = project.clips[i];
         const std::string path = "clips[" + std::to_string(i) + "]";
@@ -472,6 +689,34 @@ ValidationResult validate(const Project& project) {
             if (asset != project.assets.end() && asset->frames > 0 &&
                 (clip.sourceStartFrame > asset->frames || clip.sourceEndFrame > asset->frames)) {
                 issue(result, path + ".sourceStartFrame", "source_range_out_of_asset", "clip source frame range exceeds its asset");
+            }
+        }
+        if (!clip.playbackMask.empty()) {
+            if (hasPattern || !hasAsset) {
+                issue(result, path + ".playbackMask", "invalid_masked_clip_source", "playback masks require an audio asset clip");
+            }
+            if (clip.playbackMask.size() > maxPlaybackMaskGroupsPerClip ||
+                clip.playbackMask.size() > maxPlaybackMaskGroupsPerProject - totalMaskGroups) {
+                issue(result, path + ".playbackMask", "too_many_mask_groups", "playback-mask group count exceeds the supported limit");
+            } else {
+                totalMaskGroups += clip.playbackMask.size();
+            }
+            std::size_t clipMaskWindows = 0;
+            for (std::size_t j = 0; j < clip.playbackMask.size(); ++j) {
+                const auto& mask = clip.playbackMask[j];
+                const std::string maskPath = path + ".playbackMask[" + std::to_string(j) + "]";
+                if (mask.windows.size() > maxPlaybackMaskWindowsPerClip - clipMaskWindows ||
+                    mask.windows.size() > maxPlaybackMaskWindowsPerProject - totalMaskWindows) {
+                    issue(result, maskPath + ".windows", "too_many_mask_windows", "playback-mask window count exceeds the supported limit");
+                } else {
+                    clipMaskWindows += mask.windows.size();
+                    totalMaskWindows += mask.windows.size();
+                }
+                try {
+                    validateClipPlaybackMask(mask);
+                } catch (const std::exception& error) {
+                    issue(result, maskPath, "invalid_playback_mask", error.what());
+                }
             }
         }
         if (!validClipTimebase(clip.timebase)) issue(result, path + ".timebase", "invalid_timebase", "clip timebase is not a supported enum value");

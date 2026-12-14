@@ -28,6 +28,8 @@ add_executable(divisi
     app/desktop/review_controller.hpp
     app/desktop/audio_workspace.cpp
     app/desktop/audio_workspace.hpp
+    app/desktop/freeze_workspace.cpp
+    app/desktop/freeze_workspace.hpp
 )
 set_target_properties(divisi PROPERTIES AUTOMOC ON)
 target_link_libraries(divisi PRIVATE
@@ -103,6 +105,8 @@ qt_add_resources(divisi studio_surface
         app/desktop/qml/SynthPanel.qml
         app/desktop/qml/SynthPlot.qml
         app/desktop/qml/SynthWavetable.qml
+        app/desktop/qml/FreezeDialog.qml
+        app/desktop/qml/LatencyControl.qml
         app/desktop/qml/TempoMapEditor.qml
         app/desktop/qml/TrackHeaders.qml
         app/desktop/qml/Transport.qml

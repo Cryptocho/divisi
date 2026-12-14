@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstddef>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -25,6 +26,8 @@ struct EngineConfig {
 /// Immutable decoded PCM supplied by Media. The caller retains `samples` until
 /// every Engine compiled with this view has been destroyed. Samples are Stereo
 /// frames (AoS), and are never copied or modified by the engine.
+/// Managed bytes must be hash-verified by the repository before decoding.
+/// Engine validates freeze metadata/dependencies and the decoded view shape.
 struct AudioAssetView {
     std::string_view assetId;
     const Stereo* samples{};
@@ -45,6 +48,24 @@ struct EngineCompileOptions {
     /// during compile; an unsupported requested source makes compilation fail.
     /// Predeclared probes start unsubscribed and capture only after subscribe_probe().
     std::span<const std::string_view> probeSources{};
+    /// Pure live instance. Do not admit arrangement samples during preparation.
+    bool monitorOnly{};
+    /// Worker-only alternative for a crop ending inside a frozen program,
+    /// a carry loop, source-only probes or different sample rate/seed. Verify
+    /// bindings, but execute the original graph instead of frozen PCM.
+    bool renderOriginalSources{};
+};
+
+/// Quiescent-owner inspection only. Counts include worker preroll and are
+/// cumulative over this engine's lifetime. Events count actual dispatches
+/// (there may be multiple instrument phases for one scheduled event).
+struct EngineTrackExecutionStats {
+    bool frozen{};
+    std::uint32_t activeDevices{};
+    std::uint64_t deviceCalls{};
+    std::uint64_t clipReads{};
+    std::uint64_t frozenReads{};
+    std::uint64_t dispatchedEvents{};
 };
 
 enum class LoopMode : std::uint8_t {
@@ -129,6 +150,9 @@ struct EngineGraphLifecycleSnapshot {
     std::uint64_t liveGraphs{};
     std::uint64_t totalCreated{};
     std::uint64_t totalDestroyed{};
+    /// Process-wide PDC reservation, including in-progress workers and retained
+    /// restart snapshots. Excludes baseline graph, tap block and asset storage.
+    std::uint64_t reservedPdcHistoryBytes{};
 };
 
 enum class PerformanceEventKind : std::uint8_t {
@@ -228,6 +252,7 @@ struct EnginePerformanceStateMetadata {
     std::vector<TempoPoint> tempoMap;
     std::vector<TimeSignaturePoint> timeSignatureMap;
     std::vector<EnginePerformanceStateDeviceMetadata> devices; // Runtime device order.
+    std::uint32_t latencyFrames{};
 };
 
 /// Compiled, isolated execution state. Construction/compile, seek and graph
@@ -257,21 +282,39 @@ public:
     /// Events must have frameOffset < frames; invalid/oversized blocks are rejected intact.
     [[nodiscard]] bool render(float* left, float* right, std::uint32_t frames,
                               std::span<const PerformanceEvent> events) noexcept;
-    /// Render current voices/effects without dispatching scheduled events or advancing
-    /// arrangement time. This Engine instance renders every active voice it contains:
-    /// use a separately compiled instance, never passed to render(), for live-only
-    /// paused monitoring. After stop(true), call this on the arrangement instance to
-    /// render its intentional released-voice/effect tails.
+    /// Render voices/effects without admitting new arrangement events. For
+    /// live-only paused monitoring use a separate monitorOnly instance; it
+    /// never advances arrangement time. On the arrangement instance after
+    /// stop(true), this also drains previously admitted frames (see stop).
     [[nodiscard]] bool render_monitor(float* left, float* right, std::uint32_t frames,
                                       std::span<const PerformanceEvent> events = {}) noexcept;
+    /// Worker only: resets to frame zero and primes arrangement playback.
     [[nodiscard]] bool reset() noexcept;
+    /// Worker only. Reconstruct from zero and prime the processing pipeline.
+    /// No arrangement input at or beyond exclusiveEnd is admitted, even during
+    /// prefill. The first sample returned by render() belongs to startFrame.
+    /// A finite end and a loop are mutually exclusive. reset() clears the end.
+    /// A fence inside a frozen program needs renderOriginalSources at compile.
+    [[nodiscard]] bool prepare_playback(
+        std::uint64_t startFrame, std::optional<std::uint64_t> exclusiveEnd = std::nullopt) noexcept;
     /// Exact state reconstruction from frame zero; may be expensive for distant seeks.
     [[nodiscard]] bool seek(std::uint64_t absoluteFrame) noexcept;
     /// Control-thread operation: prepares an exact checkpoint off-callback.
+    /// Both loop operations preserve queued controls. A switch requiring
+    /// re-preroll after live input returns false without changing the graph;
+    /// stop/reset or explicitly seek to discard that input before retrying.
+    /// Frozen PCM cannot reconstruct carry or pre-program-end loops; use
+    /// renderOriginalSources for those configurations.
     [[nodiscard]] bool set_loop(LoopRegion loop) noexcept;
-    /// Stop scheduling notes/clips and release voices; effects may tail if true.
+    /// False discards pending audio immediately. True drains the admitted
+    /// arrangement horizon before tails: L frames, or min(L, end-position)
+    /// for a fenced render. Only those frames advance frame_position(); if
+    /// already at the fence, the very next sample belongs to the tail.
+    /// An early live stop never reads future frozen program material. Only
+    /// tracks already in their verified tail continue from the frozen asset.
     void stop(bool preserveEffectTails = true) noexcept;
-    void clear_loop() noexcept;
+    /// Worker only: may need to reconstruct an already wrapped pipeline.
+    bool clear_loop() noexcept;
 
     /// Timeline frame (wraps at loop boundaries); exact project sample position.
     [[nodiscard]] std::uint64_t frame_position() const noexcept;
@@ -279,10 +322,17 @@ public:
     [[nodiscard]] std::uint64_t monotonic_frame_position() const noexcept;
     [[nodiscard]] std::uint32_t sample_rate() const noexcept;
     [[nodiscard]] std::uint32_t max_frames() const noexcept;
+    /// Intrinsic graph latency, excluding device I/O. Public PCM, taps, probes
+    /// and clocks already compensate for this. New live input is heard L frames later.
+    [[nodiscard]] std::uint32_t latency_frames() const noexcept;
     /// Map a rational quarter-note position through the compiled tempo map.
     [[nodiscard]] std::uint64_t frame_at(const MusicalTime& time) const;
     /// Resolve stable track ID to an instance-local handle off the audio callback.
     [[nodiscard]] TrackHandle find_track(std::string_view trackId) const noexcept;
+    [[nodiscard]] EngineTrackExecutionStats track_execution_stats(TrackHandle track) const noexcept;
+    /// Immutable graph routing check for Live. Frozen dependency tracks cannot
+    /// accept live MIDI without invalidating the precomputed source context.
+    [[nodiscard]] bool accepts_live_performance(TrackHandle track) const noexcept;
     /// Release high-bit live-performance voices, sustain, and channel controls on this track.
     /// Call at a graph-adoption boundary; does not render or advance either clock.
     [[nodiscard]] bool release_live_performance_for_track(TrackHandle track) noexcept;
@@ -321,6 +371,8 @@ public:
     /// Queue a sample-timed live change in monotonic output-frame time. Single
     /// producer / render consumer; arbitrary timestamps are sorted in a fixed
     /// capacity pending buffer so far-future events do not block earlier controls.
+    /// A target already inside the device's processing horizon takes effect
+    /// at its earliest causal output frame, never on previously processed PCM.
     [[nodiscard]] bool enqueue_parameter(ParameterHandle handle, std::uint64_t frame,
                                          double value) noexcept;
     /// Clear a live gesture override at a monotonic output frame; automation resumes
@@ -345,7 +397,11 @@ public:
     /// Tap aliases: track ID = post-fader; `<trackId>/dry` = before first FX;
     /// `<trackId>/pre` = post-chain/pre-fader; device ID = post-device;
     /// `<deviceId>/dry` = device input; `master` = master post-fader.
+    /// `master` wins over a same-named track. `<trackId>/post` explicitly
+    /// addresses the track itself, including the ordinary track `master`.
     [[nodiscard]] TapHandle find_tap(std::string_view nodeId) const noexcept;
+    /// Cumulative delay at this tap, before the final alignment to latency_frames().
+    [[nodiscard]] std::uint32_t tap_latency(TapHandle handle) const noexcept;
     [[nodiscard]] std::span<const Stereo> tap_buffer(TapHandle handle) const noexcept;
 
     /// Internal sample probes. Predeclare source IDs in compile options; unsupported

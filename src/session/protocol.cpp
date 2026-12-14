@@ -715,7 +715,8 @@ void addModulationTargets(ModulationTargetMap& targets,
     bool hasMore = false;
     if (object == "summary") {
         data = {
-            {"id", project.id}, {"name", project.name}, {"schema_version", project.schemaVersion},
+            {"id", project.id}, {"name", project.name},
+            {"schema_version", snapshotSchemaVersion(project)},
             {"sample_rate", project.sampleRate}, {"revision", project.revisionId},
             {"tracks", project.tracks.size()}, {"devices", project.devices.size()},
             {"patterns", project.patterns.size()}, {"clips", project.clips.size()},
@@ -1104,6 +1105,7 @@ template <class ImplType>
         {"requested_frames", status.requestedFrames},
         {"captured_frames", status.capturedFrames}, {"lost_frames", status.lostFrames},
         {"dropped_frames", status.droppedFrames}, {"truncated", status.truncated},
+        {"delay_compensation_frames", status.delayCompensationFrames},
         {"end_reason", tapEndReasonName(status.endReason)},
         {"active_overrides", std::move(overrides)}, {"samples", std::move(samples)},
         {"active_overrides_truncated", overridesTruncated},
@@ -1141,6 +1143,8 @@ template <class ImplType>
         {"project_id", context.graph.activeProjectId},
         {"branch", context.graph.activeBranch},
         {"revision", context.graph.activeRevision},
+        {"delay_compensation_frames", context.graph.delayCompensationFrames},
+        {"rendering_original_sources", context.graph.renderingOriginalSources},
         {"transport", {{"state", transportName},
                        {"timeline_frame", context.transport.timelineFrame},
                        {"monotonic_frame", context.transport.monotonicFrame},
@@ -1925,6 +1929,12 @@ nlohmann::json Session::Impl::dispatch(const nlohmann::json& request,
             if (const auto conflict = timelineLeaseConflict(branch, before, candidate)) {
                 domainFault("HUMAN_OVERRIDE", *conflict,
                             {{"branch", branch}, {"base_revision", baseRevision}});
+            }
+            if (const auto frozen = frozenSourceMutationConflict(before, candidate)) {
+                domainFault("FROZEN_SOURCE_LOCKED",
+                            "track " + *frozen +
+                                " has a pre-fader freeze; explicitly unfreeze it before changing its source closure",
+                            {{"branch", branch}, {"base_revision", baseRevision}, {"track_id", *frozen}});
             }
             if (const auto compileError = compile(candidate)) {
                 const bool unresolved =

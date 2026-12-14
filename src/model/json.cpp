@@ -60,6 +60,16 @@ void requireArray(const Json& value, std::string_view path) {
     if (!value.is_array()) typeError(path, "array");
 }
 
+void rejectUnknownProperties(const Json& object, std::initializer_list<std::string_view> allowed,
+                             std::string_view path) {
+    requireObject(object, path);
+    for (auto it = object.begin(); it != object.end(); ++it) {
+        if (std::find(allowed.begin(), allowed.end(), it.key()) == allowed.end()) {
+            throw ModelError("invalid project JSON at " + std::string(path) +
+                             ": unknown reserved child property '" + it.key() + "'");
+        }
+    }
+}
 JsonExtensions readExtensions(const Json& object, std::initializer_list<std::string_view> known,
                               std::string_view path) {
     requireObject(object, path);
@@ -119,6 +129,116 @@ std::uint64_t exactUnsignedInteger(const Json& value, std::uint64_t maximum, std
     if (number > maximum)
         throw ModelError("invalid project JSON at " + std::string(path) + ": integer is outside the supported range");
     return number;
+}
+
+std::uint64_t requiredUnsigned(const Json& object, const char* key, std::uint64_t maximum,
+                               std::string_view path) {
+    return exactUnsignedInteger(required<Json>(object, key, path), maximum, std::string(path) + "." + key);
+}
+
+std::uint64_t withDefaultUnsigned(const Json& object, const char* key, std::uint64_t fallback,
+                                 std::uint64_t maximum, std::string_view path) {
+    if (!object.is_object() || !object.contains(key)) return fallback;
+    return exactUnsignedInteger(object.at(key), maximum, std::string(path) + "." + key);
+}
+Json toJson(const PlaybackWindow& value) {
+    return Json{{"end_frame", value.endFrame}, {"start_frame", value.startFrame}};
+}
+
+PlaybackWindow readPlaybackWindow(const Json& value, std::string_view path) {
+    rejectUnknownProperties(value, {"start_frame", "end_frame"}, path);
+    return {
+        exactUnsignedInteger(required<Json>(value, "start_frame", path),
+                            std::numeric_limits<std::uint64_t>::max(), std::string(path) + ".start_frame"),
+        exactUnsignedInteger(required<Json>(value, "end_frame", path),
+                            std::numeric_limits<std::uint64_t>::max(), std::string(path) + ".end_frame")
+    };
+}
+
+Json toJson(const ClipPlaybackMask& value) {
+    Json windows = Json::array();
+    for (const auto& window : value.windows) windows.push_back(toJson(window));
+    Json out{{"sample_rate", value.sampleRate}, {"schema_version", value.schemaVersion},
+             {"take_id", value.takeId}, {"windows", std::move(windows)}};
+    if (value.anchorFrame) out["anchor_frame"] = *value.anchorFrame;
+    else out["anchor_seconds"] = value.anchorSeconds;
+    return out;
+}
+
+ClipPlaybackMask readClipPlaybackMask(const Json& value, std::string_view path) {
+    rejectUnknownProperties(value,
+        {"schema_version", "take_id", "sample_rate", "anchor_frame", "anchor_seconds", "windows"}, path);
+    ClipPlaybackMask result;
+    result.schemaVersion = static_cast<std::uint32_t>(exactUnsignedInteger(
+        required<Json>(value, "schema_version", path), 1, std::string(path) + ".schema_version"));
+    result.takeId = required<std::string>(value, "take_id", path);
+    result.sampleRate = static_cast<std::uint32_t>(exactUnsignedInteger(
+        required<Json>(value, "sample_rate", path), 768000, std::string(path) + ".sample_rate"));
+    const bool hasFrame = value.contains("anchor_frame");
+    const bool hasSeconds = value.contains("anchor_seconds");
+    if (hasFrame == hasSeconds) {
+        throw ModelError("invalid project JSON at " + std::string(path) + ": exactly one anchor form is required");
+    }
+    if (hasFrame) {
+        result.anchorFrame = exactUnsignedInteger(value.at("anchor_frame"),
+            std::numeric_limits<std::uint64_t>::max(), std::string(path) + ".anchor_frame");
+    } else {
+        result.anchorSeconds = required<std::string>(value, "anchor_seconds", path);
+    }
+    const auto& windows = required<Json>(value, "windows", path);
+    requireArray(windows, std::string(path) + ".windows");
+    if (windows.empty() || windows.size() > maxPlaybackMaskWindowsPerClip) {
+        throw ModelError("invalid project JSON at " + std::string(path) + ".windows: window count exceeds limit or is empty");
+    }
+    result.windows.reserve(windows.size());
+    for (std::size_t i = 0; i < windows.size(); ++i) {
+        result.windows.push_back(readPlaybackWindow(
+            windows[i], std::string(path) + ".windows[" + std::to_string(i) + "]"));
+    }
+    try {
+        validateClipPlaybackMask(result);
+    } catch (const std::exception& error) {
+        throw ModelError("invalid project JSON at " + std::string(path) + ": " + error.what());
+    }
+    return result;
+}
+
+Json toJson(const TrackFreeze& value) {
+    return Json{{"algorithm_version", value.algorithmVersion}, {"asset_id", value.assetId},
+                {"content_hash", value.contentHash}, {"dependency_hash", value.dependencyHash},
+                {"program_end_frame", value.programEndFrame}, {"sample_rate", value.sampleRate},
+                {"schema_version", value.schemaVersion}, {"seed", value.seed},
+                {"source_revision", value.sourceRevision}, {"tail_frames", value.tailFrames},
+                {"tail_truncated", value.tailTruncated}};
+}
+
+TrackFreeze readTrackFreeze(const Json& value, std::string_view path) {
+    rejectUnknownProperties(value,
+        {"schema_version", "algorithm_version", "asset_id", "content_hash", "source_revision",
+         "dependency_hash", "sample_rate", "seed", "program_end_frame", "tail_frames", "tail_truncated"},
+        path);
+    TrackFreeze result;
+    result.schemaVersion = static_cast<std::uint32_t>(exactUnsignedInteger(
+        required<Json>(value, "schema_version", path), 1, std::string(path) + ".schema_version"));
+    result.algorithmVersion = static_cast<std::uint32_t>(exactUnsignedInteger(
+        required<Json>(value, "algorithm_version", path), std::numeric_limits<std::uint32_t>::max(),
+        std::string(path) + ".algorithm_version"));
+    result.assetId = required<Id>(value, "asset_id", path);
+    result.contentHash = required<std::string>(value, "content_hash", path);
+    result.sourceRevision = required<std::string>(value, "source_revision", path);
+    result.dependencyHash = required<std::string>(value, "dependency_hash", path);
+    result.sampleRate = static_cast<std::uint32_t>(exactUnsignedInteger(
+        required<Json>(value, "sample_rate", path), 768000, std::string(path) + ".sample_rate"));
+    result.seed = exactUnsignedInteger(required<Json>(value, "seed", path),
+        std::numeric_limits<std::uint64_t>::max(), std::string(path) + ".seed");
+    result.programEndFrame = exactUnsignedInteger(required<Json>(value, "program_end_frame", path),
+        std::numeric_limits<std::uint64_t>::max(), std::string(path) + ".program_end_frame");
+    result.tailFrames = exactUnsignedInteger(required<Json>(value, "tail_frames", path),
+        std::numeric_limits<std::uint64_t>::max(), std::string(path) + ".tail_frames");
+    const auto& truncated = required<Json>(value, "tail_truncated", path);
+    if (!truncated.is_boolean()) typeError(std::string(path) + ".tail_truncated", "boolean");
+    result.tailTruncated = truncated.get<bool>();
+    return result;
 }
 MusicalTime readMusicalTime(const Json& value, std::string_view path, bool strictIntegers = false) {
     requireObject(value, path);
@@ -193,8 +313,8 @@ TimeSignaturePoint readTimeSignaturePoint(const Json& value, std::string_view pa
     requireObject(value, path);
     TimeSignaturePoint result;
     result.at = readMusicalTime(required<Json>(value, "at", path), std::string(path) + ".at");
-    result.numerator = required<std::uint16_t>(value, "numerator", path);
-    result.denominator = required<std::uint16_t>(value, "denominator", path);
+    result.numerator = static_cast<std::uint16_t>(requiredUnsigned(value, "numerator", 65535, path));
+    result.denominator = static_cast<std::uint16_t>(requiredUnsigned(value, "denominator", 65535, path));
     result.extensions = readExtensions(value, {"at", "numerator", "denominator"}, path);
     return result;
 }
@@ -225,6 +345,8 @@ Json toJson(const Track& value) {
              {"name", value.name}, {"order", value.order}, {"output_id", value.outputId},
              {"pan", value.pan}, {"sends", std::move(sends)}, {"solo", value.solo},
              {"color", value.color ? Json(*value.color) : Json(nullptr)}};
+    rejectExtensionCollision(value.extensions, "pre_fader_freeze");
+    if (value.preFaderFreeze) out["pre_fader_freeze"] = toJson(*value.preFaderFreeze);
     mergeExtensions(out, value.extensions);
     return out;
 }
@@ -251,7 +373,10 @@ Track readTrack(const Json& value, std::string_view path) {
         requireArray(value.at("sends"), std::string(path) + ".sends");
         for (std::size_t i = 0; i < value.at("sends").size(); ++i) result.sends.push_back(readSend(value.at("sends")[i], std::string(path) + ".sends[" + std::to_string(i) + "]"));
     }
-    result.extensions = readExtensions(value, {"id", "name", "kind", "order", "enabled", "muted", "solo", "output_id", "device_ids", "sends", "fader_db", "pan", "color"}, path);
+    if (value.contains("pre_fader_freeze")) {
+        result.preFaderFreeze = readTrackFreeze(value.at("pre_fader_freeze"), std::string(path) + ".pre_fader_freeze");
+    }
+    result.extensions = readExtensions(value, {"id", "name", "kind", "order", "enabled", "muted", "solo", "output_id", "device_ids", "sends", "fader_db", "pan", "color", "pre_fader_freeze"}, path);
     return result;
 }
 Json toJson(const SamplePad& value) {
@@ -271,23 +396,23 @@ SamplePad readSamplePad(const Json& value, std::string_view path) {
     requireObject(value, path);
     SamplePad result;
     result.id = required<Id>(value, "id", path);
-    const auto key = required<unsigned int>(value, "key", path);
-    const auto rootKey = required<unsigned int>(value, "root_key", path);
+    const auto key = requiredUnsigned(value, "key", 127, path);
+    const auto rootKey = requiredUnsigned(value, "root_key", 127, path);
     if (key > std::numeric_limits<std::uint8_t>::max() || rootKey > std::numeric_limits<std::uint8_t>::max()) {
         throw ModelError("invalid MIDI key at " + std::string(path));
     }
     result.key = static_cast<std::uint8_t>(key);
     result.rootKey = static_cast<std::uint8_t>(rootKey);
     result.assetId = required<Id>(value, "asset_id", path);
-    result.startFrame = required<std::uint64_t>(value, "start_frame", path);
-    result.endFrame = required<std::uint64_t>(value, "end_frame", path);
+    result.startFrame = requiredUnsigned(value, "start_frame", std::numeric_limits<std::uint64_t>::max(), path);
+    result.endFrame = requiredUnsigned(value, "end_frame", std::numeric_limits<std::uint64_t>::max(), path);
     result.tuningCents = withDefault<double>(value, "tuning_cents", 0.0, path);
     result.gain = withDefault<double>(value, "gain", 1.0, path);
-    result.loopStartFrame = withDefault<std::uint64_t>(value, "loop_start_frame", 0, path);
-    result.loopEndFrame = withDefault<std::uint64_t>(value, "loop_end_frame", 0, path);
+    result.loopStartFrame = withDefaultUnsigned(value, "loop_start_frame", 0, std::numeric_limits<std::uint64_t>::max(), path);
+    result.loopEndFrame = withDefaultUnsigned(value, "loop_end_frame", 0, std::numeric_limits<std::uint64_t>::max(), path);
     result.loop = withDefault<bool>(value, "loop", false, path);
-    result.fadeInFrames = withDefault<std::uint64_t>(value, "fade_in_frames", 0, path);
-    result.fadeOutFrames = withDefault<std::uint64_t>(value, "fade_out_frames", 0, path);
+    result.fadeInFrames = withDefaultUnsigned(value, "fade_in_frames", 0, std::numeric_limits<std::uint64_t>::max(), path);
+    result.fadeOutFrames = withDefaultUnsigned(value, "fade_out_frames", 0, std::numeric_limits<std::uint64_t>::max(), path);
     result.attackMs = withDefault<double>(value, "attack_ms", 0.0, path);
     result.decayMs = withDefault<double>(value, "decay_ms", 0.0, path);
     result.sustain = withDefault<double>(value, "sustain", 1.0, path);
@@ -318,8 +443,8 @@ Device readDevice(const Json& value, std::string_view path) {
     Device result;
     result.id = required<Id>(value, "id", path);
     result.kind = required<std::string>(value, "kind", path);
-    result.algorithmVersion = withDefault<std::uint32_t>(value, "algorithm_version", 1, path);
-    result.seed = withDefault<std::uint64_t>(value, "seed", 0, path);
+    result.algorithmVersion = static_cast<std::uint32_t>(withDefaultUnsigned(value, "algorithm_version", 1, std::numeric_limits<std::uint32_t>::max(), path));
+    result.seed = withDefaultUnsigned(value, "seed", 0, std::numeric_limits<std::uint64_t>::max(), path);
     if (value.contains("parameters")) result.parameters = required<std::map<std::string, double, std::less<>>>(value, "parameters", path);
     if (value.contains("asset_ids")) result.assetIds = required<std::vector<Id>>(value, "asset_ids", path);
     result.sidechainTrackId = withDefault<Id>(value, "sidechain_track_id", {}, path);
@@ -342,7 +467,7 @@ NamedOutput readOutput(const Json& value, std::string_view path) {
     NamedOutput result;
     result.id = required<Id>(value, "id", path);
     result.name = required<std::string>(value, "name", path);
-    result.channels = withDefault<std::uint16_t>(value, "channels", 2, path);
+    result.channels = static_cast<std::uint16_t>(withDefaultUnsigned(value, "channels", 2, 65535, path));
     result.extensions = readExtensions(value, {"id", "name", "channels"}, path);
     return result;
 }
@@ -433,14 +558,14 @@ Note readNote(const Json& value, std::string_view path) {
     result.id = required<Id>(value, "id", path);
     result.start = readMusicalTime(required<Json>(value, "start", path), std::string(path) + ".start");
     result.length = readMusicalTime(required<Json>(value, "length", path), std::string(path) + ".length");
-    const auto pitch = required<unsigned int>(value, "pitch", path);
+    const auto pitch = requiredUnsigned(value, "pitch", 127, path);
     if (pitch > std::numeric_limits<std::uint8_t>::max()) throw ModelError("invalid MIDI pitch at " + std::string(path));
     result.pitch = static_cast<std::uint8_t>(pitch);
     result.cents = withDefault<double>(value, "cents", 0.0, path);
     result.velocity = required<double>(value, "velocity", path);
     result.pitchExpression = readExpressionArray(value, "pitch_expression", path);
     result.pressureExpression = readExpressionArray(value, "pressure_expression", path);
-    const auto channel = withDefault<unsigned int>(value, "channel", 0U, path);
+    const auto channel = withDefaultUnsigned(value, "channel", 0, 15, path);
     if (channel > std::numeric_limits<std::uint8_t>::max()) throw ModelError("invalid MIDI channel at " + std::string(path));
     result.channel = static_cast<std::uint8_t>(channel);
     result.timbreExpression = readExpressionArray(value, "timbre_expression", path);
@@ -483,6 +608,12 @@ Json toJson(const Clip& value) {
              {"source_offset", musicalTimeJson(value.sourceOffset)}, {"source_start_frame", value.sourceStartFrame},
              {"start", musicalTimeJson(value.start)}, {"timebase", timebaseName(value.timebase)},
              {"track_id", value.trackId}, {"transpose", value.transpose}};
+    rejectExtensionCollision(value.extensions, "playback_mask");
+    if (!value.playbackMask.empty()) {
+        Json groups = Json::array();
+        for (const auto& group : value.playbackMask) groups.push_back(toJson(group));
+        out["playback_mask"] = std::move(groups);
+    }
     mergeExtensions(out, value.extensions);
     return out;
 }
@@ -497,15 +628,31 @@ Clip readClip(const Json& value, std::string_view path) {
     catch (const std::exception& error) { throw ModelError(error.what()); }
     result.patternId = withDefault<Id>(value, "pattern_id", {}, path);
     result.assetId = withDefault<Id>(value, "asset_id", {}, path);
-    result.sourceStartFrame = withDefault<std::uint64_t>(value, "source_start_frame", 0, path);
-    result.sourceEndFrame = withDefault<std::uint64_t>(value, "source_end_frame", 0, path);
+    result.sourceStartFrame = withDefaultUnsigned(value, "source_start_frame", 0,
+        std::numeric_limits<std::uint64_t>::max(), path);
+    result.sourceEndFrame = withDefaultUnsigned(value, "source_end_frame", 0,
+        std::numeric_limits<std::uint64_t>::max(), path);
     result.loop = withDefault<bool>(value, "loop", false, path);
     result.transpose = withDefault<std::int32_t>(value, "transpose", 0, path);
     result.gain = withDefault<double>(value, "gain", 1.0, path);
     result.sourceOffset = value.contains("source_offset") ? readMusicalTime(value.at("source_offset"), std::string(path) + ".source_offset") : MusicalTime{};
-    result.absoluteFrameAnchor = withDefault<std::uint64_t>(value, "absolute_frame_anchor", 0, path);
-    result.absoluteDurationFrames = withDefault<std::uint64_t>(value, "absolute_duration_frames", 0, path);
-    result.extensions = readExtensions(value, {"id", "track_id", "start", "length", "timebase", "pattern_id", "asset_id", "source_start_frame", "source_end_frame", "loop", "transpose", "gain", "source_offset", "absolute_frame_anchor", "absolute_duration_frames"}, path);
+    result.absoluteFrameAnchor = withDefaultUnsigned(value, "absolute_frame_anchor", 0,
+        std::numeric_limits<std::uint64_t>::max(), path);
+    result.absoluteDurationFrames = withDefaultUnsigned(value, "absolute_duration_frames", 0,
+        std::numeric_limits<std::uint64_t>::max(), path);
+    if (value.contains("playback_mask")) {
+        const auto& groups = value.at("playback_mask");
+        requireArray(groups, std::string(path) + ".playback_mask");
+        if (groups.empty() || groups.size() > maxPlaybackMaskGroupsPerClip) {
+            throw ModelError("invalid project JSON at " + std::string(path) + ".playback_mask: group count exceeds limit or is empty");
+        }
+        result.playbackMask.reserve(groups.size());
+        for (std::size_t i = 0; i < groups.size(); ++i) {
+            result.playbackMask.push_back(readClipPlaybackMask(
+                groups[i], std::string(path) + ".playback_mask[" + std::to_string(i) + "]"));
+        }
+    }
+    result.extensions = readExtensions(value, {"id", "track_id", "start", "length", "timebase", "pattern_id", "asset_id", "source_start_frame", "source_end_frame", "loop", "transpose", "gain", "source_offset", "absolute_frame_anchor", "absolute_duration_frames", "playback_mask"}, path);
     return result;
 }
 
@@ -586,9 +733,9 @@ Asset readAsset(const Json& value, std::string_view path) {
     result.contentHash = withDefault<std::string>(value, "content_hash", {}, path);
     result.mediaType = withDefault<std::string>(value, "media_type", {}, path);
     result.uri = withDefault<std::string>(value, "uri", {}, path);
-    result.sampleRate = withDefault<std::uint32_t>(value, "sample_rate", 0, path);
-    result.channels = withDefault<std::uint16_t>(value, "channels", 0, path);
-    result.frames = withDefault<std::uint64_t>(value, "frames", 0, path);
+    result.sampleRate = static_cast<std::uint32_t>(withDefaultUnsigned(value, "sample_rate", 0, std::numeric_limits<std::uint32_t>::max(), path));
+    result.channels = static_cast<std::uint16_t>(withDefaultUnsigned(value, "channels", 0, 65535, path));
+    result.frames = withDefaultUnsigned(value, "frames", 0, std::numeric_limits<std::uint64_t>::max(), path);
     result.extensions = readExtensions(value, {"id", "content_hash", "media_type", "uri", "sample_rate", "channels", "frames"}, path);
     return result;
 }
@@ -625,7 +772,7 @@ nlohmann::json toJson(const Project& project) {
              {"devices", std::move(devices)}, {"id", project.id}, {"modulations", std::move(modulations)},
              {"name", project.name}, {"outputs", std::move(outputs)}, {"parent_revision_id", project.parentRevisionId},
              {"patterns", std::move(patterns)}, {"revision_id", project.revisionId}, {"sample_rate", project.sampleRate},
-             {"schema_version", project.schemaVersion}, {"tempo_map", std::move(tempo)},
+             {"schema_version", snapshotSchemaVersion(project)}, {"tempo_map", std::move(tempo)},
              {"time_signature_map", std::move(meter)}, {"tracks", std::move(tracks)}};
     mergeExtensions(out, project.extensions);
     return out;
@@ -637,8 +784,14 @@ Project fromJson(const nlohmann::json& json) {
         Project result;
         result.id = required<Id>(json, "id", "$");
         result.name = withDefault<std::string>(json, "name", {}, "$");
-        result.schemaVersion = required<std::uint32_t>(json, "schema_version", "$");
-        result.sampleRate = withDefault<std::uint32_t>(json, "sample_rate", 48000, "$");
+        const auto onWireSchemaVersion = exactUnsignedInteger(
+            required<Json>(json, "schema_version", "$"), 2, "$.schema_version");
+        if (onWireSchemaVersion != 1 && onWireSchemaVersion != 2) {
+            throw ModelError("unsupported snapshot schema_version");
+        }
+        result.schemaVersion = currentSchemaVersion;
+        result.sampleRate = static_cast<std::uint32_t>(withDefaultUnsigned(
+            json, "sample_rate", 48000, std::numeric_limits<std::uint32_t>::max(), "$"));
         result.revisionId = withDefault<std::string>(json, "revision_id", {}, "$");
         result.parentRevisionId = withDefault<std::string>(json, "parent_revision_id", {}, "$");
         result.tempoMap = readArray<TempoPoint>(json, "tempo_map", "$", readTempoPoint);
@@ -652,6 +805,9 @@ Project fromJson(const nlohmann::json& json) {
         result.modulations = readArray<Modulation>(json, "modulations", "$", readModulation);
         result.assets = readArray<Asset>(json, "assets", "$", readAsset);
         result.extensions = readExtensions(json, {"id", "name", "schema_version", "sample_rate", "revision_id", "parent_revision_id", "tempo_map", "time_signature_map", "outputs", "tracks", "devices", "patterns", "clips", "automation", "modulations", "assets"}, "$");
+        if (onWireSchemaVersion != snapshotSchemaVersion(result)) {
+            throw ModelError("snapshot schema_version does not match playback-mask/freeze fields");
+        }
         const auto valid = validate(result);
         if (!valid.ok()) {
             const auto& first = valid.issues.front();

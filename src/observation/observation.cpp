@@ -4,6 +4,7 @@
 #include <divisi/observation_views.hpp>
 
 #include <divisi/engine.hpp>
+#include <divisi/freeze.hpp>
 #include <divisi/media.hpp>
 #include <divisi/timeline_clock.hpp>
 
@@ -285,6 +286,62 @@ struct FileDigest {
     }
     return output;
 }
+struct OriginalSourcesChoice {
+    bool required{};
+    std::string reason;
+};
+
+[[nodiscard]] OriginalSourcesChoice chooseOriginalSources(
+    const Project& project, std::uint32_t sampleRate, std::uint64_t renderSeed,
+    std::optional<std::uint64_t> exclusiveEnd, std::string_view forcedReason) {
+    OriginalSourcesChoice choice;
+    choice.required = requiresOriginalFreezeSources(
+        project, sampleRate, renderSeed, exclusiveEnd, !forcedReason.empty());
+    if (!choice.required) return choice;
+
+    const auto appendReason = [&choice](std::string_view reason) {
+        if (reason.empty()) return;
+        if (!choice.reason.empty()) choice.reason.push_back(';');
+        choice.reason.append(reason);
+    };
+    for (const Track& track : project.tracks) {
+        if (!track.preFaderFreeze) continue;
+        const TrackFreeze& binding = *track.preFaderFreeze;
+        if (binding.sampleRate != sampleRate) appendReason("sample_rate_mismatch");
+        if (binding.seed != renderSeed) appendReason("render_seed_mismatch");
+        if (exclusiveEnd && *exclusiveEnd < binding.programEndFrame) {
+            appendReason("finite_end_before_frozen_program_end");
+        }
+    }
+    appendReason(forcedReason);
+    if (choice.reason.empty()) appendReason("frozen_source_render_required");
+    return choice;
+}
+
+[[nodiscard]] bool soloChangesFrozenSourceInputs(
+    const Project& project, std::span<const std::string> soloTrackIds) {
+    for (const Track& track : project.tracks) {
+        if (!track.preFaderFreeze) continue;
+        const FreezeDependencyClosure closure = deriveFreezeDependencyClosure(project, track.id);
+        if (!closure.supported) return !soloTrackIds.empty();
+        for (const std::string& soloTrackId : soloTrackIds) {
+            if (soloTrackId != track.id &&
+                std::find(closure.sourceTrackIds.begin(), closure.sourceTrackIds.end(),
+                          soloTrackId) != closure.sourceTrackIds.end()) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+[[nodiscard]] bool isInternalSourceTap(const Project& project, std::string_view tapId) {
+    if (tapId.ends_with("/dry")) return true;
+    const std::size_t slash = tapId.find('/');
+    const std::string_view nodeId = tapId.substr(0, slash);
+    return std::any_of(project.devices.begin(), project.devices.end(),
+        [nodeId](const Device& device) { return device.id == nodeId; });
+}
 } // namespace
 
 struct IndependentObservationProvider::Impl {
@@ -370,7 +427,11 @@ struct IndependentObservationProvider::Impl {
         std::uint32_t sampleRate{};
         std::uint64_t startFrame{};
         std::uint64_t endFrame{};
+        std::uint32_t delayCompensationFrames{};
+        bool renderingOriginalSources{};
+        std::string originalSourcesReason;
     };
+
 
     struct SignalSelection {
         std::string kind;
@@ -1793,7 +1854,10 @@ struct IndependentObservationProvider::Impl {
 
     [[nodiscard]] Json probeCaptureJson(const ProbeCapture& capture,
                                         std::uint32_t sampleRate, std::uint64_t startFrame,
-                                        std::uint64_t endFrame) const {
+                                        std::uint64_t endFrame,
+                                        std::uint32_t delayCompensationFrames,
+                                        bool renderingOriginalSources,
+                                        std::string_view originalSourcesReason) const {
         Json summary;
         if (capture.kind == ProbeValueKind::stereo) {
             const double divisor = static_cast<double>(std::max<std::uint64_t>(1, capture.count));
@@ -1813,6 +1877,10 @@ struct IndependentObservationProvider::Impl {
                     {"sample_rate", sampleRate}, {"frame_start", startFrame}, {"frame_end", endFrame},
                     {"frame_count", capture.count}, {"dropped_frames", capture.droppedFrames},
                     {"gain_applied", false}, {"summary", std::move(summary)}};
+        result["delay_compensation_frames"] = delayCompensationFrames;
+        result["rendering_original_sources"] = renderingOriginalSources;
+        result["original_sources_reason"] = originalSourcesReason.empty()
+            ? Json(nullptr) : Json(originalSourcesReason);
         if (!capture.preview.empty()) {
             Json preview = Json::array();
             for (const auto& sample : capture.preview) {
@@ -1832,8 +1900,12 @@ struct IndependentObservationProvider::Impl {
                                   {"monotonic_frame", sample.monotonicFrame}, {"value", sample.value}});
             }
             probes.push_back({{"probe_id", capture.id}, {"unit", "normalized"},
-                              {"algorithm_version", "graph-probe-v1"}, {"points", std::move(points)},
-                              {"gain_applied", false},
+                              {"algorithm_version", "graph-probe-v1"},
+                              {"delay_compensation_frames", rendered.delayCompensationFrames},
+                              {"rendering_original_sources", rendered.renderingOriginalSources},
+                              {"original_sources_reason", rendered.originalSourcesReason.empty()
+                                  ? Json(nullptr) : Json(rendered.originalSourcesReason)},
+                              {"points", std::move(points)}, {"gain_applied", false},
                               {"dropped_frames", capture.droppedFrames}});
         }
         if (probes.empty()) {
@@ -1908,9 +1980,23 @@ struct IndependentObservationProvider::Impl {
         config.sampleRate = static_cast<double>(sampleRate);
         config.maxFrames = kRenderBlockFrames;
         config.seed = unsignedInteger(params, "seed").value_or(EngineConfig{}.seed);
+        std::string forcedOriginalReason;
+        if (soloChangesFrozenSourceInputs(project, selected.soloTrackIds)) {
+            forcedOriginalReason = "solo_changes_frozen_source_inputs";
+        }
+        if (selected.probe || !probeIds.empty() || isInternalSourceTap(project, selected.tapId)) {
+            if (!forcedOriginalReason.empty()) forcedOriginalReason.push_back(';');
+            forcedOriginalReason += "internal_source_observation";
+        }
+        const OriginalSourcesChoice originalSources = chooseOriginalSources(
+            project, sampleRate, config.seed, endFrame, forcedOriginalReason);
+        compileOptions.renderOriginalSources = originalSources.required;
+        rendered.renderingOriginalSources = originalSources.required;
+        rendered.originalSourcesReason = originalSources.reason;
         std::string compileError;
         rendered.engine = Engine::compile(renderProject, config, compileOptions, &compileError);
         if (!rendered.engine) throw std::runtime_error("offline graph compile failed: " + compileError);
+        rendered.delayCompensationFrames = rendered.engine->latency_frames();
         if (!cooperate(job)) throw std::runtime_error("cancelled");
 
         const auto offsets = previewOffsets(frameCount,
@@ -1949,7 +2035,9 @@ struct IndependentObservationProvider::Impl {
             if (!tap) throw std::runtime_error("requested engine tap is unavailable: " + selected.tapId);
         }
 
-        if (!rendered.engine->reset()) throw std::runtime_error("offline engine reset failed");
+        if (!rendered.engine->prepare_playback(0, endFrame)) {
+            throw std::runtime_error("offline engine playback preparation failed");
+        }
         std::vector<float> left(kRenderBlockFrames);
         std::vector<float> right(kRenderBlockFrames);
         std::uint64_t faultDropsSeen{};
@@ -2336,7 +2424,10 @@ struct IndependentObservationProvider::Impl {
                                         std::span<const Stereo> pcm,
                                         std::uint32_t sampleRate, WavEncoding encoding,
                                         std::string_view format, std::uint64_t startFrame,
-                                        std::uint64_t endFrame) {
+                                        std::uint64_t endFrame,
+                                        std::uint32_t delayCompensationFrames,
+                                        bool renderingOriginalSources,
+                                        std::string_view originalSourcesReason) {
         const auto path = artifactPath(job, ".wav");
         auto opened = WavWriter::open(path, WavOptions{sampleRate, encoding, pcm.size(), false});
         if (!opened) throw std::runtime_error("could not create WAV artifact: " + errorText(opened.error()));
@@ -2346,13 +2437,21 @@ struct IndependentObservationProvider::Impl {
         auto closed = writer.close();
         if (!closed) throw std::runtime_error("WAV artifact finalize failed: " + errorText(closed.error()));
         const std::string artifactId = registerArtifact(job, path, "audio/wav",
-            Json{{"format", format}, {"sample_rate", sampleRate}});
+            Json{{"format", format}, {"sample_rate", sampleRate},
+                 {"delay_compensation_frames", delayCompensationFrames},
+                 {"rendering_original_sources", renderingOriginalSources},
+                 {"original_sources_reason", originalSourcesReason.empty()
+                    ? Json(nullptr) : Json(originalSourcesReason)}});
         const Artifact& artifact = job->artifacts.back();
         return Json{{"artifact_id", artifactId}, {"mime_type", "audio/wav"},
                     {"bytes", artifact.bytes}, {"sha256", artifact.sha256},
                     {"format", format}, {"sample_rate", sampleRate},
                     {"frame_start", startFrame}, {"frame_end", endFrame},
-                    {"frame_count", pcm.size()}};
+                    {"frame_count", pcm.size()},
+                    {"delay_compensation_frames", delayCompensationFrames},
+                    {"rendering_original_sources", renderingOriginalSources},
+                    {"original_sources_reason", originalSourcesReason.empty()
+                        ? Json(nullptr) : Json(originalSourcesReason)}};
     }
 
     [[nodiscard]] Json renderViewArtifacts(const std::shared_ptr<Job>& job,
@@ -2385,11 +2484,19 @@ struct IndependentObservationProvider::Impl {
             const auto path = artifactPath(job, ".png");
             writeArtifactBytes(path, image->png);
             const std::string artifactId = registerArtifact(job, path, "image/png",
-                Json{{"view", viewName}, {"width", width}, {"height", height}});
+                Json{{"view", viewName}, {"width", width}, {"height", height},
+                     {"delay_compensation_frames", rendered.delayCompensationFrames},
+                     {"rendering_original_sources", rendered.renderingOriginalSources},
+                     {"original_sources_reason", rendered.originalSourcesReason.empty()
+                        ? Json(nullptr) : Json(rendered.originalSourcesReason)}});
             const Artifact& artifact = job->artifacts.back();
             Json descriptor{{"view", viewName}, {"artifact_id", artifactId},
                             {"mime_type", "image/png"}, {"bytes", artifact.bytes},
                             {"sha256", artifact.sha256}, {"width", width}, {"height", height},
+                            {"delay_compensation_frames", rendered.delayCompensationFrames},
+                            {"rendering_original_sources", rendered.renderingOriginalSources},
+                            {"original_sources_reason", rendered.originalSourcesReason.empty()
+                                ? Json(nullptr) : Json(rendered.originalSourcesReason)},
                             {"coordinate_transform", image->coordinateTransform},
                             {"hotspots", image->hotspots}};
             viewsResult.push_back(descriptor);
@@ -2432,7 +2539,11 @@ struct IndependentObservationProvider::Impl {
                     {"channel", stringValue(params, "channel", "stereo")},
                     {"channel_layout", stringValue(params, "channel", "stereo") == "stereo" ? "stereo" : "dual_mono"},
                     {"channels", 2}, {"gain_db", number(params, "gain_db").value_or(0.0)},
-                    {"delay_compensation_frames", 0}, {"listening_claim", false}};
+                    {"delay_compensation_frames", rendered.delayCompensationFrames},
+                    {"rendering_original_sources", rendered.renderingOriginalSources},
+                    {"original_sources_reason", rendered.originalSourcesReason.empty()
+                        ? Json(nullptr) : Json(rendered.originalSourcesReason)},
+                    {"listening_claim", false}};
         result["musical_range"] = musicalRange(analysisClock, startFrame, endFrame);
         const std::string branch = stringValue(params, "branch");
         if (!branch.empty()) result["branch"] = branch;
@@ -2466,7 +2577,8 @@ struct IndependentObservationProvider::Impl {
             const std::string format = stringValue(params, "format", "float32");
             const WavEncoding encoding = parseEncoding(format);
             artifacts.push_back(writeWavArtifact(job, rendered.pcm, sampleRate, encoding,
-                                                  format, startFrame, endFrame));
+                format, startFrame, endFrame, rendered.delayCompensationFrames,
+                rendered.renderingOriginalSources, rendered.originalSourcesReason));
         }
         Json viewsResult = Json::array();
         if (hasViews) {
@@ -2479,7 +2591,9 @@ struct IndependentObservationProvider::Impl {
         result["artifacts"] = std::move(artifacts);
         Json taps = Json::array();
         for (const auto& capture : rendered.probes) {
-            taps.push_back(probeCaptureJson(capture, sampleRate, startFrame, endFrame));
+            taps.push_back(probeCaptureJson(capture, sampleRate, startFrame, endFrame,
+                rendered.delayCompensationFrames, rendered.renderingOriginalSources,
+                rendered.originalSourcesReason));
         }
         result["taps"] = std::move(taps);
         Json activity = Json::object();
@@ -2569,7 +2683,11 @@ struct IndependentObservationProvider::Impl {
                         {"channel", stringValue(params, "channel", "stereo")},
                         {"channel_layout", stringValue(params, "channel", "stereo") == "stereo" ? "stereo" : "dual_mono"},
                         {"channels", 2}, {"gain_db", number(params, "gain_db").value_or(0.0)},
-                        {"delay_compensation_frames", 0}, {"listening_claim", false}};
+                        {"delay_compensation_frames", window.delayCompensationFrames},
+                        {"rendering_original_sources", window.renderingOriginalSources},
+                        {"original_sources_reason", window.originalSourcesReason.empty()
+                            ? Json(nullptr) : Json(window.originalSourcesReason)},
+                        {"listening_claim", false}};
             member["musical_range"] = musicalRange(memberClock, startFrame, endFrame);
             if (preview) {
                 member["base_revision"] = stringValue(memberSpec, "base_revision");
@@ -2613,7 +2731,9 @@ struct IndependentObservationProvider::Impl {
                 if (!cooperate(job)) throw std::runtime_error("cancelled");
                 const std::string format = stringValue(params, "format", "float32");
                 Json audio = writeWavArtifact(job, window.pcm, sampleRate,
-                    parseEncoding(format), format, startFrame, endFrame);
+                    parseEncoding(format), format, startFrame, endFrame,
+                    window.delayCompensationFrames, window.renderingOriginalSources,
+                    window.originalSourcesReason);
                 audio["member_id"] = memberId;
                 artifacts.push_back(audio);
             }
@@ -2631,7 +2751,9 @@ struct IndependentObservationProvider::Impl {
             member["artifacts"] = std::move(artifacts);
             Json taps = Json::array();
             for (const auto& capture : window.probes) {
-                taps.push_back(probeCaptureJson(capture, sampleRate, startFrame, endFrame));
+                taps.push_back(probeCaptureJson(capture, sampleRate, startFrame, endFrame,
+                    window.delayCompensationFrames, window.renderingOriginalSources,
+                    window.originalSourcesReason));
             }
             member["taps"] = std::move(taps);
             members.push_back(std::move(member));
@@ -3092,15 +3214,23 @@ struct IndependentObservationProvider::Impl {
     [[nodiscard]] Json provenance(const Job& job, std::uint32_t sampleRate,
                                   std::uint64_t startFrame, std::uint64_t endFrame,
                                   std::string signalPoint, std::string mediaMode,
-                                  double gainDb) const {
+                                  double gainDb,
+                                  std::optional<std::uint32_t> delayCompensationFrames,
+                                  bool renderingOriginalSources,
+                                  std::string_view originalSourcesReason) const {
         Json value{{"observation_id", job.id}, {"project_id", job.snapshot.id},
                    {"revision", job.snapshot.revisionId},
                    {"branch", stringValue(job.params, "branch")},
                    {"sample_rate", sampleRate}, {"frame_start", startFrame},
                    {"frame_end", endFrame}, {"signal_point", std::move(signalPoint)},
                    {"channels", 2}, {"channel_layout", "stereo"},
-                   {"delay_compensation_frames", 0}, {"gain_db", gainDb},
+                   {"delay_compensation_frames", delayCompensationFrames
+                        ? Json(*delayCompensationFrames) : Json(nullptr)},
+                   {"gain_db", gainDb},
                    {"render_mode", "offline"}, {"media_mode", std::move(mediaMode)}};
+        value["rendering_original_sources"] = renderingOriginalSources;
+        value["original_sources_reason"] = originalSourcesReason.empty()
+            ? Json(nullptr) : Json(originalSourcesReason);
         if (!job.snapshot.revisionId.empty()) value["candidate_revision"] = job.snapshot.revisionId;
         return value;
     }
@@ -3235,9 +3365,21 @@ struct IndependentObservationProvider::Impl {
         EngineConfig config;
         config.sampleRate = static_cast<double>(sampleRate);
         config.maxFrames = kRenderBlockFrames;
+        std::string forcedOriginalReason;
+        if (soloChangesFrozenSourceInputs(project, soloIds)) {
+            forcedOriginalReason = "solo_changes_frozen_source_inputs";
+        }
+        if (isInternalSourceTap(project, tapId)) {
+            if (!forcedOriginalReason.empty()) forcedOriginalReason.push_back(';');
+            forcedOriginalReason += "internal_source_observation";
+        }
+        const OriginalSourcesChoice originalSources = chooseOriginalSources(
+            project, sampleRate, config.seed, endFrame, forcedOriginalReason);
+        compileOptions.renderOriginalSources = originalSources.required;
         std::string compileError;
         auto engine = Engine::compile(renderProject, config, compileOptions, &compileError);
         if (!engine) throw std::runtime_error("offline graph compile failed: " + compileError);
+        const std::uint32_t delayCompensationFrames = engine->latency_frames();
         const TapHandle tap = engine->find_tap(tapId);
         if (!tap) throw std::runtime_error("requested engine tap is unavailable: " + tapId);
 
@@ -3247,8 +3389,10 @@ struct IndependentObservationProvider::Impl {
         WavWriter writer = std::move(*writerResult);
 
         if (job->stopSource.stop_requested()) throw std::runtime_error("cancelled");
-        engine->clear_loop();
-        if (!engine->reset()) throw std::runtime_error("offline engine reset failed");
+        if (!engine->clear_loop()) throw std::runtime_error("offline engine could not clear its loop");
+        if (!engine->prepare_playback(0, endFrame)) {
+            throw std::runtime_error("offline engine playback preparation failed");
+        }
         std::vector<float> left(kRenderBlockFrames);
         std::vector<float> right(kRenderBlockFrames);
         std::uint64_t faultDropsSeen{};
@@ -3312,9 +3456,15 @@ struct IndependentObservationProvider::Impl {
         const auto bytes = std::filesystem::file_size(path, sizeError);
         if (sizeError) throw std::runtime_error("could not inspect WAV artifact size");
         const std::string artifactId = registerArtifact(job, path, "audio/wav",
-            Json{{"format", format}, {"sample_rate", sampleRate}});
+            Json{{"format", format}, {"sample_rate", sampleRate},
+                 {"delay_compensation_frames", delayCompensationFrames},
+                 {"rendering_original_sources", originalSources.required},
+                 {"original_sources_reason", originalSources.reason.empty()
+                    ? Json(nullptr) : Json(originalSources.reason)}});
         const Artifact& artifact = job->artifacts.back();
-        Json result = provenance(*job, sampleRate, startFrame, endFrame, tapId, "audio/wav", gainDb);
+        Json result = provenance(*job, sampleRate, startFrame, endFrame, tapId,
+                                 "audio/wav", gainDb, delayCompensationFrames,
+                                 originalSources.required, originalSources.reason);
         result["musical_range"] = listenRange;
         result["channel"] = channel;
         result["channel_layout"] = channel == "stereo" ? "stereo" : "dual_mono";
@@ -3326,6 +3476,10 @@ struct IndependentObservationProvider::Impl {
         result["media"] = {{"path", path.string()}, {"artifact_id", artifactId},
                            {"mime_type", "audio/wav"}, {"bytes", bytes},
                            {"sha256", artifact.sha256},
+                           {"delay_compensation_frames", delayCompensationFrames},
+                           {"rendering_original_sources", originalSources.required},
+                           {"original_sources_reason", originalSources.reason.empty()
+                                ? Json(nullptr) : Json(originalSources.reason)},
                            {"retained_until_seconds", options.artifactLifetime.count()}};
         result["selected_tracks"] = soloIds;
         result["listening_claim"] = false;
@@ -3527,14 +3681,20 @@ struct IndependentObservationProvider::Impl {
                              {"height", laneHeight}});
         }
         const std::string artifactId = registerArtifact(job, path, "image/png",
-            Json{{"view", "arrangement"}, {"width", width}, {"height", height}});
+            Json{{"view", "arrangement"}, {"width", width}, {"height", height},
+                 {"delay_compensation_frames", nullptr},
+                 {"rendering_original_sources", false}, {"original_sources_reason", nullptr}});
         const Artifact& artifact = job->artifacts.back();
-        Json result = provenance(*job, sampleRate, frameStart, frameEnd, "arrangement", "image/png", 0.0);
+        Json result = provenance(*job, sampleRate, frameStart, frameEnd, "arrangement",
+                                 "image/png", 0.0, std::nullopt, false, {});
         result["musical_range"] = musicalRange(tempo, frameStart, frameEnd);
         result["view"] = "arrangement";
         result["media"] = {{"path", path.string()}, {"artifact_id", artifactId},
                            {"mime_type", "image/png"}, {"bytes", bytes},
                            {"sha256", artifact.sha256}, {"width", width}, {"height", height},
+                           {"delay_compensation_frames", nullptr},
+                           {"rendering_original_sources", false},
+                           {"original_sources_reason", nullptr},
                            {"retained_until_seconds", options.artifactLifetime.count()}};
         result["coordinate_transform"] = {{"space", "quarter_notes"},
                                            {"sample_rate", sampleRate},

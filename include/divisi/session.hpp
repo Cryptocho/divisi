@@ -110,6 +110,7 @@ struct ClientContext {
 
 struct SessionOptions;
 class ObservationProvider;
+class PreparedTrackFreeze;
 
 struct SessionState {
     std::filesystem::path projectRoot;
@@ -381,6 +382,17 @@ public:
     [[nodiscard]] SessionResult endTimelineObjectLease(
         const ClientContext& client, std::string_view token);
 
+    /// Owner-thread commit of a privately prepared and validated offline freeze.
+    /// The prepared record pins its branch/head, project root and dependency hash.
+    [[nodiscard]] SessionResult commitTrackFreeze(
+        const ClientContext& client, PreparedTrackFreeze&& prepared);
+    /// Explicitly restore the editable source. Only the current-track freeze
+    /// binding and its now-unreferenced manifest entry are removed; old files
+    /// and historical snapshots are never deleted.
+    [[nodiscard]] SessionResult unfreezeTrack(
+        const ClientContext& client, std::string_view branch,
+        std::string_view expectedHead, std::string_view trackId,
+        std::string label = "Unfreeze track");
     /// Trusted local filesystem operations; no source path is exposed in dispatch().
     [[nodiscard]] SessionResult importAudioClip(const ClientContext& client,
                                                 const AudioClipImportRequest& request);

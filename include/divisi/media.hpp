@@ -199,8 +199,8 @@ struct TailOptions {
     /// Minimum frame count before a threshold tail may stop (zero allows early cutoff).
     std::uint64_t minimumFrames{0};
 };
-/// Offline render uses absolute project frames [startFrame,endFrame). The driver
-/// reconstructs state from frame zero, discards pre-roll, and clears loops.
+/// Offline render uses absolute project frames [startFrame,endFrame). It prepares
+/// a finite [0,endFrame) input fence before blockwise, cancellable pre-roll from zero.
 struct OfflineRenderOptions {
     std::uint64_t startFrame{0};
     std::uint64_t endFrame{0};
@@ -258,9 +258,12 @@ struct OfflineRenderResult {
     std::uint64_t tailFrames{0};
     bool tailLimitReached{false};
     AudioStats tailStats{};
+    /// Intrinsic graph delay already compensated in rendered PCM and taps.
+    std::uint32_t delayCompensationFrames{0};
 };
 
 /// Render through the shared Graph Engine. Cancellation is checked between blocks;
+/// finite [0,endFrame) fencing precedes cancellable pre-roll to startFrame.
 /// onBlock sees aligned master/taps for selected/tail output, not pre-roll.
 /// Block spans expire on callback return; caller-owned sink files must be staged
 /// and discarded on errors/cancellation. Progress includes discarded pre-roll.

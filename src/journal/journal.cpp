@@ -27,6 +27,7 @@ namespace {
 constexpr std::uint32_t kFormatVersion = 1;
 constexpr int kApplicationId = 0x44495649; // "DIVI"
 constexpr int kDatabaseVersion = 1;
+constexpr std::size_t kMaximumSnapshotBytes = 64U * 1024U * 1024U;
 std::atomic<std::uint64_t> gTemporaryFileSequence{0};
 
 [[noreturn]] void systemFailure(std::string_view operation) {
@@ -212,7 +213,8 @@ void publishBytes(int dirFd, std::string_view targetName, std::string_view bytes
     }
 }
 
-std::string readFileAt(int dirFd, const std::string& name, std::size_t maxSize = 64 * 1024 * 1024) {
+std::string readFileAt(int dirFd, const std::string& name,
+                       std::size_t maxSize = kMaximumSnapshotBytes) {
     FileDescriptor file(::openat(dirFd, name.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
     if (file.get() < 0) systemFailure("open repository file");
     struct stat status{};
@@ -1219,6 +1221,9 @@ RevisionInfo Repository::commit(std::string_view branchName, std::string_view ex
     project.revisionId = id;
     project.parentRevisionId = parents.empty() ? std::string{} : parents.front();
     const std::string snapshot = encodeProject(project);
+    if (snapshot.size() > kMaximumSnapshotBytes) {
+        throw JournalError("encoded snapshot exceeds the 64 MiB repository read limit");
+    }
     const std::string objectHash = sha256(snapshot);
     impl_->publishObject(snapshot, objectHash);
 

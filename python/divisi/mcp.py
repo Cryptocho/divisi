@@ -10,7 +10,9 @@ import time
 from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
 
-from .sdk import DivisiClient, DivisiError, read_grant_file
+from .sdk import (
+    DivisiClient, DivisiError, _media_modality_allowed, _scope_allows_media, read_grant_file,
+)
 
 
 MCP_PROTOCOL_VERSION = "2025-11-25"
@@ -123,6 +125,86 @@ _RENDER_SCHEMA = _schema({
         "quiet_frames": _INT,
     }, ("mode",)),
 }, ("branch", "start_frame", "end_frame", "name"))
+_LISTEN_PROPERTIES = {
+    "branch": _NONEMPTY, "revision": _NONEMPTY,
+    "signal": {"type": "string", "enum": ["master", "track", "tracks", "solo", "bus", "device", "tap"]},
+    "track_id": _NONEMPTY, "track_ids": {"type": "array", "minItems": 1, "maxItems": 64,
+                                           "uniqueItems": True, "items": _NONEMPTY},
+    "solo": {"type": "boolean"}, "bus_id": _NONEMPTY, "device_id": _NONEMPTY,
+    "tap_id": _NONEMPTY, "stage": {"type": "string", "enum": ["before", "after"]},
+    "start_frame": {"type": "integer", "minimum": 0, "maximum": 57600000},
+    "start_seconds": {"type": "number", "minimum": 0, "maximum": 600},
+    "duration_seconds": {"type": "number", "exclusiveMinimum": 0, "maximum": 30},
+    "sample_rate": {"type": "integer", "minimum": 8000, "maximum": 96000},
+    "gain_db": {"type": "number", "minimum": -60, "maximum": 12},
+    "format": {"type": "string", "enum": ["float32", "pcm16", "pcm24", "pcm32"]},
+    "include_reference": {"type": "boolean"},
+    "channel": {"type": "string", "enum": ["stereo", "left", "right", "mid", "side", "mono"]},
+    "duration_ms": {"type": "number", "exclusiveMinimum": 0, "maximum": 30000, "deprecated": True,
+                    "description": "Legacy alias for duration_seconds; do not combine both."},
+    "end_frame": {"type": "integer", "minimum": 0, "deprecated": True,
+                  "description": "Legacy alias; requires start_frame and explicit sample_rate."},
+    "channels": {"oneOf": [
+        {"type": "string", "enum": ["stereo", "left", "right", "mid", "side", "mono"]},
+        {"type": "array", "minItems": 1, "maxItems": 1,
+         "items": {"type": "string", "enum": ["stereo", "left", "right", "mid", "side", "mono"]}},
+    ], "deprecated": True, "description": "Legacy alias; exactly one value maps to channel."},
+}
+_OBSERVE_PROPERTIES = {
+    "branch": _NONEMPTY, "revision": _NONEMPTY,
+    "view": {"type": "string", "enum": ["arrangement"]},
+    "width": {"type": "integer", "minimum": 320, "maximum": 4096},
+    "height": {"type": "integer", "minimum": 200, "maximum": 4096},
+    "start_beat": {"type": "number", "minimum": 0},
+    "duration_beats": {"type": "number", "exclusiveMinimum": 0, "maximum": 1024},
+    "start": {"type": "number", "minimum": 0, "deprecated": True,
+              "description": "Legacy beat-position alias; requires end and conflicts with canonical timing."},
+    "end": {"type": "number", "exclusiveMinimum": 0, "deprecated": True,
+            "description": "Legacy beat-position alias; requires start and conflicts with canonical timing."},
+}
+_LISTEN_SELECTOR_FIELDS = ("track_id", "track_ids", "bus_id", "device_id", "tap_id", "solo", "stage")
+
+
+def _listen_selector_guard(signal: str, required: Sequence[str],
+                           permitted: Sequence[str]) -> dict[str, Any]:
+    forbidden = [key for key in _LISTEN_SELECTOR_FIELDS if key not in permitted]
+    then: dict[str, Any] = {"required": list(required)}
+    if forbidden:
+        then["not"] = {"anyOf": [{"required": [key]} for key in forbidden]}
+    return {
+        "if": {"properties": {"signal": {"const": signal}}, "required": ["signal"]},
+        "then": then,
+    }
+
+
+_LISTEN_SCHEMA = _schema(_LISTEN_PROPERTIES, ("branch",))
+_LISTEN_SCHEMA["allOf"] = [
+    _listen_selector_guard("master", (), ()),
+    _listen_selector_guard("track", ("track_id",), ("track_id", "solo")),
+    _listen_selector_guard("tracks", ("track_ids",), ("track_ids", "solo")),
+    _listen_selector_guard("solo", ("track_ids",), ("track_ids", "solo")),
+    _listen_selector_guard("bus", ("bus_id",), ("bus_id", "solo")),
+    _listen_selector_guard("device", ("device_id",), ("device_id", "solo", "stage")),
+    _listen_selector_guard("tap", ("tap_id",), ("tap_id", "stage")),
+    {"if": {"not": {"required": ["signal"]}},
+     "then": {"not": {"anyOf": [{"required": [key]} for key in _LISTEN_SELECTOR_FIELDS]}}},
+    {"if": {"properties": {"signal": {"enum": ["tracks", "solo"]}}, "required": ["signal"]},
+     "then": {"properties": {"solo": {"const": True}}}},
+    {"not": {"required": ["start_frame", "start_seconds"]}},
+    {"not": {"required": ["channel", "channels"]}},
+    {"not": {"required": ["duration_ms", "duration_seconds"]}},
+    {"if": {"required": ["end_frame"]},
+     "then": {"required": ["start_frame", "sample_rate"],
+              "not": {"anyOf": [{"required": ["duration_ms"]},
+                                {"required": ["duration_seconds"]}]}}},
+]
+_OBSERVE_SCHEMA = _schema(_OBSERVE_PROPERTIES, ("branch",))
+_OBSERVE_SCHEMA["allOf"] = [
+    {"if": {"anyOf": [{"required": ["start"]}, {"required": ["end"]}]},
+     "then": {"required": ["start", "end"],
+              "not": {"anyOf": [{"required": ["start_beat"]},
+                                {"required": ["duration_beats"]}]}}},
+]
 
 _TOOL_SPECS: dict[str, tuple[str, str, dict[str, Any]]] = {
     "inspect": ("inspect", "Inspect authorized snapshot/object data or explicit History selections.", _schema({
@@ -173,16 +255,8 @@ _TOOL_SPECS: dict[str, tuple[str, str, dict[str, Any]]] = {
     }, ("branch", "base_revision", "candidate_revision"))),
     "undo": ("undo", "Append a reverse commit to an authorized writable branch.", _schema({"branch": _NONEMPTY})),
     "redo": ("redo", "Append a forward commit to an authorized writable branch.", _schema({"branch": _NONEMPTY})),
-    "listen": ("listen", "Request a bounded offline audition for an authorized snapshot.", _schema({
-        "branch": _NONEMPTY, "revision": _NONEMPTY, "signal": _STRING, "device_id": _NONEMPTY,
-        "stage": _STRING, "duration_ms": {"type": "number", "minimum": 0},
-        "start_frame": _INT, "end_frame": _INT, "sample_rate": {"type": "integer", "minimum": 1},
-        "format": _STRING, "channels": _STRING, "options": {"type": "object"},
-    }, ("branch",), additional=True)),
-    "observe": ("observe", "Request an off-screen view of an authorized snapshot.", _schema({
-        "branch": _NONEMPTY, "revision": _NONEMPTY, "view": _STRING, "start": _JSON,
-        "end": _JSON, "width": _INT, "height": _INT, "options": {"type": "object"},
-    }, ("branch",), additional=True)),
+    "listen": ("listen", "Request a bounded offline audition for an authorized snapshot.", _LISTEN_SCHEMA),
+    "observe": ("observe", "Request an off-screen arrangement view of an authorized snapshot.", _OBSERVE_SCHEMA),
     "analyze": ("analyze", "Analyze one immutable snapshot/window with a caller idempotency key and offline Graph taps.",
                 _schema({"branch": _NONEMPTY, "revision": _NONEMPTY, **_ANALYSIS_PROPERTIES},
                         ("branch", "start_frame", "end_frame"))),
@@ -260,9 +334,12 @@ class MCPBridge:
         caps = self.client.negotiated_capabilities
         scope = self.client.scope
         shared_monitor = bool(scope.get("shared_monitor", False))
-        audio_tap = bool(caps.get("audio", False) and shared_monitor and
+        audio_tap = bool(_media_modality_allowed(caps, scope, "audio/wav") and shared_monitor and
                          scope.get("audio_media_allowed", False))
-        inline_media = bool(caps.get("inline_media", False))
+        inline_media = bool(caps.get("inline_media", False) and
+                            _scope_allows_media(scope, "inline_media_allowed") and
+                            (_media_modality_allowed(caps, scope, "audio/wav") or
+                             _media_modality_allowed(caps, scope, "image/png")))
         tools: list[dict[str, Any]] = []
         for name, (method, description, schema) in _TOOL_SPECS.items():
             if method not in supported:
@@ -291,7 +368,7 @@ class MCPBridge:
                     "protocolVersion": self.protocol_version,
                     "capabilities": {"tools": {"listChanged": False}},
                     "serverInfo": {"name": "divisi-local", "version": "0.1.0"},
-                    "instructions": "Use private candidate branches for experiments. listen/observe use an authorized immutable snapshot; media stays in scoped local references.",
+                    "instructions": "Use private candidate branches for experiments. listen/observe use an authorized immutable snapshot; media is omitted unless both modality and transport are explicitly negotiated.",
                 }
                 await self._response(request_id, result)
                 return
@@ -614,12 +691,13 @@ class MCPBridge:
 
 async def _run(socket_path: str | None, grant: str | None, client_identity: str | None, *,
                accept_audio: bool = False, accept_images: bool = False,
+               accept_local_file_refs: bool = False,
                inline_audio: bool = False, inline_images: bool = False) -> None:
     capabilities = {
         "audio": accept_audio or inline_audio,
         "image": accept_images or inline_images,
         "structured_data": True,
-        "local_file_refs": True,
+        "local_file_refs": accept_local_file_refs or not (inline_audio or inline_images),
         "inline_media": inline_audio or inline_images,
     }
     client = DivisiClient(socket_path, client_identity=client_identity, grant=grant,
@@ -638,18 +716,21 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--client-identity", help="host-issued identity bound to a grant; omitted identities are random")
     parser.add_argument("--grant-file", help="read a host-issued grant from an owner-only UTF-8 file (mode 0600)")
     parser.add_argument("--accept-audio", action="store_true",
-                        help="declare ability to receive authorized audio references")
+                        help="declare ability to receive authorized audio media")
     parser.add_argument("--accept-images", action="store_true",
-                        help="declare ability to receive authorized image references")
+                        help="declare ability to receive authorized image media")
+    parser.add_argument("--accept-local-file-refs", action="store_true",
+                        help="explicitly allow authorized MIME-matched local media references")
     parser.add_argument("--inline-audio", action="store_true",
-                        help="explicitly negotiate inline audio chunks (otherwise references only)")
+                        help="explicitly negotiate inline audio chunks; local references need --accept-local-file-refs")
     parser.add_argument("--inline-images", action="store_true",
-                        help="explicitly negotiate inline image chunks (otherwise references only)")
+                        help="explicitly negotiate inline image chunks; local references need --accept-local-file-refs")
     args = parser.parse_args(argv)
     try:
         grant = read_grant_file(args.grant_file) if args.grant_file else None
         asyncio.run(_run(args.socket, grant, args.client_identity,
                          accept_audio=args.accept_audio, accept_images=args.accept_images,
+                         accept_local_file_refs=args.accept_local_file_refs,
                          inline_audio=args.inline_audio, inline_images=args.inline_images))
         return 0
     except (ValueError, OSError) as exc:

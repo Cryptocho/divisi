@@ -166,6 +166,7 @@ class MCPStdioTests(unittest.TestCase):
             self.assertEqual(listen_params["channel"], "mono")
 
     def test_p2_tools_have_contract_schemas_and_analyze_call_uses_stdio(self) -> None:
+
         def handler(request: dict[str, Any]) -> dict[str, Any]:
             if request["method"] == "analyze":
                 return {"result": {"heard": False, "modality_activity": {"audio": "metrics_only"}}}
@@ -198,9 +199,28 @@ class MCPStdioTests(unittest.TestCase):
             self.assertIn(name, tools)
         self.assertNotIn("tap", tools)
         self.assertNotIn("analyze.taps", tools)
+        listen_schema = tools["listen"]["inputSchema"]
+        self.assertFalse(listen_schema["additionalProperties"])
+        for key in ("signal", "track_id", "track_ids", "bus_id", "device_id", "tap_id",
+                    "start_frame", "start_seconds", "duration_seconds", "sample_rate",
+                    "gain_db", "format", "include_reference", "channel"):
+            self.assertIn(key, listen_schema["properties"])
+        self.assertEqual(set(listen_schema["properties"]["channel"]["enum"]),
+                         {"stereo", "left", "right", "mid", "side", "mono"})
+        observe_schema = tools["observe"]["inputSchema"]
+        self.assertFalse(observe_schema["additionalProperties"])
+        for key in ("view", "width", "height", "start_beat", "duration_beats"):
+            self.assertIn(key, observe_schema["properties"])
+        self.assertEqual(observe_schema["properties"]["view"]["enum"], ["arrangement"])
+        self.assertTrue(listen_schema["allOf"])
+        self.assertTrue(observe_schema["allOf"])
+        self.assertEqual(listen_schema["properties"]["end_frame"]["deprecated"], True)
+        self.assertEqual(observe_schema["properties"]["start"]["deprecated"], True)
         analyze_schema = tools["analyze"]["inputSchema"]
         self.assertEqual(analyze_schema["required"], ["branch", "start_frame", "end_frame"])
         self.assertIn("oneOf", analyze_schema["properties"]["signal"])
+        self.assertEqual(set(analyze_schema["properties"]["channel"]["enum"]),
+                         {"stereo", "left", "right", "mid", "side"})
         signal_variants = analyze_schema["properties"]["signal"]["oneOf"]
         self.assertFalse(any(variant["properties"]["kind"].get("const") == "solo"
                              for variant in signal_variants))
@@ -241,7 +261,22 @@ class MCPStdioTests(unittest.TestCase):
         self.assertNotIn("analyze.taps", [r["method"] for r in gateway.requests])
         caps = next(r["params"]["capabilities"] for r in gateway.requests
                     if r["method"] == "gateway.handshake")
-        self.assertTrue(caps["inline_media"])
+        self.assertFalse(caps["local_file_refs"])
+
+    def test_mcp_modality_opt_in_keeps_local_reference_transport_without_inline_bytes(self) -> None:
+        messages = [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+             "params": {"protocolVersion": "2025-11-25"}},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+        ]
+        with SocketGatewayMock(methods=MCP_METHODS) as gateway:
+            completed = mcp_process(gateway, messages, extra_args=["--accept-audio"])
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        capabilities = next(r["params"]["capabilities"] for r in gateway.requests
+                            if r["method"] == "gateway.handshake")
+        self.assertTrue(capabilities["audio"])
+        self.assertTrue(capabilities["local_file_refs"])
+        self.assertFalse(capabilities["inline_media"])
 
     def test_mcp_grant_file_identity_binding_and_mismatch(self) -> None:
         token = "mcp-fake-grant-do-not-log"

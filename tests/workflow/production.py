@@ -1154,7 +1154,7 @@ class ProductionHarness(Harness):
     def select_send_target(self, panel_nodes: list[dict[str, Any]], section: dict[str, Any],
                            bus_id: str, project: dict[str, Any], source_track_id: str) -> dict[str, Any]:
         section_box = bounds(section)
-        route_pickers = [node for node in panel_nodes if node.get("objectName") == "routePicker"
+        route_pickers = [node for node in panel_nodes if node.get("objectName") == "routing.sendTarget"
                          and node.get("visible") is True]
         in_section = [node for node in route_pickers
                       if section_box["y"] + 24 <= bounds(node)["y"] <= section_box["y"] + 65
@@ -1235,7 +1235,7 @@ class ProductionHarness(Harness):
         send_section = sections[1]
         target = self.select_send_target(nodes, send_section, str(bus["id"]), project, str(source["id"]))
         tree_box = bounds(send_section)
-        pickers = [node for node in nodes if node.get("objectName") == "routePicker"
+        pickers = [node for node in nodes if node.get("objectName") == "routing.sendTarget"
                    and tree_box["y"] + 24 <= bounds(node)["y"] <= tree_box["y"] + 65]
         require(len(pickers) == 1, f"FX Send picker changed during target selection: {len(pickers)}")
         picker_box = bounds(pickers[0])

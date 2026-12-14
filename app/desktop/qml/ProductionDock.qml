@@ -16,12 +16,57 @@ Item {
     required property real startQN
     required property real pxPerQN
     required property real snap
-    readonly property bool keyboardActive: panel.active && editor === 'performance'
-        && !!(panel.item as PerformancePanel)?.keyboardActive
+    readonly property bool keyboardActive: editor === 'performance'
+        && !!(performancePanelLoader.item as PerformancePanel)?.keyboardActive
     objectName: visible ? 'panel.' + editor : ''
     signal navigate(string trackId, string deviceId)
     signal viewportRequested(real start, real scale)
     signal importRequested(string kind)
+    Loader {
+        id: routingPanelLoader
+        anchors.fill: parent
+        visible: root.visible && root.editor === 'routing'
+        active: false
+        onVisibleChanged: if (visible) active = true
+        Component.onCompleted: if (visible) active = true
+        sourceComponent: routing
+    }
+    Loader {
+        id: audioPanelLoader
+        anchors.fill: parent
+        visible: root.visible && root.editor === 'audio' && !!root.instance?.asset_id
+        active: false
+        onVisibleChanged: if (visible) active = true
+        Component.onCompleted: if (visible) active = true
+        sourceComponent: audio
+    }
+    Loader {
+        id: importAudioLoader
+        anchors.fill: parent
+        visible: root.visible && root.editor === 'audio' && !root.instance?.asset_id
+        active: false
+        onVisibleChanged: if (visible) active = true
+        Component.onCompleted: if (visible) active = true
+        sourceComponent: importAudio
+    }
+    Loader {
+        id: deliveryPanelLoader
+        anchors.fill: parent
+        visible: root.visible && root.editor === 'delivery'
+        active: false
+        onVisibleChanged: if (visible) active = true
+        Component.onCompleted: if (visible) active = true
+        sourceComponent: delivery
+    }
+    Loader {
+        id: performancePanelLoader
+        anchors.fill: parent
+        visible: root.visible && root.editor === 'performance'
+        active: false
+        onVisibleChanged: if (visible) active = true
+        Component.onCompleted: if (visible) active = true
+        sourceComponent: performance
+    }
 
     clip: true
     enabled: visible
@@ -34,20 +79,6 @@ Item {
         timeOrigin: root.timeOrigin; visibleStartQuarterNotes: root.startQN
         pixelsPerQuarter: root.pxPerQN; snapQuarterNotes: root.snap
         onViewportRequested: (start, scale) => root.viewportRequested(start, scale)
-    }
-    Loader {
-        id: panel
-        anchors.fill: parent
-        active: root.visible && root.editor !== 'automation'
-        sourceComponent: {
-            switch (root.editor) {
-            case 'routing': return routing
-            case 'performance': return performance
-            case 'delivery': return delivery
-            case 'audio': return root.instance?.asset_id ? audio : importAudio
-            default: return null
-            }
-        }
     }
     Component {
         id: routing

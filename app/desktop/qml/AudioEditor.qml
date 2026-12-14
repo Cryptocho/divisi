@@ -30,6 +30,11 @@ Rectangle {
     readonly property string waveformSourceKey: JSON.stringify([
         String(project.id || ""), assetId, assetContentHash, sourceRate, totalFrames
     ])
+    readonly property string editContextKey: JSON.stringify([
+        String(project.id || ""), Number(studio?.projectEpoch || 0),
+        String(studio?.branchName || ""), String(track?.id || ""),
+        String(audioClip?.id || ""), assetContentHash
+    ])
     readonly property bool peaksForCurrentSource: peaksAssetKey !== "" && peaksAssetKey === waveformSourceKey
     readonly property bool isReference: !!track && track.kind === "reference"
     readonly property real sourceRate: asset ? Number(asset.sample_rate || 0) : 0
@@ -111,6 +116,8 @@ Rectangle {
     property string rangeBaseRevision: ""
     property string rangeBaseBranch: ""
     property bool pendingRangeCommit: false
+    property string activeEditContextKey: ""
+    property string operationContextKey: ""
 
     function qn(time) {
         return time && Number(time.denominator) !== 0 ? Number(time.numerator) / Number(time.denominator) : 0
@@ -221,7 +228,11 @@ Rectangle {
     function updatePanelStatus(text) { panelStatus = text }
     function syncClipState(force) {
         const nextClipId = audioClip && audioClip.id ? String(audioClip.id) : ""
-        if (!force && initializedForClip && nextClipId === activeClipId) {
+        const nextEditContextKey = editContextKey
+        const editContextChanged = activeEditContextKey !== "" && nextEditContextKey !== activeEditContextKey
+        activeEditContextKey = nextEditContextKey
+        if (editContextChanged) panelStatus = ""
+        if (!force && !editContextChanged && initializedForClip && nextClipId === activeClipId) {
             const sourceMatches = Math.round(sourceStart) === Math.round(regionStartFrame)
                                   && Math.round(sourceEnd) === Math.round(regionEndFrame)
             if (sourceMatches) {
@@ -264,6 +275,7 @@ Rectangle {
         rangeBaseBranch = String(studio.branchName || "")
     }
     function requestPeaks() {
+        if (!visible) return
         peakTimeout.stop()
         if (!validSource) {
             waveformPeaks = []; peaksAssetKey = ""; peaksPending = false
@@ -368,6 +380,7 @@ Rectangle {
             return false
         }
         operationPending = true
+        operationContextKey = editContextKey
         pendingRangeCommit = !!rangeCommit
         panelStatus = label
         studio.dispatchBatch(operations, label, head, targetBranch)
@@ -512,23 +525,60 @@ Rectangle {
         viewportRequested(anchorQn - (x - origin) / nextScale, nextScale)
     }
 
+    onEditContextKeyChanged: {
+        syncClipState(false)
+        songRuler.requestPaint()
+    }
     onWaveformSourceKeyChanged: {
         requestedPeaksAssetKey = ""
         peakRequestId = ""; peakRequestAssetKey = ""; peaksPending = false
         peakTimeout.stop()
         syncClipState(true)
-        requestPeaks()
-        songRuler.requestPaint()
-        Qt.callLater(function() {
-            if (!root.validSource) return
-            waveform.selectionStartFrame = root.regionStartFrame
-            waveform.selectionEndFrame = root.regionEndFrame
-            waveform.fitSource()
-        })
+        if (visible) {
+            requestPeaks()
+            songRuler.requestPaint()
+            Qt.callLater(function() {
+                if (!root.visible || !root.validSource) return
+                waveform.selectionStartFrame = root.regionStartFrame
+                waveform.selectionEndFrame = root.regionEndFrame
+                waveform.fitSource()
+            })
+        }
+    }
+    onVisibleChanged: {
+        if (!visible) {
+            peakTimeout.stop()
+            if (peaksPending) {
+                peaksPending = false
+                peakRequestId = ""; peakRequestAssetKey = ""; requestedPeaksAssetKey = ""
+            }
+            if (waveform) {
+                if (waveform.gesture && waveform.gesture !== "marker") {
+                    waveform.selectionStartFrame = waveform.savedStart
+                    waveform.selectionEndFrame = waveform.savedEnd
+                }
+                waveform.gesture = ""
+                waveform.markDownbeat = false
+            }
+        } else {
+            syncClipState(false)
+            if (!peaksForCurrentSource && !peaksPending) requestPeaks()
+            songRuler.requestPaint()
+            Qt.callLater(function() {
+                if (!root.visible || !root.validSource) return
+                waveform.selectionStartFrame = root.regionStartFrame
+                waveform.selectionEndFrame = root.regionEndFrame
+                waveform.fitSource()
+            })
+        }
     }
     onAudioClipChanged: { syncClipState(false); songRuler.requestPaint() }
     onTrackChanged: { syncClipState(false); songRuler.requestPaint() }
-    onProjectChanged: { songRuler.requestPaint(); if (!initializedForClip) { syncClipState(false); requestPeaks() } }
+    onProjectChanged: {
+        syncClipState(false)
+        if (visible && !peaksForCurrentSource && !peaksPending) requestPeaks()
+        if (visible) songRuler.requestPaint()
+    }
     onVisibleStartQuarterNotesChanged: songRuler.requestPaint()
     onPixelsPerQuarterChanged: songRuler.requestPaint()
     onTimeOriginChanged: songRuler.requestPaint()
@@ -537,7 +587,7 @@ Rectangle {
     onSourceDownbeatFrameChanged: songRuler.requestPaint()
     onSongDownbeatQnChanged: songRuler.requestPaint()
     onAlignmentContractChanged: alignmentChanged(alignmentContract)
-    Component.onCompleted: { syncClipState(true); requestPeaks() }
+    Component.onCompleted: { syncClipState(true); if (visible) requestPeaks() }
     Keys.onEscapePressed: event => {
         if (operationPending) return
         syncClipState()
@@ -555,9 +605,16 @@ Rectangle {
         }
         function onOperationFinished(ok, error) {
             if (!root.operationPending) return
+            if (root.operationContextKey !== root.editContextKey) {
+                root.operationPending = false
+                root.pendingRangeCommit = false
+                root.operationContextKey = ""
+                return
+            }
             const rangeCommit = root.pendingRangeCommit
             root.operationPending = false
             root.pendingRangeCommit = false
+            root.operationContextKey = ""
             if (ok) {
                 root.panelStatus = "已提交 · 可撤销"
                 root.captureEditHead()
@@ -661,6 +718,7 @@ Rectangle {
                     onClicked: waveform.fitSource()
                 }
                 Pad {
+                    objectName: "audio.markDownbeat"
                     height: 22 * root.densityScale; label: "标记强拍"; pixels: 11
                     checked: waveform.markDownbeat; enabled: root.validSource
                     hint: "开启后点击波形标记一个源帧强拍；右键波形也可直接标记"

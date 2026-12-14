@@ -97,7 +97,7 @@ class Harness:
             "isolation": {
                 "home_and_xdg": str(self.private),
                 "pipewire": "tests/pipewire/run-private.sh; private runtime and silent null sink retained until desktop exits",
-                "display": f"xvfb-run -a -s '-screen 0 {self.xvfb_screen}'",
+                "display": f"private xvfb-run -a -s '-screen 0 {self.xvfb_screen}'; inherited DISPLAY/XAUTHORITY removed",
                 "qt": "QT_QPA_PLATFORM=xcb, QSG_RHI_BACKEND=opengl, LIBGL_ALWAYS_SOFTWARE=1; QT_QUICK_BACKEND unset",
                 "gateway_socket": str(self.gateway_socket),
             },
@@ -108,6 +108,7 @@ class Harness:
         self.proc: subprocess.Popen[bytes] | None = None
         self.bridge: DebugBridgeClient | None = None
         self.client: DivisiClient | None = None
+        self.private_app_window: dict[str, Any] | None = None
         self.private_project: dict[str, Any] = {}
         self.base_revision = ""
         self.candidate_branch = ""
@@ -176,6 +177,8 @@ class Harness:
         })
         env.pop("QT_QUICK_BACKEND", None)
         env.pop("WAYLAND_DISPLAY", None)
+        env.pop("DISPLAY", None)
+        env.pop("XAUTHORITY", None)
         command = [
             str(PIPEWIRE_RUNNER), "env",
             f"HOME={home}",
@@ -2063,6 +2066,193 @@ class Harness:
         self.evidence["log"] = str(self.log_path)
         self.flush()
 
+    def resize_private_qhd_window(
+        self, label: str, context_reader: Callable[[], dict[str, Any]]
+    ) -> dict[str, Any] | None:
+        screen_width = int(self.xvfb_screen.split("x", 1)[0])
+        if screen_width < 2000:
+            return None
+        require(self.proc is not None and self.proc.poll() is None,
+                "QHD resize needs the launched desktop process")
+
+        def process_parent(pid: int) -> int | None:
+            try:
+                stat_text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+                fields = stat_text[stat_text.rfind(")") + 1:].split()
+                return int(fields[1]) if len(fields) > 1 else None
+            except (OSError, ValueError):
+                return None
+
+        def belongs_to_launched_job(pid: int) -> bool:
+            current = pid
+            visited: set[int] = set()
+            while current > 1 and current not in visited:
+                if current == self.proc.pid:
+                    return True
+                visited.add(current)
+                parent = process_parent(current)
+                if parent is None:
+                    return False
+                current = parent
+            return False
+
+        if self.private_app_window is None:
+            app_processes: list[int] = []
+            for proc_entry in Path("/proc").iterdir():
+                if not proc_entry.name.isdigit():
+                    continue
+                try:
+                    args = [part.decode("utf-8", errors="replace")
+                            for part in (proc_entry / "cmdline").read_bytes().split(b"\0") if part]
+                except (OSError, PermissionError):
+                    continue
+                pid = int(proc_entry.name)
+                if (args and args[0] == str(BINARY) and str(self.debug_socket) in args
+                        and belongs_to_launched_job(pid)):
+                    app_processes.append(pid)
+            require(len(app_processes) == 1,
+                    f"expected one launched desktop PID below {self.proc.pid}, found {app_processes!r}")
+            app_pid = app_processes[0]
+            app_environment: dict[str, str] = {}
+            for entry in Path(f"/proc/{app_pid}/environ").read_bytes().split(b"\0"):
+                key, separator, value = entry.partition(b"=")
+                if separator and key in {b"DISPLAY", b"XAUTHORITY"}:
+                    app_environment[key.decode()] = value.decode(errors="replace")
+            require(app_environment.get("DISPLAY", "").startswith(":"),
+                    "launched desktop did not expose its private Xvfb DISPLAY")
+            require(app_environment.get("XAUTHORITY"),
+                    "launched desktop did not expose its private Xauthority")
+            xdotool_path = shutil.which("xdotool")
+            require(xdotool_path is not None, "QHD same-window resize requires xdotool")
+            x11_env = {
+                "PATH": os.environ.get("PATH", os.defpath),
+                "DISPLAY": app_environment["DISPLAY"],
+                "XAUTHORITY": app_environment["XAUTHORITY"],
+                "LC_ALL": "C",
+            }
+
+            def x11(*args: str) -> str:
+                result = subprocess.run(
+                    [xdotool_path, *args], env=x11_env, text=True,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10,
+                )
+                require(result.returncode == 0,
+                        f"private X11 command failed ({args!r}): {result.stderr.strip()}")
+                return result.stdout
+
+            window_ids = [item.strip() for item in
+                          x11("search", "--onlyvisible", "--pid", str(app_pid)).splitlines()
+                          if item.strip().isdigit()]
+            owned_windows: list[tuple[int, dict[str, int]]] = []
+            for window_id in window_ids:
+                if x11("getwindowpid", window_id).strip() != str(app_pid):
+                    continue
+                geometry: dict[str, int] = {}
+                for line in x11("getwindowgeometry", "--shell", window_id).splitlines():
+                    key, separator, value = line.partition("=")
+                    if separator and key in {"X", "Y", "WIDTH", "HEIGHT"}:
+                        geometry[key.lower()] = int(value)
+                if {"x", "y", "width", "height"} <= geometry.keys():
+                    owned_windows.append((int(window_id), geometry))
+            require(owned_windows,
+                    f"no visible X11 window on {app_environment['DISPLAY']} was owned by launched PID {app_pid}")
+            window_id, _ = max(owned_windows, key=lambda item: item[1]["width"] * item[1]["height"])
+            self.private_app_window = {
+                "pid": app_pid, "window_id": window_id, "display": app_environment["DISPLAY"],
+                "x11_env": x11_env, "xdotool": xdotool_path,
+            }
+        window = self.private_app_window
+        app_pid = int(window["pid"])
+        window_id = str(window["window_id"])
+        require(belongs_to_launched_job(app_pid),
+                f"cached desktop PID {app_pid} is no longer below launched job {self.proc.pid}")
+
+        def x11(*args: str) -> str:
+            result = subprocess.run(
+                [window["xdotool"], *args], env=window["x11_env"], text=True,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10,
+            )
+            require(result.returncode == 0,
+                    f"private X11 command failed ({args!r}): {result.stderr.strip()}")
+            return result.stdout
+
+        require(x11("getwindowpid", window_id).strip() == str(app_pid),
+                f"refusing to resize a window not owned by launched PID {app_pid}")
+
+        def geometry() -> dict[str, int]:
+            values: dict[str, int] = {}
+            for line in x11("getwindowgeometry", "--shell", window_id).splitlines():
+                key, separator, value = line.partition("=")
+                if separator and key in {"X", "Y", "WIDTH", "HEIGHT"}:
+                    values[key.lower()] = int(value)
+            require({"x", "y", "width", "height"} <= values.keys(),
+                    f"private app window geometry is incomplete: {values!r}")
+            return values
+
+        def surface_bounds() -> dict[str, Any]:
+            result = self.dbg("bounds", objectName="surface").get("bounds", {})
+            require(isinstance(result, dict) and float(result.get("width", 0)) > 0,
+                    f"surface bounds unavailable during {label}: {result!r}")
+            return result
+
+        initial_geometry = geometry()
+        initial_surface = surface_bounds()
+        initial_surface_width = float(initial_surface["width"])
+        require(initial_geometry["width"] >= 2000 and initial_surface_width >= 1320,
+                f"QHD window did not start above the 1320 layout breakpoint: "
+                f"{initial_geometry!r}, {initial_surface!r}")
+        baseline_context = context_reader()
+        narrow_width = 1180
+        require(1024 <= narrow_width < 1320 and narrow_width != initial_geometry["width"],
+                "narrow resize width must cross the Main.qml wide-layout breakpoint")
+        x11("windowsize", "--sync", window_id, str(narrow_width), str(initial_geometry["height"]))
+
+        def wait_for_width(width: int) -> dict[str, int] | None:
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                if self.proc is None or self.proc.poll() is not None:
+                    raise RuntimeError("desktop exited during private Xvfb window resize")
+                current = geometry()
+                if current["width"] == width:
+                    return current
+                time.sleep(0.05)
+            return None
+
+        narrow_geometry = wait_for_width(narrow_width)
+        require(narrow_geometry is not None and narrow_geometry["width"] != initial_geometry["width"],
+                f"launched window width did not actually change: {initial_geometry!r} -> {narrow_geometry!r}")
+        narrow_surface = surface_bounds()
+        narrow_surface_width = float(narrow_surface["width"])
+        require(1024 <= narrow_surface_width < 1320,
+                f"surface did not cross into the narrow layout at {narrow_width}px: {narrow_surface!r}")
+        narrow_context = context_reader()
+        require(narrow_context == baseline_context,
+                f"{label}: project/device/workspace context changed at narrow width: "
+                f"{baseline_context!r} -> {narrow_context!r}")
+
+        x11("windowsize", "--sync", window_id,
+            str(initial_geometry["width"]), str(initial_geometry["height"]))
+        restored_geometry = wait_for_width(initial_geometry["width"])
+        require(restored_geometry is not None and restored_geometry["width"] == initial_geometry["width"],
+                f"launched window width did not restore: {initial_geometry!r} -> {restored_geometry!r}")
+        restored_surface = surface_bounds()
+        require(abs(float(restored_surface["width"]) - initial_surface_width) < 1.0,
+                f"{label}: surface width did not restore: {initial_surface!r} -> {restored_surface!r}")
+        restored_context = context_reader()
+        require(restored_context == baseline_context,
+                f"{label}: context changed while restoring QHD width: "
+                f"{baseline_context!r} -> {restored_context!r}")
+        return {
+            "label": label, "pid": app_pid, "window_id": window_id,
+            "private_display": window["display"], "window_owner_verified": True,
+            "initial_geometry": initial_geometry, "narrow_geometry": narrow_geometry,
+            "restored_geometry": restored_geometry, "actual_width_changed": True,
+            "layout_breakpoint": 1320, "narrow_surface": narrow_surface,
+            "restored_surface": restored_surface, "context_before": baseline_context,
+            "context_while_narrow": narrow_context, "context_after_restore": restored_context,
+            "project_and_ui_context_unchanged": True,
+        }
+
     def responsive_panel_state(self) -> None:
         require(self.client is not None, "responsive panel check needs the private SDK client")
         client = self.client
@@ -2075,6 +2265,15 @@ class Harness:
             require(surface_width < 1600, f"narrow Xvfb did not produce a narrow desktop: {surface!r}")
         else:
             require(surface_width >= 2000, f"QHD Xvfb did not produce a QHD desktop: {surface!r}")
+        qhd_resize_results: list[dict[str, Any]] = []
+
+        def responsive_project_context() -> dict[str, Any]:
+            state = self.stats().get("project", {})
+            return {key: state.get(key) for key in ("projectName", "revisionId", "branchName")}
+
+        def checked_control(object_name: str) -> Any:
+            return self.dbg("read", objectName=object_name, properties=["checked"]).get(
+                "values", {}).get("checked")
 
         project = self.sdk_project(client, branch="main")
         initial_project_state = self.stats().get("project", {})
@@ -2179,6 +2378,28 @@ class Harness:
             return values if values.get("selectedId") == selected_pad_id and values.get("tab") == 2 else None
 
         sampler_after_hide = self.wait_for("sampler state restored after workspace change", sampler_restored)
+        def sampler_resize_context() -> dict[str, Any]:
+            return {
+                "project": responsive_project_context(),
+                "workspace_rack": checked_control("workspace.rack"),
+                "sampler": self.dbg(
+                    "read", objectName="sample.panel",
+                    properties=["owner", "selectedId", "page", "tab"]
+                ).get("values", {}),
+            }
+
+        sampler_qhd_resize = self.resize_private_qhd_window(
+            "sampler selection", sampler_resize_context)
+        if sampler_qhd_resize:
+            qhd_resize_results.append(sampler_qhd_resize)
+            sampler_after_qhd_resize = self.wait_for(
+                "sampler pad and tab retained after QHD width round trip", sampler_restored)
+        else:
+            sampler_after_qhd_resize = sampler_before_hide
+        require(sampler_after_qhd_resize.get("selectedId") == selected_pad_id and
+                sampler_after_qhd_resize.get("tab") == 2,
+                f"sampler pad/tab did not survive the QHD width round trip: "
+                f"{sampler_after_qhd_resize!r}")
 
         # The selected pad/tab are local UI state, but another device must not
         # inherit them when the Loader replaces the SamplerPanel.
@@ -2192,11 +2413,54 @@ class Harness:
         self.dbg("click", objectName="synth.tab.matrix")
 
         def synth_matrix_ready() -> dict[str, Any] | None:
-            values = self.dbg("read", objectName="synth.panel", properties=["page", "source", "destination"])
-            result = values.get("values", {})
-            return result if result.get("page") == 4 else None
+            values = self.dbg(
+                "read", objectName="synth.panel",
+                properties=["page", "source", "destination", "deviceId"]
+            ).get("values", {})
+            return values if values.get("page") == 4 else None
 
-        synth_before_hide = self.wait_for("synth matrix page selected", synth_matrix_ready)
+        self.wait_for("synth matrix page selected", synth_matrix_ready)
+        # Choose an actual non-default pair through the matrix filter and cell
+        # controls; this changes panel selection only, not project parameters.
+        synth_matrix_source = "lfo1"
+        synth_matrix_destination = "oscillator2_level"
+        self.dbg("click", objectName="synth.matrix.source.2")
+        self.dbg("click", objectName="synth.matrix.destination.4")
+        self.dbg("click", objectName="synth.matrix.mod_lfo1_oscillator2_level")
+
+        def synth_matrix_selection_ready() -> dict[str, Any] | None:
+            values = self.dbg(
+                "read", objectName="synth.panel",
+                properties=["page", "source", "destination", "deviceId"]
+            ).get("values", {})
+            return (values if values.get("page") == 4 and
+                    values.get("source") == synth_matrix_source and
+                    values.get("destination") == synth_matrix_destination and
+                    values.get("deviceId") == synth_device.get("id") else None)
+
+        synth_before_hide = self.wait_for(
+            "non-default Synth matrix source and target selected",
+            synth_matrix_selection_ready)
+
+        def synth_resize_context() -> dict[str, Any]:
+            return {
+                "project": responsive_project_context(),
+                "workspace_rack": checked_control("workspace.rack"),
+                "synth": self.dbg(
+                    "read", objectName="synth.panel",
+                    properties=["page", "source", "destination", "deviceId"]
+                ).get("values", {}),
+            }
+
+        synth_qhd_resize = self.resize_private_qhd_window(
+            "Synth matrix selection", synth_resize_context)
+        if synth_qhd_resize:
+            qhd_resize_results.append(synth_qhd_resize)
+            synth_after_qhd_resize = self.wait_for(
+                "non-default Synth matrix selection retained after QHD width round trip",
+                synth_matrix_selection_ready)
+        else:
+            synth_after_qhd_resize = synth_before_hide
         self.dbg("click", objectName="dock.delivery")
         self.wait_for("synth panel hidden by dock switch", lambda: (
             self.dbg("bounds", objectName="synth.panel").get("visible") is False))
@@ -2206,13 +2470,16 @@ class Harness:
         require(synth_hidden_enabled is False,
                 f"hidden synth shortcuts remained enabled: {synth_hidden_enabled!r}")
         synth_hidden_state = self.dbg(
-            "read", objectName="synth.panel", properties=["page", "source", "destination"]
+            "read", objectName="synth.panel",
+            properties=["page", "source", "destination", "deviceId"]
         ).get("values", {})
         self.dbg("click", objectName="workspace.rack")
         synth_after_hide = self.wait_for(
-            "synth matrix state restored after workspace change", synth_matrix_ready)
-        require(synth_hidden_state.get("page") == 4,
-                f"hidden synth page changed while disabled: {synth_hidden_state!r}")
+            "synth matrix state restored after workspace change", synth_matrix_selection_ready)
+        require(synth_hidden_state.get("page") == 4 and
+                synth_hidden_state.get("source") == synth_matrix_source and
+                synth_hidden_state.get("destination") == synth_matrix_destination,
+                f"hidden synth matrix selection changed while disabled: {synth_hidden_state!r}")
         second_synth_chain_object = "chain.device:" + str(second_synth.get("id"))
         focus_track(str(synth_track.get("id")), str(second_synth_track.get("id")))
         self.wait_for("second synth chain item visible", lambda: (
@@ -2255,12 +2522,42 @@ class Harness:
         def automation_point_selected() -> dict[str, Any] | None:
             values = self.dbg(
                 "read", objectName="automationPanel",
-                properties=["selectedAutomationId", "selectedPointAt"]
+                properties=[
+                    "selectedAutomationId", "selectedPointAt", "trackId", "deviceId", "canEdit"
+                ]
             ).get("values", {})
             point = values.get("selectedPointAt", -1)
-            return values if values.get("selectedAutomationId") and isinstance(point, (int, float)) and point >= 0 else None
+            return (values if values.get("selectedAutomationId") and
+                    isinstance(point, (int, float)) and point >= 0 else None)
 
         automation_before_hide = self.wait_for("automation point selected", automation_point_selected)
+
+        def automation_resize_context() -> dict[str, Any]:
+            return {
+                "project": responsive_project_context(),
+                "workspace_rack": checked_control("workspace.rack"),
+                "dock_automation": checked_control("dock.automation"),
+                "automation": self.dbg(
+                    "read", objectName="automationPanel",
+                    properties=[
+                        "selectedAutomationId", "selectedPointAt", "trackId", "deviceId", "canEdit"
+                    ]
+                ).get("values", {}),
+            }
+
+        automation_qhd_resize = self.resize_private_qhd_window(
+            "automation point selection", automation_resize_context)
+        if automation_qhd_resize:
+            qhd_resize_results.append(automation_qhd_resize)
+            automation_after_qhd_resize = self.wait_for(
+                "automation point retained after QHD width round trip", automation_point_selected)
+        else:
+            automation_after_qhd_resize = automation_before_hide
+        require(automation_after_qhd_resize["selectedAutomationId"] ==
+                automation_before_hide["selectedAutomationId"] and
+                float(automation_after_qhd_resize["selectedPointAt"]) ==
+                float(automation_before_hide["selectedPointAt"]),
+                "automation point state changed during the QHD width round trip")
         self.dbg("click", objectName="dock.delivery")
         automation_hidden_enabled = self.dbg(
             "read", objectName="automationPanel", properties=["enabled"]
@@ -2336,6 +2633,13 @@ class Harness:
             "synth_before_hide": synth_before_hide, "synth_after_hide": synth_after_hide,
             "automation_before_hide": automation_before_hide,
             "automation_after_hide": automation_after_hide,
+            "qhd_same_window_resize_round_trips": qhd_resize_results,
+            "sampler_after_qhd_resize": sampler_after_qhd_resize,
+            "synth_after_qhd_resize": synth_after_qhd_resize,
+            "synth_matrix_non_default_pair": {
+                "source": synth_matrix_source, "destination": synth_matrix_destination,
+            },
+            "automation_after_qhd_resize": automation_after_qhd_resize,
             "automation_before_project_reset": project_curve,
             "device_and_project_changes_clear_old_context": True,
             "hidden_sampler_enabled": sampler_hidden_enabled,

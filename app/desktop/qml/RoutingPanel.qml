@@ -22,11 +22,21 @@ Rectangle {
     readonly property var modulations: project.modulations || []
     readonly property var parameters: studio.deviceCatalog || ({})
     readonly property var sourceCatalog: studio.modulationSourceCatalog || ({})
+    readonly property string projectContextKey: JSON.stringify([
+        String(project.id || ""), Number(studio.projectEpoch || 0),
+        String(track?.id || ""), String(device?.id || "")
+    ])
     property string feedback: ""
     property string newSendTargetId: ""
     property string newModSourceAddress: ""
     property string newModTargetAddress: ""
-
+    onProjectContextKeyChanged: {
+        feedback = ""
+        newSendTargetId = ""
+        newModSourceAddress = ""
+        newModTargetAddress = ""
+        initializeChoices()
+    }
     function ownerTrack(deviceId) {
         return tracks.find(t => (t.device_ids || []).includes(deviceId)) || null
     }
@@ -199,13 +209,17 @@ Rectangle {
 
     Component.onCompleted: initializeChoices()
     onSourceCatalogChanged: initializeChoices()
-    onTrackChanged: initializeChoices()
+    onTrackChanged: { feedback = ""; initializeChoices() }
     Connections {
         target: root.studio
         function onOperationFinished(ok, error) {
+            if (!root.visible) return
             root.feedback = ok ? "操作已通过工程验证并提交" : (error || "操作失败")
         }
-        function onProjectChanged() { root.initializeChoices() }
+        function onProjectChanged() {
+            root.feedback = ""
+            root.initializeChoices()
+        }
     }
 
     Row {
@@ -282,6 +296,7 @@ Rectangle {
                     Row {
                         width: parent.width; height: 28; spacing: 6
                         RoutePicker {
+                            objectName: "routing.sendTarget"
                             width: Math.min(245, Math.max(150, parent.width - 100)); height: parent.height
                             studio: root.studio; densityScale: root.densityScale
                             options: root.sendOptions("")

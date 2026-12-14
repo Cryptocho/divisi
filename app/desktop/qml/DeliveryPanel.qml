@@ -11,6 +11,13 @@ Rectangle {
     required property var studio
     property real densityScale: 1
     property var delivery: studio ? studio.delivery : null
+    readonly property string projectContextKey: JSON.stringify([
+        String(studio.project?.id || ""), Number(studio.projectEpoch || 0)
+    ])
+    property string observedProjectContextKey: ""
+    property string lastOperationContextKey: ""
+    readonly property bool operationContextCurrent: lastOperationContextKey === projectContextKey
+    readonly property var currentResult: operationContextCurrent && delivery ? delivery.result : ({})
     property int sampleRate: Number(studio && studio.project.sample_rate ? studio.project.sample_rate : 48000)
     property string rangeMode: "project"
     property string startFrameText: "0"
@@ -140,6 +147,15 @@ Rectangle {
             exportFxReturns = false
         }
     }
+    function reconcileSelectedTracks() {
+        if (allTracksSelected) return
+        const allowed = availableTracks.map(track => track.id)
+        const retained = selectedTrackIds.filter(id => allowed.includes(id))
+        if (retained.length === selectedTrackIds.length) return
+        selectedTrackIds = retained
+        if (retained.length === 0) allTracksSelected = true
+    }
+    onAvailableTracksChanged: reconcileSelectedTracks()
     function localPath(url) {
         const encoded = url.toString()
         return encoded.startsWith("file://") ? decodeURIComponent(encoded.slice(7)) : ""
@@ -162,6 +178,7 @@ Rectangle {
     }
     function runExport() {
         if (!delivery || !destinationPath() || !validRange) return
+        lastOperationContextKey = projectContextKey
         delivery.startExport({
             startFrame: startFrameText,
             endFrame: endFrameText,
@@ -293,6 +310,7 @@ Rectangle {
         const included = packMode === "distribution" ? selectedHashes("include") : []
         const excluded = packMode === "distribution" ? selectedHashes("exclude") : []
         const allowMissing = allowMissingAssets || (packMode === "distribution" && excluded.length > 0)
+        lastOperationContextKey = projectContextKey
         delivery.createPackScoped(destinationPackPath(), packScope, packMode === "distribution",
                                   included, excluded, allowMissing, true)
         packReview.close()
@@ -301,8 +319,10 @@ Rectangle {
         return packPath.trim()
     }
     function runRestore() {
-        if (delivery && restoreArchive && restorePath())
+        if (delivery && restoreArchive && restorePath()) {
+            lastOperationContextKey = projectContextKey
             delivery.restorePack(restoreArchive, restorePath(), restoreAllowMissingAssets)
+        }
     }
     readonly property bool packInventoryReady: !!delivery && !packInventoryDirty &&
         !delivery.packAssetsBusy && !delivery.packAssetsError &&
@@ -312,14 +332,59 @@ Rectangle {
         (!hasUnverifiedReferences() || allowMissingAssets ||
          (packMode === "distribution" && selectedHashes("exclude").length > 0)) &&
         (packMode !== "distribution" || allDistributionChoicesResolved())
+    function resetForProjectContext() {
+        packInventoryScanTimer.stop()
+        if (packReview.opened) packReview.close()
+        outputFolderDialog.close()
+        packSaveDialog.close()
+        restoreOpenDialog.close()
+        lastOperationContextKey = ""
+        rangeMode = "project"
+        sampleRate = Number(studio.project?.sample_rate || 48000)
+        startFrameText = "0"; endFrameText = "0"; rangeError = ""
+        outputParent = ""; exportName = "Delivery"
+        packPath = ""; restoreArchive = ""; restoreName = "Restored Project"
+        restoreAllowMissingAssets = false
+        packScope = "snapshot"; packMode = "personal"
+        packInventoryDirty = true; packInventoryAutoRefreshPending = true
+        allowMissingAssets = false; confirmNonPortable = false
+        manifestExpanded = false; assetDecisions = ({})
+        exportMasterMix = true; exportMidi = false; exportDryStems = false
+        exportWetStems = false; exportBuses = false; exportFxReturns = false
+        tailMode = "none"; fixedTailText = "0"; minimumTailText = "0"
+        thresholdDbText = "-80"; quietFramesText = "48000"; maxTailText = "0"
+        allTracksSelected = true; selectedTrackIds = []
+        updateSuggestedRange()
+        if (visible && delivery && !delivery.busy && !delivery.packAssetsBusy)
+            packInventoryScanTimer.restart()
+    }
 
     Component.onCompleted: {
+        observedProjectContextKey = projectContextKey
         updateSuggestedRange()
         if (studio.loopEnabled && loopRangeAvailable) useLoopRange()
         if (visible) refreshPackAssets()
     }
+    onProjectContextKeyChanged: {
+        if (!observedProjectContextKey) {
+            observedProjectContextKey = projectContextKey
+            return
+        }
+        if (observedProjectContextKey === projectContextKey) return
+        observedProjectContextKey = projectContextKey
+        resetForProjectContext()
+    }
     onVisibleChanged: {
-        if (visible && packInventoryDirty) {
+        if (!visible) {
+            packInventoryScanTimer.stop()
+            if (packReview.opened) packReview.close()
+            outputFolderDialog.close()
+            packSaveDialog.close()
+            restoreOpenDialog.close()
+            allowMissingAssets = false
+            confirmNonPortable = false
+            restoreAllowMissingAssets = false
+        } else if (packInventoryDirty) {
             packInventoryAutoRefreshPending = true
             if (delivery && !delivery.busy && !delivery.packAssetsBusy)
                 packInventoryScanTimer.restart()
@@ -339,11 +404,7 @@ Rectangle {
         target: root.studio
         function onProjectChanged() {
             if (packReview.opened) packReview.close()
-            root.rangeMode = "project"
-            root.sampleRate = Number(root.studio.project.sample_rate || 48000)
-            root.selectedTrackIds = []
-            root.allTracksSelected = true
-            root.updateSuggestedRange()
+            if (root.rangeMode === "project") root.updateSuggestedRange()
             root.schedulePackInventoryScan()
         }
         function onLoopChanged() {
@@ -993,22 +1054,27 @@ Rectangle {
                             Ink { text: "任务与结果"; color: S.ink; font.pixelSize: 14; font.weight: Font.DemiBold }
                             Item { Layout.fillWidth: true }
                             Ink {
-                                text: root.delivery && root.delivery.busy ? "处理中 · 后台执行" : ""
+                                text: root.delivery && root.delivery.busy
+                                    ? (root.operationContextCurrent ? "处理中 · 后台执行" : "另一工程任务仍在后台执行")
+                                    : ""
                                 color: S.amber; font.pixelSize: 11
                             }
                         }
                         Ink {
                             objectName: "delivery.status"
                             Layout.fillWidth: true
-                            text: root.delivery ? root.delivery.statusText : "交付控制器不可用。"
+                            text: !root.delivery ? "交付控制器不可用。" : root.operationContextCurrent
+                                  ? root.delivery.statusText : root.delivery.busy
+                                  ? "另一工程的交付任务仍在后台执行；当前面板不显示其结果。"
+                                  : "当前工程尚无交付任务。"
                             color: S.ink; font.pixelSize: 12; wrapMode: Text.Wrap
                         }
                         ProgressBar {
                             objectName: "delivery.progress"
                             Layout.fillWidth: true
-                            visible: root.delivery && root.delivery.busy
-                            indeterminate: root.delivery && root.delivery.busy && root.delivery.progress <= 0
-                            value: root.delivery ? root.delivery.progress : 0
+                            visible: root.delivery && root.operationContextCurrent && root.delivery.busy
+                            indeterminate: root.delivery && root.operationContextCurrent && root.delivery.busy && root.delivery.progress <= 0
+                            value: root.delivery && root.operationContextCurrent ? root.delivery.progress : 0
                             background: Rectangle { color: S.recess; radius: 3 }
                             contentItem: Item {
                                 Rectangle {
@@ -1022,20 +1088,20 @@ Rectangle {
                         Ink {
                             objectName: "delivery.error"
                             Layout.fillWidth: true
-                            visible: root.delivery && root.delivery.errorText.length > 0
-                            text: root.delivery ? root.delivery.errorText : ""
+                            visible: root.delivery && root.operationContextCurrent && root.delivery.errorText.length > 0
+                            text: root.delivery && root.operationContextCurrent ? root.delivery.errorText : ""
                             color: S.red; font.pixelSize: 12; wrapMode: Text.Wrap
                         }
                         Ink {
-                            visible: root.delivery && root.delivery.result.type === "export"
+                            visible: root.delivery && root.currentResult.type === "export"
                             Layout.fillWidth: true
-                            text: root.delivery && root.delivery.result.type === "export"
-                                  ? "导出目录：" + root.delivery.result.directory + "  ·  [" + root.delivery.result.startFrame + ", " + root.delivery.result.endFrame + ") = " + root.delivery.result.frameCount + " 帧 @ " + root.delivery.result.sampleRate + " Hz"
+                            text: root.delivery && root.currentResult.type === "export"
+                                  ? "导出目录：" + root.currentResult.directory + "  ·  [" + root.currentResult.startFrame + ", " + root.currentResult.endFrame + ") = " + root.currentResult.frameCount + " 帧 @ " + root.currentResult.sampleRate + " Hz"
                                   : ""
                             color: S.mint; font.pixelSize: 12; wrapMode: Text.Wrap
                         }
                         Repeater {
-                            model: root.delivery && root.delivery.result.type === "export" ? root.delivery.result.artifacts || [] : []
+                            model: root.delivery && root.currentResult.type === "export" ? root.currentResult.artifacts || [] : []
                             delegate: Ink {
                                 required property var modelData
                                 Layout.fillWidth: true
@@ -1044,23 +1110,23 @@ Rectangle {
                             }
                         }
                         Ink {
-                            visible: root.delivery && root.delivery.result.type === "export" && root.delivery.result.nonAdditiveReasons && root.delivery.result.nonAdditiveReasons.length > 0
+                            visible: root.delivery && root.currentResult.type === "export" && root.currentResult.nonAdditiveReasons && root.currentResult.nonAdditiveReasons.length > 0
                             Layout.fillWidth: true
-                            text: root.delivery && root.delivery.result.type === "export"
-                                  ? "分轨不可加和，无法重建母带：" + root.delivery.result.nonAdditiveReasons.join("、") : ""
+                            text: root.delivery && root.currentResult.type === "export"
+                                  ? "分轨不可加和，无法重建母带：" + root.currentResult.nonAdditiveReasons.join("、") : ""
                             color: S.amber; font.pixelSize: 12; wrapMode: Text.Wrap
                         }
                         Ink {
-                            visible: root.delivery && root.delivery.result.type === "pack"
+                            visible: root.delivery && root.currentResult.type === "pack"
                             Layout.fillWidth: true
-                            text: root.delivery && root.delivery.result.type === "pack"
-                                  ? (root.delivery.result.portable ? "可移植 · Journal 哈希校验通过" : "非便携 · 缺失素材或未分享文件见下方") + "  ·  " + root.packScopeLabel(root.delivery.result.scope) + "  ·  " + (root.delivery.result.artifact || "")
+                            text: root.delivery && root.currentResult.type === "pack"
+                                  ? (root.currentResult.portable ? "可移植 · Journal 哈希校验通过" : "非便携 · 缺失素材或未分享文件见下方") + "  ·  " + root.packScopeLabel(root.currentResult.scope) + "  ·  " + (root.currentResult.artifact || "")
                                   : ""
-                            color: root.delivery && root.delivery.result.portable ? S.mint : S.amber
+                            color: root.delivery && root.currentResult.portable ? S.mint : S.amber
                             font.pixelSize: 12; wrapMode: Text.Wrap
                         }
                         Repeater {
-                            model: root.delivery && root.delivery.result.type === "pack" ? root.delivery.result.pinnedBranches || [] : []
+                            model: root.delivery && root.currentResult.type === "pack" ? root.currentResult.pinnedBranches || [] : []
                             delegate: Ink {
                                 required property var modelData
                                 Layout.fillWidth: true
@@ -1069,7 +1135,7 @@ Rectangle {
                             }
                         }
                         Repeater {
-                            model: root.delivery && root.delivery.result.type === "pack" ? root.delivery.result.excludedAssetHashes || [] : []
+                            model: root.delivery && root.currentResult.type === "pack" ? root.currentResult.excludedAssetHashes || [] : []
                             delegate: Ink {
                                 required property var modelData
                                 Layout.fillWidth: true
@@ -1078,7 +1144,7 @@ Rectangle {
                             }
                         }
                         Repeater {
-                            model: root.delivery && root.delivery.result.type === "pack" ? root.delivery.result.includedAssets || [] : []
+                            model: root.delivery && root.currentResult.type === "pack" ? root.currentResult.includedAssets || [] : []
                             delegate: Ink {
                                 required property var modelData
                                 Layout.fillWidth: true
@@ -1090,7 +1156,7 @@ Rectangle {
                             }
                         }
                         Repeater {
-                            model: root.delivery && root.delivery.result.type === "pack" ? root.delivery.result.unbundledAssets || [] : []
+                            model: root.delivery && root.currentResult.type === "pack" ? root.currentResult.unbundledAssets || [] : []
                             delegate: Ink {
                                 required property var modelData
                                 Layout.fillWidth: true
@@ -1101,7 +1167,7 @@ Rectangle {
                             }
                         }
                         Repeater {
-                            model: root.delivery && root.delivery.result.type === "pack" ? root.delivery.result.unbundledFiles || [] : []
+                            model: root.delivery && root.currentResult.type === "pack" ? root.currentResult.unbundledFiles || [] : []
                             delegate: Ink {
                                 required property var modelData
                                 Layout.fillWidth: true
@@ -1114,16 +1180,16 @@ Rectangle {
                             }
                         }
                         Ink {
-                            visible: root.delivery && root.delivery.result.type === "restore"
+                            visible: root.delivery && root.currentResult.type === "restore"
                             Layout.fillWidth: true
-                            text: root.delivery && root.delivery.result.type === "restore"
-                                  ? (root.delivery.result.portable ? "恢复完成 · 哈希校验通过" : "恢复完成 · 非便携素材/文件需修复") + "  ·  " + root.delivery.result.destination + "  ·  当前工程未改变"
+                            text: root.delivery && root.currentResult.type === "restore"
+                                  ? (root.currentResult.portable ? "恢复完成 · 哈希校验通过" : "恢复完成 · 非便携素材/文件需修复") + "  ·  " + root.currentResult.destination + "  ·  当前工程未改变"
                                   : ""
-                            color: root.delivery && root.delivery.result.portable ? S.mint : S.amber
+                            color: root.delivery && root.currentResult.portable ? S.mint : S.amber
                             font.pixelSize: 12; wrapMode: Text.Wrap
                         }
                         Repeater {
-                            model: root.delivery && root.delivery.result.type === "restore" ? root.delivery.result.unbundledFiles || [] : []
+                            model: root.delivery && root.currentResult.type === "restore" ? root.currentResult.unbundledFiles || [] : []
                             delegate: Ink {
                                 required property var modelData
                                 Layout.fillWidth: true
@@ -1136,23 +1202,23 @@ Rectangle {
                             }
                         }
                         Ink {
-                            visible: root.delivery && root.delivery.result.type === "export" && root.delivery.result.referenceTracksIncluded
+                            visible: root.delivery && root.currentResult.type === "export" && root.currentResult.referenceTracksIncluded
                             text: "安全检查告警：清单报告了参考轨数据。"
                             color: S.red; font.pixelSize: 12
                         }
                         Ink {
-                            visible: root.delivery && root.delivery.result.type === "export"
-                            text: "清单 · 修订 " + (root.delivery ? root.delivery.result.revisionId : "") + " · 种子 " + (root.delivery && root.delivery.result.manifest ? root.delivery.result.manifest.renderSeed : "")
+                            visible: root.delivery && root.currentResult.type === "export"
+                            text: "清单 · 修订 " + (root.delivery ? root.currentResult.revisionId : "") + " · 种子 " + (root.delivery && root.currentResult.manifest ? root.currentResult.manifest.renderSeed : "")
                             color: S.sub; numeric: true; font.pixelSize: 11
                         }
                         Pad {
-                            visible: root.delivery && root.delivery.result.type === "export"
+                            visible: root.delivery && root.currentResult.type === "export"
                             label: root.manifestExpanded ? "收起清单细节" : "查看完整 manifest.json"
                             checked: root.manifestExpanded; accent: S.amber; flat: true; pixels: 11
                             onClicked: root.manifestExpanded = !root.manifestExpanded
                         }
                         ScrollView {
-                            visible: root.manifestExpanded && root.delivery && root.delivery.result.type === "export"
+                            visible: root.manifestExpanded && root.delivery && root.currentResult.type === "export"
                             Layout.fillWidth: true
                             Layout.preferredHeight: 150 * root.densityScale
                             clip: true
@@ -1167,8 +1233,8 @@ Rectangle {
                                 font.family: S.mono
                                 font.pixelSize: 11
                                 background: Rectangle { color: "transparent" }
-                                text: root.delivery && root.delivery.result.manifest
-                                      ? JSON.stringify(root.delivery.result.manifest, null, 2) : ""
+                                text: root.delivery && root.currentResult.manifest
+                                      ? JSON.stringify(root.currentResult.manifest, null, 2) : ""
                             }
                         }
                     }

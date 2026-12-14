@@ -173,6 +173,7 @@ if(BUILD_TESTING)
         tests/sampler.cpp
         tests/kit.cpp
         tests/effects.cpp
+        tests/p3_lookahead.cpp
         tests/engine.cpp
         tests/r2_midirender.cpp
         tests/demo.cpp

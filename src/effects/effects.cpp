@@ -985,16 +985,95 @@ void Delay::copy_state_from(const Delay& other) noexcept {
     EffectFaultStatus::operator=(other);
 }
 void Limiter::prepare(double sample_rate) noexcept {
+    (void)prepare(sample_rate, 0);
+}
+bool Limiter::prepare(double sample_rate, std::uint32_t lookahead_frames) noexcept {
+    constexpr std::uint32_t max_lookahead_frames = 2048;
+    if (lookahead_frames > max_lookahead_frames) return false;
+
+    std::size_t ring_size{};
+    std::size_t tree_leaf_base{};
+    if (lookahead_frames != 0) {
+        ring_size = static_cast<std::size_t>(lookahead_frames) + 1;
+        tree_leaf_base = 1;
+        while (tree_leaf_base < ring_size) tree_leaf_base *= 2;
+        if (lookahead_ring_.size() != ring_size || peak_tree_.size() != tree_leaf_base * 2) {
+            try {
+                std::vector<BufferedFrame> new_ring(ring_size);
+                std::vector<float> new_tree(tree_leaf_base * 2, 0.0F);
+                lookahead_ring_.swap(new_ring);
+                peak_tree_.swap(new_tree);
+            } catch (...) {
+                return false;
+            }
+        }
+    } else {
+        std::vector<BufferedFrame>().swap(lookahead_ring_);
+        std::vector<float>().swap(peak_tree_);
+        tree_leaf_base_ = 0;
+    }
     sample_rate_ = safe_rate(sample_rate);
     release_coefficient_ = coeff_for_ms(80.0F, sample_rate_);
+    lookahead_frames_ = lookahead_frames;
+    if (lookahead_frames != 0) tree_leaf_base_ = tree_leaf_base;
     reset();
+    return true;
 }
 bool Limiter::set_parameter(ParameterId id, float value) noexcept {
     if (id != ParameterId::limiter_ceiling_db || !finite(value)) return false;
     ceiling_ = db_to_gain(std::clamp(value, -24.0F, 0.0F));
     return true;
 }
+void Limiter::update_peak_tree(std::size_t slot, float value) noexcept {
+    std::size_t node = tree_leaf_base_ + slot;
+    peak_tree_[node] = value;
+    while (node > 1) {
+        node /= 2;
+        peak_tree_[node] = std::max(peak_tree_[node * 2], peak_tree_[node * 2 + 1]);
+    }
+}
+Stereo Limiter::process_lookahead(Stereo input) noexcept {
+    if (!finite(input.l) || !finite(input.r)) flag_fault(EffectFaultCode::non_finite_input);
+    input = clean(input);
+
+    const std::size_t slot = write_index_;
+    lookahead_ring_[slot] = {input, ceiling_};
+    update_peak_tree(slot, peak(input));
+    if (buffered_frames_ < lookahead_ring_.size()) ++buffered_frames_;
+    write_index_ = (slot + 1) % lookahead_ring_.size();
+
+    if (buffered_frames_ <= lookahead_frames_) return {};
+
+    // Once full, write_index_ points at the oldest input in the D+1 frame window.
+    const BufferedFrame& delayed = lookahead_ring_[write_index_];
+    const float detector = peak_tree_[1];
+    const float target_gain = detector > delayed.ceiling ? delayed.ceiling / detector : 1.0F;
+    if (target_gain < gain_envelope_) {
+        gain_envelope_ = target_gain;
+    } else if (target_gain - gain_envelope_ <= 1.0e-6F) {
+        gain_envelope_ = target_gain;
+    } else {
+        const float released_gain = target_gain + release_coefficient_ * (gain_envelope_ - target_gain);
+        // Snap a stalled one-pole tail once its increment falls below float precision.
+        gain_envelope_ = released_gain > gain_envelope_ ? released_gain : target_gain;
+    }
+
+    const float delayed_peak = peak(delayed.input);
+    const float safety_gain = delayed_peak > delayed.ceiling
+                                  ? std::nextafter(delayed.ceiling / delayed_peak, 0.0F)
+                                  : 1.0F;
+    const float gain = std::min(gain_envelope_, safety_gain);
+    const Stereo out{delayed.input.l * gain, delayed.input.r * gain};
+    if (!finite(out.l) || !finite(out.r)) {
+        gain_envelope_ = 1.0F;
+        flag_fault(EffectFaultCode::non_finite_output);
+        return {};
+    }
+    return out;
+}
 Stereo Limiter::process(Stereo input, const Stereo*) noexcept {
+    if (lookahead_frames_ != 0) return process_lookahead(input);
+
     if (!finite(input.l) || !finite(input.r)) flag_fault(EffectFaultCode::non_finite_input);
     input = clean(input);
 
@@ -1020,12 +1099,27 @@ Stereo Limiter::process(Stereo input, const Stereo*) noexcept {
     }
     return out;
 }
-void Limiter::reset() noexcept { gain_envelope_ = 1.0F; clear_fault(); }
+void Limiter::reset() noexcept {
+    gain_envelope_ = 1.0F;
+    std::fill(lookahead_ring_.begin(), lookahead_ring_.end(), BufferedFrame{});
+    std::fill(peak_tree_.begin(), peak_tree_.end(), 0.0F);
+    write_index_ = 0;
+    buffered_frames_ = 0;
+    clear_fault();
+}
 void Limiter::copy_state_from(const Limiter& other) noexcept {
+    if (this == &other || lookahead_frames_ != other.lookahead_frames_ ||
+        lookahead_ring_.size() != other.lookahead_ring_.size() ||
+        peak_tree_.size() != other.peak_tree_.size() ||
+        tree_leaf_base_ != other.tree_leaf_base_) return;
     sample_rate_ = other.sample_rate_;
     ceiling_ = other.ceiling_;
     release_coefficient_ = other.release_coefficient_;
     gain_envelope_ = other.gain_envelope_;
+    std::copy(other.lookahead_ring_.begin(), other.lookahead_ring_.end(), lookahead_ring_.begin());
+    std::copy(other.peak_tree_.begin(), other.peak_tree_.end(), peak_tree_.begin());
+    write_index_ = other.write_index_;
+    buffered_frames_ = other.buffered_frames_;
     EffectFaultStatus::operator=(other);
 }
 

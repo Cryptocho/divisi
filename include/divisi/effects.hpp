@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <span>
 #include <string_view>
@@ -407,16 +408,35 @@ private:
 
 class Limiter : public EffectFaultStatus {
 public:
+    /// The original one-argument preparation keeps the zero-latency API and path.
     void prepare(double sample_rate) noexcept;
+    /// Control-thread opt-in. Lookahead is an integral 0..2048 sample delay.
+    /// Nonzero latency emits D silent frames, then processes with D frames of lookahead.
+    /// Invalid durations or allocation failure leave the current preparation intact.
+    bool prepare(double sample_rate, std::uint32_t lookahead_frames) noexcept;
     bool set_parameter(ParameterId id, float value) noexcept;
     void reset() noexcept;
+    /// Copies state when latency and buffer layout match; incompatible instances are unchanged.
     void copy_state_from(const Limiter& other) noexcept;
     [[nodiscard]] Stereo process(Stereo input, const Stereo* sidechain = nullptr) noexcept;
+    [[nodiscard]] std::uint32_t latency_frames() const noexcept { return lookahead_frames_; }
 private:
+    struct BufferedFrame {
+        Stereo input{};
+        float ceiling{};
+    };
+    void update_peak_tree(std::size_t slot, float value) noexcept;
+    [[nodiscard]] Stereo process_lookahead(Stereo input) noexcept;
     double sample_rate_{48000.0};
     float ceiling_{0.89125094F};
     float release_coefficient_{0.99973965F};
     float gain_envelope_{1.0F};
+    std::vector<BufferedFrame> lookahead_ring_;
+    std::vector<float> peak_tree_;
+    std::size_t tree_leaf_base_{};
+    std::size_t write_index_{};
+    std::size_t buffered_frames_{};
+    std::uint32_t lookahead_frames_{};
 };
 
 class StereoWidth : public EffectFaultStatus {

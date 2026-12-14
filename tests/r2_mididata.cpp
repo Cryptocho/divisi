@@ -369,6 +369,87 @@ TEST_CASE("MIDI take operations materialize matching typed Pattern controls and 
     reopened.close();
 }
 
+TEST_CASE("CC121 resets sustain per channel, releases only pedal-held notes, and remains recorded") {
+    Project project = fixture();
+    constexpr std::uint64_t mono = 5'000;
+    MidiTakeStart start;
+    start.takeId = "take.cc121";
+    start.branch = "main";
+    start.headRevision = "head.frozen";
+    start.trackId = "track.instrument";
+    start.project = project;
+    start.monotonicStartFrame = mono;
+    start.timelineStartFrame = 0;
+    start.sampleRate = 48'000.0;
+    MidiTakeRecorder recorder(std::move(start));
+
+    CHECK(recorder.record(takeEvent(MidiTakeEventKind::sustain, 0, 0, 127, 64, 127,
+                                    0, 1, mono + 100, 100)));
+    CHECK(recorder.record(takeEvent(MidiTakeEventKind::noteOn, 0, 60, 100, 0, 0,
+                                    41, 2, mono + 200, 200)));
+    CHECK(recorder.record(takeEvent(MidiTakeEventKind::noteOff, 0, 60, 0, 0, 0,
+                                    41, 3, mono + 300, 300)));
+    CHECK(recorder.record(takeEvent(MidiTakeEventKind::noteOn, 0, 62, 100, 0, 0,
+                                    42, 4, mono + 400, 400)));
+    CHECK(recorder.record(takeEvent(MidiTakeEventKind::sustain, 1, 0, 127, 64, 127,
+                                    0, 5, mono + 500, 500)));
+    CHECK(recorder.record(takeEvent(MidiTakeEventKind::noteOn, 1, 65, 100, 0, 0,
+                                    43, 6, mono + 600, 600)));
+    CHECK(recorder.record(takeEvent(MidiTakeEventKind::noteOff, 1, 65, 0, 0, 0,
+                                    43, 7, mono + 700, 700)));
+    CHECK(recorder.record(takeEvent(MidiTakeEventKind::controlChange, 0, 0, 0, 7, 100,
+                                    0, 8, mono + 750, 750)));
+    CHECK(recorder.record(takeEvent(MidiTakeEventKind::pitchBend, 0, 0, 0, 0, 12'000,
+                                    0, 9, mono + 775, 775)));
+    CHECK(recorder.record(takeEvent(MidiTakeEventKind::controlChange, 0, 0, 0, 121, 0,
+                                    0, 10, mono + 800, 800)));
+    CHECK(recorder.record(takeEvent(MidiTakeEventKind::noteOff, 0, 62, 0, 0, 0,
+                                    42, 11, mono + 900, 900)));
+    CHECK(recorder.record(takeEvent(MidiTakeEventKind::sustain, 1, 0, 0, 64, 0,
+                                    0, 12, mono + 1'000, 1'000)));
+
+    const auto plan = recorder.finish(MidiTakeBoundary{mono + 5'000, 5'000, 0});
+    REQUIRE(plan.state == TakePlanState::ready);
+    REQUIRE(plan.notes.size() == 3);
+    CHECK(plan.closedAtStop == 0);
+    CHECK(plan.unmatchedNoteOffs == 0);
+    const auto noteForToken = [&](std::uint64_t token) -> const TakeNote* {
+        const auto found = std::find_if(plan.notes.begin(), plan.notes.end(),
+            [token](const TakeNote& note) { return note.token == token; });
+        return found == plan.notes.end() ? nullptr : &*found;
+    };
+    const auto* pedalHeld = noteForToken(41);
+    const auto* heldKey = noteForToken(42);
+    const auto* otherChannel = noteForToken(43);
+    REQUIRE(pedalHeld != nullptr);
+    REQUIRE(heldKey != nullptr);
+    REQUIRE(otherChannel != nullptr);
+    CHECK(pedalHeld->sourceEndFrame == mono + 800);
+    CHECK(heldKey->sourceEndFrame == mono + 900);
+    CHECK(otherChannel->sourceEndFrame == mono + 1'000);
+
+    REQUIRE(plan.midiControls.size() == 3);
+    CHECK(plan.midiControls[0].kind == MidiControlKind::controlChange);
+    CHECK(plan.midiControls[0].controller == 7);
+    CHECK(plan.midiControls[1].kind == MidiControlKind::pitchBend);
+    CHECK(plan.midiControls[1].value == 12'000);
+    CHECK(plan.midiControls[2].kind == MidiControlKind::controlChange);
+    CHECK(plan.midiControls[2].channel == 0);
+    CHECK(plan.midiControls[2].controller == 121);
+    CHECK(plan.midiControls[2].value == 0);
+
+    const auto applied = applyOperations(project, plan.operations);
+    REQUIRE(applied.ok());
+    const auto* pattern = findPattern(*applied.candidate, plan.patternId);
+    REQUIRE(pattern != nullptr);
+    const auto reset = std::find_if(pattern->midiControls.begin(), pattern->midiControls.end(),
+        [](const MidiControlPoint& point) {
+            return point.kind == MidiControlKind::controlChange &&
+                   point.channel == 0 && point.controller == 121;
+        });
+    CHECK(reset != pattern->midiControls.end());
+}
+
 TEST_CASE("Pattern history patches controls coherently while merging disjoint fields") {
     const Project base = fixture();
     Project candidate = base;

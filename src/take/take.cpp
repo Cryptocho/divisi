@@ -437,6 +437,12 @@ TakePlan MidiTakeRecorder::finish(MidiTakeBoundary stop) {
                 sustain[event.channel] = false;
                 break;
             case MidiTakeEventKind::controlChange:
+                if (event.controller == 121) {
+                    releasePedalHeld(event.channel, position, event.monotonicFrame);
+                    sustain[event.channel] = false;
+                }
+                controlEvents.push_back(event);
+                break;
             case MidiTakeEventKind::pitchBend:
                 controlEvents.push_back(event);
                 break;

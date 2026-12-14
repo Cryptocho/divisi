@@ -498,6 +498,36 @@ struct ProbeBinding {
     ProbeHandle monitorHandle{};
     ProbeValueKind kind{ProbeValueKind::stereo};
 };
+struct WetTailTap {
+    TapHandle inputTap{};
+    TapHandle effectTap{};
+    ParameterHandle wetParameter{};
+    ParameterHandle timeParameter{};
+    ParameterHandle feedbackParameter{};
+    ParameterHandle syncParameter{};
+    ParameterHandle divisionParameter{};
+    ParameterHandle roomSizeParameter{};
+    TapHandle monitorInputTap{};
+    TapHandle monitorEffectTap{};
+    ParameterHandle monitorWetParameter{};
+    ParameterHandle monitorTimeParameter{};
+    ParameterHandle monitorFeedbackParameter{};
+    ParameterHandle monitorSyncParameter{};
+    ParameterHandle monitorDivisionParameter{};
+    ParameterHandle monitorRoomSizeParameter{};
+    double minimumTempoBpm{120.0};
+    std::uint64_t periodFrames{};
+    std::uint64_t tailFrames{};
+    bool delay{};
+};
+struct WetTailMonitor {
+    std::uint32_t trackSlot{};
+    std::uint64_t quietFramesRequired{};
+    std::uint64_t maximumTailFrames{};
+    std::vector<WetTailTap> taps;
+    bool tapsComplete{true};
+};
+
 
 struct TempoFrameSegment {
     long double startQuarter{};
@@ -557,6 +587,7 @@ struct Graph {
     std::vector<float> scratchRight;
     std::vector<Stereo> auditionMix;
     std::vector<ProbeBinding> probes;
+    std::vector<WetTailMonitor> liveWetTailMonitors;
 };
 
 struct BuildRequest {
@@ -660,6 +691,9 @@ struct LiveRuntime::Impl {
     std::unordered_map<std::string, std::uint32_t> midiTrackLookup;
     std::atomic<std::uint32_t> activeMidiTrackSlot{std::numeric_limits<std::uint32_t>::max()};
     std::array<bool, kMidiTrackCapacity> wetLiveStateDirty{};
+    std::array<std::uint64_t, kMidiTrackCapacity> wetLiveQuietFrames{};
+    std::array<std::uint64_t, kMidiTrackCapacity> wetLiveElapsedFrames{};
+    std::array<bool, kMidiTrackCapacity> wetLiveTailClockStarted{};
     std::atomic<bool> midiRouteChangePending{};
     std::atomic<bool> midiPanicAllPending{};
     std::atomic<bool> midiMonitorEnabled{true};
@@ -1421,69 +1455,172 @@ struct LiveRuntime::Impl {
     void buildLiveWetTrackSlots(Graph& graph) {
         const Project& project = *graph.source->project;
         graph.liveWetTrackSlots.fill(false);
+        graph.liveWetTailMonitors.clear();
         std::unordered_map<std::string_view, std::size_t> trackIndices;
         std::unordered_map<std::string_view, const Device*> devices;
         trackIndices.reserve(project.tracks.size());
         devices.reserve(project.devices.size());
         std::size_t masterTrack = std::numeric_limits<std::size_t>::max();
         for (std::size_t i = 0; i < project.tracks.size(); ++i) {
-            const Track& track = project.tracks[i];
-            trackIndices.emplace(track.id, i);
-            if (track.kind == TrackKind::master) masterTrack = i;
+            trackIndices.emplace(project.tracks[i].id, i);
+            if (project.tracks[i].kind == TrackKind::master) masterTrack = i;
         }
-        for (const Device& device : project.devices)
-            devices.emplace(device.id, &device);
+        for (const Device& device : project.devices) devices.emplace(device.id, &device);
 
-        std::vector<std::uint8_t> visited(project.tracks.size());
-        std::vector<std::size_t> pending;
+        double minimumTempo = 120.0;
+        if (!project.tempoMap.empty()) {
+            minimumTempo = std::numeric_limits<double>::infinity();
+            for (const TempoPoint& point : project.tempoMap)
+                if (std::isfinite(point.bpm) && point.bpm > 0.0)
+                    minimumTempo = std::min(minimumTempo, point.bpm);
+            if (!std::isfinite(minimumTempo)) minimumTempo = 120.0;
+        }
+        const std::uint64_t sampleRate =
+            std::max<std::uint32_t>(graph.engine->sample_rate(), 1U);
+        const auto addSaturated = [](std::uint64_t lhs, std::uint64_t rhs) noexcept {
+            return lhs > std::numeric_limits<std::uint64_t>::max() - rhs
+                ? std::numeric_limits<std::uint64_t>::max() : lhs + rhs;
+        };
+        const auto value = [](const Device& device, std::string_view key, double fallback) {
+            const auto found = device.parameters.find(std::string(key));
+            return found == device.parameters.end() || !std::isfinite(found->second)
+                ? fallback : found->second;
+        };
+        const auto timing = [&](const Device& device) {
+            double periodMs = 50.0;
+            double feedback = 0.70;
+            if (device.kind == "delay") {
+                periodMs = value(device, "sync", 0.0) >= 0.5
+                    ? 60'000.0 * value(device, "division_beats", 1.0) / minimumTempo
+                    : value(device, "time_ms", 500.0);
+                periodMs = std::clamp(periodMs, 1.0, 8'000.0);
+                feedback = std::clamp(value(device, "feedback", 0.35), 0.0, 0.95);
+            } else {
+                const double room = std::clamp(value(device, "room_size", 0.72), 0.0, 1.0);
+                feedback = std::clamp(0.70 + 0.27 * room, 0.0, 0.97);
+            }
+            const std::uint64_t period = std::max<std::uint64_t>(
+                1U, static_cast<std::uint64_t>(std::ceil(sampleRate * periodMs / 1000.0)));
+            const double repeats = feedback > 0.0
+                ? std::ceil(std::log(1.0e-7) / std::log(feedback)) : 1.0;
+            const std::uint64_t count =
+                std::max<std::uint64_t>(1U, static_cast<std::uint64_t>(repeats));
+            const std::uint64_t tail = count >
+                    std::numeric_limits<std::uint64_t>::max() / period
+                ? std::numeric_limits<std::uint64_t>::max() : period * count;
+            return std::pair{period, tail};
+        };
+
+        using RouteStep = std::pair<std::size_t, std::uint64_t>;
+        std::vector<std::uint64_t> longestPath(project.tracks.size());
+        std::vector<bool> reached(project.tracks.size());
+        std::vector<RouteStep> pending;
         pending.reserve(project.tracks.size());
         for (std::size_t sourceIndex = 0; sourceIndex < project.tracks.size(); ++sourceIndex) {
-            const Track& sourceTrack = project.tracks[sourceIndex];
-            const std::uint32_t sourceSlot = findMidiTrackSlot(sourceTrack.id, false);
+            const std::uint32_t sourceSlot =
+                findMidiTrackSlot(project.tracks[sourceIndex].id, false);
             if (sourceSlot >= graph.liveWetTrackSlots.size()) continue;
-            std::fill(visited.begin(), visited.end(), 0);
+            std::fill(reached.begin(), reached.end(), false);
             pending.clear();
-            pending.push_back(sourceIndex);
-            bool wet = false;
-            while (!pending.empty() && !wet) {
-                const std::size_t index = pending.back();
+            WetTailMonitor monitor;
+            monitor.trackSlot = sourceSlot;
+            pending.emplace_back(sourceIndex, 0);
+            reached[sourceIndex] = true;
+            longestPath[sourceIndex] = 0;
+            while (!pending.empty()) {
+                const auto [index, incomingTail] = pending.back();
                 pending.pop_back();
-                if (index >= project.tracks.size() || visited[index] != 0) continue;
-                visited[index] = 1;
+                if (incomingTail != longestPath[index]) continue;
+                std::uint64_t pathTail = incomingTail;
                 const Track& track = project.tracks[index];
                 for (const std::string& deviceId : track.deviceIds) {
-                    const auto device = devices.find(deviceId);
-                    if (device == devices.end()) continue;
-                    if (hasWetDelayOrReverb(*device->second)) {
-                        wet = true;
-                        break;
+                    const auto found = devices.find(deviceId);
+                    if (found == devices.end()) continue;
+                    const Device& device = *found->second;
+                    if (hasWetDelayOrReverb(device)) {
+                        graph.liveWetTrackSlots[sourceSlot] = true;
+                        const auto [period, tail] = timing(device);
+                        monitor.quietFramesRequired =
+                            std::max(monitor.quietFramesRequired, period);
+                        pathTail = addSaturated(pathTail, tail);
+                        monitor.maximumTailFrames =
+                            std::max(monitor.maximumTailFrames, pathTail);
+                        WetTailTap tap;
+                        tap.inputTap = graph.engine->find_tap(device.id + "/dry");
+                        tap.effectTap = graph.engine->find_tap(device.id);
+                        tap.wetParameter = graph.engine->find_parameter(device.id, "wet");
+                        tap.timeParameter = graph.engine->find_parameter(device.id, "time_ms");
+                        tap.feedbackParameter = graph.engine->find_parameter(device.id, "feedback");
+                        tap.syncParameter = graph.engine->find_parameter(device.id, "sync");
+                        tap.divisionParameter =
+                            graph.engine->find_parameter(device.id, "division_beats");
+                        tap.roomSizeParameter = graph.engine->find_parameter(device.id, "room_size");
+                        tap.monitorInputTap =
+                            graph.monitorEngine->find_tap(device.id + "/dry");
+                        tap.monitorEffectTap = graph.monitorEngine->find_tap(device.id);
+                        tap.monitorWetParameter =
+                            graph.monitorEngine->find_parameter(device.id, "wet");
+                        tap.monitorTimeParameter =
+                            graph.monitorEngine->find_parameter(device.id, "time_ms");
+                        tap.monitorFeedbackParameter =
+                            graph.monitorEngine->find_parameter(device.id, "feedback");
+                        tap.monitorSyncParameter =
+                            graph.monitorEngine->find_parameter(device.id, "sync");
+                        tap.monitorDivisionParameter =
+                            graph.monitorEngine->find_parameter(device.id, "division_beats");
+                        tap.monitorRoomSizeParameter =
+                            graph.monitorEngine->find_parameter(device.id, "room_size");
+                        tap.minimumTempoBpm = minimumTempo;
+                        tap.periodFrames = period;
+                        tap.tailFrames = tail;
+                        tap.delay = device.kind == "delay";
+                        if (tap.inputTap && tap.effectTap && tap.wetParameter &&
+                            tap.monitorInputTap && tap.monitorEffectTap &&
+                            tap.monitorWetParameter) {
+                            monitor.taps.push_back(tap);
+                        } else {
+                            monitor.tapsComplete = false;
+                        }
                     }
-                    for (const SamplePad& pad : device->second->pads) {
+                    for (const SamplePad& pad : device.pads) {
                         if (pad.outputTrackId.empty()) continue;
                         const auto target = trackIndices.find(pad.outputTrackId);
-                        if (target != trackIndices.end() && visited[target->second] == 0)
-                            pending.push_back(target->second);
+                        if (target != trackIndices.end() &&
+                            (!reached[target->second] || pathTail > longestPath[target->second])) {
+                            reached[target->second] = true;
+                            longestPath[target->second] = pathTail;
+                            pending.emplace_back(target->second, pathTail);
+                        }
                     }
                 }
-                if (wet) break;
+                const auto pushRoute = [&](std::string_view targetId) {
+                    const auto target = trackIndices.find(targetId);
+                    if (target == trackIndices.end()) return;
+                    const std::size_t next = target->second;
+                    if (!reached[next] || pathTail > longestPath[next]) {
+                        reached[next] = true;
+                        longestPath[next] = pathTail;
+                        pending.emplace_back(next, pathTail);
+                    }
+                };
                 if (track.kind != TrackKind::master) {
                     if (track.outputId.empty()) {
-                        if (masterTrack != std::numeric_limits<std::size_t>::max() &&
-                            visited[masterTrack] == 0)
-                            pending.push_back(masterTrack);
-                    } else if (const auto output = trackIndices.find(track.outputId);
-                               output != trackIndices.end() && visited[output->second] == 0) {
-                        pending.push_back(output->second);
+                        if (masterTrack != std::numeric_limits<std::size_t>::max())
+                            pushRoute(project.tracks[masterTrack].id);
+                    } else {
+                        pushRoute(track.outputId);
                     }
                 }
-                for (const Send& send : track.sends) {
-                    if (send.sidechain) continue;
-                    const auto target = trackIndices.find(send.targetTrackId);
-                    if (target != trackIndices.end() && visited[target->second] == 0)
-                        pending.push_back(target->second);
-                }
+                for (const Send& send : track.sends)
+                    if (!send.sidechain) pushRoute(send.targetTrackId);
             }
-            graph.liveWetTrackSlots[sourceSlot] = wet;
+            if (graph.liveWetTrackSlots[sourceSlot]) {
+                monitor.quietFramesRequired =
+                    std::max<std::uint64_t>(monitor.quietFramesRequired, 1U);
+                monitor.maximumTailFrames =
+                    std::max(monitor.maximumTailFrames, monitor.quietFramesRequired);
+                graph.liveWetTailMonitors.push_back(std::move(monitor));
+            }
         }
     }
     // Engine max_frames is a work limit, not the live callback cycle.
@@ -2887,12 +3024,6 @@ struct LiveRuntime::Impl {
         if (validGraph && resuming) {
             synchronizeParameters(*activeGraph, true);
             activeGraph->monitorEngine->stop(false);
-            if (previousState == LiveTransportSnapshot::State::stopped) {
-                for (std::size_t slot = 0; slot < wetLiveStateDirty.size(); ++slot)
-                    if (wetLiveStateDirty[slot] && !hasLiveInputStateForTrack(
-                            static_cast<std::uint32_t>(slot)))
-                        wetLiveStateDirty[slot] = false;
-            }
             if (appendPausedArrangementAllNotesOff(*activeGraph)) {
                 std::fill(activeGraph->pausedLiveChannels.begin(),
                           activeGraph->pausedLiveChannels.end(), 0);
@@ -2933,7 +3064,7 @@ struct LiveRuntime::Impl {
                     prepareTapCapture(*activeGraph, tapMonitorEngine);
                 const std::uint64_t loopPassSegmentStart = loopPass;
                 const bool shouldRender = playing || monitor || tailActive ||
-                    keyboardVoiceActive || keyboardTailActive ||
+                    keyboardVoiceActive || keyboardTailActive || hasPendingWetLiveState() ||
                     captureBinding != nullptr || pendingParameterApplications != 0 ||
                     !performanceEvents.empty();
                 const std::uint64_t timelineSegmentStart = activeGraph->engine->frame_position();
@@ -2985,6 +3116,7 @@ struct LiveRuntime::Impl {
                         loopPass += loopWrapCount(timelineSegmentStart, amount, loop);
                     Engine& tapEngine = tapMonitorEngine
                         ? *activeGraph->monitorEngine : *activeGraph->engine;
+                    updateWetLiveTailState(*activeGraph, tapEngine, tapMonitorEngine, amount);
                     for (const MeterBinding& binding : activeGraph->meters) {
                         const TapHandle tap = tapMonitorEngine ? binding.monitorTap : binding.tap;
                         if (tap && !auditionMetersIsolated &&
@@ -4236,8 +4368,158 @@ struct LiveRuntime::Impl {
                     source.sustainTrackSlot[channel] == trackSlot)
                     return true;
         }
-        return false;
+        if (activeGraph == nullptr || trackSlot >= activeGraph->inputTrackHandles.size())
+            return false;
+        const TrackHandle mainHandle = activeGraph->inputTrackHandles[trackSlot];
+        const TrackHandle monitorHandle = trackSlot <
+                activeGraph->monitorInputTrackHandles.size()
+            ? activeGraph->monitorInputTrackHandles[trackSlot] : TrackHandle{};
+        return (mainHandle &&
+                activeGraph->engine->has_live_performance_for_track(mainHandle)) ||
+            (monitorHandle &&
+                activeGraph->monitorEngine->has_live_performance_for_track(monitorHandle));
     }
+
+    [[nodiscard]] bool hasPendingWetLiveState() const noexcept {
+        return std::any_of(wetLiveStateDirty.begin(), wetLiveStateDirty.end(),
+                           [](bool dirty) { return dirty; });
+    }
+
+    void updateWetLiveTailState(Graph& graph, Engine& engine, bool monitorEngine,
+                                std::uint32_t frames) noexcept {
+        constexpr float kWetTailAudibilityThreshold = 1.0e-7F;
+        constexpr double kTailLevelThreshold = 1.0e-7;
+        const std::uint64_t sampleRate = std::max<std::uint32_t>(engine.sample_rate(), 1U);
+        const auto saturatingAdd = [](std::uint64_t lhs, std::uint64_t rhs) noexcept {
+            return lhs > std::numeric_limits<std::uint64_t>::max() - rhs
+                ? std::numeric_limits<std::uint64_t>::max() : lhs + rhs;
+        };
+        for (std::size_t slot = 0; slot < wetLiveStateDirty.size(); ++slot) {
+            if (!wetLiveStateDirty[slot]) continue;
+            if (hasLiveInputStateForTrack(static_cast<std::uint32_t>(slot))) {
+                wetLiveQuietFrames[slot] = 0;
+                wetLiveElapsedFrames[slot] = 0;
+                wetLiveTailClockStarted[slot] = false;
+                continue;
+            }
+            const auto monitor = std::find_if(
+                graph.liveWetTailMonitors.begin(), graph.liveWetTailMonitors.end(),
+                [slot](const WetTailMonitor& item) { return item.trackSlot == slot; });
+            if (monitor == graph.liveWetTailMonitors.end()) {
+                wetLiveStateDirty[slot] = false;
+                wetLiveQuietFrames[slot] = 0;
+                wetLiveElapsedFrames[slot] = 0;
+                wetLiveTailClockStarted[slot] = false;
+                continue;
+            }
+            if (!wetLiveTailClockStarted[slot]) {
+                wetLiveTailClockStarted[slot] = true;
+                wetLiveQuietFrames[slot] = 0;
+                wetLiveElapsedFrames[slot] = 0;
+                continue;
+            }
+
+            bool audibleTail = !monitor->tapsComplete;
+            std::uint64_t requiredQuietFrames = monitor->quietFramesRequired;
+            std::uint64_t dynamicEffectIncrease = 0;
+            for (const WetTailTap& tap : monitor->taps) {
+                const TapHandle inputHandle =
+                    monitorEngine ? tap.monitorInputTap : tap.inputTap;
+                const TapHandle effectHandle =
+                    monitorEngine ? tap.monitorEffectTap : tap.effectTap;
+                const ParameterHandle wetHandle =
+                    monitorEngine ? tap.monitorWetParameter : tap.wetParameter;
+                const ParameterHandle timeHandle =
+                    monitorEngine ? tap.monitorTimeParameter : tap.timeParameter;
+                const ParameterHandle feedbackHandle =
+                    monitorEngine ? tap.monitorFeedbackParameter : tap.feedbackParameter;
+                const ParameterHandle syncHandle =
+                    monitorEngine ? tap.monitorSyncParameter : tap.syncParameter;
+                const ParameterHandle divisionHandle =
+                    monitorEngine ? tap.monitorDivisionParameter : tap.divisionParameter;
+                const ParameterHandle roomSizeHandle =
+                    monitorEngine ? tap.monitorRoomSizeParameter : tap.roomSizeParameter;
+                const std::span<const Stereo> input = engine.tap_buffer(inputHandle);
+                const std::span<const Stereo> output = engine.tap_buffer(effectHandle);
+                const double wetValue = engine.parameter_target(wetHandle);
+                if (input.size() < frames || output.size() < frames ||
+                    !std::isfinite(wetValue)) {
+                    audibleTail = true;
+                } else {
+                    const float dryGain = 1.0F - static_cast<float>(
+                        std::clamp(wetValue, 0.0, 1.0));
+                    for (std::uint32_t frame = 0; frame < frames; ++frame) {
+                        const Stereo residual{
+                            output[frame].l - input[frame].l * dryGain,
+                            output[frame].r - input[frame].r * dryGain};
+                        if (std::abs(residual.l) > kWetTailAudibilityThreshold ||
+                            std::abs(residual.r) > kWetTailAudibilityThreshold) {
+                            audibleTail = true;
+                            break;
+                        }
+                    }
+                }
+
+                const auto targetValue = [&engine](ParameterHandle handle,
+                                                   double fallback) noexcept {
+                    if (!handle) return fallback;
+                    const double value = engine.parameter_target(handle);
+                    return std::isfinite(value) ? value : fallback;
+                };
+                std::uint64_t periodFrames = tap.periodFrames;
+                double feedback = 0.70;
+                if (tap.delay) {
+                    const bool sync = targetValue(syncHandle, 0.0) >= 0.5;
+                    const double periodMs = sync
+                        ? 60'000.0 * targetValue(divisionHandle, 1.0) /
+                            tap.minimumTempoBpm
+                        : targetValue(timeHandle,
+                            static_cast<double>(tap.periodFrames) * 1000.0 /
+                                static_cast<double>(sampleRate));
+                    const double boundedMs = std::clamp(periodMs, 1.0, 8'000.0);
+                    periodFrames = std::max<std::uint64_t>(
+                        1U, static_cast<std::uint64_t>(std::ceil(
+                            static_cast<double>(sampleRate) * boundedMs / 1000.0)));
+                    feedback = std::clamp(targetValue(feedbackHandle, 0.35), 0.0, 0.95);
+                } else {
+                    const double roomSize =
+                        std::clamp(targetValue(roomSizeHandle, 0.72), 0.0, 1.0);
+                    feedback = std::clamp(0.70 + 0.27 * roomSize, 0.0, 0.97);
+                }
+                requiredQuietFrames = std::max(requiredQuietFrames, periodFrames);
+                const double repeats = feedback > 0.0
+                    ? std::ceil(std::log(kTailLevelThreshold) / std::log(feedback)) : 1.0;
+                const std::uint64_t repeatCount = std::max<std::uint64_t>(
+                    1U, static_cast<std::uint64_t>(repeats));
+                const std::uint64_t currentTailFrames = repeatCount >
+                        std::numeric_limits<std::uint64_t>::max() / periodFrames
+                    ? std::numeric_limits<std::uint64_t>::max()
+                    : periodFrames * repeatCount;
+                if (currentTailFrames > tap.tailFrames)
+                    dynamicEffectIncrease =
+                        std::max(dynamicEffectIncrease, currentTailFrames - tap.tailFrames);
+            }
+            if (audibleTail) {
+                wetLiveQuietFrames[slot] = 0;
+            } else {
+                wetLiveQuietFrames[slot] =
+                    saturatingAdd(wetLiveQuietFrames[slot], frames);
+            }
+            wetLiveElapsedFrames[slot] =
+                saturatingAdd(wetLiveElapsedFrames[slot], frames);
+            const std::uint64_t dynamicTailIncrease = dynamicEffectIncrease;
+            const std::uint64_t maximumTailFrames =
+                saturatingAdd(monitor->maximumTailFrames, dynamicTailIncrease);
+            if (wetLiveQuietFrames[slot] >= requiredQuietFrames ||
+                wetLiveElapsedFrames[slot] >= maximumTailFrames) {
+                wetLiveStateDirty[slot] = false;
+                wetLiveQuietFrames[slot] = 0;
+                wetLiveElapsedFrames[slot] = 0;
+                wetLiveTailClockStarted[slot] = false;
+            }
+        }
+    }
+
 
     void armKeyboardAuditionTail() noexcept {
         keyboardAuditionTailActive = true;
@@ -4278,6 +4560,9 @@ struct LiveRuntime::Impl {
         }
         keyboardAuditionSilentFrames = 0;
         wetLiveStateDirty.fill(false);
+        wetLiveQuietFrames.fill(0);
+        wetLiveElapsedFrames.fill(0);
+        wetLiveTailClockStarted.fill(false);
         keyboardGeneration.fetch_add(1, std::memory_order_acq_rel);
         std::uint64_t released = 0;
         for (std::size_t i = 0; i < activeMidiNotes.size(); ++i) {
@@ -4388,6 +4673,9 @@ struct LiveRuntime::Impl {
                 activeMidiTrackSlot.store(std::numeric_limits<std::uint32_t>::max(),
                                           std::memory_order_release);
             wetLiveStateDirty[slot] = false;
+            wetLiveQuietFrames[slot] = 0;
+            wetLiveElapsedFrames[slot] = 0;
+            wetLiveTailClockStarted[slot] = false;
         }
         for (std::size_t i = 0; i < activeMidiNotes.size(); ++i) {
             const MidiActiveNote& note = activeMidiNotes[i];
@@ -4537,6 +4825,9 @@ struct LiveRuntime::Impl {
                 } else if (route < graph->liveWetTrackSlots.size() &&
                            graph->liveWetTrackSlots[route]) {
                     wetLiveStateDirty[route] = true;
+                    wetLiveQuietFrames[route] = 0;
+                    wetLiveElapsedFrames[route] = 0;
+                    wetLiveTailClockStarted[route] = false;
                 }
             }
             QueuedMidiEvent captured = queued;
@@ -4577,6 +4868,9 @@ struct LiveRuntime::Impl {
                            route < graph->liveWetTrackSlots.size() &&
                            graph->liveWetTrackSlots[route]) {
                     wetLiveStateDirty[route] = true;
+                    wetLiveQuietFrames[route] = 0;
+                    wetLiveElapsedFrames[route] = 0;
+                    wetLiveTailClockStarted[route] = false;
                 }
             }
             recordMidiForTake(queued, 0, timeline, pass, sampleRate);

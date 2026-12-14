@@ -124,6 +124,21 @@ template <std::size_t Frames>
     return false;
 }
 
+[[nodiscard]] bool waitForLatestActiveRealtime(LiveRuntime& live,
+                                               std::string_view revision) {
+    std::array<float, kBlock> left{};
+    std::array<float, kBlock> right{};
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    do {
+        const LiveGraphStatus status = live.graph_status();
+        if (status.activeRevision == revision && status.activeRequest == status.request)
+            return true;
+        if (!processBlock(live, left, right)) return false;
+        std::this_thread::sleep_for(std::chrono::microseconds(2'667));
+    } while (std::chrono::steady_clock::now() < deadline);
+    return false;
+}
+
 [[nodiscard]] bool waitForCompile(LiveRuntime& live) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     do {
@@ -1529,6 +1544,208 @@ TEST_CASE("predeclared probe capture follows logical revisions on the same physi
     LiveTapCapturePage stalePage;
     CHECK_FALSE(live.read_live_tap_capture(staleCaptureId, 0, 4'096, stalePage));
     REQUIRE(live.release_live_tap_capture(staleCaptureId));
+}
+
+TEST_CASE("wet live tails retire by routed feedback lifetime without losing sparse echoes") {
+    const auto makeProject = [](bool withWet, bool withReverb, double delayMs,
+                                double feedback, double roomSize) {
+        Project project = makeLiveProject(1.0);
+        project.clips.clear();
+        project.patterns.clear();
+        project.modulations.clear();
+        Track* voice = findTrack(project, "live.voice");
+        if (voice == nullptr) return project;
+        voice->deviceIds = {"live.synth"};
+        std::erase_if(project.devices, [](const Device& device) {
+            return device.id != "live.synth";
+        });
+        if (withWet) {
+            if (withReverb) {
+                Device reverb;
+                reverb.id = "wet.reverb";
+                reverb.kind = "reverb";
+                reverb.parameters = {{"room_size", roomSize}, {"damping", 0.25}, {"wet", 0.8}};
+                project.devices.push_back(std::move(reverb));
+                voice->deviceIds.push_back("wet.reverb");
+            }
+            Device delay;
+            delay.id = "wet.delay";
+            delay.kind = "delay";
+            delay.parameters = {{"time_ms", delayMs}, {"feedback", feedback}, {"wet", 0.8},
+                                {"sync", 0.0}, {"division_beats", 1.0}};
+            project.devices.push_back(std::move(delay));
+            voice->deviceIds.push_back("wet.delay");
+        }
+
+        Device unrelatedSynth = *findDevice(project, "live.synth");
+        unrelatedSynth.id = "wet.unrelated.synth";
+        Track unrelated;
+        unrelated.id = "wet.unrelated";
+        unrelated.name = "Unrelated";
+        unrelated.kind = TrackKind::instrument;
+        unrelated.order = 1;
+        unrelated.outputId = "live.master";
+        unrelated.deviceIds = {unrelatedSynth.id};
+        project.devices.push_back(std::move(unrelatedSynth));
+        project.tracks.push_back(std::move(unrelated));
+
+        Pattern pattern;
+        pattern.id = "wet.unrelated.pattern";
+        pattern.name = "Continuing unrelated note";
+        pattern.loopDuration = MusicalTime{64, 1};
+        Note note;
+        note.id = "wet.unrelated.note";
+        note.start = MusicalTime{0, 1};
+        note.length = MusicalTime{64, 1};
+        note.pitch = 48;
+        note.velocity = 1.0;
+        pattern.notes.push_back(std::move(note));
+        project.patterns.push_back(std::move(pattern));
+        Clip clip;
+        clip.id = "wet.unrelated.clip";
+        clip.trackId = "wet.unrelated";
+        clip.length = MusicalTime{64, 1};
+        clip.patternId = "wet.unrelated.pattern";
+        project.clips.push_back(std::move(clip));
+        return project;
+    };
+    const auto withUnrelatedStructuralEdit = [](Project project) {
+        Device synth = *findDevice(project, "wet.unrelated.synth");
+        synth.id = "wet.extra.synth";
+        Track extra;
+        extra.id = "wet.extra";
+        extra.name = "Extra";
+        extra.kind = TrackKind::instrument;
+        extra.order = 2;
+        extra.outputId = "live.master";
+        extra.deviceIds = {synth.id};
+        project.devices.push_back(std::move(synth));
+        project.tracks.push_back(std::move(extra));
+        return project;
+    };
+    const auto meterPeak = [](LiveRuntime& live, std::string_view id) {
+        const auto meters = live.track_meters();
+        const auto found = std::find_if(meters.begin(), meters.end(),
+            [id](const LiveTrackMeter& meter) { return meter.trackId == id; });
+        return found == meters.end()
+            ? 0.0F : std::max(found->peakLeft, found->peakRight);
+    };
+    std::array<float, kMaxFrames> left{};
+    std::array<float, kMaxFrames> right{};
+
+    LiveRuntime dry;
+    Project dryProject = makeProject(false, false, 1.0, 0.0, 0.0);
+    REQUIRE(dry.publish_committed_snapshot(snapshot(dryProject, "dry-tail-r1")));
+    INFO("dry initial graph error: " << dry.graph_status().error);
+    CHECK(waitForActive(dry, dry.graph_status().request, "dry-tail-r1"));
+    REQUIRE(dry.set_active_input_track("live.voice"));
+    REQUIRE(dry.play());
+    CHECK(waitForActive(dry, dry.graph_status().request, "dry-tail-r1"));
+    REQUIRE(processBlock(dry, left, right));
+    REQUIRE(dry.submit_keyboard_note("live.voice", 64, 110, true));
+    REQUIRE(processBlock(dry, left, right));
+    REQUIRE(dry.release_keyboard_notes());
+    REQUIRE(processBlock(dry, left, right));
+    REQUIRE(dry.publish_committed_snapshot(
+        snapshot(withUnrelatedStructuralEdit(dryProject), "dry-tail-r2")));
+    const std::uint64_t dryRequest = dry.graph_status().request;
+    CHECK(waitForCompile(dry));
+    bool dryAdopted = false;
+    for (int block = 0; block < 128; ++block) {
+        REQUIRE(processFrames(dry, left, right, kMaxFrames));
+        if (dry.graph_status().activeRequest == dryRequest) {
+            dryAdopted = true;
+            break;
+        }
+    }
+    CHECK(dryAdopted);
+    CHECK(meterPeak(dry, "wet.unrelated") > 1.0e-6F);
+    CHECK(dry.transport().state == LiveTransportSnapshot::State::playing);
+
+    LiveRuntime wet;
+    Project wetProject = makeProject(true, true, 1.0, 0.2, 0.0);
+    REQUIRE(wet.publish_committed_snapshot(snapshot(wetProject, "wet-tail-r1")));
+    INFO("wet initial graph error: " << wet.graph_status().error);
+    CHECK(waitForActive(wet, wet.graph_status().request, "wet-tail-r1"));
+    REQUIRE(wet.set_active_input_track("live.voice"));
+    REQUIRE(wet.play());
+    CHECK(waitForActive(wet, wet.graph_status().request, "wet-tail-r1"));
+    REQUIRE(processBlock(wet, left, right));
+    REQUIRE(wet.submit_keyboard_note("live.voice", 64, 110, true));
+    REQUIRE(processBlock(wet, left, right));
+    REQUIRE(wet.release_keyboard_notes());
+    REQUIRE(processBlock(wet, left, right));
+    INFO("wet notes after release: " << wet.stats().midiActiveNotes);
+    REQUIRE(wet.publish_committed_snapshot(
+        snapshot(withUnrelatedStructuralEdit(wetProject), "wet-tail-r2")));
+    CHECK(waitForCompile(wet));
+
+    float earlyWetPeak = 0.0F;
+    for (int block = 0; block < 24; ++block) {
+        REQUIRE(processFrames(wet, left, right, kMaxFrames));
+        earlyWetPeak = std::max(earlyWetPeak, meterPeak(wet, "live.voice"));
+    }
+    CHECK(wet.graph_status().activeRevision == "wet-tail-r1");
+    CHECK(earlyWetPeak > 1.0e-6F);
+    CHECK(meterPeak(wet, "wet.unrelated") > 1.0e-6F);
+
+    constexpr std::uint64_t fourteenSeconds = 14U * 48'000U;
+    for (std::uint64_t frames = 24U * kMaxFrames; frames < fourteenSeconds;
+         frames += kMaxFrames)
+        REQUIRE(processFrames(wet, left, right, kMaxFrames));
+
+    CHECK(waitForCompile(wet));
+    const bool wetAdopted = waitForLatestActiveRealtime(wet, "wet-tail-r2");
+    INFO("wet final active/request " << wet.graph_status().activeRequest << "/"
+         << wet.graph_status().request << " error " << wet.graph_status().error
+         << " adoptions " << wet.stats().graphAdoptions);
+    CHECK(wetAdopted);
+    INFO("wet note count final: " << wet.stats().midiActiveNotes
+         << " transport frame " << wet.transport().monotonicFrame);
+    CHECK(wet.transport().state == LiveTransportSnapshot::State::playing);
+    CHECK(meterPeak(wet, "live.voice") < 1.0e-6F);
+    CHECK(meterPeak(wet, "wet.unrelated") > 1.0e-6F);
+
+    LiveRuntime sparse;
+    Project sparseProject = makeProject(true, false, 1'500.0, 0.8, 0.0);
+    REQUIRE(sparse.publish_committed_snapshot(snapshot(sparseProject, "sparse-tail-r1")));
+    INFO("sparse initial graph error: " << sparse.graph_status().error);
+    CHECK(waitForActive(sparse, sparse.graph_status().request, "sparse-tail-r1"));
+    REQUIRE(sparse.set_active_input_track("live.voice"));
+    REQUIRE(sparse.play());
+    CHECK(waitForActive(sparse, sparse.graph_status().request, "sparse-tail-r1"));
+    REQUIRE(processBlock(sparse, left, right));
+    const std::uint32_t noteStart =
+        static_cast<std::uint32_t>(sparse.transport().monotonicFrame);
+    REQUIRE(sparse.submit_midi_input(
+        midiInput(0, noteStart, 0, 1, MidiInputKind::noteOn, 2, 60, 120)));
+    REQUIRE(sparse.submit_midi_input(
+        midiInput(0, noteStart, kBlock, 2, MidiInputKind::watermark)));
+    REQUIRE(processBlock(sparse, left, right));
+    const std::uint32_t noteOffFrame =
+        static_cast<std::uint32_t>(sparse.transport().monotonicFrame);
+    REQUIRE(sparse.submit_midi_input(
+        midiInput(0, noteOffFrame, 0, 3, MidiInputKind::noteOff, 2, 60, 0)));
+    REQUIRE(sparse.submit_midi_input(
+        midiInput(0, noteOffFrame, kBlock, 4, MidiInputKind::watermark)));
+    REQUIRE(processBlock(sparse, left, right));
+    REQUIRE(sparse.publish_committed_snapshot(
+        snapshot(withUnrelatedStructuralEdit(sparseProject), "sparse-tail-r2")));
+    const std::uint64_t sparseRequest = sparse.graph_status().request;
+    CHECK(waitForCompile(sparse));
+
+    for (int block = 0; block < 70; ++block)
+        REQUIRE(processFrames(sparse, left, right, kMaxFrames));
+    CHECK(sparse.graph_status().activeRevision == "sparse-tail-r1");
+    CHECK(meterPeak(sparse, "live.voice") < 1.0e-6F);
+    float sparseEchoPeak = 0.0F;
+    for (int block = 0; block < 170; ++block) {
+        REQUIRE(processFrames(sparse, left, right, kMaxFrames));
+        sparseEchoPeak = std::max(sparseEchoPeak, meterPeak(sparse, "live.voice"));
+    }
+    CHECK(sparseEchoPeak > 1.0e-6F);
+    CHECK(sparse.graph_status().activeRequest != sparseRequest);
+    CHECK(sparse.transport().state == LiveTransportSnapshot::State::playing);
 }
 
 TEST_CASE("direct synth-only live transfer preserves exact phase through an unrelated graph edit") {

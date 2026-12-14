@@ -194,8 +194,176 @@ _ANALYSIS_VIEWS = frozenset({
 })
 _ANALYSIS_SIGNALS = frozenset({"master", "track", "bus", "device", "probe"})
 _ANALYSIS_CHANNELS = frozenset({"stereo", "left", "right", "mid", "side"})
-_ANALYSIS_FORMATS = frozenset({"float32", "pcm16", "pcm24", "pcm32"})
+_LISTEN_CHANNELS = frozenset({"stereo", "left", "right", "mid", "side", "mono"})
+_LISTEN_SIGNALS = frozenset({"master", "track", "tracks", "solo", "bus", "device", "tap"})
+_LISTEN_FORMATS = frozenset({"float32", "pcm16", "pcm24", "pcm32"})
+_ANALYSIS_FORMATS = _LISTEN_FORMATS
 _UINT64_MAX = (1 << 64) - 1
+
+
+def _finite_number(value: Any, label: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{label} must be a finite number")
+    try:
+        number = float(value)
+    except (OverflowError, ValueError):
+        raise ValueError(f"{label} must be a finite number") from None
+    if not math.isfinite(number):
+        raise ValueError(f"{label} must be a finite number")
+    return number
+
+
+def _normalize_observation_aliases(method: str, options: Mapping[str, Any]) -> dict[str, Any]:
+    """Convert only unambiguous legacy listen/observe fields, then validate the canonical contract."""
+    params = dict(options)
+    if method == "listen":
+        if "duration_ms" in params:
+            if "duration_seconds" in params:
+                raise ValueError("duration_ms conflicts with duration_seconds")
+            duration_ms = _finite_number(params.pop("duration_ms"), "duration_ms")
+            params["duration_seconds"] = duration_ms / 1000.0
+        if "channels" in params:
+            if "channel" in params:
+                raise ValueError("channels conflicts with channel")
+            channels = params.pop("channels")
+            if isinstance(channels, str):
+                params["channel"] = channels
+            elif isinstance(channels, Sequence) and not isinstance(channels, (str, bytes)) and len(channels) == 1:
+                params["channel"] = channels[0]
+            else:
+                raise ValueError("legacy channels is ambiguous; use one canonical channel")
+        if "end_frame" in params:
+            if "duration_seconds" in params:
+                raise ValueError("end_frame conflicts with duration_seconds")
+            if "start_frame" not in params or "sample_rate" not in params:
+                raise ValueError("end_frame requires start_frame and explicit sample_rate; use duration_seconds otherwise")
+            start_frame, end_frame = params["start_frame"], params.pop("end_frame")
+            sample_rate = params["sample_rate"]
+            if any(isinstance(value, bool) or not isinstance(value, int) or value < 0
+                   for value in (start_frame, end_frame)):
+                raise ValueError("start_frame/end_frame must be non-negative integers")
+            if isinstance(sample_rate, bool) or not isinstance(sample_rate, int) or sample_rate <= 0:
+                raise ValueError("end_frame conversion requires a positive integer sample_rate")
+            if end_frame <= start_frame:
+                raise ValueError("end_frame must exceed start_frame")
+            params["duration_seconds"] = (end_frame - start_frame) / sample_rate
+        allowed = {
+            "signal", "track_id", "track_ids", "solo", "bus_id", "device_id", "tap_id", "stage",
+            "start_frame", "start_seconds", "duration_seconds", "sample_rate", "gain_db", "format",
+            "include_reference", "channel",
+        }
+        unknown = set(params) - allowed
+        if unknown:
+            raise ValueError(f"listen contains unsupported fields: {', '.join(sorted(unknown))}")
+        signal = params.get("signal")
+        selector_keys = {"track_id", "track_ids", "bus_id", "device_id", "tap_id"}
+        if signal is not None and (not isinstance(signal, str) or signal not in _LISTEN_SIGNALS):
+            raise ValueError("listen signal must be master, track, tracks, solo, bus, device, or tap")
+        if "start_frame" in params and "start_seconds" in params:
+            raise ValueError("use either start_frame or start_seconds, not both")
+        if "start_frame" in params and (isinstance(params["start_frame"], bool) or
+                                        not isinstance(params["start_frame"], int) or params["start_frame"] < 0):
+            raise ValueError("start_frame must be a non-negative integer")
+        if "start_frame" in params:
+            frame_rate = params.get("sample_rate", 96_000)
+            if isinstance(frame_rate, bool) or not isinstance(frame_rate, int) or \
+                    not 8_000 <= frame_rate <= 96_000:
+                raise ValueError("sample_rate must be in 8000..96000 Hz")
+            if params["start_frame"] > frame_rate * 600:
+                raise ValueError("start_frame exceeds the 600-second observation limit at the requested sample_rate")
+        if "start_seconds" in params:
+            start_seconds = _finite_number(params["start_seconds"], "start_seconds")
+            if not 0 <= start_seconds <= 600:
+                raise ValueError("start_seconds must be within 0..600 seconds")
+        if "duration_seconds" in params:
+            duration = _finite_number(params["duration_seconds"], "duration_seconds")
+            if not 0 < duration <= 30:
+                raise ValueError("duration_seconds must be greater than 0 and at most 30")
+        if "sample_rate" in params:
+            rate = params["sample_rate"]
+            if isinstance(rate, bool) or not isinstance(rate, int) or not 8_000 <= rate <= 96_000:
+                raise ValueError("sample_rate must be in 8000..96000 Hz")
+        if "gain_db" in params:
+            gain = _finite_number(params["gain_db"], "gain_db")
+            if not -60 <= gain <= 12:
+                raise ValueError("gain_db must be within -60..12 dB")
+        if "format" in params and (not isinstance(params["format"], str) or
+                                   params["format"] not in _LISTEN_FORMATS):
+            raise ValueError("format must be float32, pcm16, pcm24, or pcm32")
+        if "channel" in params and (not isinstance(params["channel"], str) or
+                                    params["channel"] not in _LISTEN_CHANNELS):
+            raise ValueError("channel must be stereo, left, right, mid, side, or mono")
+        if "include_reference" in params and not isinstance(params["include_reference"], bool):
+            raise ValueError("include_reference must be a boolean")
+        if "solo" in params and not isinstance(params["solo"], bool):
+            raise ValueError("solo must be a boolean")
+        if "stage" in params and (not isinstance(params["stage"], str) or
+                                  params["stage"] not in {"before", "after"}):
+            raise ValueError("listen stage must be 'before' or 'after'")
+        expected_selector = {
+            "master": set(),
+            "track": {"track_id"},
+            "tracks": {"track_ids"},
+            "solo": {"track_ids"},
+            "bus": {"bus_id"},
+            "device": {"device_id"},
+            "tap": {"tap_id"},
+        }.get(signal)
+        present_selectors = selector_keys.intersection(params)
+        if signal is None:
+            if present_selectors or "solo" in params or "stage" in params:
+                raise ValueError("listen selector fields require an explicit signal")
+        elif present_selectors != expected_selector:
+            raise ValueError(f"signal {signal!r} requires exactly selector fields {sorted(expected_selector)}")
+        if signal in {"tracks", "solo"} and params.get("solo") is False:
+            raise ValueError(f"signal {signal!r} requires solo=true")
+        if signal not in {"track", "bus", "tracks", "solo", "device"} and "solo" in params:
+            raise ValueError(f"solo is not valid with signal {signal!r}")
+        if signal not in {"device", "tap"} and "stage" in params:
+            raise ValueError(f"stage is not valid with signal {signal!r}")
+        if "track_ids" in params:
+            ids = params["track_ids"]
+            if isinstance(ids, (str, bytes)) or not isinstance(ids, Sequence) or not 1 <= len(ids) <= 64 or \
+                    any(not isinstance(item, str) or not item for item in ids) or len(set(ids)) != len(ids):
+                raise ValueError("track_ids must contain 1..64 unique non-empty IDs")
+            params["track_ids"] = list(ids)
+        for key in ("track_id", "bus_id", "device_id", "tap_id"):
+            if key in params and (not isinstance(params[key], str) or not params[key]):
+                raise ValueError(f"{key} must be a non-empty string")
+        if "idempotency_key" in params:
+            raise ValueError("listen does not accept idempotency_key")
+        return params
+
+    if "start" in params or "end" in params:
+        if "start_beat" in params or "duration_beats" in params:
+            raise ValueError("legacy start/end conflicts with start_beat/duration_beats")
+        if "start" not in params or "end" not in params:
+            raise ValueError("legacy start/end must be supplied together; use start_beat/duration_beats")
+        start = _finite_number(params.pop("start"), "start")
+        end = _finite_number(params.pop("end"), "end")
+        if start < 0 or end <= start:
+            raise ValueError("legacy start/end must be non-negative increasing beats")
+        params["start_beat"] = start
+        params["duration_beats"] = end - start
+    allowed = {"view", "width", "height", "start_beat", "duration_beats"}
+    unknown = set(params) - allowed
+    if unknown:
+        raise ValueError(f"observe contains unsupported fields: {', '.join(sorted(unknown))}")
+    if "view" in params and params["view"] != "arrangement":
+        raise ValueError("observe view currently supports only 'arrangement'")
+    for key, minimum, maximum in (("width", 320, 4096), ("height", 200, 4096)):
+        if key in params and (isinstance(params[key], bool) or not isinstance(params[key], int) or
+                              not minimum <= params[key] <= maximum):
+            raise ValueError(f"{key} must be between {minimum} and {maximum}")
+    if params.get("width", 1280) * params.get("height", 720) > 16_000_000:
+        raise ValueError("observe image dimensions exceed the 16 megapixel limit")
+    if "start_beat" in params and _finite_number(params["start_beat"], "start_beat") < 0:
+        raise ValueError("start_beat must be non-negative")
+    if "duration_beats" in params:
+        duration = _finite_number(params["duration_beats"], "duration_beats")
+        if not 0 < duration <= 1024:
+            raise ValueError("duration_beats must be greater than 0 and at most 1024")
+    return params
 
 
 def _validate_frame_window(start_frame: int | None, end_frame: int | None, *, required: bool = False) -> None:
@@ -385,41 +553,70 @@ def _offline_options(*, signal: AnalysisSignal | Mapping[str, Any], channel: str
 
 
 
+def _scope_allows_media(scope: Mapping[str, Any], flag: str) -> bool:
+    return flag not in scope or scope.get(flag) is True
+
+
+def _media_modality_allowed(capabilities: Mapping[str, Any], scope: Mapping[str, Any],
+                            mime_type: str | None) -> bool:
+    if not isinstance(mime_type, str):
+        return False
+    normalized = mime_type.lower().split(";", 1)[0].strip()
+    if normalized.startswith("audio/"):
+        return bool(capabilities.get("audio", False)) and _scope_allows_media(scope, "audio_media_allowed")
+    if normalized.startswith("image/"):
+        return bool(capabilities.get("image", False)) and _scope_allows_media(scope, "image_media_allowed")
+    return False
+
+
 def _without_inline_media(value: Any, capabilities: Mapping[str, Any], *,
-                          media_context: bool = False) -> Any:
-    """Redact payloads or paths the caller did not negotiate; recurse into errors too."""
+                          scope: Mapping[str, Any] | None = None,
+                          media_context: bool = False, media_mime: str | None = None) -> Any:
+    """Redact media payloads and references unless authority, modality, and transport were negotiated."""
+    selected_scope = scope or {}
     if isinstance(value, list):
-        return [_without_inline_media(item, capabilities, media_context=media_context) for item in value]
+        return [_without_inline_media(item, capabilities, scope=selected_scope,
+                                      media_context=media_context, media_mime=media_mime)
+                for item in value]
     if not isinstance(value, dict):
         return value
 
     mime_type = value.get("mime_type")
+    if not isinstance(mime_type, str):
+        mime_type = media_mime
+    if isinstance(mime_type, str):
+        mime_type = mime_type.lower().split(";", 1)[0].strip()
     current_is_media = media_context or isinstance(mime_type, str) or any(
         key in value for key in ("media", "media_ref", "artifact", "artifacts")
     )
-    local_refs = bool(capabilities.get("local_file_refs", False))
-    inline = bool(capabilities.get("inline_media", False))
-    audio = bool(capabilities.get("audio", False))
-    image = bool(capabilities.get("image", False))
+    local_refs = (bool(capabilities.get("local_file_refs", False)) and
+                  _scope_allows_media(selected_scope, "local_file_refs_allowed"))
+    inline = (bool(capabilities.get("inline_media", False)) and
+              _scope_allows_media(selected_scope, "inline_media_allowed"))
+    modality_allowed = _media_modality_allowed(capabilities, selected_scope, mime_type)
     omitted_inline = False
     omitted_path = False
     result: dict[str, Any] = {}
     for key, item in value.items():
         normalized = str(key).lower()
-        if current_is_media and normalized == "path" and not local_refs:
+        if current_is_media and normalized == "path" and not (local_refs and modality_allowed):
             omitted_path = True
             continue
         if normalized in _INLINE_MEDIA_KEYS:
-            allowed = inline and (
-                (isinstance(mime_type, str) and mime_type.startswith("audio/") and audio) or
-                (isinstance(mime_type, str) and mime_type.startswith("image/") and image) or
-                (not isinstance(mime_type, str) and audio and image)
-            )
-            if not allowed:
+            if normalized == "audio_base64":
+                allowed_inline = inline and _media_modality_allowed(capabilities, selected_scope, "audio/wav")
+                allowed_inline = allowed_inline and mime_type is not None and mime_type.startswith("audio/")
+            elif normalized == "image_base64":
+                allowed_inline = inline and _media_modality_allowed(capabilities, selected_scope, "image/png")
+                allowed_inline = allowed_inline and mime_type is not None and mime_type.startswith("image/")
+            else:
+                allowed_inline = inline and modality_allowed
+            if not allowed_inline:
                 omitted_inline = True
                 continue
         child_media = current_is_media or normalized in {"media", "media_ref", "artifact", "artifacts"}
-        result[key] = _without_inline_media(item, capabilities, media_context=child_media)
+        result[key] = _without_inline_media(item, capabilities, scope=selected_scope,
+                                            media_context=child_media, media_mime=mime_type)
     if omitted_inline:
         result["inline_media_omitted"] = True
     if omitted_path:
@@ -452,11 +649,13 @@ class DivisiClient:
         self.client_identity = client_identity or f"python-{uuid.uuid4().hex}"
         self.grant = grant if grant is not None else os.environ.get("DIVISI_GRANT")
         self.capabilities = dict(_DEFAULT_CAPABILITIES)
-        if capabilities:
+        if capabilities is not None:
             unknown = set(capabilities) - self.capabilities.keys()
             if unknown:
                 raise ValueError(f"unknown gateway capabilities: {', '.join(sorted(unknown))}")
-            self.capabilities.update({key: bool(value) for key, value in capabilities.items()})
+            if any(not isinstance(value, bool) for value in capabilities.values()):
+                raise ValueError("gateway capabilities must be explicit booleans")
+            self.capabilities.update(capabilities)
         if allow_inline_media:
             self.capabilities["audio"] = True
             self.capabilities["image"] = True
@@ -474,10 +673,10 @@ class DivisiClient:
         self.handshake: dict[str, Any] | None = None
         self.client_id: str | None = None
         self.session_id: str | None = None
-        self.negotiated_capabilities: dict[str, Any] = {}
+        self._negotiated_capabilities: dict[str, Any] = {}
         self._methods: set[str] | None = None
-        self.method_versions: dict[str, int] = {}
-        self.scope: dict[str, Any] = {}
+        self._method_versions: dict[str, int] = {}
+        self._scope: dict[str, Any] = {}
 
     def __enter__(self) -> "DivisiClient":
         self.connect()
@@ -518,15 +717,20 @@ class DivisiClient:
                 if not isinstance(result.get("client_id"), str) or not isinstance(result.get("session_id"), str):
                     raise DivisiError("gateway handshake omitted server-issued session identity",
                                       code="INVALID_HANDSHAKE", data=result)
-                if not isinstance(result.get("capabilities"), dict):
-                    raise DivisiError("gateway handshake capabilities must be an object", code="INVALID_HANDSHAKE")
+                response_capabilities = result["capabilities"]
+                if any(key in response_capabilities and not isinstance(response_capabilities[key], bool)
+                       for key in self.capabilities):
+                    raise DivisiError("gateway handshake capabilities must be booleans",
+                                      code="INVALID_HANDSHAKE")
                 self.handshake = result
                 self.client_id = result.get("client_id")
                 self.session_id = result.get("session_id")
-                self.negotiated_capabilities = dict(_DEFAULT_CAPABILITIES)
-                self.negotiated_capabilities.update(result["capabilities"])
+                self._negotiated_capabilities = {
+                    key: bool(requested and response_capabilities.get(key, False))
+                    for key, requested in self.capabilities.items()
+                }
                 scope = result.get("scope")
-                self.scope = dict(scope) if isinstance(scope, dict) else {}
+                self._scope = dict(scope) if isinstance(scope, dict) else {}
                 methods = result.get("methods")
                 if isinstance(methods, list):
                     self._methods = {
@@ -541,12 +745,12 @@ class DivisiClient:
                     self._methods = None
                 version_map = result.get("method_versions")
                 if isinstance(version_map, dict):
-                    self.method_versions = {
+                    self._method_versions = {
                         str(name): int(version) for name, version in version_map.items()
                         if isinstance(version, int) and not isinstance(version, bool)
                     }
                 else:
-                    self.method_versions = {}
+                    self._method_versions = {}
                 return self
             except BaseException:
                 self.close()
@@ -565,12 +769,27 @@ class DivisiClient:
             self.handshake = None
             self.client_id = None
             self.session_id = None
-            self.negotiated_capabilities = {}
+            self._negotiated_capabilities = {}
             self._methods = None
             self._inflight_id = None
             self._cancelled_id = None
-            self.scope = {}
-            self.method_versions = {}
+            self._scope = {}
+            self._method_versions = {}
+    @property
+    def negotiated_capabilities(self) -> dict[str, Any]:
+        self.connect()
+        return dict(self._negotiated_capabilities)
+
+    @property
+    def scope(self) -> dict[str, Any]:
+        self.connect()
+        return dict(self._scope)
+
+    @property
+    def method_versions(self) -> dict[str, int]:
+        self.connect()
+        return dict(self._method_versions)
+
 
     def reconnect(self) -> "DivisiClient":
         """Open a new gateway session with the same explicit identity and grant."""
@@ -599,7 +818,7 @@ class DivisiClient:
             if "error" in response:
                 error = response["error"]
                 error_data = error.get("data") if isinstance(error, dict) else None
-                data = _without_inline_media(error_data, self.negotiated_capabilities)
+                data = _without_inline_media(error_data, self._negotiated_capabilities, scope=self._scope)
                 domain_code = data.get("code") if isinstance(data, dict) else None
                 raise DivisiError(
                     str(error.get("message", "JSON-RPC error")) if isinstance(error, dict) else "JSON-RPC error",
@@ -607,7 +826,8 @@ class DivisiClient:
                     data=data,
                     rpc_code=error.get("code") if isinstance(error, dict) and isinstance(error.get("code"), int) else None,
                 )
-            return _without_inline_media(response.get("result"), self.negotiated_capabilities)
+            return _without_inline_media(response.get("result"), self._negotiated_capabilities,
+                                         scope=self._scope)
 
     def _exchange(self, method: str, params: Mapping[str, Any], *, handshake: bool = False) -> dict[str, Any]:
         if self._sock is None:
@@ -881,11 +1101,13 @@ class DivisiClient:
 
     def _require_observation_media(self, *, outputs: Sequence[str] | None,
                                    views: Sequence[str] | None) -> None:
-        if outputs and "audio" in outputs and not self.negotiated_capabilities.get("audio", False):
-            raise DivisiError("audio output was not negotiated", code="CAPABILITY_MISSING",
+        capabilities = self.negotiated_capabilities
+        scope = self.scope
+        if outputs and "audio" in outputs and not _media_modality_allowed(capabilities, scope, "audio/wav"):
+            raise DivisiError("audio output was not negotiated or authorized", code="CAPABILITY_MISSING",
                               data={"capability": "audio"})
-        if views and not self.negotiated_capabilities.get("image", False):
-            raise DivisiError("view images were not negotiated", code="CAPABILITY_MISSING",
+        if views and not _media_modality_allowed(capabilities, scope, "image/png"):
+            raise DivisiError("view images were not negotiated or authorized", code="CAPABILITY_MISSING",
                               data={"capability": "image"})
 
     def tap_start(self, *, branch: str, revision: str, source_id: str,
@@ -930,11 +1152,15 @@ class DivisiClient:
 
     def _observe(self, method: str, *, branch: str, revision: str | None,
                  options: Mapping[str, Any]) -> Any:
-        if not branch:
-            raise ValueError(f"{method} requires an explicit branch")
-        params = {"branch": branch, **dict(options)}
+        if not isinstance(branch, str) or not branch:
+            raise ValueError(f"{method} requires an explicit non-empty branch")
+        if revision is not None and (not isinstance(revision, str) or not revision):
+            raise ValueError("revision must be a non-empty string when provided")
+        normalized = _normalize_observation_aliases(method, options)
+        params = {"branch": branch, **normalized}
         if revision is not None:
             params["revision"] = revision
+        self._require_advertised(method)
         return self.call(method, params)
 
 
@@ -962,9 +1188,15 @@ class DivisiClient:
             raise ValueError("offset must be a non-negative integer")
         if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or not 1 <= max_bytes <= _MAX_MEDIA_CHUNK_BYTES:
             raise ValueError("max_bytes must be between 1 and 524288")
-        if not self.negotiated_capabilities.get("inline_media", False):
-            raise DivisiError("inline artifact chunks were not negotiated", code="CAPABILITY_MISSING",
-                              data={"capability": "inline_media"})
+        capabilities = self.negotiated_capabilities
+        scope = self.scope
+        if not capabilities.get("inline_media", False) or not _scope_allows_media(scope, "inline_media_allowed"):
+            raise DivisiError("inline artifact chunks were not negotiated or authorized",
+                              code="CAPABILITY_MISSING", data={"capability": "inline_media"})
+        if not (_media_modality_allowed(capabilities, scope, "audio/wav") or
+                _media_modality_allowed(capabilities, scope, "image/png")):
+            raise DivisiError("no audio or image modality was negotiated for inline chunks",
+                              code="CAPABILITY_MISSING", data={"capability": "audio_or_image"})
         if self.supports("media.chunk") is False:
             raise DivisiError("media chunk reader is not advertised by this gateway",
                               code="METHOD_NOT_AVAILABLE", data={"method": "media.chunk"})
@@ -976,17 +1208,14 @@ class DivisiClient:
         if not isinstance(mime_type, str):
             raise DivisiError("media chunk MIME type is invalid", code="INVALID_RESPONSE")
         normalized_mime = mime_type.lower()
-        if normalized_mime.startswith("audio/"):
-            if not self.negotiated_capabilities.get("audio", False):
-                raise DivisiError("audio chunks were not negotiated", code="CAPABILITY_MISSING",
-                                  data={"capability": "audio"})
-        elif normalized_mime.startswith("image/"):
-            if not self.negotiated_capabilities.get("image", False):
-                raise DivisiError("image chunks were not negotiated", code="CAPABILITY_MISSING",
-                                  data={"capability": "image"})
-        else:
-            raise DivisiError("media chunk MIME type is not an audio or image artifact",
-                              code="INVALID_RESPONSE")
+        if not _media_modality_allowed(capabilities, scope, normalized_mime):
+            modality = "audio" if normalized_mime.startswith("audio/") else (
+                "image" if normalized_mime.startswith("image/") else None)
+            if modality is None:
+                raise DivisiError("media chunk MIME type is not an audio or image artifact",
+                                  code="INVALID_RESPONSE")
+            raise DivisiError(f"{modality} chunks were not negotiated or authorized",
+                              code="CAPABILITY_MISSING", data={"capability": modality})
         encoded = result.get("data_base64")
         if not isinstance(encoded, str):
             raise DivisiError("media chunk payload was withheld by negotiated capabilities",

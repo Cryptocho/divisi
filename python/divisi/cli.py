@@ -28,8 +28,8 @@ MCP `tools/list` contains only methods advertised by the live Gateway.
 Keep the shell open through branch/edit/commit: an anonymous identity is random per connection.
 Replace the transaction/head placeholders with values from the JSON replies. Reconnection needs
 the host-issued `--client-identity` plus `--grant-file` (owner-only mode 0600), or `DIVISI_GRANT`;
-credentials are never persisted by the SDK or CLI. UTF-8 JSON is printed; media defaults to
-scoped local references, never inline bytes.
+credentials are never persisted by the SDK or CLI. UTF-8 JSON is printed; media is omitted unless
+the modality and local-reference or inline transport were explicitly negotiated.
 
 Start the MCP stdio bridge with:
   PYTHONPATH=python .venv/bin/python -m divisi.mcp
@@ -229,13 +229,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--client-identity", help="host-issued identity bound to a grant; omitted identities are random")
     parser.add_argument("--grant-file", help="read a host-issued grant from an owner-only UTF-8 file (mode 0600)")
     parser.add_argument("--accept-audio", action="store_true",
-                        help="declare audio reception ability; defaults to local file references, not inline bytes")
+                        help="declare ability to receive authorized audio")
     parser.add_argument("--accept-images", action="store_true",
-                        help="declare image reception ability; defaults to local file references, not inline bytes")
+                        help="declare ability to receive authorized images")
+    parser.add_argument("--accept-local-file-refs", action="store_true",
+                        help="explicitly allow authorized MIME-matched local media references")
     parser.add_argument("--inline-audio", action="store_true",
-                        help="explicitly negotiate inline audio artifact chunks")
+                        help="explicitly negotiate inline audio chunks; references require --accept-local-file-refs")
     parser.add_argument("--inline-images", action="store_true",
-                        help="explicitly negotiate inline image artifact chunks")
+                        help="explicitly negotiate inline image chunks; references require --accept-local-file-refs")
     _add_commands(parser)
     return parser
 
@@ -290,9 +292,14 @@ def _run(client: DivisiClient, args: argparse.Namespace) -> Any:
             raise ValueError("--params must decode to a JSON object")
         if not args.branch:
             raise ValueError(f"{command} requires --branch; observation never switches the active mix")
-        options.pop("branch", None)
-        options.pop("revision", None)
-        return getattr(client, command)(branch=args.branch, revision=args.revision, **options)
+        option_branch = options.pop("branch", args.branch)
+        if option_branch != args.branch:
+            raise ValueError("--params branch conflicts with --branch")
+        option_revision = options.pop("revision", args.revision)
+        if args.revision is not None and option_revision != args.revision:
+            raise ValueError("--params revision conflicts with --revision")
+        revision = args.revision if args.revision is not None else option_revision
+        return getattr(client, command)(branch=args.branch, revision=revision, **options)
     if command == "render":
         options = _json_arg(args.params, label="params")
         if not isinstance(options, dict):
@@ -389,6 +396,10 @@ def _shell(client: DivisiClient, action_parser: argparse.ArgumentParser) -> int:
 
 def _client_capabilities(args: argparse.Namespace) -> dict[str, bool] | None:
     caps: dict[str, bool] = {}
+    if args.accept_local_file_refs:
+        caps["local_file_refs"] = True
+    elif args.inline_audio or args.inline_images:
+        caps["local_file_refs"] = False
     if args.accept_audio or args.inline_audio:
         caps["audio"] = True
     if args.accept_images or args.inline_images:

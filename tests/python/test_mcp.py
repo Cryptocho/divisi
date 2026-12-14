@@ -116,7 +116,9 @@ class MCPStdioTests(unittest.TestCase):
             frames.append(json.loads(process.stdout.readline()))
             send({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
                   "params": {"name": "listen", "arguments": {"branch": "candidate-a", "revision": "r5",
-                                                                 "signal": "mix"},
+                                                                 "signal": "master", "start_seconds": 0.25,
+                                                                 "duration_seconds": 1.5, "sample_rate": 48000,
+                                                                 "channel": "mono"},
                              "_meta": {"progressToken": "listen-progress"}}})
             while True:
                 frame = json.loads(process.stdout.readline())
@@ -145,7 +147,8 @@ class MCPStdioTests(unittest.TestCase):
             call = by_id[3]["result"]
             self.assertFalse(call["isError"])
             result = call["structuredContent"]
-            self.assertEqual(result["media_ref"]["path"], "/authorized/cache/listen.wav")
+            self.assertNotIn("path", result["media_ref"])
+            self.assertTrue(result["media_ref"]["media_ref_omitted"])
             self.assertNotIn("audio_base64", result)
             self.assertTrue(result["inline_media_omitted"])
             self.assertNotIn("data_base64", result)
@@ -155,6 +158,12 @@ class MCPStdioTests(unittest.TestCase):
             self.assertFalse(caps["audio"])
             self.assertTrue(caps["local_file_refs"])
             self.assertFalse(caps["inline_media"])
+            listen_params = next(r["params"] for r in gateway.requests if r["method"] == "listen")
+            self.assertEqual(listen_params["signal"], "master")
+            self.assertEqual(listen_params["start_seconds"], 0.25)
+            self.assertEqual(listen_params["duration_seconds"], 1.5)
+            self.assertEqual(listen_params["sample_rate"], 48000)
+            self.assertEqual(listen_params["channel"], "mono")
 
     def test_p2_tools_have_contract_schemas_and_analyze_call_uses_stdio(self) -> None:
         def handler(request: dict[str, Any]) -> dict[str, Any]:

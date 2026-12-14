@@ -1,6 +1,8 @@
 #pragma once
 
 #include <array>
+#include <divisi/audio_cycle.hpp>
+
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -39,6 +41,17 @@ using PipeWireProcessCallback = bool (*)(void* context,
                                           float* right,
                                           std::uint32_t frames,
                                           std::uint32_t sample_rate) noexcept;
+/// Timed counterpart to PipeWireProcessCallback. `sample_rate` is the negotiated
+/// playback format rate in Hz and remains available if graph timing is invalid.
+/// The cycle is copied from SPA_IO_Position; position_valid is clear whenever the
+/// graph origin is unavailable or cannot be validated for this output block.
+using PipeWireTimedProcessCallback = bool (*)(void* context,
+                                              float* left,
+                                              float* right,
+                                              std::uint32_t frames,
+                                              std::uint32_t sample_rate,
+                                              const AudioCycle& cycle) noexcept;
+
 
 /// Lock-free counters and timing snapshot. Durations are wall time measured around the
 /// client's process callback. xruns counts local buffer misses, callback failures and
@@ -98,6 +111,12 @@ public:
     bool start(const PipeWireConfig& config,
                PipeWireProcessCallback callback,
                void* context);
+    /// Start with graph-clock metadata. The callback retains the same real-time
+    /// restrictions as start(); invalid graph timing is reported in cycle.flags.
+    bool start_timed(const PipeWireConfig& config,
+                     PipeWireTimedProcessCallback callback,
+                     void* context);
+
     void stop() noexcept;
 
     /// Reset performance and xrun counters while leaving the stream running.

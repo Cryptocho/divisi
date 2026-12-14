@@ -59,7 +59,7 @@ target_link_libraries(divisi_demo PUBLIC divisi::model)
 divisi_library(media src/media/media.cpp src/media/elastic.cpp)
 target_link_libraries(divisi_media PUBLIC divisi::engine PRIVATE PkgConfig::SndFile OpenSSL::Crypto Threads::Threads)
 
-divisi_library(pipewire src/pipewire/pipewire.cpp src/pipewire/midi.cpp)
+divisi_library(pipewire src/pipewire/pipewire.cpp src/pipewire/midi.cpp src/pipewire/audio_input.cpp)
 target_link_libraries(divisi_pipewire PRIVATE PkgConfig::PipeWire Threads::Threads)
 
 divisi_library(commands src/commands/commands.cpp)
@@ -181,6 +181,7 @@ if(BUILD_TESTING)
         tests/pipewire.cpp
         tests/r2_midiout.cpp
         tests/pipewire/midi.cpp
+        tests/pipewire/audio_input.cpp
         tests/commands.cpp
         tests/commands_catalog.cpp
         tests/commands_p2.cpp
@@ -220,7 +221,7 @@ if(BUILD_TESTING)
         divisi::authorized_jobs divisi::session divisi::observation divisi::observation_views divisi::gateway
         divisi::audition divisi::script
         divisi::analysis divisi::sampler divisi::catalog divisi::delivery divisi::take
-        PkgConfig::Cairo LibArchive::LibArchive OpenSSL::Crypto ${divisi_sqlite_target}
+        PkgConfig::Cairo PkgConfig::PipeWire LibArchive::LibArchive OpenSSL::Crypto ${divisi_sqlite_target}
     )
     divisi_target_options(divisi-tests)
     add_test(NAME unit COMMAND divisi-tests
@@ -262,11 +263,21 @@ if(BUILD_TESTING)
     add_executable(divisi-midi-sender tests/pipewire/midi_sender.cpp)
     target_link_libraries(divisi-midi-sender PRIVATE PkgConfig::PipeWire Threads::Threads)
     divisi_target_options(divisi-midi-sender)
-    add_dependencies(divisi-tests divisi-midi-sender)
+    add_executable(divisi-test-audio-sender tests/pipewire/audio_sender.cpp)
+    set_target_properties(divisi-test-audio-sender PROPERTIES OUTPUT_NAME divisi-audio-sender)
+    target_link_libraries(divisi-test-audio-sender PRIVATE PkgConfig::PipeWire Threads::Threads)
+    divisi_target_options(divisi-test-audio-sender)
+    add_dependencies(divisi-tests divisi-midi-sender divisi-test-audio-sender)
     add_test(NAME pipewire.private COMMAND
         "${DIVISI_BASH}" "${PROJECT_SOURCE_DIR}/tests/pipewire/run-private.sh"
-        "$<TARGET_FILE:divisi-tests>" "--test-case=PipeWire*" "--test-case-exclude=PipeWireMidi*")
+        "$<TARGET_FILE:divisi-tests>" "--test-case=PipeWire*" "--test-case-exclude=PipeWireMidi*,PipeWireAudioCapture*")
     set_tests_properties(pipewire.private PROPERTIES LABELS "pipewire;isolated" TIMEOUT 30)
+    add_test(NAME pipewire.audio.capture.private COMMAND
+        "${CMAKE_COMMAND}" -E env "DIVISI_PRIVATE_AUDIO_SENDER=$<TARGET_FILE:divisi-test-audio-sender>"
+        "${DIVISI_BASH}" "${PROJECT_SOURCE_DIR}/tests/pipewire/run-private.sh"
+        "$<TARGET_FILE:divisi-tests>" "--test-case=PipeWireAudioCapture*")
+    set_tests_properties(pipewire.audio.capture.private PROPERTIES LABELS "pipewire;audio;isolated" TIMEOUT 45
+        FAIL_REGULAR_EXPRESSION "test cases: *0 ")
     add_test(NAME pipewire.midi.private COMMAND
         "${CMAKE_COMMAND}" -E env "DIVISI_PRIVATE_MIDI_SENDER=$<TARGET_FILE:divisi-midi-sender>"
         "${DIVISI_BASH}" "${PROJECT_SOURCE_DIR}/tests/pipewire/run-private.sh"

@@ -18,6 +18,9 @@
 #include <cstring>
 #include <mutex>
 #include <string_view>
+#include <limits>
+#include <numeric>
+
 
 namespace divisi {
 namespace {
@@ -36,6 +39,7 @@ void ensure_pipewire_initialized() {
 struct PipeWireOutput::Impl {
     PipeWireConfig config;
     PipeWireProcessCallback callback{};
+    PipeWireTimedProcessCallback timed_callback{};
     void* callback_context{};
 
     pw_thread_loop* loop{};
@@ -47,6 +51,8 @@ struct PipeWireOutput::Impl {
 
     std::atomic<PipeWireState> current_state{PipeWireState::stopped};
     std::atomic<std::uint32_t> sample_rate{};
+    std::atomic<std::uint32_t> negotiated_sample_rate{};
+
     std::atomic<std::uint32_t> quantum{};
     std::atomic<std::uint32_t> last_block_frames{};
     std::atomic<std::uint64_t> callbacks{};
@@ -59,6 +65,11 @@ struct PipeWireOutput::Impl {
     pipewire_detail::DurationHistogram duration_histogram;
     std::atomic<std::int64_t> device_delay_frames{};
     std::atomic<const spa_io_clock*> clock_io{};
+    std::atomic<const spa_io_position*> position_io{};
+    bool cycle_history_started{};
+    bool previous_cycle_valid{};
+    std::uint32_t previous_timed_sample_rate{};
+    AudioCycle previous_cycle{};
     std::atomic<bool> callback_failed{};
     std::atomic<bool> stopping{};
 
@@ -78,6 +89,87 @@ struct PipeWireOutput::Impl {
         device_delay_frames.store(0, std::memory_order_relaxed);
         duration_histogram.reset();
     }
+    AudioCycle cycle_stamp(std::uint32_t frames, std::uint32_t stream_rate) noexcept {
+        AudioCycle cycle{};
+        const auto* position = position_io.load(std::memory_order_acquire);
+        if (position != nullptr) {
+            const auto rate = position->clock.rate;
+            if (rate.num != 0 && rate.denom != 0) {
+                const auto divisor = std::gcd(rate.num, rate.denom);
+                cycle.clockId = position->clock.id;
+                cycle.position = position->clock.position;
+                cycle.duration = position->clock.duration;
+                cycle.rateNum = rate.denom / divisor;
+                cycle.rateDen = rate.num / divisor;
+                cycle.delayFrames = position->clock.delay;
+                const bool valid = cycle.rateDen != 0 &&
+                    static_cast<std::uint64_t>(cycle.rateNum) >=
+                        static_cast<std::uint64_t>(8'000) * cycle.rateDen &&
+                    static_cast<std::uint64_t>(cycle.rateNum) <=
+                        static_cast<std::uint64_t>(kMaximumRate) * cycle.rateDen &&
+                    cycle.duration == frames && stream_rate != 0 &&
+                    static_cast<std::uint64_t>(cycle.rateNum) ==
+                        static_cast<std::uint64_t>(stream_rate) * cycle.rateDen &&
+                    cycle.duration != 0 && cycle.duration <= kMaximumQuantum &&
+                    cycle.position <= std::numeric_limits<std::uint64_t>::max() - cycle.duration;
+                if (valid)
+                    cycle.flags |= static_cast<std::uint32_t>(AudioCycleFlag::position_valid);
+                if ((position->clock.flags & (SPA_IO_CLOCK_FLAG_DISCONT |
+                                              SPA_IO_CLOCK_FLAG_XRUN_RECOVER)) != 0)
+                    cycle.flags |= static_cast<std::uint32_t>(AudioCycleFlag::discontinuity);
+            }
+        }
+        if (stream_rate != 0 && previous_timed_sample_rate != 0 &&
+            stream_rate != previous_timed_sample_rate) {
+            cycle.flags |= static_cast<std::uint32_t>(AudioCycleFlag::sample_rate_changed);
+            cycle.flags |= static_cast<std::uint32_t>(AudioCycleFlag::discontinuity);
+        }
+        if (stream_rate != 0)
+            previous_timed_sample_rate = stream_rate;
+
+
+        if (cycle.flags & static_cast<std::uint32_t>(AudioCycleFlag::position_valid)) {
+            if (cycle_history_started && !previous_cycle_valid)
+                cycle.flags |= static_cast<std::uint32_t>(AudioCycleFlag::discontinuity);
+            if (previous_cycle_valid) {
+                if (cycle.clockId != previous_cycle.clockId)
+                    cycle.flags |= static_cast<std::uint32_t>(AudioCycleFlag::discontinuity);
+                if (cycle.rateNum != previous_cycle.rateNum ||
+                    cycle.rateDen != previous_cycle.rateDen) {
+                    cycle.flags |= static_cast<std::uint32_t>(AudioCycleFlag::sample_rate_changed);
+                    cycle.flags |= static_cast<std::uint32_t>(AudioCycleFlag::discontinuity);
+                }
+                if (cycle.duration != previous_cycle.duration)
+                    cycle.flags |= static_cast<std::uint32_t>(AudioCycleFlag::quantum_changed);
+                if (cycle.clockId == previous_cycle.clockId &&
+                    previous_cycle.position <= std::numeric_limits<std::uint64_t>::max() -
+                                                   previous_cycle.duration &&
+                    cycle.position != previous_cycle.position + previous_cycle.duration)
+                    cycle.flags |= static_cast<std::uint32_t>(AudioCycleFlag::discontinuity);
+            }
+            previous_cycle = cycle;
+            previous_cycle_valid = true;
+        } else {
+            if (position != nullptr && position->clock.rate.num != 0 &&
+                position->clock.rate.denom != 0) {
+                const auto divisor = std::gcd(position->clock.rate.num,
+                                               position->clock.rate.denom);
+                cycle.rateNum = position->clock.rate.denom / divisor;
+                cycle.rateDen = position->clock.rate.num / divisor;
+                if (stream_rate != 0 &&
+                    static_cast<std::uint64_t>(cycle.rateNum) !=
+                        static_cast<std::uint64_t>(stream_rate) * cycle.rateDen) {
+                    cycle.flags |= static_cast<std::uint32_t>(AudioCycleFlag::sample_rate_changed);
+                    cycle.flags |= static_cast<std::uint32_t>(AudioCycleFlag::discontinuity);
+                }
+            }
+            previous_cycle_valid = false;
+        }
+        cycle_history_started = true;
+        return cycle;
+    }
+
+
 
 
     static void on_state_changed(void* userdata, pw_stream_state, pw_stream_state state,
@@ -109,8 +201,15 @@ struct PipeWireOutput::Impl {
 
     static void on_io_changed(void* userdata, std::uint32_t id, void* area, std::uint32_t size) {
         auto& self = *static_cast<Impl*>(userdata);
-        if (id == SPA_IO_Clock && area != nullptr && size >= sizeof(spa_io_clock))
-            self.clock_io.store(static_cast<const spa_io_clock*>(area), std::memory_order_release);
+        if (id == SPA_IO_Clock) {
+            const auto* clock = area != nullptr && size >= sizeof(spa_io_clock)
+                ? static_cast<const spa_io_clock*>(area) : nullptr;
+            self.clock_io.store(clock, std::memory_order_release);
+        } else if (id == SPA_IO_Position) {
+            const auto* position = area != nullptr && size >= sizeof(spa_io_position)
+                ? static_cast<const spa_io_position*>(area) : nullptr;
+            self.position_io.store(position, std::memory_order_release);
+        }
     }
 
     static void on_param_changed(void* userdata, std::uint32_t id, const spa_pod* param) {
@@ -121,7 +220,9 @@ struct PipeWireOutput::Impl {
         if (spa_format_audio_raw_parse(param, &info) >= 0 && info.rate > 0 &&
             info.channels == 2 && info.format == SPA_AUDIO_FORMAT_F32P) {
             self.sample_rate.store(info.rate, std::memory_order_release);
+            self.negotiated_sample_rate.store(info.rate, std::memory_order_release);
         } else {
+            self.negotiated_sample_rate.store(0, std::memory_order_release);
             self.current_state.store(PipeWireState::error, std::memory_order_release);
             std::lock_guard lock(self.error_mutex);
             self.error_message = "PipeWire negotiated an unsupported audio format";
@@ -166,18 +267,41 @@ struct PipeWireOutput::Impl {
         }
 
         const auto rate = self.sample_rate.load(std::memory_order_acquire);
-        const bool callback_active = rate != 0 && self.callback != nullptr &&
-                                     !self.callback_failed.load(std::memory_order_acquire);
+        const auto negotiated_rate =
+            self.negotiated_sample_rate.load(std::memory_order_acquire);
+
+        const bool callback_active = rate != 0 &&
+            (self.callback != nullptr || self.timed_callback != nullptr) &&
+            !self.callback_failed.load(std::memory_order_acquire);
         const auto begin = callback_active ? std::chrono::steady_clock::now()
                                            : std::chrono::steady_clock::time_point{};
-        const auto result = pipewire_detail::render_client_block(
-            rate == 0 ? nullptr : self.callback,
-            self.callback_context,
-            left_data,
-            right_data,
-            frames,
-            rate,
-            self.callback_failed);
+        pipewire_detail::ClientBlockResult result{};
+        if (self.callback_failed.load(std::memory_order_acquire)) {
+            std::fill_n(left_data, frames, 0.0F);
+            std::fill_n(right_data, frames, 0.0F);
+            result = pipewire_detail::ClientBlockResult::already_failed;
+        } else if (rate == 0 ||
+                   (self.callback == nullptr && self.timed_callback == nullptr)) {
+            std::fill_n(left_data, frames, 0.0F);
+            std::fill_n(right_data, frames, 0.0F);
+            result = pipewire_detail::ClientBlockResult::missing_callback;
+        } else if (self.timed_callback != nullptr) {
+            const AudioCycle cycle = self.cycle_stamp(frames, negotiated_rate);
+            if (self.timed_callback(self.callback_context, left_data, right_data,
+                                    frames, negotiated_rate, cycle)) {
+
+                result = pipewire_detail::ClientBlockResult::rendered;
+            } else {
+                std::fill_n(left_data, frames, 0.0F);
+                std::fill_n(right_data, frames, 0.0F);
+                self.callback_failed.store(true, std::memory_order_release);
+                result = pipewire_detail::ClientBlockResult::callback_failed;
+            }
+        } else {
+            result = pipewire_detail::render_client_block(
+                self.callback, self.callback_context, left_data, right_data,
+                frames, rate, self.callback_failed);
+        }
 
         if (result == pipewire_detail::ClientBlockResult::rendered ||
             result == pipewire_detail::ClientBlockResult::callback_failed) {
@@ -268,8 +392,15 @@ struct PipeWireOutput::Impl {
             loop = nullptr;
         }
         callback = nullptr;
+        timed_callback = nullptr;
         callback_context = nullptr;
         clock_io.store(nullptr, std::memory_order_release);
+        position_io.store(nullptr, std::memory_order_release);
+        negotiated_sample_rate.store(0, std::memory_order_release);
+        cycle_history_started = false;
+        previous_cycle_valid = false;
+        previous_timed_sample_rate = 0;
+
         if (current_state.load(std::memory_order_relaxed) != PipeWireState::error)
             current_state.store(PipeWireState::stopped, std::memory_order_release);
     }
@@ -286,9 +417,13 @@ struct PipeWireOutput::Impl {
         return false;
     }
 
-    bool start_locked(const PipeWireConfig& requested, PipeWireProcessCallback process, void* user) {
+    bool start_locked(const PipeWireConfig& requested,
+                      PipeWireProcessCallback process,
+                      PipeWireTimedProcessCallback timed_process,
+                      void* user) {
         stop_locked();
-        if (process == nullptr || requested.sample_rate < 8'000 || requested.sample_rate > kMaximumRate ||
+        if ((process == nullptr) == (timed_process == nullptr) ||
+            requested.sample_rate < 8'000 || requested.sample_rate > kMaximumRate ||
             requested.quantum > kMaximumQuantum) {
             set_error("invalid PipeWire callback, sample rate, or quantum");
             current_state.store(PipeWireState::error, std::memory_order_release);
@@ -297,9 +432,16 @@ struct PipeWireOutput::Impl {
 
         config = requested;
         callback = process;
+        timed_callback = timed_process;
         callback_context = user;
         callback_failed.store(false, std::memory_order_relaxed);
         stopping.store(false, std::memory_order_relaxed);
+        cycle_history_started = false;
+        previous_cycle_valid = false;
+        previous_timed_sample_rate = 0;
+        previous_cycle = {};
+        position_io.store(nullptr, std::memory_order_release);
+        negotiated_sample_rate.store(0, std::memory_order_release);
         reset_stats();
         sample_rate.store(requested.sample_rate, std::memory_order_relaxed);
         quantum.store(requested.quantum, std::memory_order_relaxed);
@@ -395,7 +537,14 @@ bool PipeWireOutput::start(const PipeWireConfig& config,
                            PipeWireProcessCallback callback,
                            void* context) {
     std::lock_guard lock(impl_->lifecycle_mutex);
-    return impl_->start_locked(config, callback, context);
+    return impl_->start_locked(config, callback, nullptr, context);
+}
+
+bool PipeWireOutput::start_timed(const PipeWireConfig& config,
+                                 PipeWireTimedProcessCallback callback,
+                                 void* context) {
+    std::lock_guard lock(impl_->lifecycle_mutex);
+    return impl_->start_locked(config, nullptr, callback, context);
 }
 
 void PipeWireOutput::stop() noexcept {

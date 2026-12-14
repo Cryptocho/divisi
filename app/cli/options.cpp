@@ -350,17 +350,18 @@ void print_help(std::ostream& out, Command command) {
                "If main is selected, its head remains the package default; otherwise the first\n"
                "selected branch is aliased as main.\n"
                "Use --revision to distribute an exact, previously reviewed snapshot.\n"
-               "Repeat --exclude-asset with bare lowercase SHA-256 hashes to keep only their references,\n"
-               "omitting their bytes across every asset ID in the selected snapshot or history.\n"
-               "--allow-nonportable marks the pack non-portable and permits missing or unverifiable media.\n"
-               "By default, the package must be complete.\n"
-               "The destination file must not exist.\n";
+               "notes/, scripts/, and plugin-states/ include eligible ordinary files; cache/ and exports/ are not shared.\n"
+               "Private/credential files and plugin binaries are omitted by default; if present, pack creation requires\n"
+               "--allow-nonportable. The package records omission reasons/counts only, never paths or contents.\n"
+               "Repeat --exclude-asset with bare SHA-256 hashes to keep only references, omitting those bytes.\n"
+               "--allow-nonportable acknowledges omitted files or missing/unverifiable media; the pack is non-portable.\n"
+               "By default, the package must be complete. The destination file must not exist.\n";
         break;
     case Command::unpack:
         out << "Usage: divisi-cli unpack --pack SONG.divisipack --out RESTORED.divisi [--allow-nonportable]\n"
                "\n"
                "Verify the package and restore it into a new editable directory. Does not overwrite.\n"
-               "--allow-nonportable acknowledges that missing or reference-only media will remain missing.\n";
+               "--allow-nonportable acknowledges media references and user-owned files deliberately omitted from sharing.\n";
         break;
     case Command::exportGroup:
         out << "Usage: divisi-cli export --project SONG.divisi --out NEW_DIR --frames N\n"

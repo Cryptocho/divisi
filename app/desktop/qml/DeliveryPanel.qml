@@ -253,6 +253,12 @@ Rectangle {
         if (reason === "external-or-unhashed-reference") return "外部/无哈希引用；未跟随外部路径"
         return "未打包引用 · " + String(reason || "原因未知")
     }
+    function projectFileOmissionLabel(reason) {
+        if (reason === "private-or-credential") return "私密或凭据文件"
+        if (reason === "plugin-binary") return "插件二进制"
+        if (reason === "project-files-not-included") return "附属文件未纳入"
+        return "其他非分享项目文件"
+    }
     function reviewAssetName(asset) {
         const bindings = asset && asset.names ? asset.names : []
         if (!bindings.length) return asset?.name || asset?.assetIds?.[0] || "未命名素材"
@@ -736,10 +742,17 @@ Rectangle {
                             Ink {
                                 Layout.fillWidth: true
                                 text: root.packMode === "personal"
-                                      ? "个人备份会打入范围内的全部可验证素材；它不是分发许可判断。"
-                                      : "分发包不会自动勾选素材。逐个哈希选择纳入字节或仅引用；外部/无哈希路径绝不跟随。"
+                                      ? "个人备份会打入范围内的全部可验证素材；这不是分发许可判断。"
+                                      : "分发包不自动勾选素材；逐哈希选择纳入字节或仅引用，外部路径绝不跟随。"
                                 color: root.packMode === "distribution" ? S.amber : S.sub
                                 font.pixelSize: 12
+                                wrapMode: Text.Wrap
+                            }
+                            Ink {
+                                Layout.fillWidth: true
+                                text: "包会保留 notes/、scripts/、plugin-states/ 中可共享的普通文件；凭据/私密对话/插件二进制不分享，cache/ 与 exports/ 不入包。若有省略，须接受非便携；本地 Save As 不增加确认。"
+                                color: S.sub
+                                font.pixelSize: 11
                                 wrapMode: Text.Wrap
                             }
                             Flow {
@@ -831,12 +844,12 @@ Rectangle {
                                 spacing: 6 * root.densityScale
                                 Pad {
                                     objectName: "delivery.pack.allowMissing"
-                                    label: root.allowMissingAssets ? "允许缺失引用 · 非便携" : "严格校验素材"
+                                    label: root.allowMissingAssets ? "允许省略" : "严格校验"
                                     checked: root.allowMissingAssets
                                     solid: checked
                                     accent: root.allowMissingAssets ? S.red : S.mint
                                     pixels: 11; Layout.preferredHeight: 27 * root.densityScale
-                                    hint: "只有你明确确认后，才允许缺失/损坏素材留下引用"
+                                    hint: "明确允许缺失/损坏素材或非分享文件被省略；摘要仅列原因和数量，不含路径"
                                     onClicked: {
                                         root.allowMissingAssets = !root.allowMissingAssets
                                         root.confirmNonPortable = false
@@ -845,10 +858,10 @@ Rectangle {
                                 Ink {
                                     Layout.fillWidth: true
                                     text: root.needsNonPortableConfirmation()
-                                          ? "这次选择会启用 allowMissingAssets；最终确认后明确标记非便携。"
+                                          ? "本包可能省略缺失素材、私密/凭据内容或插件二进制；最终确认后明确标记非便携。"
                                           : root.hasUnverifiedReferences()
                                             ? "外部/无哈希引用不会被跟随；须先明确接受非便携。"
-                                            : "Journal 校验托管素材哈希；授权/许可不会被自动推断。"
+                                            : "Journal 校验托管素材哈希；未推断分发许可。非分享附属文件默认不入包。"
                                     color: S.amber
                                     font.pixelSize: 11
                                     wrapMode: Text.Wrap
@@ -944,12 +957,12 @@ Rectangle {
                             }
                             Pad {
                                 objectName: "delivery.restore.allowMissing"
-                                label: root.restoreAllowMissingAssets ? "接受非便携恢复" : "严格校验缺失素材"
+                                label: root.restoreAllowMissingAssets ? "接受非便携" : "严格校验"
                                 checked: root.restoreAllowMissingAssets
                                 solid: checked
                                 accent: checked ? S.red : S.mint
                                 pixels: 11; Layout.preferredHeight: 27 * root.densityScale
-                                hint: "非便携包可能需要之后重新链接素材"
+                                hint: "非便携包中的素材或未分享文件保持缺失；摘要仅显示原因和数量"
                                 onClicked: root.restoreAllowMissingAssets = !root.restoreAllowMissingAssets
                             }
                             Pad {
@@ -1041,7 +1054,7 @@ Rectangle {
                             visible: root.delivery && root.delivery.result.type === "pack"
                             Layout.fillWidth: true
                             text: root.delivery && root.delivery.result.type === "pack"
-                                  ? (root.delivery.result.portable ? "可移植 · Journal 哈希校验通过" : "非便携 · 缺失或仅引用素材见下表") + "  ·  " + root.packScopeLabel(root.delivery.result.scope) + "  ·  " + (root.delivery.result.artifact || "")
+                                  ? (root.delivery.result.portable ? "可移植 · Journal 哈希校验通过" : "非便携 · 缺失素材或未分享文件见下方") + "  ·  " + root.packScopeLabel(root.delivery.result.scope) + "  ·  " + (root.delivery.result.artifact || "")
                                   : ""
                             color: root.delivery && root.delivery.result.portable ? S.mint : S.amber
                             font.pixelSize: 12; wrapMode: Text.Wrap
@@ -1087,14 +1100,40 @@ Rectangle {
                                 font.pixelSize: 11; wrapMode: Text.Wrap
                             }
                         }
+                        Repeater {
+                            model: root.delivery && root.delivery.result.type === "pack" ? root.delivery.result.unbundledFiles || [] : []
+                            delegate: Ink {
+                                required property var modelData
+                                Layout.fillWidth: true
+                                text: root.projectFileOmissionLabel(modelData.reason) + " · " +
+                                      modelData.count + " 个（名称不显示）"
+                                color: S.amber
+                                font.pixelSize: 11
+                                wrapMode: Text.Wrap
+                                elide: Text.ElideNone
+                            }
+                        }
                         Ink {
                             visible: root.delivery && root.delivery.result.type === "restore"
                             Layout.fillWidth: true
                             text: root.delivery && root.delivery.result.type === "restore"
-                                  ? (root.delivery.result.portable ? "恢复完成 · 哈希校验通过" : "恢复完成 · 非便携素材需修复") + "  ·  " + root.delivery.result.destination + "  ·  当前工程未改变"
+                                  ? (root.delivery.result.portable ? "恢复完成 · 哈希校验通过" : "恢复完成 · 非便携素材/文件需修复") + "  ·  " + root.delivery.result.destination + "  ·  当前工程未改变"
                                   : ""
                             color: root.delivery && root.delivery.result.portable ? S.mint : S.amber
                             font.pixelSize: 12; wrapMode: Text.Wrap
+                        }
+                        Repeater {
+                            model: root.delivery && root.delivery.result.type === "restore" ? root.delivery.result.unbundledFiles || [] : []
+                            delegate: Ink {
+                                required property var modelData
+                                Layout.fillWidth: true
+                                text: root.projectFileOmissionLabel(modelData.reason) + " · " +
+                                      modelData.count + " 个未恢复（名称不显示）"
+                                color: S.amber
+                                font.pixelSize: 11
+                                wrapMode: Text.Wrap
+                                elide: Text.ElideNone
+                            }
                         }
                         Ink {
                             visible: root.delivery && root.delivery.result.type === "export" && root.delivery.result.referenceTracksIncluded
@@ -1169,8 +1208,8 @@ Rectangle {
             Ink {
                 Layout.fillWidth: true
                 text: root.needsNonPortableConfirmation()
-                      ? "仅引用排除或允许缺失会使包非便携；明确确认后仍绝不跟随项目外部路径，也不推断第三方许可。"
-                      : "以下有效哈希逐项显示纳入/仅引用决定；外部/无哈希引用不会被自动读取或跟随。"
+                      ? "已选仅引用/允许省略；确认后包将标记非便携。私密、凭据和插件二进制不会入包，路径不会写入清单。"
+                      : "哈希逐项显示纳入/仅引用决定。若发现需省略的非分享附属文件，严格模式会拒绝打包；外部路径绝不跟随。"
                 color: root.packMode === "distribution" ? S.amber : S.sub
                 font.pixelSize: 12; wrapMode: Text.Wrap
             }

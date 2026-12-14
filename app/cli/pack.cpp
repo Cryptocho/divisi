@@ -40,6 +40,18 @@ int print_report(std::string_view action, const PackReport& report) {
             std::cout << "  " << hash << ": " << reason << '\n';
         }
     }
+    if (!report.unbundledFiles.empty()) {
+        std::cout << "Omitted project files (names redacted):\n";
+        for (const PackFileOmission& omission : report.unbundledFiles) {
+            const std::string_view reason =
+                omission.reason == "private-or-credential" ||
+                omission.reason == "plugin-binary" ||
+                omission.reason == "project-files-not-included"
+                    ? std::string_view{omission.reason}
+                    : std::string_view{"unavailable-project-content"};
+            std::cout << "  " << reason << ": " << omission.count << '\n';
+        }
+    }
     return std::cout ? 0 : 1;
 }
 

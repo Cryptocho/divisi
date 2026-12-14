@@ -952,6 +952,16 @@ void DeliveryController::createPack(const QString& destination,
                         {QStringLiteral("reason"), qString(dependency.reason)},
                     });
                 }
+                QJsonArray unbundledFiles;
+                for (const PackFileOmission& omission : report.unbundledFiles) {
+                    unbundledFiles.append(QJsonObject{
+                        {QStringLiteral("reason"), qString(omission.reason)},
+                        {QStringLiteral("count"), static_cast<qint64>(omission.count)},
+                    });
+                }
+                qulonglong omittedFilesCount = 0;
+                for (const PackFileOmission& omission : report.unbundledFiles)
+                    omittedFilesCount += static_cast<qulonglong>(omission.count);
                 result = {
                     {QStringLiteral("type"), QStringLiteral("pack")},
                     {QStringLiteral("artifact"), QString::fromStdString(report.artifact.string())},
@@ -962,12 +972,14 @@ void DeliveryController::createPack(const QString& destination,
                     {QStringLiteral("includedRevisions"), includedRevisions},
                     {QStringLiteral("includedAssets"), includedAssets},
                     {QStringLiteral("unbundledAssets"), unbundled},
+                    {QStringLiteral("unbundledFiles"), unbundledFiles},
                     {QStringLiteral("includesHistory"), report.includesHistory},
                     {QStringLiteral("portable"), report.portable},
                 };
                 status = report.portable
                     ? QStringLiteral("备份包已创建；Journal 报告素材哈希可移植。")
-                    : QStringLiteral("备份包含缺失/未打包素材；结果非便携。");
+                    : QStringLiteral("备份包非便携；缺失素材或 %1 项非分享文件未包含。")
+                          .arg(omittedFilesCount);
             } catch (const std::exception& exception) {
                 error = packErrorText(exception);
                 status = QStringLiteral("备份打包失败。");
@@ -1129,6 +1141,15 @@ void DeliveryController::createPackScoped(const QString& destination,
                         {QStringLiteral("reason"), qString(dependency.reason)},
                     });
                 }
+                QJsonArray unbundledFiles;
+                qulonglong omittedFilesCount = 0;
+                for (const PackFileOmission& omission : report.unbundledFiles) {
+                    unbundledFiles.append(QJsonObject{
+                        {QStringLiteral("reason"), qString(omission.reason)},
+                        {QStringLiteral("count"), static_cast<qint64>(omission.count)},
+                    });
+                    omittedFilesCount += static_cast<qulonglong>(omission.count);
+                }
                 result = {
                     {QStringLiteral("type"), QStringLiteral("pack")},
                     {QStringLiteral("distribution"), distribution},
@@ -1143,13 +1164,15 @@ void DeliveryController::createPackScoped(const QString& destination,
                     {QStringLiteral("includedAssets"), includedAssets},
                     {QStringLiteral("excludedAssetHashes"), excludedHashesReport},
                     {QStringLiteral("unbundledAssets"), unbundled},
+                    {QStringLiteral("unbundledFiles"), unbundledFiles},
                     {QStringLiteral("includesHistory"), report.includesHistory},
                     {QStringLiteral("allBranchesHistory"), scope == QStringLiteral("all")},
                     {QStringLiteral("portable"), report.portable},
                 };
                 status = report.portable
                     ? QStringLiteral("完整备份已创建；Journal 报告素材哈希均可移植。")
-                    : QStringLiteral("包已创建但非便携；请核对已排除和缺失素材列表。");
+                    : QStringLiteral("包已创建但非便携；%1 项非分享文件未包含，请核对素材依赖摘要。")
+                          .arg(omittedFilesCount);
             } catch (const std::exception& exception) {
                 const QString journalError = QString::fromUtf8(exception.what());
                 error = packErrorText(exception);
@@ -1198,6 +1221,15 @@ void DeliveryController::restorePack(const QString& archive,
                         {QStringLiteral("reason"), qString(dependency.reason)},
                     });
                 }
+                QJsonArray unbundledFiles;
+                qulonglong omittedFilesCount = 0;
+                for (const PackFileOmission& omission : report.unbundledFiles) {
+                    unbundledFiles.append(QJsonObject{
+                        {QStringLiteral("reason"), qString(omission.reason)},
+                        {QStringLiteral("count"), static_cast<qint64>(omission.count)},
+                    });
+                    omittedFilesCount += static_cast<qulonglong>(omission.count);
+                }
                 result = {
                     {QStringLiteral("type"), QStringLiteral("restore")},
                     {QStringLiteral("artifact"), QString::fromStdString(report.artifact.string())},
@@ -1208,9 +1240,13 @@ void DeliveryController::restorePack(const QString& archive,
                     {QStringLiteral("includesHistory"), report.includesHistory},
                     {QStringLiteral("portable"), report.portable},
                     {QStringLiteral("unbundledAssets"), unbundled},
+                    {QStringLiteral("unbundledFiles"), unbundledFiles},
                     {QStringLiteral("currentProjectUnchanged"), true},
                     {QStringLiteral("originRevision"), pin.revision},
                 };
+                if (omittedFilesCount != 0) {
+                    status += QStringLiteral(" %1 项未分享项目文件未包含。").arg(omittedFilesCount);
+                }
                 status += QStringLiteral(" 当前工程未打开或修改。");
             } catch (const std::exception& exception) {
                 error = packErrorText(exception);

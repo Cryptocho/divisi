@@ -7,6 +7,9 @@ Item {
     required property var studio
     property real densityScale: 1
     property var lane: null
+    property var previewLane: null
+    property bool previewEnabled: false
+    property bool previewDeleted: false
     property var spec: null
     property var project: ({})
     property color accent: S.mint
@@ -73,6 +76,9 @@ Item {
     onVisibleStartQuarterNotesChanged: paint()
     onPixelsPerQuarterChanged: paint()
     onSnapQuarterNotesChanged: paint()
+    onPreviewLaneChanged: paint()
+    onPreviewEnabledChanged: paint()
+    onPreviewDeletedChanged: paint()
     onLaneTopChanged: paint()
     onLaneHeightChanged: paint()
     onBaseValueChanged: paint()
@@ -183,6 +189,94 @@ Item {
                 if (lastX < right) ctx.lineTo(right, baseY)
             }
             ctx.stroke()
+            if (root.previewEnabled) {
+                const previewCurve = root.previewLane || root.lane
+                const previewPts = (previewCurve?.points || []).slice()
+                    .sort((a, b) => root.time(a.at) - root.time(b.at))
+                const previewColor = root.previewDeleted ? "#e8b69f" : "#d7c3f2"
+                const previewBaseY = yFor(root.baseValue)
+                const previewX = at => root.timeOrigin + (root.time(at) - start) * root.pixelsPerQuarter
+                ctx.strokeStyle = previewColor
+                ctx.lineWidth = 2
+                if (ctx.setLineDash) ctx.setLineDash([6, 4])
+                ctx.beginPath()
+                if (!previewPts.length) {
+                    ctx.moveTo(left, previewBaseY); ctx.lineTo(right, previewBaseY)
+                } else {
+                    const previewFirstX = Math.max(left, Math.min(right, previewX(previewPts[0].at)))
+                    ctx.moveTo(left, previewBaseY)
+                    if (previewFirstX > left) ctx.lineTo(previewFirstX, previewBaseY)
+                    ctx.lineTo(previewFirstX, yFor(previewPts[0].value))
+                    for (let i = 0; i + 1 < previewPts.length; ++i) {
+                        const a = previewPts[i], b = previewPts[i + 1]
+                        const ax = previewX(a.at), bx = previewX(b.at)
+                        if (bx < left || ax > right) continue
+                        if (previewCurve?.interpolation === "step") {
+                            ctx.lineTo(bx, yFor(a.value)); ctx.lineTo(bx, yFor(b.value))
+                        } else if (previewCurve?.interpolation === "cubic") {
+                            const samples = Math.max(4, Math.min(80, Math.ceil(Math.abs(bx - ax) / 8)))
+                            for (let j = 1; j <= samples; ++j) {
+                                const f = j / samples
+                                const smooth = f * f * (3 - 2 * f)
+                                ctx.lineTo(ax + (bx - ax) * f,
+                                    yFor(Number(a.value) + (Number(b.value) - Number(a.value)) * smooth))
+                            }
+                        } else ctx.lineTo(bx, yFor(b.value))
+                    }
+                    const previewLastX = Math.max(left, Math.min(right, previewX(previewPts[previewPts.length - 1].at)))
+                    ctx.lineTo(previewLastX, yFor(previewPts[previewPts.length - 1].value))
+                    ctx.lineTo(previewLastX, previewBaseY)
+                    if (previewLastX < right) ctx.lineTo(right, previewBaseY)
+                }
+                ctx.stroke()
+                if (ctx.setLineDash) ctx.setLineDash([])
+
+                const basePts = root.points()
+                const markPoint = (point, color, removed) => {
+                    const x = previewX(point.at), y = yFor(Number(point.value))
+                    if (x < left - 5 || x > right + 5 || y < top - 5 || y > bottom + 5) return
+                    ctx.strokeStyle = color; ctx.lineWidth = 1.6
+                    if (ctx.setLineDash) ctx.setLineDash([3, 2])
+                    ctx.strokeRect(x - 4, y - 4, 8, 8)
+                    if (removed) {
+                        ctx.beginPath()
+                        ctx.moveTo(x - 3, y - 3); ctx.lineTo(x + 3, y + 3)
+                        ctx.moveTo(x + 3, y - 3); ctx.lineTo(x - 3, y + 3)
+                        ctx.stroke()
+                    }
+                    if (ctx.setLineDash) ctx.setLineDash([])
+                }
+                let baseIndex = 0, previewIndex = 0
+                while (baseIndex < basePts.length || previewIndex < previewPts.length) {
+                    const basePoint = basePts[baseIndex]
+                    const previewPoint = previewPts[previewIndex]
+                    if (!basePoint) {
+                        markPoint(previewPoint, previewColor, false)
+                        ++previewIndex
+                        continue
+                    }
+                    if (!previewPoint) {
+                        markPoint(basePoint, "#e8b69f", true)
+                        ++baseIndex
+                        continue
+                    }
+                    const baseAt = root.time(basePoint.at), previewAt = root.time(previewPoint.at)
+                    if (Math.abs(baseAt - previewAt) <= 1e-8) {
+                        if (root.previewDeleted ||
+                                Math.abs(Number(basePoint.value) - Number(previewPoint.value)) > 1e-9) {
+                            markPoint(basePoint, "#e8b69f", true)
+                            if (!root.previewDeleted) markPoint(previewPoint, previewColor, false)
+                        }
+                        ++baseIndex; ++previewIndex
+                    } else if (baseAt < previewAt) {
+                        markPoint(basePoint, "#e8b69f", true)
+                        ++baseIndex
+                    } else {
+                        markPoint(previewPoint, previewColor, false)
+                        ++previewIndex
+                    }
+                }
+            }
             ctx.fillStyle = "#9aa3af"; ctx.font = "9px monospace"; ctx.textBaseline = "top"
             if (!pts.length) ctx.fillText("BASE", left + 4, Math.max(top + 4, baseY - 11))
             else {

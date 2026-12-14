@@ -16,6 +16,7 @@ class TimelineCanvas : public QQuickItem {
     Q_OBJECT
     Q_PROPERTY(QJsonObject project READ project WRITE setProject NOTIFY projectChanged)
     Q_PROPERTY(QJsonObject waveformPeaks READ waveformPeaks WRITE setWaveformPeaks NOTIFY waveformPeaksChanged)
+    Q_PROPERTY(QJsonObject stagedMergePreview READ stagedMergePreview WRITE setStagedMergePreview NOTIFY stagedMergePreviewChanged)
     Q_PROPERTY(double pixelsPerQuarter READ pixelsPerQuarter WRITE setPixelsPerQuarter NOTIFY viewportChanged)
     Q_PROPERTY(double visibleStartQuarterNotes READ visibleStartQuarterNotes WRITE setVisibleStartQuarterNotes NOTIFY viewportChanged)
     Q_PROPERTY(double playheadQuarterNotes READ playheadQuarterNotes WRITE setPlayheadQuarterNotes NOTIFY playheadQuarterNotesChanged)
@@ -40,6 +41,8 @@ public:
     void setProject(const QJsonObject& project);
     [[nodiscard]] QJsonObject waveformPeaks() const;
     void setWaveformPeaks(const QJsonObject& peaks);
+    [[nodiscard]] QJsonObject stagedMergePreview() const;
+    void setStagedMergePreview(const QJsonObject& preview);
     [[nodiscard]] double pixelsPerQuarter() const noexcept;
     void setPixelsPerQuarter(double value);
     [[nodiscard]] double visibleStartQuarterNotes() const noexcept;
@@ -78,6 +81,7 @@ public:
 signals:
     void projectChanged();
     void waveformPeaksChanged();
+    void stagedMergePreviewChanged();
     void viewportChanged();
     void playheadQuarterNotesChanged();
     void loopChanged();

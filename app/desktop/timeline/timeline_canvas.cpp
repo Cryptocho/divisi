@@ -18,6 +18,7 @@
 #include <QUuid>
 #include <QWheelEvent>
 
+#include <QSet>
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -50,6 +51,12 @@ struct NoteVisual {
     double length{1.0};
     int pitch{60};
     double velocity{1.0};
+};
+struct PatternNoteDelta {
+    QHash<QString, int> baseNoteIndices;
+    QHash<QString, int> proposedNoteIndices;
+    QVector<NoteVisual> addedOrChanged;
+    QVector<NoteVisual> removed;
 };
 struct PatternVisual {
     QString id;
@@ -390,6 +397,54 @@ void appendLineY(QVector<Quad>& quads, double x, double y, double width, const Q
     appendRect(quads, QRectF(x, crisp, width, logicalThickness), color, bounds);
 }
 
+void appendDashedHorizontal(QVector<Quad>& quads, double x, double y, double width,
+                            const QColor& color, const QRectF& bounds, double thickness = 1.4) {
+    constexpr double dash = 5.0;
+    constexpr double gap = 3.0;
+    constexpr double period = dash + gap;
+    const double end = std::min(x + width, bounds.right() + dash);
+    double position = std::max(x, bounds.left() - dash);
+    if (end <= position) return;
+    double phase = std::fmod(std::max(0.0, position - x), period);
+    if (phase < dash) {
+        const double length = std::min(dash - phase, end - position);
+        appendLineY(quads, position, y, length, color, bounds, thickness);
+        position += length + gap;
+    } else {
+        position += period - phase;
+    }
+    for (; position < end; position += period)
+        appendLineY(quads, position, y, std::min(dash, end - position), color, bounds, thickness);
+}
+
+void appendDashedVertical(QVector<Quad>& quads, double x, double y, double height,
+                          const QColor& color, const QRectF& bounds, double thickness = 1.4) {
+    constexpr double dash = 5.0;
+    constexpr double gap = 3.0;
+    for (double offset = 0.0; offset < height; offset += dash + gap)
+        appendLineX(quads, x, y + offset, std::min(dash, height - offset), color, bounds, thickness);
+}
+
+void appendDashedRect(QVector<Quad>& quads, const QRectF& input, const QColor& color,
+                      const QRectF& bounds, double thickness = 1.4) {
+    const QRectF rect = input.normalized();
+    if (rect.width() < 1.0 || rect.height() < 1.0) return;
+    appendDashedHorizontal(quads, rect.left(), rect.top(), rect.width(), color, bounds, thickness);
+    appendDashedHorizontal(quads, rect.left(), rect.bottom() - thickness, rect.width(), color, bounds, thickness);
+    appendDashedVertical(quads, rect.left(), rect.top(), rect.height(), color, bounds, thickness);
+    appendDashedVertical(quads, rect.right() - thickness, rect.top(), rect.height(), color, bounds, thickness);
+}
+
+void appendDashedCross(QVector<Quad>& quads, const QRectF& rect, const QColor& color,
+                       const QRectF& bounds) {
+    const double span = std::min(rect.width(), rect.height());
+    for (double offset = 0.0; offset < span; offset += 2.5) {
+        const double dot = std::min(2.0, span - offset);
+        appendRect(quads, QRectF(rect.left() + offset, rect.top() + offset, dot, dot), color, bounds);
+        appendRect(quads, QRectF(rect.right() - offset - dot, rect.top() + offset, dot, dot), color, bounds);
+    }
+}
+
 QSGGeometry* geometryFor(const QVector<Quad>& quads) {
     auto* geometry = new QSGGeometry(QSGGeometry::defaultAttributes_ColoredPoint2D(), quads.size() * 6);
     geometry->setDrawingMode(QSGGeometry::DrawTriangles);
@@ -632,6 +687,17 @@ struct TimelineCanvas::Private {
     QVector<ClipVisual> clips;
     QHash<QString, AssetVisual> assets;
     QHash<QString, int> clipIndex;
+    QJsonObject stagedPreview;
+    QJsonObject previewProject;
+    QVector<TrackVisual> previewTracks;
+    QVector<ClipVisual> previewClips;
+    QHash<QString, int> previewClipIndex;
+    QHash<QString, int> previewTrackIndex;
+    QHash<QString, PatternVisual> previewPatterns;
+    QHash<QString, PatternNoteDelta> previewNoteDeltas;
+    QSet<QString> previewChangedPatternIds;
+    QSet<QString> previewChangedClipIds;
+    QVector<ClipVisual> previewDeletedClips;
     QHash<QString, int> trackIndex;
     QHash<QString, PatternVisual> patterns;
     QVector<SignatureVisual> signatures;
@@ -807,6 +873,112 @@ void ensureProjectCache(TimelineCanvas::Private& d) {
     d.cacheValid = true;
 }
 
+bool sameVisualNote(const NoteVisual& left, const NoteVisual& right) {
+    const auto close = [](double a, double b) { return std::abs(a - b) <= 1e-9; };
+    return left.id == right.id && close(left.start, right.start) &&
+           close(left.length, right.length) && left.pitch == right.pitch &&
+           close(left.velocity, right.velocity);
+}
+
+bool sameVisualClip(const ClipVisual& left, const ClipVisual& right) {
+    const auto close = [](double a, double b) { return std::abs(a - b) <= 1e-9; };
+    return left.id == right.id && left.trackId == right.trackId &&
+           left.patternId == right.patternId && left.assetId == right.assetId &&
+           left.timebase == right.timebase && close(left.start, right.start) &&
+           close(left.length, right.length) && close(left.sourceOffset, right.sourceOffset) &&
+           close(left.sourceRate, right.sourceRate) && left.sourceFrames == right.sourceFrames &&
+           left.sourceStartFrame == right.sourceStartFrame &&
+           left.sourceEndFrame == right.sourceEndFrame &&
+           left.absoluteFrameAnchor == right.absoluteFrameAnchor &&
+           left.absoluteDurationFrames == right.absoluteDurationFrames &&
+           left.transpose == right.transpose && close(left.gain, right.gain) &&
+           left.loop == right.loop;
+}
+
+void rebuildStagedPreviewCache(TimelineCanvas::Private& d) {
+    d.previewProject = {};
+    d.previewTracks.clear();
+    d.previewClips.clear();
+    d.previewClipIndex.clear();
+    d.previewTrackIndex.clear();
+    d.previewPatterns.clear();
+    d.previewNoteDeltas.clear();
+    d.previewChangedPatternIds.clear();
+    d.previewChangedClipIds.clear();
+    d.previewDeletedClips.clear();
+    if (!d.stagedPreview.value(QStringLiteral("valid")).toBool() ||
+        !d.stagedPreview.value(QStringLiteral("project")).isObject())
+        return;
+
+    ensureProjectCache(d);
+    TimelineCanvas::Private candidate;
+    candidate.project = d.stagedPreview.value(QStringLiteral("project")).toObject();
+    candidate.waveforms = d.waveforms;
+    ensureProjectCache(candidate);
+    d.previewProject = candidate.project;
+    d.previewTracks = std::move(candidate.tracks);
+    d.previewClips = std::move(candidate.clips);
+    d.previewClipIndex = std::move(candidate.clipIndex);
+    d.previewTrackIndex = std::move(candidate.trackIndex);
+    d.previewPatterns = std::move(candidate.patterns);
+
+    const auto makeDelta = [&](const QString& id, const PatternVisual* current,
+                               const PatternVisual* proposed) {
+        PatternNoteDelta delta;
+        if (current) {
+            delta.baseNoteIndices.reserve(current->notes.size());
+            for (int index = 0; index < current->notes.size(); ++index)
+                delta.baseNoteIndices.insert(current->notes[index].id, index);
+        }
+        if (proposed) {
+            delta.proposedNoteIndices.reserve(proposed->notes.size());
+            for (int index = 0; index < proposed->notes.size(); ++index) {
+                const auto& note = proposed->notes[index];
+                delta.proposedNoteIndices.insert(note.id, index);
+                const auto found = delta.baseNoteIndices.constFind(note.id);
+                if (found == delta.baseNoteIndices.cend() ||
+                    !sameVisualNote(current->notes[found.value()], note))
+                    delta.addedOrChanged.push_back(note);
+            }
+        }
+        if (current) {
+            for (int index = 0; index < current->notes.size(); ++index) {
+                const auto& note = current->notes[index];
+                if (!delta.proposedNoteIndices.contains(note.id)) delta.removed.push_back(note);
+            }
+        }
+        const bool durationChanged = !current || !proposed ||
+            std::abs(current->loopDuration - proposed->loopDuration) > 1e-9;
+        if (!delta.addedOrChanged.isEmpty() || !delta.removed.isEmpty() || durationChanged)
+            d.previewChangedPatternIds.insert(id);
+        d.previewNoteDeltas.insert(id, std::move(delta));
+    };
+
+    QSet<QString> patternIds;
+    for (auto it = d.patterns.cbegin(); it != d.patterns.cend(); ++it) patternIds.insert(it.key());
+    for (auto it = d.previewPatterns.cbegin(); it != d.previewPatterns.cend(); ++it) patternIds.insert(it.key());
+    for (const QString& id : std::as_const(patternIds)) {
+        const auto current = d.patterns.constFind(id);
+        const auto proposed = d.previewPatterns.constFind(id);
+        makeDelta(id, current == d.patterns.cend() ? nullptr : &current.value(),
+                  proposed == d.previewPatterns.cend() ? nullptr : &proposed.value());
+    }
+
+    for (const auto& proposed : std::as_const(d.previewClips)) {
+        const int currentIndex = d.clipIndex.value(proposed.id, -1);
+        const auto current = currentIndex >= 0 ? &d.clips[currentIndex] : nullptr;
+        const bool patternChanged = d.previewChangedPatternIds.contains(proposed.patternId) ||
+            (current && d.previewChangedPatternIds.contains(current->patternId));
+        if (!current || !sameVisualClip(*current, proposed) || patternChanged)
+            d.previewChangedClipIds.insert(proposed.id);
+    }
+    for (const auto& current : std::as_const(d.clips)) {
+        if (d.previewClipIndex.contains(current.id)) continue;
+        d.previewDeletedClips.push_back(current);
+        d.previewChangedClipIds.insert(current.id);
+    }
+}
+
 QColor trackColor(const TimelineCanvas::Private& d, int trackIndex, const TrackVisual* track) {
     if (track) {
         const QColor color(track->color);
@@ -918,6 +1090,136 @@ void arrangeGrid(QVector<Quad>& quads, TimelineCanvas* item, TimelineCanvas::Pri
     }
 }
 
+void appendStagedClipOutlines(QVector<Quad>& quads, QQuickItem* item,
+                              TimelineCanvas::Private& d, const QRectF& bounds) {
+    if (!d.stagedPreview.value(QStringLiteral("valid")).toBool() || d.tracks.isEmpty()) return;
+    const double visibleEnd = d.visibleStart + item->width() / std::max(1.0, d.pixelsPerQuarter);
+    const QColor proposedColor("#d7c3f2");
+    const QColor removedColor("#e8b69f");
+    const auto draw = [&](const ClipVisual& clip, bool removed) {
+        if (clip.length <= 0.0 || clip.start + clip.length < d.visibleStart || clip.start > visibleEnd) return;
+        int row = d.trackIndex.value(clip.trackId, -1);
+        if (row < 0) row = d.previewTrackIndex.value(clip.trackId, 0);
+        row = std::clamp(row, 0, static_cast<int>(d.tracks.size()) - 1);
+        const double x = (clip.start - d.visibleStart) * d.pixelsPerQuarter;
+        const double y = d.headerHeight + row * d.rowHeight - d.scrollY + 3.0;
+        const double width = std::max(2.0, clip.length * d.pixelsPerQuarter);
+        const double height = std::max(2.0, d.rowHeight - 6.0);
+        const QRectF rect(x, y, width, height);
+        appendDashedRect(quads, rect, removed ? removedColor : proposedColor, bounds, 1.5);
+        if (removed) appendDashedCross(quads, rect, removedColor, bounds);
+    };
+    for (const auto& clip : std::as_const(d.previewClips))
+        if (d.previewChangedClipIds.contains(clip.id)) draw(clip, false);
+    for (const auto& clip : std::as_const(d.previewDeletedClips)) draw(clip, true);
+}
+
+void appendArrangementPatternNoteMarks(QVector<Quad>& quads, QQuickItem* item,
+                                       TimelineCanvas::Private& d, const ClipVisual& clip,
+                                       const PatternVisual& pattern,
+                                       const QVector<NoteVisual>& notes, bool removed,
+                                       const QRectF& bounds) {
+    if (notes.isEmpty() || clip.length <= 0.0 || d.tracks.isEmpty()) return;
+    const double visibleEnd = d.visibleStart + item->width() / std::max(1.0, d.pixelsPerQuarter);
+    const double clipEnd = clip.start + clip.length;
+    if (clipEnd <= d.visibleStart || clip.start >= visibleEnd) return;
+    int row = d.trackIndex.value(clip.trackId, -1);
+    if (row < 0) row = d.previewTrackIndex.value(clip.trackId, 0);
+    row = std::clamp(row, 0, static_cast<int>(d.tracks.size()) - 1);
+    int minPitch = 127, maxPitch = 0;
+    for (const auto& note : pattern.notes) {
+        minPitch = std::min(minPitch, note.pitch + clip.transpose);
+        maxPitch = std::max(maxPitch, note.pitch + clip.transpose);
+    }
+    if (pattern.notes.isEmpty()) return;
+    const double top = d.headerHeight + row * d.rowHeight - d.scrollY + 3.0;
+    const double height = std::max(2.0, d.rowHeight - 6.0);
+    const double clipX = (clip.start - d.visibleStart) * d.pixelsPerQuarter;
+    const double clipWidth = std::max(1.0, clip.length * d.pixelsPerQuarter);
+    const double noteAreaTop = top + height * 0.17;
+    const double noteAreaHeight = std::max(2.0, height * 0.63);
+    const double pitchStep = noteAreaHeight / std::max(1, maxPitch - minPitch + 1);
+    const double loopLength = pattern.loopDuration > 0.0 ? pattern.loopDuration : clip.length;
+    const int repeats = clip.loop && loopLength > 0.0
+        ? std::min(1024, static_cast<int>(std::ceil(clip.length / loopLength))) : 1;
+    const QColor color = removed ? QColor("#e8b69f") : QColor("#d7c3f2");
+    for (const auto& note : notes) {
+        int firstRepeat = 0, lastRepeat = repeats - 1;
+        if (clip.loop && loopLength > 0.0) {
+            const double eventStart = clip.start + note.start - clip.sourceOffset;
+            const double firstVisible = std::ceil(
+                (d.visibleStart - eventStart - note.length) / loopLength);
+            const double lastVisible = std::floor((visibleEnd - eventStart) / loopLength);
+            if (lastVisible < 0.0 || firstVisible >= repeats) continue;
+            firstRepeat = static_cast<int>(std::max(0.0, firstVisible));
+            lastRepeat = static_cast<int>(std::min(static_cast<double>(repeats - 1), lastVisible));
+        }
+        for (int repeat = firstRepeat; repeat <= lastRepeat; ++repeat) {
+            const double noteStart = note.start - clip.sourceOffset + (clip.loop ? repeat * loopLength : 0.0);
+            if (noteStart < 0.0 || noteStart > clip.length) continue;
+            const double noteEnd = std::min(clip.length, noteStart + note.length);
+            if (noteEnd <= noteStart) continue;
+            const double eventStart = clip.start + noteStart;
+            const double eventEnd = clip.start + noteEnd;
+            if (eventEnd <= d.visibleStart || eventStart >= visibleEnd) continue;
+            const double x = clipX + noteStart / clip.length * clipWidth;
+            const double noteWidth = std::max(1.2, (noteEnd - noteStart) / clip.length * clipWidth);
+            const int pitch = std::clamp(note.pitch + clip.transpose, 0, 127);
+            const double y = noteAreaTop + (maxPitch - pitch) * pitchStep;
+            const QRectF rect(x, y, noteWidth, std::max(1.2, pitchStep * 0.68));
+            appendDashedRect(quads, rect, color, bounds, 1.2);
+            if (removed) appendDashedCross(quads, rect, color, bounds);
+        }
+    }
+}
+
+void appendStagedArrangementNoteOutlines(QVector<Quad>& quads, QQuickItem* item,
+                                         TimelineCanvas::Private& d, const QRectF& bounds) {
+    if (!d.stagedPreview.value(QStringLiteral("valid")).toBool()) return;
+    const auto drawAll = [&](const ClipVisual& clip, const PatternVisual& pattern, bool removed) {
+        appendArrangementPatternNoteMarks(quads, item, d, clip, pattern, pattern.notes, removed, bounds);
+    };
+    for (const auto& candidateClip : std::as_const(d.previewClips)) {
+        if (!d.previewChangedClipIds.contains(candidateClip.id)) continue;
+        const auto candidatePatternIt = d.previewPatterns.constFind(candidateClip.patternId);
+        if (candidatePatternIt == d.previewPatterns.cend()) continue;
+        const int baseClipIndex = d.clipIndex.value(candidateClip.id, -1);
+        const ClipVisual* baseClip = baseClipIndex >= 0 ? &d.clips[baseClipIndex] : nullptr;
+        const PatternVisual* basePattern = nullptr;
+        if (baseClip) {
+            const auto found = d.patterns.constFind(baseClip->patternId);
+            if (found != d.patterns.cend()) basePattern = &found.value();
+        }
+        if (!baseClip || !basePattern) {
+            drawAll(candidateClip, candidatePatternIt.value(), false);
+            continue;
+        }
+        if (baseClip->patternId != candidateClip.patternId) {
+            drawAll(*baseClip, *basePattern, true);
+            drawAll(candidateClip, candidatePatternIt.value(), false);
+            continue;
+        }
+        const bool contextChanged =
+            std::abs(baseClip->start - candidateClip.start) > 1e-9 ||
+            std::abs(baseClip->length - candidateClip.length) > 1e-9 ||
+            std::abs(baseClip->sourceOffset - candidateClip.sourceOffset) > 1e-9 ||
+            baseClip->trackId != candidateClip.trackId ||
+            baseClip->transpose != candidateClip.transpose ||
+            baseClip->loop != candidateClip.loop;
+        if (contextChanged) drawAll(candidateClip, candidatePatternIt.value(), false);
+        const auto delta = d.previewNoteDeltas.constFind(candidateClip.patternId);
+        if (delta == d.previewNoteDeltas.cend()) continue;
+        if (!contextChanged)
+            appendArrangementPatternNoteMarks(quads, item, d, candidateClip,
+                candidatePatternIt.value(), delta->addedOrChanged, false, bounds);
+        appendArrangementPatternNoteMarks(quads, item, d, *baseClip, *basePattern,
+            delta->removed, true, bounds);
+    }
+    for (const auto& deletedClip : std::as_const(d.previewDeletedClips)) {
+        const auto pattern = d.patterns.constFind(deletedClip.patternId);
+        if (pattern != d.patterns.cend()) drawAll(deletedClip, pattern.value(), true);
+    }
+}
 void arrangeContent(QVector<Quad>& quads, TimelineCanvas* item, TimelineCanvas::Private& d,
                     const QRectF& bounds) {
     ensureProjectCache(d);
@@ -1070,6 +1372,8 @@ void arrangeContent(QVector<Quad>& quads, TimelineCanvas* item, TimelineCanvas::
             appendLineX(quads, x + width - 2.0, top, height, accent, bounds, 2.0);
         }
     }
+    appendStagedClipOutlines(quads, item, d, bounds);
+    appendStagedArrangementNoteOutlines(quads, item, d, bounds);
     if (d.drag == TimelineCanvas::Private::Drag::clipCreate &&
         d.currentTrack >= 0 && d.currentTrack < d.tracks.size()) {
         const double top = d.headerHeight + d.currentTrack * d.rowHeight - d.scrollY + 3.0;
@@ -1337,6 +1641,147 @@ int velocityNoteAt(const PatternVisual& pattern, QQuickItem* item, const Timelin
 }
 
 
+double stagedVelocityMarkerCenter(QQuickItem* item, const TimelineCanvas::Private& d,
+                                  const PatternVisual& basePattern, const ClipVisual& baseClip,
+                                  const ClipVisual& contextClip, const NoteVisual& note,
+                                  int minPitch) {
+    const double baseOffset = baseClip.start - baseClip.sourceOffset;
+    const double contextOffset = contextClip.start - contextClip.sourceOffset;
+    const auto delta = d.previewNoteDeltas.constFind(basePattern.id);
+    if (delta != d.previewNoteDeltas.cend()) {
+        const int baseIndex = delta->baseNoteIndices.value(note.id, -1);
+        if (baseIndex >= 0) {
+            const auto& baseNote = basePattern.notes[baseIndex];
+            const double onsetDelta = contextOffset - baseOffset + note.start - baseNote.start;
+            return velocityBarCenter(item, d, basePattern, baseIndex, minPitch,
+                                     baseOffset, onsetDelta);
+        }
+    }
+
+    // Added proposal notes get an unused neighboring column. Existing stems keep
+    // their committed slots and therefore continue to map to the same hit target.
+    const double center = d.keyboardWidth +
+        (contextOffset + note.start - d.visibleStart) * d.pixelsPerQuarter;
+    const double baseOnset = contextOffset + note.start - baseOffset;
+    const auto first = std::lower_bound(basePattern.sorted.cbegin(), basePattern.sorted.cend(),
+        baseOnset - 1e-8, [&](int index, double onset) {
+            return basePattern.notes[index].start < onset;
+        });
+    QVector<double> occupied;
+    int lowestPitch = 127;
+    int highestPitch = 0;
+    for (auto it = first; it != basePattern.sorted.cend(); ++it) {
+        const int index = *it;
+        const auto& baseNote = basePattern.notes[index];
+        if (baseNote.start > baseOnset + 1e-8) break;
+        if (std::abs(baseNote.start - baseOnset) > 1e-8 ||
+            baseNote.pitch < minPitch || baseNote.pitch > d.topPitch)
+            continue;
+        occupied.push_back(velocityBarCenter(item, d, basePattern, index, minPitch, baseOffset));
+        lowestPitch = std::min(lowestPitch, baseNote.pitch);
+        highestPitch = std::max(highestPitch, baseNote.pitch);
+    }
+    if (occupied.isEmpty()) return center;
+    std::sort(occupied.begin(), occupied.end());
+    const double preferredDirection = note.pitch < lowestPitch ? -1.0 :
+        note.pitch > highestPitch ? 1.0 : 1.0;
+    const auto freeCenter = [&](double candidate) {
+        if (candidate < d.keyboardWidth + velocityHandleWidth * 0.5 ||
+            candidate > item->width() - velocityHandleWidth * 0.5)
+            return false;
+        return std::all_of(occupied.cbegin(), occupied.cend(), [&](double existing) {
+            return std::abs(candidate - existing) > velocityHitRadius;
+        });
+    };
+    for (int step = 1; step <= occupied.size() + 1; ++step) {
+        const double preferred = (preferredDirection < 0.0 ? occupied.front() : occupied.back()) +
+            preferredDirection * step * velocityHandleSpacing;
+        if (freeCenter(preferred)) return preferred;
+        const double otherDirection = -preferredDirection;
+        const double other = (otherDirection < 0.0 ? occupied.front() : occupied.back()) +
+            otherDirection * step * velocityHandleSpacing;
+        if (freeCenter(other)) return other;
+    }
+    return center;
+}
+
+void appendStagedNoteMark(QVector<Quad>& quads, TimelineCanvas* item,
+                          const TimelineCanvas::Private& d, const NoteVisual& note,
+                          const ClipVisual& clip, double bottom,
+                          const QRectF& noteBounds, const QRectF& velocityBounds,
+                          double velocityCenter, bool removed) {
+    if (note.pitch < pianoMinimumPitch(item, d) || note.pitch > d.topPitch) return;
+    const double onset = clip.start - clip.sourceOffset + note.start;
+    if (onset + note.length < d.visibleStart ||
+        onset > d.visibleStart + std::max(0.0, item->width() - d.keyboardWidth) / d.pixelsPerQuarter)
+        return;
+    const double x = d.keyboardWidth + (onset - d.visibleStart) * d.pixelsPerQuarter;
+    const double width = std::max(2.0, note.length * d.pixelsPerQuarter);
+    const double height = std::max(2.0, d.noteHeight - 2.0);
+    const double y = d.rulerHeight + (d.topPitch - note.pitch) * d.noteHeight + 1.0;
+    const QRectF rect(x, y, width, height);
+    const QColor color = removed ? QColor("#e8b69f") : QColor("#d7c3f2");
+    appendDashedRect(quads, rect, color, noteBounds, 1.5);
+    if (removed) appendDashedCross(quads, rect, color, noteBounds);
+
+    const double velocityTop = bottom + d.velocityLaneHeight * (1.0 - note.velocity);
+    const double markerWidth = std::max(8.0, std::min(10.0, note.length * d.pixelsPerQuarter));
+    if (velocityCenter >= d.keyboardWidth && velocityCenter < item->width()) {
+        const QRectF marker(velocityCenter - markerWidth * 0.5, velocityTop, markerWidth,
+                            std::max(1.0, bottom + d.velocityLaneHeight - velocityTop));
+        appendDashedRect(quads, marker, color, velocityBounds, 1.3);
+        if (removed) appendDashedCross(quads, marker, color, velocityBounds);
+    }
+}
+
+void appendStagedNoteOutlines(QVector<Quad>& quads, TimelineCanvas* item,
+                              TimelineCanvas::Private& d, const ClipVisual& baseClip,
+                              const PatternVisual& basePattern, double bottom,
+                              const QRectF& noteBounds, const QRectF& velocityBounds) {
+    if (!d.stagedPreview.value(QStringLiteral("valid")).toBool()) return;
+    const int candidateClipIndex = d.previewClipIndex.value(baseClip.id, -1);
+    const ClipVisual* candidateClip = candidateClipIndex >= 0
+        ? &d.previewClips[candidateClipIndex] : nullptr;
+    const PatternVisual* candidatePattern = nullptr;
+    if (candidateClip) {
+        const auto found = d.previewPatterns.constFind(candidateClip->patternId);
+        if (found != d.previewPatterns.cend()) candidatePattern = &found.value();
+    }
+    const int minPitch = pianoMinimumPitch(item, d);
+    const auto drawMark = [&](const NoteVisual& note, const ClipVisual& context, bool removed) {
+        const double markerCenter = stagedVelocityMarkerCenter(
+            item, d, basePattern, baseClip, context, note, minPitch);
+        appendStagedNoteMark(quads, item, d, note, context, bottom,
+                             noteBounds, velocityBounds, markerCenter, removed);
+    };
+    const auto drawAll = [&](const PatternVisual& source, const ClipVisual& context, bool removed) {
+        for (const auto& note : source.notes) drawMark(note, context, removed);
+    };
+    if (!candidateClip) {
+        drawAll(basePattern, baseClip, true);
+        return;
+    }
+    if (!candidatePattern || candidateClip->patternId != baseClip.patternId) {
+        drawAll(basePattern, baseClip, true);
+        if (candidatePattern) drawAll(*candidatePattern, *candidateClip, false);
+        return;
+    }
+    const bool clipContextChanged =
+        std::abs(candidateClip->start - baseClip.start) > 1e-9 ||
+        std::abs(candidateClip->sourceOffset - baseClip.sourceOffset) > 1e-9 ||
+        candidateClip->transpose != baseClip.transpose ||
+        candidateClip->trackId != baseClip.trackId;
+    if (clipContextChanged) drawAll(*candidatePattern, *candidateClip, false);
+
+    const auto delta = d.previewNoteDeltas.constFind(baseClip.patternId);
+    if (delta == d.previewNoteDeltas.cend()) return;
+    if (!clipContextChanged) {
+        for (const auto& note : delta->addedOrChanged)
+            drawMark(note, *candidateClip, false);
+    }
+    for (const auto& note : delta->removed) drawMark(note, baseClip, true);
+}
+
 void pianoContent(QVector<Quad>& quads, TimelineCanvas* item, TimelineCanvas::Private& d,
                   const QRectF& bounds) {
     const auto* clip = activeClip(d);
@@ -1390,6 +1835,7 @@ void pianoContent(QVector<Quad>& quads, TimelineCanvas* item, TimelineCanvas::Pr
                        selected ? accent : QColor(0x8f, 0x7c, 0xc1), velocityBounds);
         }
     }
+    appendStagedNoteOutlines(quads, item, d, *clip, *pattern, bottom, noteBounds, velocityBounds);
     if (d.drag == TimelineCanvas::Private::Drag::noteCreate) {
         const double noteStart = patternOffset + d.initialStart;
         const double x = d.keyboardWidth + (noteStart - d.visibleStart) * d.pixelsPerQuarter;
@@ -1495,6 +1941,15 @@ void TimelineCanvas::setProject(const QJsonObject& value) {
     d->project = value;
     invalidateProjectCache();
     emit projectChanged();
+}
+QJsonObject TimelineCanvas::stagedMergePreview() const { return d->stagedPreview; }
+void TimelineCanvas::setStagedMergePreview(const QJsonObject& value) {
+    if (d->stagedPreview == value) return;
+    d->stagedPreview = value;
+    rebuildStagedPreviewCache(*d);
+    markDirty(*d, dirtyContent);
+    update();
+    emit stagedMergePreviewChanged();
 }
 QJsonObject TimelineCanvas::waveformPeaks() const { return d->waveforms; }
 void TimelineCanvas::setWaveformPeaks(const QJsonObject& value) {
@@ -1923,6 +2378,7 @@ void TimelineCanvas::invalidateProjectCache() {
         d->previewDeltaStart = d->previewDeltaLength = 0.0;
         d->previewSourceStartFrame = d->previewSourceEndFrame = 0;
     }
+    rebuildStagedPreviewCache(*d);
     markDirty(*d, dirtyAll);
     update();
 }

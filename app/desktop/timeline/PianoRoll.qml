@@ -7,6 +7,21 @@ Item {
 
     property var project: studio ? studio.project : ({})
     property string clipId: studio ? (studio.selectedClipId || "") : ""
+    readonly property var stagedPreview: {
+        const preview = studio ? studio.stagedMergePreview : null
+        if (!preview || !preview.valid || !studio ||
+                preview.branch !== studio.branchName ||
+                preview.base_revision !== studio.revisionId ||
+                (studio.review && studio.review.blind))
+            return ({})
+        return preview
+    }
+    readonly property string stagedPreviewText: {
+        const sources = stagedPreview.sources || []
+        return sources.map(source =>
+            "待合并 · " + String(source.source_branch || "来源分支") +
+            " / " + String(source.operator || "未知操作者")).join("；")
+    }
     property string toolMode: "select"
     property real snapQuarterNotes: 0.25
     property bool independentCopy: true
@@ -133,6 +148,7 @@ Item {
         keyboardWidth: root.keyboardWidth
         clipId: root.clipId
         ghostTrackId: root.ghostTrackId
+        stagedMergePreview: root.stagedPreview
         rootPitchClass: root.rootPitchClass
         toolMode: root.toolMode
         snapQuarterNotes: root.snapQuarterNotes

@@ -25,6 +25,18 @@ Rectangle {
     readonly property var tracks: project.tracks || []
     readonly property var devices: project.devices || []
     readonly property var lanes: project.automation || []
+    readonly property var stagedPreview: {
+        const preview = studio ? studio.stagedMergePreview : null
+        if (!preview || !preview.valid ||
+                preview.branch !== studio.branchName ||
+                preview.base_revision !== studio.revisionId ||
+                (studio.review && studio.review.blind))
+            return ({})
+        return preview
+    }
+    readonly property string stagedPreviewText: (stagedPreview.sources || []).map(source =>
+        "待合并 · " + String(source.source_branch || "来源分支") +
+        " / " + String(source.operator || "未知操作者")).join("；")
     readonly property var parameterCatalog: studio.deviceCatalog || ({})
     readonly property string trackId: track?.id || ""
     readonly property string deviceId: device?.id || ""
@@ -38,6 +50,20 @@ Rectangle {
     readonly property string targetAddress: (lane?.target?.device_id || "") + "/" + (lane?.target?.key || "")
     readonly property var targetSpec: parameterSpec(lane ? targetAddress : newTargetAddress)
     readonly property string previewTargetAddress: lane ? targetAddress : newTargetAddress
+    readonly property var stagedLane: {
+        const candidates = stagedPreview.project?.automation || []
+        if (lane) {
+            const byId = candidates.find(item => item.id === lane.id)
+            if (byId) return byId
+        }
+        return candidates.find(item =>
+            (item.target?.device_id || "") + "/" + (item.target?.key || "") === previewTargetAddress) || null
+    }
+    readonly property bool stagedLaneDeleted: !!stagedPreview.valid && !!lane &&
+        !(stagedPreview.project?.automation || []).some(item => item.id === lane.id)
+    readonly property bool stagedLaneDiffers: !!stagedPreview.valid &&
+        (stagedLaneDeleted || (!!stagedLane && (!lane || stagedLane.id !== lane.id ||
+            !samePreviewLane(lane, stagedLane))))
     readonly property real baseValue: {
         const address = lane ? targetAddress : newTargetAddress
         const separator = address.indexOf("/")
@@ -95,6 +121,23 @@ Rectangle {
         while (b) { const r = a % b; a = b; b = r }
         const divisor = Math.max(1, a)
         return {numerator: ticks / divisor, denominator: 960 / divisor}
+    }
+    function samePreviewLane(currentLane, candidateLane) {
+        if (!currentLane || !candidateLane ||
+                currentLane.interpolation !== candidateLane.interpolation ||
+                currentLane.unit !== candidateLane.unit ||
+                (currentLane.target?.device_id || "") !== (candidateLane.target?.device_id || "") ||
+                (currentLane.target?.key || "") !== (candidateLane.target?.key || ""))
+            return false
+        const left = (currentLane.points || []).slice().sort((a, b) => qn(a.at) - qn(b.at))
+        const right = (candidateLane.points || []).slice().sort((a, b) => qn(a.at) - qn(b.at))
+        if (left.length !== right.length) return false
+        for (let i = 0; i < left.length; ++i) {
+            if (Math.abs(qn(left[i].at) - qn(right[i].at)) > 1e-8 ||
+                    Math.abs(Number(left[i].value) - Number(right[i].value)) > 1e-9)
+                return false
+        }
+        return true
     }
     function quantize(qnValue) {
         const q = Math.max(0, qnValue)
@@ -312,6 +355,9 @@ Rectangle {
         anchors.fill: parent
         studio: root.studio; densityScale: root.densityScale
         lane: root.lane; spec: root.targetSpec; project: root.project
+        previewLane: root.stagedLaneDiffers ? root.stagedLane : null
+        previewEnabled: root.stagedLaneDiffers
+        previewDeleted: root.stagedLaneDeleted
         accent: root.accent
         timeOrigin: root.timeOrigin
         visibleStartQuarterNotes: root.visibleStartQuarterNotes
@@ -554,6 +600,14 @@ Rectangle {
         x: root.timeOrigin + 8; y: 45; width: Math.max(0, root.width - x - 7); height: 18
         text: root.snapQuarterNotes > 0 ? "QN  ·  网格 " + Number(root.snapQuarterNotes).toFixed(3) : "QN  ·  吸附关闭（时间精度 1/960 QN）"
         color: S.dim; font.pixelSize: 10; numeric: true; z: 2
+    }
+    Ink {
+        visible: root.stagedPreviewText.length > 0
+        x: Math.max(8, Math.min(root.timeOrigin + 8, root.width * 0.30)); y: root.height - 24
+        width: Math.max(0, root.width - x - 10); height: 17
+        text: root.stagedPreviewText + "  ·  实线当前 / 虚线待合并"
+        color: "#d7c3f2"; font.pixelSize: Math.max(9, 10 * root.densityScale)
+        elide: Text.ElideMiddle; z: 3
     }
 
 

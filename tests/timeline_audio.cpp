@@ -25,6 +25,17 @@ void check(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
 }
 
+int colorVertexCount(QSGGeometryNode* node, const QColor& color) {
+    if (!node || !node->geometry()) return 0;
+    const auto* vertices = node->geometry()->vertexDataAsColoredPoint2D();
+    int count = 0;
+    for (int i = 0; i < node->geometry()->vertexCount(); ++i)
+        if (vertices[i].r == color.red() && vertices[i].g == color.green() &&
+            vertices[i].b == color.blue() && vertices[i].a == color.alpha())
+            ++count;
+    return count;
+}
+
 QJsonObject timeValue(int numerator, int denominator = 1) {
     return {{QStringLiteral("numerator"), numerator}, {QStringLiteral("denominator"), denominator}};
 }
@@ -63,6 +74,7 @@ QJsonObject audioProject(const QString& timebase = QStringLiteral("musical"),
 class ArrangementProbe final : public ArrangementCanvas {
 public:
     using ArrangementCanvas::ArrangementCanvas;
+    QSGNode* renderOnce() { return updatePaintNode(nullptr, nullptr); }
     bool press(const QPointF& point) { return mousePressAt(point, Qt::LeftButton, Qt::NoModifier); }
     bool move(const QPointF& point) { return mouseMoveAt(point, Qt::LeftButton, Qt::NoModifier); }
     bool release(const QPointF& point) { return mouseReleaseAt(point, Qt::LeftButton, Qt::NoModifier); }
@@ -515,6 +527,147 @@ void testGhostNotesAreOptionalDimAndReadOnly() {
     hitTest.release({118.0, 100.0});
 }
 
+void testStagedMergeMarksRenderAndClearWithoutAffectingCommittedNotes() {
+    const QJsonObject base = pianoVelocityProject(QJsonArray{
+        velocityNote(QStringLiteral("changed-note"), 0, 1, 60, 0.5),
+        velocityNote(QStringLiteral("deleted-note"), 1, 1, 62, 0.6)});
+    const QJsonObject candidate = pianoVelocityProject(QJsonArray{
+        velocityNote(QStringLiteral("changed-note"), 1, 2, 61, 0.8),
+        velocityNote(QStringLiteral("added-note"), 2, 1, 64, 0.7)});
+    PianoProbe piano;
+    setupPianoBoundary(piano, base);
+    piano.setStagedMergePreview(QJsonObject{
+        {QStringLiteral("valid"), true}, {QStringLiteral("project"), candidate}});
+    QSGNode* pianoRoot = piano.renderOnce();
+    auto* pianoContent = static_cast<QSGGeometryNode*>(pianoRoot->childAtIndex(1));
+    check(colorVertexCount(pianoContent, QColor("#d7c3f2")) >= 12,
+          "staged added/changed notes did not render as batched dashed outlines");
+    check(colorVertexCount(pianoContent, QColor("#e8b69f")) >= 6,
+          "staged note deletion did not retain a distinct dashed mark");
+    delete pianoRoot;
+    piano.setStagedMergePreview({});
+    pianoRoot = piano.renderOnce();
+    pianoContent = static_cast<QSGGeometryNode*>(pianoRoot->childAtIndex(1));
+    check(colorVertexCount(pianoContent, QColor("#d7c3f2")) == 0 &&
+          colorVertexCount(pianoContent, QColor("#e8b69f")) == 0,
+          "clearing a staged proposal left candidate outlines in the piano scene");
+    delete pianoRoot;
+    QJsonObject sharedBase = pianoVelocityProject(QJsonArray{
+        velocityNote(QStringLiteral("shared-note"), 1, 1, 60, 0.5)});
+    QJsonObject secondInstance = sharedBase.value(QStringLiteral("clips")).toArray().first().toObject();
+    secondInstance.insert(QStringLiteral("id"), QStringLiteral("clip-shared-copy"));
+    secondInstance.insert(QStringLiteral("start"), timeValue(4));
+    secondInstance.insert(QStringLiteral("source_offset"), timeValue(1));
+    QJsonArray sharedClips = sharedBase.value(QStringLiteral("clips")).toArray();
+    sharedClips.append(secondInstance);
+    sharedBase.insert(QStringLiteral("clips"), sharedClips);
+    QJsonObject sharedCandidate = sharedBase;
+    const QJsonObject changedPatternProject = pianoVelocityProject(QJsonArray{
+        velocityNote(QStringLiteral("shared-note"), 1, 2, 61, 0.8)});
+    sharedCandidate.insert(QStringLiteral("patterns"),
+                           changedPatternProject.value(QStringLiteral("patterns")));
+    QJsonObject movedInstance = secondInstance;
+    movedInstance.insert(QStringLiteral("source_offset"), timeValue(3, 2));
+    sharedClips.replace(1, movedInstance);
+    sharedCandidate.insert(QStringLiteral("clips"), sharedClips);
+    PianoProbe sharedPiano;
+    setupPianoBoundary(sharedPiano, sharedBase);
+    sharedPiano.setClipId(QStringLiteral("clip-shared-copy"));
+    sharedPiano.setVisibleStartQuarterNotes(2.0);
+    sharedPiano.setStagedMergePreview(QJsonObject{
+        {QStringLiteral("valid"), true}, {QStringLiteral("project"), sharedCandidate}});
+    QSGNode* sharedRoot = sharedPiano.renderOnce();
+    auto* sharedContent = static_cast<QSGGeometryNode*>(sharedRoot->childAtIndex(1));
+    const auto* sharedVertices = sharedContent->geometry()->vertexDataAsColoredPoint2D();
+    float proposedMinX = std::numeric_limits<float>::max();
+    for (int i = 0; i < sharedContent->geometry()->vertexCount(); ++i) {
+        if (sharedVertices[i].r == 215 && sharedVertices[i].g == 195 &&
+            sharedVertices[i].b == 242 && sharedVertices[i].a == 255 &&
+            sharedVertices[i].y < 236.0f)
+            proposedMinX = std::min(proposedMinX, sharedVertices[i].x);
+    }
+    check(std::abs(proposedMinX - 118.0f) < 1.0f,
+          "shared pattern preview did not use the selected clip's pinned source offset");
+    delete sharedRoot;
+    const QJsonObject triadBase = pianoVelocityProject(QJsonArray{
+        velocityNote(QStringLiteral("voice-low"), 1, 2, 60, 0.2),
+        velocityNote(QStringLiteral("voice-middle"), 1, 2, 62, 0.5),
+        velocityNote(QStringLiteral("voice-high"), 1, 2, 64, 0.7)});
+    const QJsonObject triadCandidate = pianoVelocityProject(QJsonArray{
+        velocityNote(QStringLiteral("voice-low"), 1, 2, 60, 0.2),
+        velocityNote(QStringLiteral("voice-middle"), 1, 2, 62, 0.5),
+        velocityNote(QStringLiteral("voice-high"), 1, 2, 64, 0.9)});
+    PianoProbe triad;
+    setupPianoBoundary(triad, triadBase);
+    triad.setStagedMergePreview(QJsonObject{
+        {QStringLiteral("valid"), true}, {QStringLiteral("project"), triadCandidate}});
+    QSGNode* triadRoot = triad.renderOnce();
+    auto* triadContent = static_cast<QSGGeometryNode*>(triadRoot->childAtIndex(1));
+    const auto* triadVertices = triadContent->geometry()->vertexDataAsColoredPoint2D();
+    float ghostMinX = std::numeric_limits<float>::max();
+    float ghostMaxX = std::numeric_limits<float>::lowest();
+    for (int i = 0; i < triadContent->geometry()->vertexCount(); ++i) {
+        const auto& vertex = triadVertices[i];
+        if (vertex.r != 215 || vertex.g != 195 || vertex.b != 242 ||
+            vertex.a != 255 || vertex.y < 236.0f)
+            continue;
+        ghostMinX = std::min(ghostMinX, vertex.x);
+        ghostMaxX = std::max(ghostMaxX, vertex.x);
+    }
+    const float ghostX = (ghostMinX + ghostMaxX) * 0.5f;
+    check(std::abs(ghostX - 105.0f) < 1.0f,
+          "highest staged chord voice velocity mark did not retain its committed slot");
+    delete triadRoot;
+    QString gestureKind;
+    QString gestureNoteId;
+    QObject::connect(&triad, &TimelineCanvas::gestureBegan, &triad,
+        [&](const QString& kind, const QJsonObject& target, const QJsonObject&) {
+            gestureKind = kind;
+            gestureNoteId = target.value(QStringLiteral("note_id")).toString();
+        });
+    check(triad.press({ghostX, 250.0}), "staged chord velocity column was not hittable");
+    check(gestureKind == QStringLiteral("note.velocity") &&
+          gestureNoteId == QStringLiteral("voice-high"),
+          "staged velocity outline did not align with the actual highest-voice hit target");
+    triad.release({ghostX, 250.0});
+    ArrangementProbe arrangementNotes;
+    setup(arrangementNotes, base);
+    arrangementNotes.setStagedMergePreview(QJsonObject{
+        {QStringLiteral("valid"), true}, {QStringLiteral("project"), candidate}});
+    QSGNode* notesRoot = arrangementNotes.renderOnce();
+    auto* notesContent = static_cast<QSGGeometryNode*>(notesRoot->childAtIndex(1));
+    check(colorVertexCount(notesContent, QColor("#d7c3f2")) >= 6,
+          "staged note changes did not render as ghost outlines inside arrangement clips");
+    delete notesRoot;
+    arrangementNotes.setStagedMergePreview({});
+    notesRoot = arrangementNotes.renderOnce();
+    notesContent = static_cast<QSGGeometryNode*>(notesRoot->childAtIndex(1));
+    check(colorVertexCount(notesContent, QColor("#d7c3f2")) == 0,
+          "clearing a staged proposal left note outlines inside arrangement clips");
+    delete notesRoot;
+
+    const QJsonObject arrangementBase = audioProject(QStringLiteral("musical"), false);
+    QJsonObject arrangementCandidate = arrangementBase;
+    QJsonObject movedClip = arrangementCandidate.value(QStringLiteral("clips")).toArray().first().toObject();
+    movedClip.insert(QStringLiteral("start"), timeValue(6));
+    arrangementCandidate.insert(QStringLiteral("clips"), QJsonArray{movedClip});
+    ArrangementProbe arrangement;
+    setup(arrangement, arrangementBase);
+    arrangement.setStagedMergePreview(QJsonObject{
+        {QStringLiteral("valid"), true}, {QStringLiteral("project"), arrangementCandidate}});
+    QSGNode* arrangementRoot = arrangement.renderOnce();
+    auto* arrangementContent = static_cast<QSGGeometryNode*>(arrangementRoot->childAtIndex(1));
+    check(colorVertexCount(arrangementContent, QColor("#d7c3f2")) >= 12,
+          "staged clip movement did not render a batched dashed arrangement outline");
+    delete arrangementRoot;
+    arrangement.setStagedMergePreview({});
+    arrangementRoot = arrangement.renderOnce();
+    arrangementContent = static_cast<QSGGeometryNode*>(arrangementRoot->childAtIndex(1));
+    check(colorVertexCount(arrangementContent, QColor("#d7c3f2")) == 0,
+          "clearing a staged proposal left candidate clip outlines in arrangement");
+    delete arrangementRoot;
+}
+
 void testArrangementRulerLabelsHaveReadableLightInkAtDenseZoom() {
     QQuickWindow window;
     window.setColor(QColor("#181b20"));
@@ -594,6 +747,7 @@ int main(int argc, char** argv) {
         testVelocityHitTestingUsesStemAndDisambiguatesChords();
         testPianoNotesAndHitTestsStayInsideContentBounds();
         testGhostNotesAreOptionalDimAndReadOnly();
+        testStagedMergeMarksRenderAndClearWithoutAffectingCommittedNotes();
         testArrangementRulerLabelsHaveReadableLightInkAtDenseZoom();
         testQsgPathBatchesOneHundredThousandNotes();
     } catch (const std::exception& error) {

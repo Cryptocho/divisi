@@ -310,7 +310,56 @@ Window {
             Pad { icon: 'minus'; flat: true; hint: '缩小时间线'; onClicked: win.zoom(0.8) }
             Pad { icon: 'plus'; flat: true; hint: '放大时间线'; onClicked: win.zoom(1.25) }
         }
+        Item {
+            id: stagedMergePreviewLabel
+            readonly property var preview: {
+                const value = win.studio ? win.studio.stagedMergePreview : null
+                if (!value || !value.valid || win.blind ||
+                        value.branch !== win.studio.branchName ||
+                        value.base_revision !== win.studio.revisionId)
+                    return ({})
+                return value
+            }
+            readonly property string fullText: {
+                const sources = preview.sources || []
+                if (!sources.length) return ""
+                return "待合并 · " + sources.map(source =>
+                    "来源分支 " + String(source.source_branch || "未知") +
+                    " / 操作者 " + String(source.operator || "未知操作者")).join("；")
+            }
+            readonly property string compactText: {
+                const sources = preview.sources || []
+                if (!sources.length) return ""
+                if (width < 120) return "待合并"
+                if (width < 250) {
+                    const first = sources[0]
+                    return "待合并 · " + String(first.source_branch || "来源") +
+                        (sources.length > 1 ? " +" + (sources.length - 1) : "")
+                }
+                return fullText
+            }
+            x: views.x + views.width + 8
+            width: Math.max(0, rightTools.x - x - 8)
+            height: parent.height
+            anchors.verticalCenter: parent.verticalCenter
+            visible: !!preview.valid && width >= 68
+            clip: true
+            Text {
+                anchors.fill: parent
+                text: stagedMergePreviewLabel.compactText
+                color: "#d7c3f2"
+                font.pixelSize: Math.max(9, 10 * win.textScale)
+                font.weight: Font.DemiBold
+                verticalAlignment: Text.AlignVCenter
+                elide: Text.ElideMiddle
+            }
+            ToolTip.visible: stagedPreviewHover.hovered && visible
+            ToolTip.text: stagedMergePreviewLabel.fullText
+            ToolTip.delay: 450
+            HoverHandler { id: stagedPreviewHover }
+        }
         Row {
+            id: rightTools
             anchors.right: parent.right; anchors.rightMargin: 9; anchors.verticalCenter: parent.verticalCenter
             spacing: desk.width < 990 ? 3 : 6
             Row {

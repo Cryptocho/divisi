@@ -47,6 +47,7 @@
 #include <string_view>
 #include <map>
 #include <functional>
+#include <initializer_list>
 #include <set>
 #include <mutex>
 #include <span>
@@ -859,6 +860,7 @@ struct StudioController::Worker {
     double loopSelectionEndQuarterNotes{16.0};
     std::uint64_t projectEpoch{1};
     QJsonObject stagedMergeState;
+    QJsonObject stagedMergePreviewData;
     QString stagedMergeTransactionId;
     QString stagedMergeError;
     QString stagedMergeBranch;
@@ -5445,12 +5447,133 @@ struct StudioController::Worker {
         publishState(false, true);
         succeed(redo ? QStringLiteral("已重做") : QStringLiteral("已撤销"));
     }
+    QJsonObject stagedProjectProjection(const Json& project) const {
+        const auto selected = [](const Json& source, std::initializer_list<const char*> fields) {
+            Json result = Json::object();
+            if (!source.is_object()) return result;
+            for (const char* field : fields)
+                if (source.contains(field)) result[field] = source.at(field);
+            return result;
+        };
+        Json projection{
+            {"sample_rate", project.value("sample_rate", 48'000)},
+            {"tracks", Json::array()}, {"assets", Json::array()},
+            {"patterns", Json::array()}, {"clips", Json::array()},
+            {"automation", Json::array()},
+            {"tempo_map", project.value("tempo_map", Json::array())},
+            {"time_signature_map", project.value("time_signature_map", Json::array())},
+        };
+        for (const auto& track : project.value("tracks", Json::array()))
+            projection["tracks"].push_back(selected(track, {"id", "name", "kind", "color", "order"}));
+        for (const auto& asset : project.value("assets", Json::array()))
+            projection["assets"].push_back(selected(asset, {"id", "sample_rate", "frames"}));
+        for (const auto& pattern : project.value("patterns", Json::array())) {
+            Json visual = selected(pattern, {"id", "loop_duration"});
+            visual["notes"] = Json::array();
+            for (const auto& note : pattern.value("notes", Json::array()))
+                visual["notes"].push_back(selected(note, {"id", "start", "length", "pitch", "velocity"}));
+            projection["patterns"].push_back(std::move(visual));
+        }
+        for (const auto& clip : project.value("clips", Json::array()))
+            projection["clips"].push_back(selected(clip, {
+                "id", "track_id", "pattern_id", "asset_id", "timebase", "start", "length",
+                "source_offset", "source_start_frame", "source_end_frame", "absolute_frame_anchor",
+                "absolute_duration_frames", "transpose", "gain", "loop"}));
+        for (const auto& lane : project.value("automation", Json::array())) {
+            Json visual = selected(lane, {"id", "target", "unit", "interpolation"});
+            visual["points"] = Json::array();
+            for (const auto& point : lane.value("points", Json::array()))
+                visual["points"].push_back(selected(point, {"at", "value"}));
+            projection["automation"].push_back(std::move(visual));
+        }
+        return toQJsonObject(projection);
+    }
+
+    bool refreshStagedMergePreviewProjection() {
+        if (!session || stagedMergeTransactionId.isEmpty() || stagedMergeBranch.isEmpty()) {
+            stagedMergePreviewData = {};
+            return false;
+        }
+        Json response = rpc(QStringLiteral("inspect"), Json{
+            {"branch", stagedMergeBranch.toStdString()},
+            {"transaction_id", stagedMergeTransactionId.toStdString()},
+            {"base_revision", stagedMergeBaseRevision.toStdString()},
+            {"object", "project"},
+        });
+        const QString inspectError = rpcErrorText(response);
+        const Json result = response.value("result", Json::object());
+        if (!inspectError.isEmpty() ||
+            !result.value("preview", false) ||
+            qString(result.value("transaction_id", std::string{})) != stagedMergeTransactionId ||
+            qString(result.value("base_revision", std::string{})) != stagedMergeBaseRevision) {
+            const QString message = inspectError.isEmpty()
+                ? QStringLiteral("暂存预览基线已失效，已清除可视提案")
+                : safeReviewError(response, QStringLiteral("无法读取固定基线的合并预览"));
+            discardStagedMergeQuietly();
+            clearStagedMerge(message);
+            fail(message);
+            return false;
+        }
+        const QJsonObject previewProject = stagedProjectProjection(result.value("data", Json::object()));
+        if (previewProject.isEmpty()) {
+            const QString message = QStringLiteral("暂存预览没有可显示的音符、片段或自动化快照");
+            discardStagedMergeQuietly();
+            clearStagedMerge(message);
+            fail(message);
+            return false;
+        }
+        QJsonArray sources;
+        for (const auto& sourceValue : stagedMergeState.value(QStringLiteral("sources")).toArray()) {
+            const QJsonObject source = sourceValue.toObject();
+            const QString branch = source.value(QStringLiteral("source_branch")).toString();
+            const QString revision = source.value(QStringLiteral("source_revision")).toString();
+            QString operatorName;
+            if (!branch.isEmpty() && !revision.isEmpty()) {
+                try {
+                    const Json history = rpc(QStringLiteral("history"), Json{
+                        {"branch", branch.toStdString()}, {"offset", 0}, {"limit", 1}});
+                    const auto revisions = history.value("result", Json::object())
+                        .value("revisions", Json::array());
+                    if (!revisions.empty() &&
+                        revisions.front().value("revision", std::string{}) == revision.toStdString())
+                        operatorName = qString(revisions.front().value("author", std::string{}));
+                } catch (...) {}
+            }
+            if (operatorName.isEmpty()) {
+                const auto branches = session->branches(client);
+                const auto found = std::find_if(branches.begin(), branches.end(),
+                    [&](const divisi::BranchSnapshot& item) {
+                        return item.name == branch.toStdString();
+                    });
+                if (found != branches.end()) operatorName = qString(found->author);
+            }
+            sources.append(QJsonObject{
+                {QStringLiteral("source_branch"), branch},
+                {QStringLiteral("operator"), operatorName.isEmpty()
+                    ? QStringLiteral("未知操作者") : operatorName},
+            });
+        }
+        stagedMergePreviewData = QJsonObject{
+            {QStringLiteral("valid"), true},
+            {QStringLiteral("project"), previewProject},
+            {QStringLiteral("branch"), stagedMergeBranch},
+            {QStringLiteral("base_revision"), stagedMergeExpectedHead},
+            {QStringLiteral("sources"), sources},
+            {QStringLiteral("label"), QStringLiteral("组合合并提案")},
+        };
+        return true;
+    }
     void postStagedMergeState() {
         if (!owner || owner->shuttingDown_.load(std::memory_order_acquire)) return;
         const QJsonObject stage = stagedMergeState;
         const bool busy = stagedMergeBusy;
         const QString error = stagedMergeError;
         const std::uint64_t epoch = projectEpoch;
+        QJsonObject preview = stagedMergePreviewData;
+        if (stage.isEmpty() || owner->reviewBlind_.load(std::memory_order_acquire) ||
+            preview.value(QStringLiteral("branch")).toString() != cachedBranch ||
+            preview.value(QStringLiteral("base_revision")).toString() != cachedRevision)
+            preview = {};
         QJsonArray previews;
         if (!stage.isEmpty()) {
             previews.append(QJsonObject{
@@ -5461,15 +5584,22 @@ struct StudioController::Worker {
             });
         }
         const QPointer<StudioController> guard(owner);
-        QMetaObject::invokeMethod(owner, [guard, stage, busy, error, epoch, previews] {
+        QMetaObject::invokeMethod(owner, [guard, stage, busy, error, epoch, previews, preview] {
             if (!guard || guard->projectEpoch() != epoch) return;
             guard->applyStagedMergeState(stage, busy, error);
+            if (guard->reviewBlind_.load(std::memory_order_acquire) ||
+                guard->branchName_ != preview.value(QStringLiteral("branch")).toString() ||
+                guard->revisionId_ != preview.value(QStringLiteral("base_revision")).toString())
+                guard->applyStagedMergePreview({});
+            else
+                guard->applyStagedMergePreview(preview);
             guard->publishTrustedPreviews(previews);
         }, Qt::QueuedConnection);
     }
 
     void clearStagedMerge(QString error = {}) {
         stagedMergeState = {};
+        stagedMergePreviewData = {};
         stagedMergeTransactionId.clear();
         stagedMergeBranch.clear();
         stagedMergeBaseRevision.clear();
@@ -5575,6 +5705,7 @@ struct StudioController::Worker {
                 {QStringLiteral("project_epoch"), static_cast<double>(projectEpoch)},
                 {QStringLiteral("preview"), true},
             };
+            if (!refreshStagedMergePreviewProjection()) return;
             postStagedMergeState();
             succeed(QStringLiteral("组合合并预览已生成"));
         } catch (const std::exception& error) {
@@ -7078,7 +7209,17 @@ StudioController::StudioController(LaunchOptions options, QObject* parent)
     workerThread_.setObjectName(QStringLiteral("Divisi Studio Service"));
 
     QObject::connect(review_, &ReviewController::blindChanged, this, [this] {
-        reviewBlind_.store(review_ && review_->blind(), std::memory_order_release);
+        const bool blind = review_ && review_->blind();
+        reviewBlind_.store(blind, std::memory_order_release);
+        if (blind) {
+            applyStagedMergePreview({});
+            return;
+        }
+        const quint64 epoch = projectEpoch();
+        invokeWorker([epoch](Worker& worker) {
+            if (worker.projectEpoch != epoch || worker.stagedMergeState.isEmpty()) return;
+            if (worker.refreshStagedMergePreviewProjection()) worker.postStagedMergeState();
+        });
     });
     ReviewController::HostCallbacks callbacks;
     callbacks.submitAnalysis = [this](const QString& id, qulonglong epoch,
@@ -7282,10 +7423,18 @@ void StudioController::cancelPendingProjectReplacementWaiters() noexcept {
 }
 
 void StudioController::applyStagedMergeState(QJsonObject stage, bool busy, QString error) {
+    const bool clearPreview = stage.isEmpty();
     stagedMerge_ = std::move(stage);
     stagedMergeBusy_ = busy;
     stagedMergeError_ = std::move(error);
     emit stagedMergeChanged();
+    if (clearPreview) applyStagedMergePreview({});
+}
+
+void StudioController::applyStagedMergePreview(QJsonObject preview) {
+    if (stagedMergePreview_ == preview) return;
+    stagedMergePreview_ = std::move(preview);
+    emit stagedMergePreviewChanged();
 }
 
 void StudioController::publishTrustedPreviews(const QJsonArray& previews) {
@@ -7576,6 +7725,7 @@ void StudioController::previewStagedMerge(const QString& targetBranch,
         return;
     }
     const quint64 requestEpoch = projectEpoch();
+    applyStagedMergePreview({});
     applyStagedMergeState(stagedMerge_, true, {});
     invokeWorker([targetBranch, expectedHead, sources, requestEpoch](Worker& worker) {
         if (worker.projectEpoch != requestEpoch) {

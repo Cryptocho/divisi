@@ -91,6 +91,7 @@ class StudioController final : public QObject {
     Q_PROPERTY(QJsonObject stagedMerge READ stagedMerge NOTIFY stagedMergeChanged)
     Q_PROPERTY(bool stagedMergeBusy READ stagedMergeBusy NOTIFY stagedMergeChanged)
     Q_PROPERTY(QString stagedMergeError READ stagedMergeError NOTIFY stagedMergeChanged)
+    Q_PROPERTY(QJsonObject stagedMergePreview READ stagedMergePreview NOTIFY stagedMergePreviewChanged)
 public:
     explicit StudioController(LaunchOptions options, QObject* parent = nullptr);
     ~StudioController() override;
@@ -149,6 +150,7 @@ public:
         return projectEpoch_.load(std::memory_order_acquire);
     }
     [[nodiscard]] QJsonObject stagedMerge() const { return stagedMerge_; }
+    [[nodiscard]] QJsonObject stagedMergePreview() const { return stagedMergePreview_; }
     [[nodiscard]] bool stagedMergeBusy() const noexcept { return stagedMergeBusy_; }
     [[nodiscard]] QString stagedMergeError() const { return stagedMergeError_; }
     void requestReviewImage(const QString& jobId, const QString& artifactId,
@@ -350,6 +352,7 @@ signals:
                              const QString& error);
     void operationFinished(bool ok, const QString& error);
     void serviceResult(const QString& method, const QJsonObject& result);
+    void stagedMergePreviewChanged();
     void serviceError(const QString& method, const QString& error);
 
 private:
@@ -365,6 +368,7 @@ private:
         quint64 nextEpoch, bool notifyReview);
     void cancelPendingProjectReplacementWaiters() noexcept;
     void applyStagedMergeState(QJsonObject stage, bool busy, QString error);
+    void applyStagedMergePreview(QJsonObject preview);
     void publishTrustedPreviews(const QJsonArray& previews);
 
     LaunchOptions options_;
@@ -385,6 +389,7 @@ private:
     bool accessCompareAvailable_{};
     quint64 appliedProjectEpoch_{};
     QJsonObject stagedMerge_;
+    QJsonObject stagedMergePreview_;
     QString stagedMergeError_;
     bool stagedMergeBusy_{};
     QTimer livePollTimer_;

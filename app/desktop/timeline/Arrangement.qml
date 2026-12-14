@@ -6,6 +6,21 @@ Item {
     required property var studio
 
     property var project: studio ? studio.project : ({})
+    readonly property var stagedPreview: {
+        const preview = studio ? studio.stagedMergePreview : null
+        if (!preview || !preview.valid || !studio ||
+                preview.branch !== studio.branchName ||
+                preview.base_revision !== studio.revisionId ||
+                (studio.review && studio.review.blind))
+            return ({})
+        return preview
+    }
+    readonly property string stagedPreviewText: {
+        const sources = stagedPreview.sources || []
+        return sources.map(source =>
+            "待合并 · " + String(source.source_branch || "来源分支") +
+            " / " + String(source.operator || "未知操作者")).join("；")
+    }
     property real rowHeight: 44
     property real headerHeight: 28
     property real scrollY: 0
@@ -311,6 +326,7 @@ Item {
         snapQuarterNotes: root.snapQuarterNotes
         independentCopy: root.independentCopy
         selectedIds: root.selectedIds
+        stagedMergePreview: root.stagedPreview
         visibleStartQuarterNotes: root.visibleStartQuarterNotes
         pixelsPerQuarter: root.pixelsPerQuarter
         playheadQuarterNotes: root.studio ? root.studio.playheadQuarterNotes : 0

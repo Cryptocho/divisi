@@ -18,17 +18,20 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <cctype>
 #include <cstring>
+#include <dirent.h>
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <map>
-#include <functional>
+#include <memory>
 #include <set>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
-#include <type_traits>
 
 namespace divisi {
 namespace {
@@ -37,6 +40,12 @@ using Json = nlohmann::json;
 constexpr std::uint32_t kPackFormatVersion = 1;
 constexpr std::size_t kMaxManifestBytes = 16 * 1024 * 1024;
 constexpr std::uint64_t kMaxSnapshotBytes = 128ULL * 1024 * 1024;
+constexpr std::uint64_t kMaxPackArchiveBytes = 8ULL * 1024 * 1024 * 1024;
+constexpr std::uint64_t kMaxPackExpandedBytes = 16ULL * 1024 * 1024 * 1024;
+constexpr std::size_t kMaxPackEntries = 200'000;
+constexpr std::uint64_t kMaxProjectFileBytes = 4ULL * 1024 * 1024 * 1024;
+constexpr std::uint64_t kMaxProjectFilesExpandedBytes = 16ULL * 1024 * 1024 * 1024;
+constexpr std::size_t kMaxProjectFiles = 199'996;
 std::atomic<std::uint64_t> gPackTempId{0};
 
 [[noreturn]] void fail(std::string_view message) {
@@ -235,14 +244,16 @@ private:
 
 
 bool verifyBlobAt(int directory, const std::string& hash, std::string_view suffix,
-                  std::uint64_t* sizeOut = nullptr) {
+                  std::uint64_t* sizeOut = nullptr,
+                  std::uint64_t maxBytes = kMaxProjectFileBytes) {
     try {
         const std::string safeHash = canonicalHash(hash);
         const std::string filename = safeHash + std::string(suffix);
         Fd file(::openat(directory, filename.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
         if (file.get() < 0) return false;
         struct stat status{};
-        if (::fstat(file.get(), &status) != 0 || !S_ISREG(status.st_mode) || status.st_size < 0) return false;
+        if (::fstat(file.get(), &status) != 0 || !S_ISREG(status.st_mode) || status.st_size < 0 ||
+            static_cast<std::uint64_t>(status.st_size) > maxBytes) return false;
         Digest digest;
         std::array<unsigned char, 128 * 1024> buffer{};
         std::uint64_t total = 0;
@@ -251,8 +262,10 @@ bool verifyBlobAt(int directory, const std::string& hash, std::string_view suffi
             if (count < 0 && errno == EINTR) continue;
             if (count < 0) return false;
             if (count == 0) break;
-            digest.add(buffer.data(), static_cast<std::size_t>(count));
-            total += static_cast<std::uint64_t>(count);
+            const auto amount = static_cast<std::size_t>(count);
+            if (amount > maxBytes - total) return false;
+            digest.add(buffer.data(), amount);
+            total += static_cast<std::uint64_t>(amount);
         }
         if (sizeOut) *sizeOut = total;
         return digest.finish() == safeHash;
@@ -349,6 +362,188 @@ PackDependency parseDependencyJson(const Json& json) {
     return dependency;
 }
 
+struct ProjectFileRecord {
+    std::string path;
+    std::string sha256;
+    std::uint64_t size{};
+};
+
+bool validUtf8(std::string_view text) noexcept {
+    std::size_t i = 0;
+    while (i < text.size()) {
+        const unsigned char first = static_cast<unsigned char>(text[i++]);
+        if (first <= 0x7f) continue;
+        unsigned int continuation = 0;
+        std::uint32_t value = 0;
+        if (first >= 0xc2 && first <= 0xdf) {
+            continuation = 1;
+            value = first & 0x1f;
+        } else if (first >= 0xe0 && first <= 0xef) {
+            continuation = 2;
+            value = first & 0x0f;
+        } else if (first >= 0xf0 && first <= 0xf4) {
+            continuation = 3;
+            value = first & 0x07;
+        } else {
+            return false;
+        }
+        if (i + continuation > text.size()) return false;
+        for (unsigned int n = 0; n < continuation; ++n) {
+            const unsigned char next = static_cast<unsigned char>(text[i++]);
+            if ((next & 0xc0) != 0x80) return false;
+            value = (value << 6) | (next & 0x3f);
+        }
+        if ((continuation == 2 && value < 0x800) ||
+            (continuation == 3 && value < 0x10000) ||
+            (value >= 0xd800 && value <= 0xdfff) || value > 0x10ffff) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool isProjectFilePath(std::string_view path) noexcept {
+    if (path.empty() || path.size() > 4096 || path.front() == '/' ||
+        path.find('\\') != std::string_view::npos || !validUtf8(path)) return false;
+    const auto slash = path.find('/');
+    if (slash == std::string_view::npos) return false;
+    const std::string_view root = path.substr(0, slash);
+    if (root != "notes" && root != "scripts" && root != "plugin-states") return false;
+    std::size_t start = 0;
+    while (start < path.size()) {
+        const std::size_t end = path.find('/', start);
+        const auto component = path.substr(start, end == std::string_view::npos ? path.size() - start : end - start);
+        if (component.empty() || component == "." || component == "..") return false;
+        if (end == std::string_view::npos) break;
+        start = end + 1;
+    }
+    return path.back() != '/';
+}
+
+std::string lowerAscii(std::string_view value) {
+    std::string result(value);
+    std::transform(result.begin(), result.end(), result.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+    return result;
+}
+
+bool privateProjectPath(std::string_view path) {
+    std::size_t start = 0;
+    while (start < path.size()) {
+        const std::size_t end = path.find('/', start);
+        const std::string component = lowerAscii(path.substr(
+            start, end == std::string_view::npos ? path.size() - start : end - start));
+        const std::size_t extension = component.find('.');
+        const std::string_view stem(component.data(),
+            extension == std::string::npos ? component.size() : extension);
+        if (component == ".env" || component.starts_with(".env.") ||
+            component == ".credentials" || component == ".secret" || component == ".token" ||
+            stem == "credentials" || stem == "credential" || stem == "secrets" ||
+            stem == "secret" || stem == "password" || stem == "passwd" || stem == "token" ||
+            stem == "api_key" || stem == "api-key" || stem == "private" ||
+            stem == "id_rsa" || stem == "id_ed25519" ||
+            component == ".ssh" || component == ".gnupg" ||
+            stem == "private_conversation" || stem == "private-chat" ||
+            stem == "chat" || stem == "chats" || stem == "conversation" ||
+            stem == "conversations" || stem == "messages" || stem == "transcript" ||
+            stem == "transcripts" || stem == "chat_history" || stem == "conversation_history" ||
+            stem == "chat-transcript" || stem == "conversation-transcript") {
+            return true;
+        }
+        static constexpr std::array<std::string_view, 4> keySuffixes = {
+            ".pem", ".p12", ".pfx", ".key"
+        };
+        if (std::any_of(keySuffixes.begin(), keySuffixes.end(), [&](std::string_view suffix) {
+                return component.ends_with(suffix);
+            })) {
+            return true;
+        }
+        if (end == std::string_view::npos) break;
+        start = end + 1;
+    }
+    return false;
+}
+
+bool pluginBinaryPath(std::string_view path) {
+    const std::string lower = lowerAscii(path);
+    static constexpr std::array<std::string_view, 15> suffixes = {
+        ".so", ".dll", ".dylib", ".exe", ".com", ".vst", ".vst3",
+        ".component", ".aaxplugin", ".app", ".bundle", ".framework", ".wasm", ".o", ".lib"
+    };
+    return std::any_of(suffixes.begin(), suffixes.end(), [&](std::string_view suffix) {
+        return lower.ends_with(suffix);
+    });
+}
+
+bool pluginBinarySignature(const unsigned char* bytes, std::size_t size) noexcept {
+    if (size >= 4 && bytes[0] == 0x7f && bytes[1] == 'E' && bytes[2] == 'L' && bytes[3] == 'F') return true;
+    if (size >= 2 && bytes[0] == 'M' && bytes[1] == 'Z') return true;
+    if (size >= 4) {
+        const std::array<unsigned char, 4> prefix{bytes[0], bytes[1], bytes[2], bytes[3]};
+        return prefix == std::array<unsigned char, 4>{0xfe, 0xed, 0xfa, 0xce} ||
+               prefix == std::array<unsigned char, 4>{0xce, 0xfa, 0xed, 0xfe} ||
+               prefix == std::array<unsigned char, 4>{0xfe, 0xed, 0xfa, 0xcf} ||
+               prefix == std::array<unsigned char, 4>{0xcf, 0xfa, 0xed, 0xfe} ||
+               prefix == std::array<unsigned char, 4>{0xca, 0xfe, 0xba, 0xbe};
+    }
+    return false;
+}
+
+bool possibleCredentialContent(std::string_view bytes) {
+    const std::string lower = lowerAscii(bytes);
+    static constexpr std::array<std::string_view, 33> markers = {
+        "-----begin private key-----", "-----begin rsa private key-----",
+        "-----begin ec private key-----", "-----begin dsa private key-----",
+        "-----begin openssh private key-----",
+        "aws_secret_access_key", "aws_access_key_id",
+        "client_secret=", "\"client_secret\":", "access_token=", "\"access_token\":",
+        "refresh_token=", "\"refresh_token\":", "api_key=", "\"api_key\":", "api_key:",
+        "api-key:", "authorization: bearer", "authorization: basic", "password=",
+        "\"password\":", "password:", "secret=", "\"secret\":", "secret:",
+        "secret_key=", "\"secret_key\":", "api_token=", "\"api_token\":",
+        "token=", "\"token\":", "private_key=", "\"private_key\":"
+    };
+    return std::any_of(markers.begin(), markers.end(), [&](std::string_view marker) {
+        return lower.find(marker) != std::string::npos;
+    });
+}
+
+Json projectFileJson(const ProjectFileRecord& file) {
+    return Json{{"path", file.path}, {"sha256", file.sha256}, {"size", file.size}};
+}
+
+ProjectFileRecord parseProjectFile(const Json& json) {
+    ProjectFileRecord file;
+    file.path = json.at("path").get<std::string>();
+    if (!isProjectFilePath(file.path)) fail("unsafe project file path in pack manifest");
+    file.sha256 = canonicalHash(json.at("sha256").get<std::string>());
+    file.size = json.at("size").get<std::uint64_t>();
+    if (file.size > kMaxProjectFileBytes) fail("project file exceeds its configured size limit");
+    return file;
+}
+
+std::vector<PackFileOmission> parseProjectFileOmissions(const Json& json) {
+    std::vector<PackFileOmission> omissions;
+    std::set<std::string> reasons;
+    std::uint64_t total = 0;
+    for (const auto& value : json) {
+        PackFileOmission omission;
+        omission.reason = value.at("reason").get<std::string>();
+        omission.count = value.at("count").get<std::uint64_t>();
+        if ((omission.reason != "private-or-credential" &&
+             omission.reason != "plugin-binary" &&
+             omission.reason != "project-files-not-included") ||
+            omission.count == 0 || !reasons.insert(omission.reason).second ||
+            omission.count > kMaxProjectFiles - total) {
+            fail("invalid omitted project file record");
+        }
+        total += omission.count;
+        omissions.push_back(std::move(omission));
+    }
+    return omissions;
+}
+
 struct Manifest {
     ProjectMetadata project;
     bool includeHistory{};
@@ -363,23 +558,33 @@ struct Manifest {
     std::vector<std::string> assetHashes;
     std::vector<std::string> excludedAssetHashes;
     std::vector<PackDependency> unbundledAssets;
+    std::vector<ProjectFileRecord> projectFiles;
+    std::vector<PackFileOmission> unbundledFiles;
 };
 
 Json manifestJson(const Manifest& manifest) {
     Json branches = Json::array();
     Json revisions = Json::array();
     Json dependencies = Json::array();
+    Json projectFiles = Json::array();
+    Json unbundledFiles = Json::array();
     for (const auto& value : manifest.branches) branches.push_back(branchJson(value));
     for (const auto& value : manifest.revisions) revisions.push_back(revisionJson(value));
     for (const auto& value : manifest.unbundledAssets) dependencies.push_back(dependencyJson(value));
+    for (const auto& value : manifest.projectFiles) projectFiles.push_back(projectFileJson(value));
+    for (const auto& value : manifest.unbundledFiles) {
+        unbundledFiles.push_back(Json{{"count", value.count}, {"reason", value.reason}});
+    }
     return Json{{"asset_hashes", manifest.assetHashes}, {"branches", std::move(branches)},
                 {"complete_history", manifest.completeHistory}, {"excluded_asset_hashes", manifest.excludedAssetHashes},
                 {"format", "divisipack"}, {"format_version", kPackFormatVersion},
                 {"include_history", manifest.includeHistory}, {"object_hashes", manifest.objectHashes},
                 {"portable", manifest.portable}, {"project", projectMetadataJson(manifest.project)},
-                {"revisions", std::move(revisions)}, {"snapshot_hash", manifest.snapshotHash},
+                {"project_files", std::move(projectFiles)}, {"revisions", std::move(revisions)},
+                {"snapshot_hash", manifest.snapshotHash},
                 {"snapshot_source_revision", manifest.snapshotSourceRevision},
-                {"source_revisions", manifest.sourceRevisions}, {"unbundled_assets", std::move(dependencies)}};
+                {"source_revisions", manifest.sourceRevisions}, {"unbundled_assets", std::move(dependencies)},
+                {"unbundled_files", std::move(unbundledFiles)}};
 }
 
 Manifest parseManifest(std::string_view bytes) {
@@ -407,6 +612,26 @@ Manifest parseManifest(std::string_view bytes) {
             manifest.excludedAssetHashes.push_back(canonicalHash(value.get<std::string>()));
         }
         for (const auto& value : json.at("unbundled_assets")) manifest.unbundledAssets.push_back(parseDependencyJson(value));
+        for (const auto& value : json.value("project_files", Json::array())) {
+            manifest.projectFiles.push_back(parseProjectFile(value));
+        }
+        manifest.unbundledFiles =
+            parseProjectFileOmissions(json.value("unbundled_files", Json::array()));
+        if (manifest.projectFiles.size() > kMaxProjectFiles) fail("too many project files in pack manifest");
+        std::uint64_t projectFileBytes = 0;
+        for (const auto& file : manifest.projectFiles) {
+            if (privateProjectPath(file.path) || pluginBinaryPath(file.path)) {
+                fail("pack manifest attempts to include private or executable project content");
+            }
+            if (projectFileBytes > kMaxProjectFilesExpandedBytes - file.size) {
+                fail("project files exceed their configured total size limit");
+            }
+            projectFileBytes += file.size;
+        }
+        std::set<std::string> projectFilePaths;
+        for (const auto& file : manifest.projectFiles) {
+            if (!projectFilePaths.insert(file.path).second) fail("duplicate project file path in pack manifest");
+        }
         auto unique = [](const auto& values) {
             using Value = typename std::decay_t<decltype(values)>::value_type;
             std::set<Value> seen;
@@ -434,8 +659,10 @@ Manifest parseManifest(std::string_view bytes) {
                 fail("reference-only dependency is absent from excluded hash list");
             }
         }
-        if (manifest.portable && (!manifest.unbundledAssets.empty() || !manifest.excludedAssetHashes.empty())) {
-            fail("portable pack declares omitted assets");
+        if (manifest.portable &&
+            (!manifest.unbundledAssets.empty() || !manifest.excludedAssetHashes.empty() ||
+             !manifest.unbundledFiles.empty())) {
+            fail("portable pack declares omitted content");
         }
         if (manifest.completeHistory && !manifest.includeHistory) fail("completeHistory requires history data");
         if (manifest.includeHistory) {
@@ -455,6 +682,247 @@ Manifest parseManifest(std::string_view bytes) {
 }
 
 
+struct ProjectFileInventory {
+    std::vector<ProjectFileRecord> files;
+    std::map<std::string, std::uint64_t> omissions;
+    std::uint64_t expandedBytes{};
+    std::size_t entries{};
+};
+struct DirectoryCloser {
+    void operator()(DIR* directory) const noexcept {
+        if (directory) (void)::closedir(directory);
+    }
+};
+
+void omitProjectFile(ProjectFileInventory& inventory, std::string_view reason,
+                     std::uint64_t amount = 1) {
+    if (amount == 0) return;
+    auto& count = inventory.omissions[std::string(reason)];
+    if (amount > kMaxProjectFiles - count) fail("too many omitted project files");
+    count += amount;
+}
+
+std::uint64_t countProjectFilesAt(int directory, std::string_view prefix,
+                                  ProjectFileInventory& inventory, std::size_t depth = 0) {
+    if (depth > 256) fail("project file nesting exceeds the configured limit");
+    const int duplicate = ::dup(directory);
+    if (duplicate < 0) systemFail("duplicate omitted project file directory");
+    DIR* rawEntries = ::fdopendir(duplicate);
+    if (!rawEntries) {
+        const int error = errno;
+        (void)::close(duplicate);
+        errno = error;
+        systemFail("read omitted project file directory");
+    }
+    std::unique_ptr<DIR, DirectoryCloser> entries(rawEntries);
+    std::uint64_t files = 0;
+    for (;;) {
+        errno = 0;
+        dirent* item = ::readdir(entries.get());
+        if (!item) {
+            if (errno != 0) systemFail("read omitted project file directory");
+            break;
+        }
+        const std::string leaf(item->d_name);
+        if (leaf == "." || leaf == "..") continue;
+        const std::string path = std::string(prefix) + "/" + leaf;
+        if (path.size() > 4096 || ++inventory.entries > kMaxProjectFiles) {
+            fail("too many or overlong omitted project file paths");
+        }
+        struct stat status{};
+        if (::fstatat(directory, leaf.c_str(), &status, AT_SYMLINK_NOFOLLOW) != 0) {
+            systemFail("inspect omitted project file");
+        }
+        if (S_ISLNK(status.st_mode)) fail("project file directories may not contain symbolic links");
+        if (S_ISDIR(status.st_mode)) {
+            Fd child = openDirectoryAt(directory, leaf.c_str());
+            files += countProjectFilesAt(child.get(), path, inventory, depth + 1);
+        } else if (S_ISREG(status.st_mode)) {
+            if (status.st_nlink > 1) fail("project sidecar files with multiple hard links are unsupported");
+            ++files;
+        } else {
+            fail("project file directories contain an unsupported non-regular entry");
+        }
+    }
+    return files;
+}
+
+void collectProjectFilesAt(int directory, std::string_view prefix,
+                           ProjectFileInventory& inventory, bool sharing, std::size_t depth = 0) {
+    if (depth > 256) fail("project file nesting exceeds the configured limit");
+    const int duplicate = ::dup(directory);
+    if (duplicate < 0) systemFail("duplicate project file directory");
+    DIR* rawEntries = ::fdopendir(duplicate);
+    if (!rawEntries) {
+        const int error = errno;
+        (void)::close(duplicate);
+        errno = error;
+        systemFail("read project file directory");
+    }
+    std::unique_ptr<DIR, DirectoryCloser> entries(rawEntries);
+    for (;;) {
+        errno = 0;
+        dirent* item = ::readdir(entries.get());
+        if (!item) {
+            if (errno != 0) systemFail("read project file directory");
+            break;
+        }
+        const std::string leaf(item->d_name);
+        if (leaf == "." || leaf == "..") continue;
+        const std::string path = std::string(prefix) + "/" + leaf;
+        if (!isProjectFilePath(path)) fail("project file path is not safe UTF-8");
+        if (++inventory.entries > kMaxProjectFiles) fail("too many project files to package");
+        struct stat status{};
+        if (::fstatat(directory, leaf.c_str(), &status, AT_SYMLINK_NOFOLLOW) != 0) {
+            systemFail("inspect project file");
+        }
+        if (S_ISLNK(status.st_mode)) fail("project file directories may not contain symbolic links");
+        if (S_ISREG(status.st_mode) && status.st_nlink > 1) {
+            fail("project sidecar files with multiple hard links are unsupported");
+        }
+        if (!S_ISDIR(status.st_mode) && !S_ISREG(status.st_mode)) {
+            fail("project file directories contain an unsupported non-regular entry");
+        }
+        if (sharing && privateProjectPath(path)) {
+            std::uint64_t count = 1;
+            if (S_ISDIR(status.st_mode)) {
+                Fd child = openDirectoryAt(directory, leaf.c_str());
+                count = countProjectFilesAt(child.get(), path, inventory, depth + 1);
+            }
+            omitProjectFile(inventory, "private-or-credential", count);
+            continue;
+        }
+        if (pluginBinaryPath(path)) {
+            if (sharing) {
+                std::uint64_t count = 1;
+                if (S_ISDIR(status.st_mode)) {
+                    Fd child = openDirectoryAt(directory, leaf.c_str());
+                    count = countProjectFilesAt(child.get(), path, inventory, depth + 1);
+                }
+                omitProjectFile(inventory, "plugin-binary", count);
+                continue;
+            }
+            fail("local Save As cannot copy plugin binary files");
+        }
+        if (S_ISDIR(status.st_mode)) {
+            Fd child = openDirectoryAt(directory, leaf.c_str());
+            collectProjectFilesAt(child.get(), path, inventory, sharing, depth + 1);
+            continue;
+        }
+        if (status.st_size < 0 || static_cast<std::uint64_t>(status.st_size) > kMaxProjectFileBytes) {
+            fail("project file exceeds its configured size limit");
+        }
+        const auto advertised = static_cast<std::uint64_t>(status.st_size);
+        if (inventory.expandedBytes > kMaxProjectFilesExpandedBytes - advertised) {
+            fail("project files exceed their configured total size limit");
+        }
+        inventory.expandedBytes += advertised;
+        Fd file(::openat(directory, leaf.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
+        if (file.get() < 0) systemFail("open project file");
+        struct stat opened{};
+        if (::fstat(file.get(), &opened) != 0) systemFail("inspect open project file");
+        if (!S_ISREG(opened.st_mode) || opened.st_size != status.st_size || opened.st_nlink > 1) {
+            fail("project file changed or is linked while being inspected");
+        }
+        std::array<unsigned char, 8> prefixBytes{};
+        std::size_t prefixSize = 0;
+        while (prefixSize < prefixBytes.size()) {
+            const ssize_t count = ::pread(file.get(), prefixBytes.data() + prefixSize,
+                                          prefixBytes.size() - prefixSize,
+                                          static_cast<off_t>(prefixSize));
+            if (count < 0 && errno == EINTR) continue;
+            if (count < 0) systemFail("inspect project file signature");
+            if (count == 0) break;
+            prefixSize += static_cast<std::size_t>(count);
+        }
+        if (pluginBinarySignature(prefixBytes.data(), prefixSize)) {
+            if (sharing) {
+                omitProjectFile(inventory, "plugin-binary");
+                continue;
+            }
+            fail("local Save As cannot copy plugin binary files");
+        }
+        static thread_local std::array<unsigned char, 128 * 1024> buffer{};
+        Digest digest;
+        std::string tail;
+        std::uint64_t total = 0;
+        bool omitted = false;
+        for (;;) {
+            const ssize_t count = ::read(file.get(), buffer.data(), buffer.size());
+            if (count < 0 && errno == EINTR) continue;
+            if (count < 0) systemFail("read project file");
+            if (count == 0) break;
+            const auto amount = static_cast<std::size_t>(count);
+            if (total > advertised || amount > advertised - total) {
+                fail("project file grew beyond its inspected size");
+            }
+            total += static_cast<std::uint64_t>(amount);
+            digest.add(buffer.data(), amount);
+            if (sharing) {
+                std::string scan = tail;
+                scan.append(reinterpret_cast<const char*>(buffer.data()), amount);
+                if (possibleCredentialContent(scan)) {
+                    omitProjectFile(inventory, "private-or-credential");
+                    omitted = true;
+                    break;
+                }
+                constexpr std::size_t overlap = 64;
+                tail.assign(scan.end() - static_cast<std::ptrdiff_t>(std::min(scan.size(), overlap)), scan.end());
+            }
+        }
+        if (omitted) continue;
+        if (total != advertised) fail("project file changed while being read");
+        inventory.files.push_back(ProjectFileRecord{path, digest.finish(), total});
+    }
+}
+
+ProjectFileInventory collectProjectFiles(int rootDirectory, bool sharing) {
+    ProjectFileInventory inventory;
+    static constexpr std::array<std::string_view, 3> roots = {
+        "notes", "scripts", "plugin-states"
+    };
+    for (const auto root : roots) {
+        struct stat status{};
+        if (::fstatat(rootDirectory, std::string(root).c_str(), &status, AT_SYMLINK_NOFOLLOW) != 0) {
+            if (errno == ENOENT) continue;
+            systemFail("inspect project file directory");
+        }
+        if (S_ISLNK(status.st_mode) || !S_ISDIR(status.st_mode)) {
+            fail("project content root must be a real directory");
+        }
+        Fd directory = openDirectoryAt(rootDirectory, std::string(root).c_str());
+        collectProjectFilesAt(directory.get(), root, inventory, sharing);
+    }
+    std::sort(inventory.files.begin(), inventory.files.end(),
+              [](const ProjectFileRecord& a, const ProjectFileRecord& b) { return a.path < b.path; });
+    return inventory;
+}
+
+Fd openProjectFileAt(int rootDirectory, std::string_view path) {
+    if (!isProjectFilePath(path)) fail("unsafe project file path");
+    Fd current(::dup(rootDirectory));
+    if (current.get() < 0) systemFail("duplicate project root");
+    std::size_t start = 0;
+    for (;;) {
+        const std::size_t slash = path.find('/', start);
+        if (slash == std::string_view::npos) {
+            const std::string leaf(path.substr(start));
+            Fd file(::openat(current.get(), leaf.c_str(),
+                             O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
+            if (file.get() < 0) systemFail("open project file for pack");
+            struct stat status{};
+            if (::fstat(file.get(), &status) != 0) systemFail("inspect project file for pack");
+            if (!S_ISREG(status.st_mode) || status.st_size < 0 || status.st_nlink > 1) {
+                fail("project file is no longer a single-linked regular file");
+            }
+            return file;
+        }
+        const std::string component(path.substr(start, slash - start));
+        current = openDirectoryAt(current.get(), component.c_str());
+        start = slash + 1;
+    }
+}
+
 class ArchiveWriter {
 public:
     explicit ArchiveWriter(int fd) {
@@ -466,6 +934,14 @@ public:
             archive_write_free(archive_);
             archive_ = nullptr;
             throw JournalError("configure .divisipack writer: " + error);
+        }
+        // Sidecar paths are validated UTF-8; BINARY prevents locale-dependent
+        // pathname conversion from changing those exact bytes.
+        if (archive_write_set_format_option(archive_, "pax", "hdrcharset", "BINARY") != ARCHIVE_OK) {
+            const std::string error = archive_error_string(archive_) ? archive_error_string(archive_) : "unsupported pathname encoding";
+            archive_write_free(archive_);
+            archive_ = nullptr;
+            throw JournalError("configure .divisipack pathname encoding: " + error);
         }
         (void)archive_write_set_filter_option(archive_, "zstd", "compression-level", "3");
         if (archive_write_open_fd(archive_, fd) != ARCHIVE_OK) {
@@ -522,7 +998,10 @@ public:
         if (input.get() < 0) systemFail("open source pack object");
         struct stat status{};
         if (::fstat(input.get(), &status) != 0) systemFail("inspect source pack object");
-        if (!S_ISREG(status.st_mode) || status.st_size < 0) fail("source pack object is not a regular file");
+        if (!S_ISREG(status.st_mode) || status.st_size < 0 ||
+            static_cast<std::uint64_t>(status.st_size) > kMaxProjectFileBytes) {
+            fail("source pack object exceeds its configured regular-file limit");
+        }
         archive_entry* entry = archive_entry_new();
         if (!entry) fail("libarchive entry allocation failed");
         archive_entry_set_pathname(entry, std::string(name).c_str());
@@ -548,6 +1027,10 @@ public:
             }
             if (count == 0) break;
             const auto amount = static_cast<std::size_t>(count);
+            if (amount > kMaxProjectFileBytes - total) {
+                archive_entry_free(entry);
+                fail("source pack object grew beyond its configured size limit");
+            }
             digest.add(buffer.data(), amount);
             total += static_cast<std::uint64_t>(amount);
             la_ssize_t offset = 0;
@@ -568,6 +1051,71 @@ public:
         if (archive_write_finish_entry(archive_) != ARCHIVE_OK) {
             archive_entry_free(entry);
             fail("finish .divisipack object failed");
+        }
+        archive_entry_free(entry);
+    }
+    void addProjectFile(std::string_view name, int rootDirectory,
+                        const ProjectFileRecord& expected) {
+        if (!isProjectFilePath(expected.path) || privateProjectPath(expected.path) ||
+            pluginBinaryPath(expected.path)) {
+            fail("unsafe project file selected for pack");
+        }
+        Fd input = openProjectFileAt(rootDirectory, expected.path);
+        struct stat status{};
+        if (::fstat(input.get(), &status) != 0) systemFail("inspect source project file");
+        if (static_cast<std::uint64_t>(status.st_size) != expected.size ||
+            expected.size > kMaxProjectFileBytes) {
+            fail("project file changed size before pack creation");
+        }
+        archive_entry* entry = archive_entry_new();
+        if (!entry) fail("libarchive entry allocation failed");
+        archive_entry_set_pathname(entry, std::string(name).c_str());
+        archive_entry_set_filetype(entry, AE_IFREG);
+        archive_entry_set_perm(entry, 0600);
+        archive_entry_set_uid(entry, 0);
+        archive_entry_set_gid(entry, 0);
+        archive_entry_set_mtime(entry, 0, 0);
+        archive_entry_set_size(entry, static_cast<la_int64_t>(expected.size));
+        if (archive_write_header(archive_, entry) != ARCHIVE_OK) {
+            archive_entry_free(entry);
+            fail("write .divisipack project file header failed");
+        }
+        Digest digest;
+        std::array<unsigned char, 128 * 1024> buffer{};
+        std::uint64_t total = 0;
+        for (;;) {
+            const ssize_t count = ::read(input.get(), buffer.data(), buffer.size());
+            if (count < 0 && errno == EINTR) continue;
+            if (count < 0) {
+                archive_entry_free(entry);
+                systemFail("read source project file");
+            }
+            if (count == 0) break;
+            const auto amount = static_cast<std::size_t>(count);
+            if (amount > expected.size - total) {
+                archive_entry_free(entry);
+                fail("project file grew while creating the pack");
+            }
+            digest.add(buffer.data(), amount);
+            total += static_cast<std::uint64_t>(amount);
+            la_ssize_t offset = 0;
+            while (offset < count) {
+                const la_ssize_t written = archive_write_data(
+                    archive_, buffer.data() + offset, static_cast<std::size_t>(count - offset));
+                if (written <= 0) {
+                    archive_entry_free(entry);
+                    fail("write .divisipack project file data failed");
+                }
+                offset += written;
+            }
+        }
+        if (total != expected.size || digest.finish() != expected.sha256) {
+            archive_entry_free(entry);
+            fail("project file changed or failed SHA-256 verification during pack creation");
+        }
+        if (archive_write_finish_entry(archive_) != ARCHIVE_OK) {
+            archive_entry_free(entry);
+            fail("finish .divisipack project file failed");
         }
         archive_entry_free(entry);
     }
@@ -628,7 +1176,8 @@ std::string safeMemberName(archive_entry* entry) {
     if (archive_entry_filetype(entry) != AE_IFREG || archive_entry_symlink(entry) || archive_entry_hardlink(entry)) {
         fail(".divisipack contains a non-regular or linked member");
     }
-    const char* raw = archive_entry_pathname(entry);
+    const char* raw = archive_entry_pathname_utf8(entry);
+    if (!raw) raw = archive_entry_pathname(entry);
     if (!raw) fail(".divisipack member has no path");
     const std::string name(raw);
     if (name.empty() || name.front() == '/' || name.find('\\') != std::string::npos ||
@@ -638,6 +1187,11 @@ std::string safeMemberName(archive_entry* entry) {
     if (name == "manifest.json" || name == "project.json" || name == "snapshot.json") return name;
     if (name.starts_with("objects/") && name.size() == 8 + 64 + 5 && name.ends_with(".json")) {
         (void)canonicalHash(std::string_view(name).substr(8, 64));
+        return name;
+    }
+    if (name.starts_with("project-files/")) {
+        const std::string_view path(name.data() + 14, name.size() - 14);
+        if (!isProjectFilePath(path)) fail("unsafe .divisipack project file path");
         return name;
     }
     if (name.starts_with("assets/") && name.size() == 7 + 64) {
@@ -657,8 +1211,11 @@ std::string readEntry(archive* reader, std::uint64_t advertised, std::uint64_t l
         if (count < 0) fail(std::string("read .divisipack member: ") +
                              (archive_error_string(reader) ? archive_error_string(reader) : "archive error"));
         if (count == 0) break;
-        if (bytes.size() > limit - static_cast<std::size_t>(count)) fail("pack metadata entry exceeds its limit");
-        bytes.append(buffer.data(), static_cast<std::size_t>(count));
+        const auto amount = static_cast<std::size_t>(count);
+        if (amount > advertised - bytes.size() || amount > limit - bytes.size()) {
+            fail("pack metadata entry exceeds its declared or configured size limit");
+        }
+        bytes.append(buffer.data(), amount);
     }
     if (bytes.size() != advertised) fail("pack entry size differs from its header");
     return bytes;
@@ -681,8 +1238,10 @@ void extractHashEntry(archive* reader, int directory, const std::string& name,
                              (archive_error_string(reader) ? archive_error_string(reader) : "archive error"));
         if (count == 0) break;
         const auto amount = static_cast<std::size_t>(count);
+        if (amount > advertised - total || amount > limit - total) {
+            fail("archive member exceeds its declared or configured size");
+        }
         total += static_cast<std::uint64_t>(amount);
-        if (total > advertised || total > limit) fail("archive member exceeds its declared or configured size");
         digest.add(buffer.data(), amount);
         writeAll(file.get(), buffer.data(), amount);
     }
@@ -692,15 +1251,100 @@ void extractHashEntry(archive* reader, int directory, const std::string& name,
     syncDirectory(directory);
 }
 
+struct ExtractedProjectFile {
+    std::string sha256;
+    std::uint64_t size{};
+};
+
 struct ParsedArchive {
     std::string manifestBytes;
     std::string projectBytes;
     std::string snapshotBytes;
     std::set<std::string> names;
+    std::map<std::string, ExtractedProjectFile> projectFiles;
     std::filesystem::path staging;
     Fd objects;
     Fd assets;
+    Fd projectFileRoot;
 };
+
+void extractProjectFileEntry(archive* reader, int root, const std::string& memberName,
+                             std::uint64_t advertised, std::uint64_t limit,
+                             std::map<std::string, ExtractedProjectFile>& extracted) {
+    if (!memberName.starts_with("project-files/")) fail("invalid project file archive member");
+    const std::string relative = memberName.substr(14);
+    if (!isProjectFilePath(relative) || privateProjectPath(relative) || pluginBinaryPath(relative)) {
+        fail("archive contains private or executable project content");
+    }
+    if (advertised > limit || advertised > kMaxProjectFileBytes) {
+        fail("project file exceeds its configured per-entry size limit");
+    }
+    Fd directory(::dup(root));
+    if (directory.get() < 0) systemFail("duplicate project file staging directory");
+    std::size_t start = 0;
+    for (;;) {
+        const std::size_t slash = relative.find('/', start);
+        if (slash == std::string::npos) break;
+        const std::string component = relative.substr(start, slash - start);
+        directory = makeDirectoryAt(directory.get(), component.c_str());
+        start = slash + 1;
+    }
+    const std::string leaf = relative.substr(start);
+    Fd file(::openat(directory.get(), leaf.c_str(),
+                     O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600));
+    if (file.get() < 0) systemFail("create unpacked project file");
+    Digest digest;
+    std::array<unsigned char, 128 * 1024> buffer{};
+    std::string tail;
+    std::uint64_t total = 0;
+    std::array<unsigned char, 8> prefix{};
+    std::size_t prefixSize = 0;
+    for (;;) {
+        const la_ssize_t count = archive_read_data(reader, buffer.data(), buffer.size());
+        if (count < 0) fail(std::string("read project file archive member: ") +
+                             (archive_error_string(reader) ? archive_error_string(reader) : "archive error"));
+        if (count == 0) break;
+        const auto amount = static_cast<std::size_t>(count);
+        if (amount > advertised - total || amount > limit - total) {
+            fail("project file exceeds its declared or configured size");
+        }
+        const std::size_t prefixCount = std::min(prefix.size() - prefixSize, amount);
+        std::copy_n(buffer.data(), prefixCount, prefix.data() + prefixSize);
+        prefixSize += prefixCount;
+        if (pluginBinarySignature(prefix.data(), prefixSize)) {
+            fail("archive contains plugin executable content");
+        }
+        std::string scan = tail;
+        scan.append(reinterpret_cast<const char*>(buffer.data()), amount);
+        constexpr std::size_t overlap = 64;
+        tail.assign(scan.end() - static_cast<std::ptrdiff_t>(std::min(scan.size(), overlap)), scan.end());
+        total += static_cast<std::uint64_t>(amount);
+        digest.add(buffer.data(), amount);
+        writeAll(file.get(), buffer.data(), amount);
+    }
+    if (total != advertised) fail("project file size differs from its archive header");
+    if (::fsync(file.get()) != 0) systemFail("sync unpacked project file");
+    file.closeChecked("close unpacked project file");
+    syncDirectory(directory.get());
+    const auto [unused, inserted] = extracted.emplace(
+        relative, ExtractedProjectFile{digest.finish(), total});
+    (void)unused;
+    if (!inserted) fail("duplicate project file archive member");
+}
+
+void validateProjectFileEntries(const Manifest& manifest,
+                                const std::map<std::string, ExtractedProjectFile>& extracted) {
+    if (manifest.projectFiles.size() != extracted.size()) {
+        fail("project file archive entries differ from the pack manifest");
+    }
+    for (const auto& file : manifest.projectFiles) {
+        const auto found = extracted.find(file.path);
+        if (found == extracted.end() || found->second.size != file.size ||
+            found->second.sha256 != file.sha256) {
+            fail("project file failed manifest size or SHA-256 verification");
+        }
+    }
+}
 
 void validateEntryNameSet(const Manifest& manifest, const std::set<std::string>& names) {
     std::set<std::string> expected{"manifest.json", "project.json"};
@@ -710,6 +1354,7 @@ void validateEntryNameSet(const Manifest& manifest, const std::set<std::string>&
         expected.insert("snapshot.json");
     }
     for (const auto& hash : manifest.assetHashes) expected.insert("assets/" + hash);
+    for (const auto& file : manifest.projectFiles) expected.insert("project-files/" + file.path);
     if (expected != names) fail("archive members do not match the authenticated pack manifest");
 }
 
@@ -901,6 +1546,81 @@ void linkRestoredFile(int sourceDir, int targetDir, const std::string& name) {
     if (::linkat(sourceDir, name.c_str(), targetDir, name.c_str(), 0) != 0) systemFail("install restored pack object");
     syncDirectory(targetDir);
 }
+void installProjectFiles(int sourceRoot, int targetRoot,
+                         const std::vector<ProjectFileRecord>& files) {
+    for (const auto& file : files) {
+        if (!isProjectFilePath(file.path)) fail("unsafe project file install path");
+        Fd sourceDirectory(::dup(sourceRoot));
+        Fd targetDirectory(::dup(targetRoot));
+        if (sourceDirectory.get() < 0 || targetDirectory.get() < 0) {
+            systemFail("duplicate project file install directory");
+        }
+        std::size_t start = 0;
+        for (;;) {
+            const std::size_t slash = file.path.find('/', start);
+            if (slash == std::string::npos) break;
+            const std::string component = file.path.substr(start, slash - start);
+            sourceDirectory = openDirectoryAt(sourceDirectory.get(), component.c_str());
+            targetDirectory = makeDirectoryAt(targetDirectory.get(), component.c_str());
+            start = slash + 1;
+        }
+        const std::string leaf = file.path.substr(start);
+        if (::linkat(sourceDirectory.get(), leaf.c_str(), targetDirectory.get(), leaf.c_str(), 0) != 0) {
+            systemFail("publish unpacked project file");
+        }
+        syncDirectory(targetDirectory.get());
+    }
+}
+void copyProjectFiles(int sourceRoot, int targetRoot,
+                      const std::vector<ProjectFileRecord>& files) {
+    for (const auto& file : files) {
+        Fd input = openProjectFileAt(sourceRoot, file.path);
+        struct stat status{};
+        if (::fstat(input.get(), &status) != 0) systemFail("inspect project file for Save As");
+        if (!S_ISREG(status.st_mode) || status.st_size < 0 ||
+            static_cast<std::uint64_t>(status.st_size) != file.size ||
+            file.size > kMaxProjectFileBytes) {
+            fail("project file changed size during Save As");
+        }
+        Fd directory(::dup(targetRoot));
+        if (directory.get() < 0) systemFail("duplicate Save As destination directory");
+        std::size_t start = 0;
+        for (;;) {
+            const std::size_t slash = file.path.find('/', start);
+            if (slash == std::string::npos) break;
+            const std::string component = file.path.substr(start, slash - start);
+            directory = makeDirectoryAt(directory.get(), component.c_str());
+            start = slash + 1;
+        }
+        const std::string leaf = file.path.substr(start);
+        Fd output(::openat(directory.get(), leaf.c_str(),
+                           O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600));
+        if (output.get() < 0) systemFail("create Save As project file");
+        Digest digest;
+        std::array<unsigned char, 128 * 1024> buffer{};
+        std::uint64_t total = 0;
+        for (;;) {
+            const ssize_t count = ::read(input.get(), buffer.data(), buffer.size());
+            if (count < 0 && errno == EINTR) continue;
+            if (count < 0) systemFail("read project file for Save As");
+            if (count == 0) break;
+            const auto amount = static_cast<std::size_t>(count);
+            if (total > file.size || amount > file.size - total) {
+                fail("project file grew during Save As");
+            }
+            digest.add(buffer.data(), amount);
+            total += static_cast<std::uint64_t>(amount);
+            writeAll(output.get(), buffer.data(), amount);
+        }
+        if (total != file.size || digest.finish() != file.sha256) {
+            fail("project file changed or failed SHA-256 verification during Save As");
+        }
+        if (::fsync(output.get()) != 0) systemFail("sync Save As project file");
+        output.closeChecked("close Save As project file");
+        syncDirectory(directory.get());
+    }
+}
+
 
 void createRestoredHistoryDatabase(const std::filesystem::path& root,
                                    const Manifest& manifest,
@@ -1006,6 +1726,7 @@ PackReport reportFor(const Manifest& manifest, const std::filesystem::path& arti
     for (const auto& revision : manifest.revisions) report.includedRevisions.push_back(revision.id);
     report.includedAssets = manifest.assetHashes;
     report.unbundledAssets = manifest.unbundledAssets;
+    for (const auto& omission : manifest.unbundledFiles) report.unbundledFiles.push_back(omission);
     report.excludedAssetHashes = manifest.excludedAssetHashes;
     report.includesHistory = manifest.includeHistory;
     report.portable = manifest.portable;
@@ -1019,9 +1740,10 @@ void syncAndCloseWriter(ArchiveWriter& writer, int fd) {
 
 } // namespace
 
-PackReport createPack(const std::filesystem::path& repositoryRoot,
-                      const std::filesystem::path& destination,
-                      const PackOptions& options) {
+static PackReport createPackImpl(const std::filesystem::path& repositoryRoot,
+                                 const std::filesystem::path& destination,
+                                 const PackOptions& options,
+                                 const ProjectFileInventory* preScannedProjectFiles) {
     std::set<std::string> excludedHashes;
     for (const auto& value : options.excludedAssetHashes) {
         if (!excludedHashes.insert(canonicalHash(value)).second) {
@@ -1106,6 +1828,16 @@ PackReport createPack(const std::filesystem::path& repositoryRoot,
         if (!includeHistory && roots.size() != 1) {
             fail("snapshot-only packs require exactly one selected branch head or revision");
         }
+        Fd projectRootDirectory = openDirectory(reader.root());
+        if (preScannedProjectFiles && options.includeProjectFiles) {
+            fail("pre-scanned project files are only valid when project-file packaging is disabled");
+        }
+        ProjectFileInventory scannedProjectFiles;
+        const ProjectFileInventory* projectFileInventory = preScannedProjectFiles;
+        if (!projectFileInventory) {
+            scannedProjectFiles = collectProjectFiles(projectRootDirectory.get(), options.includeProjectFiles);
+            projectFileInventory = &scannedProjectFiles;
+        }
 
         Manifest manifest;
         manifest.project = index.project;
@@ -1114,6 +1846,27 @@ PackReport createPack(const std::filesystem::path& repositoryRoot,
         manifest.portable = !options.allowMissingAssets;
         manifest.sourceRevisions = roots;
         manifest.excludedAssetHashes.assign(excludedHashes.begin(), excludedHashes.end());
+        if (options.includeProjectFiles) {
+            manifest.projectFiles = projectFileInventory->files;
+            for (const auto& [reason, count] : projectFileInventory->omissions) {
+                manifest.unbundledFiles.push_back(PackFileOmission{reason, count});
+            }
+        } else if (!projectFileInventory->files.empty()) {
+            manifest.unbundledFiles.push_back(PackFileOmission{
+                "project-files-not-included",
+                static_cast<std::uint64_t>(projectFileInventory->files.size())});
+        }
+        if (!manifest.unbundledFiles.empty()) {
+            manifest.portable = false;
+            const bool explicitlyExcludedProjectFiles = !options.includeProjectFiles &&
+                std::all_of(manifest.unbundledFiles.begin(), manifest.unbundledFiles.end(),
+                    [](const PackFileOmission& omission) {
+                        return omission.reason == "project-files-not-included";
+                    });
+            if (!options.allowMissingAssets && !explicitlyExcludedProjectFiles) {
+                fail("project files will be omitted; explicit non-portable consent is required");
+            }
+        }
 
         std::set<std::string> objectHashes;
         std::set<std::string> assetHashes;
@@ -1134,7 +1887,7 @@ PackReport createPack(const std::filesystem::path& repositoryRoot,
                 } else {
                     std::uint64_t size = 0;
                     Fd assetDirectory = openDirectory(reader.root() / "assets");
-                    if (verifyBlobAt(assetDirectory.get(), hash, "", &size)) {
+                    if (verifyBlobAt(assetDirectory.get(), hash, "", &size, kMaxProjectFileBytes)) {
                         assetHashes.insert(hash);
                     } else {
                         reason = "missing-or-sha256-mismatch";
@@ -1260,23 +2013,59 @@ PackReport createPack(const std::filesystem::path& repositoryRoot,
         finishAssetReferenceCheck(manifest, assetUsage);
         validateManifestGraph(manifest);
         const std::string manifestBytes = manifestJson(manifest).dump() + "\n";
+        if (manifestBytes.size() > kMaxManifestBytes) fail("pack manifest exceeds its configured size limit");
         const std::string projectBytes = projectMetadataJson(manifest.project).dump(2) + "\n";
+        Fd objectDirectory;
+        if (includeHistory) objectDirectory = openDirectory(reader.root() / "objects");
+        Fd assetDirectory = openDirectory(reader.root() / "assets");
+        std::uint64_t expandedBytes = 0;
+        std::size_t entryCount = 0;
+        const auto accountEntry = [&](std::uint64_t size) {
+            if (size > kMaxProjectFileBytes ||
+                expandedBytes > kMaxPackExpandedBytes - size ||
+                ++entryCount > kMaxPackEntries) {
+                fail("pack contents exceed configured entry or expansion limits");
+            }
+            expandedBytes += size;
+        };
+        accountEntry(static_cast<std::uint64_t>(manifestBytes.size()));
+        accountEntry(static_cast<std::uint64_t>(projectBytes.size()));
+        if (!includeHistory) {
+            if (snapshotBytes.size() > kMaxSnapshotBytes) fail("pack snapshot exceeds its configured size limit");
+            accountEntry(static_cast<std::uint64_t>(snapshotBytes.size()));
+        } else {
+            for (const auto& hash : manifest.objectHashes) {
+                accountEntry(fileSizeAt(objectDirectory.get(), hash + ".json"));
+            }
+        }
+        for (const auto& hash : manifest.assetHashes) {
+            accountEntry(fileSizeAt(assetDirectory.get(), hash));
+        }
+        for (const auto& file : manifest.projectFiles) accountEntry(file.size);
+
         ArchiveWriter archive(temp.get());
         archive.addBytes("manifest.json", manifestBytes);
         archive.addBytes("project.json", projectBytes);
         if (!includeHistory) {
             archive.addBytes("snapshot.json", snapshotBytes);
         } else {
-            Fd objectDirectory = openDirectory(reader.root() / "objects");
             for (const auto& hash : manifest.objectHashes) {
                 archive.addFile("objects/" + hash + ".json", objectDirectory.get(), hash, hash, ".json");
             }
         }
-        Fd assetDirectory = openDirectory(reader.root() / "assets");
         for (const auto& hash : manifest.assetHashes) {
             archive.addFile("assets/" + hash, assetDirectory.get(), hash, hash, "");
         }
+        for (const auto& file : manifest.projectFiles) {
+            archive.addProjectFile("project-files/" + file.path, projectRootDirectory.get(), file);
+        }
         syncAndCloseWriter(archive, temp.get());
+        struct stat archiveStatus{};
+        if (::fstat(temp.get(), &archiveStatus) != 0) systemFail("inspect completed .divisipack");
+        if (archiveStatus.st_size < 0 ||
+            static_cast<std::uint64_t>(archiveStatus.st_size) > kMaxPackArchiveBytes) {
+            fail(".divisipack exceeds the configured archive-size limit");
+        }
         if (::linkat(destinationDirectory.get(), temporaryName.c_str(),
                      destinationDirectory.get(), outputName.c_str(), 0) != 0) {
             if (errno == EEXIST) fail("pack destination already exists");
@@ -1291,6 +2080,12 @@ PackReport createPack(const std::filesystem::path& repositoryRoot,
         throw;
     }
 }
+PackReport createPack(const std::filesystem::path& repositoryRoot,
+                      const std::filesystem::path& destination,
+                      const PackOptions& options) {
+    return createPackImpl(repositoryRoot, destination, options, nullptr);
+}
+
 
 PackReport unpackPack(const std::filesystem::path& packFile,
                       const std::filesystem::path& destination,
@@ -1310,11 +2105,13 @@ PackReport unpackPack(const std::filesystem::path& packFile,
     Fd stagingFd = openDirectory(stagingPath);
     Fd objectStage = makeDirectoryAt(stagingFd.get(), "objects");
     Fd assetStage = makeDirectoryAt(stagingFd.get(), "assets");
-    ArchiveReader archive(input.get());
+    Fd projectFileStage = makeDirectoryAt(stagingFd.get(), "project-files");
     ParsedArchive parsed;
     parsed.staging = stagingPath;
     parsed.objects = std::move(objectStage);
     parsed.assets = std::move(assetStage);
+    parsed.projectFileRoot = std::move(projectFileStage);
+    ArchiveReader archive(input.get());
     bool formatChecked = false;
     std::uint64_t expanded = 0;
     std::size_t entries = 0;
@@ -1355,27 +2152,36 @@ PackReport unpackPack(const std::filesystem::path& packFile,
             extractHashEntry(archive.get(), parsed.objects.get(), name, advertised, options.limits.maxEntryBytes);
         } else if (name.starts_with("assets/")) {
             extractHashEntry(archive.get(), parsed.assets.get(), name, advertised, options.limits.maxEntryBytes);
+        } else if (name.starts_with("project-files/")) {
+            extractProjectFileEntry(archive.get(), parsed.projectFileRoot.get(), name,
+                                    advertised, options.limits.maxEntryBytes, parsed.projectFiles);
         }
     }
     if (!formatChecked || parsed.manifestBytes.empty() || parsed.projectBytes.empty()) fail(".divisipack is missing required metadata");
     const Manifest manifest = parseManifest(parsed.manifestBytes);
     validateEntryNameSet(manifest, parsed.names);
+    validateProjectFileEntries(manifest, parsed.projectFiles);
     validateManifestGraph(manifest);
     const ProjectMetadata projectMetadata = parseProjectMetadataJson(parsed.projectBytes);
     if (projectMetadata.projectId != manifest.project.projectId || projectMetadata.name != manifest.project.name ||
         projectMetadata.schemaVersion != manifest.project.schemaVersion || projectMetadata.defaultBranch != "main") {
         fail("project.json and pack manifest metadata disagree");
     }
-    if ((!manifest.portable || !manifest.unbundledAssets.empty()) && !options.allowMissingAssets) {
+    if ((!manifest.portable || !manifest.unbundledAssets.empty() ||
+         !manifest.unbundledFiles.empty()) && !options.allowMissingAssets) {
         fail("non-portable pack requires explicit allowMissingAssets");
     }
     AssetReferenceUsage assetUsage;
     for (const auto& hash : manifest.assetHashes) {
-        if (!verifyBlobAt(parsed.assets.get(), hash, "")) fail("pack asset failed SHA-256 verification");
+        if (!verifyBlobAt(parsed.assets.get(), hash, "", nullptr, options.limits.maxEntryBytes)) {
+            fail("pack asset failed SHA-256 verification");
+        }
     }
     if (manifest.includeHistory) {
         for (const auto& hash : manifest.objectHashes) {
-            if (!verifyBlobAt(parsed.objects.get(), hash, ".json")) fail("pack snapshot failed SHA-256 verification");
+            if (!verifyBlobAt(parsed.objects.get(), hash, ".json", nullptr, options.limits.maxEntryBytes)) {
+                fail("pack snapshot failed SHA-256 verification");
+            }
         }
     } else {
         if (parsed.snapshotBytes.empty()) fail("snapshot-only pack has no snapshot payload");
@@ -1468,6 +2274,11 @@ PackReport unpackPack(const std::filesystem::path& packFile,
             writable.close();
         }
     }
+    if (!manifest.projectFiles.empty()) {
+        Fd restoredRoot = openDirectory(repoRoot);
+        installProjectFiles(parsed.projectFileRoot.get(), restoredRoot.get(), manifest.projectFiles);
+        syncDirectory(restoredRoot.get());
+    }
     Fd destinationParent = openDirectory(output.parent_path());
     if (publishDirectoryNoReplace(repoRoot, output) != 0) {
         if (errno == EEXIST) fail("unpack destination already exists");
@@ -1483,13 +2294,45 @@ void cloneRepository(const std::filesystem::path& sourceRoot,
     const auto parent = output.parent_path();
     const std::string tempName = generatedName(".divisi-clone-", ".divisipack");
     const auto tempPack = parent / tempName;
+    const auto staging = canonicalParentAndCheckFresh(
+        parent / generatedName(".divisi-clone-stage-", ".divisi"), ".divisi");
+    StagingCleanup stagingCleanup(staging);
     try {
+        Fd sourceDirectory = openDirectory(sourceRoot);
+        const ProjectFileInventory sidecars = collectProjectFiles(sourceDirectory.get(), false);
         PackOptions options;
         options.completeHistory = true;
-        (void)createPack(sourceRoot, tempPack, options);
-        (void)unpackPack(tempPack, output, UnpackOptions{});
+        options.includeProjectFiles = false;
+        const PackReport stagingPack =
+            createPackImpl(sourceRoot, tempPack, options, &sidecars);
+        if (!stagingPack.unbundledAssets.empty() || !stagingPack.excludedAssetHashes.empty()) {
+            fail("Save As cannot omit missing or reference-only managed media");
+        }
+        std::uint64_t omittedProjectFiles = 0;
+        for (const auto& omission : stagingPack.unbundledFiles) {
+            if (omission.reason != "project-files-not-included") {
+                fail("Save As staging pack has an unexpected project file omission");
+            }
+            omittedProjectFiles += omission.count;
+        }
+        if (omittedProjectFiles != sidecars.files.size()) {
+            fail("Save As staging pack did not account for every project sidecar");
+        }
+        UnpackOptions localUnpackOptions;
+        localUnpackOptions.allowMissingAssets = true; // Only checked sidecars are intentionally absent.
+        (void)unpackPack(tempPack, staging, localUnpackOptions);
+
+        Fd stagingDirectory = openDirectory(staging);
+        copyProjectFiles(sourceDirectory.get(), stagingDirectory.get(), sidecars.files);
+        syncDirectory(stagingDirectory.get());
+
         if (::unlink(tempPack.c_str()) != 0) systemFail("remove temporary complete-history pack");
         Fd parentFd = openDirectory(parent);
+        if (publishDirectoryNoReplace(staging, output) != 0) {
+            if (errno == EEXIST) fail("Save As destination already exists");
+            systemFail("atomically publish Save As repository");
+        }
+        stagingCleanup.keep();
         syncDirectory(parentFd.get());
     } catch (...) {
         (void)::unlink(tempPack.c_str());

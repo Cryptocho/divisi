@@ -45,13 +45,13 @@ def isolated_env(run: Path) -> dict[str, str]:
     return env
 
 
-def group_rss_bytes(group: int) -> int:
+def session_rss_bytes(session_id: int) -> int:
     pages = 0
     for entry in Path("/proc").iterdir():
         if not entry.name.isdecimal():
             continue
         try:
-            if os.getpgid(int(entry.name)) == group:
+            if os.getsid(int(entry.name)) == session_id:
                 # The comm field is parenthesized and can itself contain spaces or ')'.
                 pages += int((entry / "stat").read_bytes().rpartition(b")")[2].split()[21])
         except (OSError, IndexError, ValueError):
@@ -60,14 +60,14 @@ def group_rss_bytes(group: int) -> int:
 
 
 def measure(argv: list[str], env: dict[str, str], log: Path) -> dict:
-    """Reap precisely this command; sample its dedicated process group concurrently."""
+    """Reap this command and sample all processes in its dedicated session concurrently."""
     stop = threading.Event()
     peak = samples = 0
 
     def sample() -> None:
         nonlocal peak, samples
         while not stop.is_set():
-            peak = max(peak, group_rss_bytes(child.pid))
+            peak = max(peak, session_rss_bytes(child.pid))
             samples += 1
             stop.wait(SAMPLE_SECONDS)
 
@@ -98,7 +98,7 @@ def measure(argv: list[str], env: dict[str, str], log: Path) -> dict:
             if observer.ident is not None:
                 observer.join()
     return {"argv": argv, "log": log.name, "exit_code": child.returncode,
-            "wall_seconds": round(elapsed, 6), "sampled_group_peak_rss_bytes": peak,
+            "wall_seconds": round(elapsed, 6), "sampled_session_peak_rss_bytes": peak,
             "rss_samples": samples, "wait4_max_rss_bytes": usage.ru_maxrss * 1024}
 
 
@@ -174,7 +174,7 @@ def run_build(preset: str, jobs: int) -> int:
             "cold": "Fresh Ninja tree, empty private caches, CCACHE_DISABLE=1, no compiler launcher; OS page caches not reset.",
             "environment": {key: value.removeprefix(str(ROOT) + "/") for key, value in env.items()},
             "wall": "perf_counter from before command spawn to wait4 return; log writes included.",
-            "rss": "Linux /proc RSS sum for command's private process group; shared pages may be counted repeatedly; short peaks and processes leaving the group may be missed.",
+            "rss": "Linux /proc RSS sum over the benchmark command's dedicated session, including child processes in distinct process groups; 50ms samples may miss short peaks or processes that leave the session, and shared pages can be counted repeatedly.",
             "rss_sample_interval_seconds": SAMPLE_SECONDS,
             "wait4_rss": "Linux wait4 ru_maxrss for the command and accounted descendants, in bytes; not a sum.",
             "bytes": "Build tree only (excludes sibling logs and private caches); sum st_size and st_blocks*512 for regular files, by pathname, no symlinks.",

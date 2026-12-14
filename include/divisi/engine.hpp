@@ -267,6 +267,9 @@ public:
     /// Release only high-bit live-performance voices and sustain on this track.
     /// Call at a graph-adoption boundary; does not render or advance either clock.
     [[nodiscard]] bool release_live_performance_for_track(TrackHandle track) noexcept;
+    /// True at a quiescent block boundary for held/sustained live input or any
+    /// still-active high-bit live voice, including a released tail.
+    [[nodiscard]] bool has_live_performance_for_track(TrackHandle track) const noexcept;
     [[nodiscard]] DeviceHandle find_device(std::string_view deviceId) const noexcept;
     [[nodiscard]] std::string_view device_id(DeviceHandle handle) const noexcept;
     /// Drain one preallocated callback-to-control diagnostic record.

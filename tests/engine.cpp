@@ -1634,6 +1634,45 @@ TEST_CASE("unsupported algorithm diagnostics remain bounded valid UTF-8 for long
     CHECK_NOTHROW(nlohmann::json(error).dump());
 }
 
+TEST_CASE("live-performance query ignores arrangement voices and retains released live tails") {
+    Project project = makeSynthProject(120.0,
+        {makeNote("query.arrangement.note", MusicalTime{0, 1}, MusicalTime{8, 1}, 60)});
+    findDevice(project, "test.synth")->parameters["release_ms"] = 20.0;
+    EngineConfig config;
+    config.maxFrames = 64;
+    auto engine = Engine::compile(project, config);
+    REQUIRE(engine);
+    const TrackHandle track = engine->find_track("test.voice");
+    REQUIRE(track);
+    CHECK_FALSE(engine->has_live_performance_for_track({}));
+    CHECK_FALSE(engine->has_live_performance_for_track(TrackHandle{999}));
+
+    std::array<float, 64> left{}, right{};
+    REQUIRE(engine->render(left.data(), right.data(), 1)); // start the low-bit arrangement note
+    CHECK_FALSE(engine->has_live_performance_for_track(track));
+
+    PerformanceEvent on;
+    on.track = track;
+    on.token = 101;
+    on.kind = PerformanceEventKind::noteOn;
+    on.pitch = 72;
+    on.velocity = 1.0F;
+    REQUIRE(engine->render(left.data(), right.data(), 1,
+                           std::span<const PerformanceEvent>(&on, 1)));
+    CHECK(engine->has_live_performance_for_track(track));
+
+    PerformanceEvent off = on;
+    off.kind = PerformanceEventKind::noteOff;
+    off.velocity = 0.0F;
+    REQUIRE(engine->render(left.data(), right.data(), 1,
+                           std::span<const PerformanceEvent>(&off, 1)));
+    CHECK(engine->has_live_performance_for_track(track)); // high-bit release envelope is still active
+    (void)render(*engine, 2'000, config.maxFrames);
+    CHECK_FALSE(engine->has_live_performance_for_track(track));
+    REQUIRE_FALSE(engine->schedule().notes.empty());
+    CHECK(engine->frame_position() < engine->schedule().notes.front().endFrame);
+}
+
 TEST_CASE("live performance transfer preserves polyphonic voice sustain and retries across unrelated mono topology") {
     Project sourceProject = makeSynthProject(120.0, {});
     Track sourceMonoTrack;

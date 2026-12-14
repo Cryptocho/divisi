@@ -701,6 +701,7 @@ struct Engine::Impl {
     void releasePerformanceToken(std::size_t track, std::uint64_t token,
                                 std::uint8_t channel) noexcept;
     [[nodiscard]] bool releaseLivePerformanceForTrack(std::size_t track) noexcept;
+    [[nodiscard]] bool hasLivePerformanceForTrack(std::size_t track) const noexcept;
     [[nodiscard]] EnginePerformanceStateMetadata performanceStateMetadata() const;
     [[nodiscard]] bool prepareLivePerformanceTransferFrom(
         const EnginePerformanceStateMetadata& source);
@@ -3210,6 +3211,34 @@ bool Engine::Impl::releaseLivePerformanceForTrack(std::size_t trackIndex) noexce
     if (performanceCompactionPending) compactPerformanceVoices();
     return true;
 }
+bool Engine::Impl::hasLivePerformanceForTrack(std::size_t trackIndex) const noexcept {
+    if (trackIndex >= tracks.size()) return false;
+    const RuntimeTrack& track = tracks[trackIndex];
+    if (std::any_of(track.performanceSustain.begin(), track.performanceSustain.end(),
+                    [](bool down) { return down; })) return true;
+    for (const LivePerformanceVoice& voice : livePerformanceVoices)
+        if (voice.active && voice.track == trackIndex) return true;
+    for (const std::size_t deviceIndex : track.devices) {
+        if (deviceIndex >= devices.size()) continue;
+        const RuntimeDevice& device = devices[deviceIndex];
+        if (device.kind == RuntimeKind::synth) {
+            const auto* synth = std::get_if<Synthesizer>(&device.state);
+            if (synth == nullptr) continue;
+            for (std::size_t voiceIndex = 0; voiceIndex < synth->maxVoices(); ++voiceIndex) {
+                const SynthVoiceInfo voice = synth->inspectVoice(voiceIndex);
+                if (voice.active && (voice.token & kPerformanceTokenBit) != 0) return true;
+            }
+        } else if (device.kind == RuntimeKind::sampler || device.kind == RuntimeKind::drums) {
+            const auto* rack = std::get_if<DrumRack>(&device.state);
+            if (rack == nullptr) continue;
+            for (std::size_t voiceIndex = 0; voiceIndex < rack->maxVoices(); ++voiceIndex) {
+                const SamplerVoiceInfo voice = rack->inspectVoice(voiceIndex);
+                if (voice.active && (voice.token & kPerformanceTokenBit) != 0) return true;
+            }
+        }
+    }
+    return false;
+}
 
 
 
@@ -3993,6 +4022,10 @@ TrackHandle Engine::find_track(std::string_view trackId) const noexcept {
 bool Engine::release_live_performance_for_track(TrackHandle track) noexcept {
     if (!impl_ || !track || track.value >= impl_->tracks.size()) return false;
     return impl_->releaseLivePerformanceForTrack(track.value);
+}
+bool Engine::has_live_performance_for_track(TrackHandle track) const noexcept {
+    return impl_ && track && track.value < impl_->tracks.size() &&
+        impl_->hasLivePerformanceForTrack(track.value);
 }
 
 EngineScheduleView Engine::schedule() const noexcept {

@@ -241,6 +241,68 @@ struct AudioSink {
     return specs;
 }
 
+struct ExportProjectProjection {
+    Project project;
+    std::set<std::string, std::less<>> deviceIds;
+    std::vector<Asset> assets;
+};
+
+[[nodiscard]] ExportProjectProjection make_export_project(const Project& source) {
+    Project projected = source;
+    std::set<std::string, std::less<>> referenceTrackIds;
+    std::set<std::string, std::less<>> referenceDeviceIds;
+    std::set<std::string, std::less<>> retainedAssetIds;
+    std::set<std::string, std::less<>> retainedDeviceIds;
+
+    for (Track& track : projected.tracks) {
+        if (track.kind == TrackKind::reference) {
+            referenceTrackIds.insert(track.id);
+            referenceDeviceIds.insert(track.deviceIds.begin(), track.deviceIds.end());
+            track.deviceIds.clear();
+            track.solo = false;
+        } else {
+            retainedDeviceIds.insert(track.deviceIds.begin(), track.deviceIds.end());
+        }
+    }
+    for (const Clip& clip : source.clips) {
+        const Track* track = findTrack(source, clip.trackId);
+        if (track != nullptr && track->kind != TrackKind::reference && !clip.assetId.empty()) {
+            retainedAssetIds.insert(clip.assetId);
+        }
+    }
+    for (const Device& device : source.devices) {
+        if (!retainedDeviceIds.contains(device.id)) continue;
+        retainedAssetIds.insert(device.assetIds.begin(), device.assetIds.end());
+        for (const SamplePad& pad : device.pads) {
+            if (!pad.assetId.empty()) retainedAssetIds.insert(pad.assetId);
+        }
+    }
+
+    projected.clips.erase(std::remove_if(projected.clips.begin(), projected.clips.end(),
+        [&referenceTrackIds](const Clip& clip) {
+            return referenceTrackIds.contains(clip.trackId);
+        }), projected.clips.end());
+    projected.devices.erase(std::remove_if(projected.devices.begin(), projected.devices.end(),
+        [&referenceDeviceIds](const Device& device) {
+            return referenceDeviceIds.contains(device.id);
+        }), projected.devices.end());
+    projected.automation.erase(std::remove_if(projected.automation.begin(), projected.automation.end(),
+        [&referenceDeviceIds](const Automation& automation) {
+            return referenceDeviceIds.contains(automation.target.deviceId);
+        }), projected.automation.end());
+    projected.modulations.erase(std::remove_if(projected.modulations.begin(), projected.modulations.end(),
+        [&referenceDeviceIds](const Modulation& modulation) {
+            return referenceDeviceIds.contains(modulation.target.deviceId);
+        }), projected.modulations.end());
+
+    std::vector<Asset> retainedAssets;
+    for (const Asset& asset : source.assets) {
+        if (retainedAssetIds.contains(asset.id)) retainedAssets.push_back(asset);
+    }
+    return {std::move(projected), std::move(retainedDeviceIds), std::move(retainedAssets)};
+}
+
+
 struct StagingDirectory {
     std::filesystem::path path;
     bool published{false};
@@ -973,9 +1035,12 @@ ExportResultValue export_snapshot(const Project& project,
             return error_result(DeliveryError::Code::cancelled, "export cancelled before asset loading");
         }
 
+        ExportProjectProjection exportProjection = make_export_project(project);
+        Project assetProject;
+        assetProject.assets = std::move(exportProjection.assets);
         AssetLoadOptions assetOptions;
         assetOptions.targetSampleRate = 0; // Keep clip source-frame indices in original asset coordinates.
-        auto loadedAssets = load_project_assets(project, canonicalRoot, assetOptions);
+        auto loadedAssets = load_project_assets(assetProject, canonicalRoot, assetOptions);
         if (!loadedAssets) {
             return error_result(DeliveryError::Code::mediaError, loadedAssets.error().message);
         }
@@ -989,7 +1054,7 @@ ExportResultValue export_snapshot(const Project& project,
         const std::uint64_t seed = plan.seed;
         EngineConfig engineConfig{static_cast<double>(sampleRate), plan.blockFrames, seed};
         std::string graphError;
-        auto engine = Engine::compile(project, engineConfig, compileOptions, &graphError);
+        auto engine = Engine::compile(exportProjection.project, engineConfig, compileOptions, &graphError);
         if (!engine) {
             return error_result(DeliveryError::Code::graphError,
                                 graphError.empty() ? "could not compile export graph" : graphError);
@@ -1081,26 +1146,12 @@ ExportResultValue export_snapshot(const Project& project,
             ? "Complete wet source stems are direct-to-master and sum to the master before quantization."
             : "Cannot reconstruct the master by summing selected stems: " +
                   join_reasons(manifest.nonAdditiveReasons) + ".";
-        std::set<std::string, std::less<>> sourceDeviceIds;
-        std::set<std::string, std::less<>> sourceAssetIds;
-        for (const Track& track : project.tracks) {
-            if (track.kind == TrackKind::reference) continue;
-            sourceDeviceIds.insert(track.deviceIds.begin(), track.deviceIds.end());
-        }
-        for (const Clip& clip : project.clips) {
-            const Track* track = findTrack(project, clip.trackId);
-            if (track != nullptr && track->kind != TrackKind::reference && !clip.assetId.empty()) {
-                sourceAssetIds.insert(clip.assetId);
-            }
-        }
         for (const Device& device : project.devices) {
-            if (!sourceDeviceIds.contains(device.id)) continue;
-            sourceAssetIds.insert(device.assetIds.begin(), device.assetIds.end());
+            if (!exportProjection.deviceIds.contains(device.id)) continue;
             manifest.devices.push_back({safe_utf8(device.id), safe_utf8(device.kind),
                                         device.algorithmVersion, device.seed});
         }
-        for (const Asset& asset : project.assets) {
-            if (!sourceAssetIds.contains(asset.id)) continue;
+        for (const Asset& asset : assetProject.assets) {
             manifest.assets.push_back({safe_utf8(asset.id), safe_utf8(asset.contentHash),
                                        safe_utf8(asset.mediaType), asset.sampleRate,
                                        asset.channels, asset.frames});

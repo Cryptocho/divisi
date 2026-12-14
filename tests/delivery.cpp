@@ -358,6 +358,140 @@ TEST_CASE("delivery streams same-graph stereo, dry, and wet WAVs atomically with
     CHECK(read_bytes(exported->directory / "mix.wav") == original);
 }
 
+TEST_CASE("delivery ignores a missing asset used only by an excluded reference clip") {
+    TemporaryDirectory directory;
+    Project project = audio_project(directory.root());
+    std::filesystem::remove(directory.root() / project.assets[1].uri);
+
+    ExportPlan plan;
+    plan.destination = directory.root() / "missing-reference-clip";
+    plan.endFrame = 2'048;
+    plan.blockFrames = 128;
+    const auto exported = export_snapshot(project, directory.root(), plan);
+    REQUIRE(exported);
+    REQUIRE(exported->manifest.assets.size() == 1);
+    CHECK(exported->manifest.assets.front().id == "asset.main");
+    CHECK(exported->manifest.referenceTracksIncluded == false);
+    CHECK(std::filesystem::exists(exported->directory / "mix.wav"));
+    for (const auto& entry : std::filesystem::directory_iterator(directory.root())) {
+        CHECK(entry.path().filename().string().find(".divisi-export-tmp-") == std::string::npos);
+    }
+}
+
+TEST_CASE("delivery ignores corrupt media used only by an excluded reference clip") {
+    TemporaryDirectory directory;
+    Project project = audio_project(directory.root());
+    {
+        std::ofstream corrupted(directory.root() / project.assets[1].uri,
+                                std::ios::binary | std::ios::trunc);
+        REQUIRE(corrupted);
+        corrupted << "not an audio file";
+    }
+
+    ExportPlan plan;
+    plan.destination = directory.root() / "corrupt-reference-clip";
+    plan.endFrame = 2'048;
+    plan.blockFrames = 128;
+    const auto exported = export_snapshot(project, directory.root(), plan);
+    REQUIRE(exported);
+    REQUIRE(exported->manifest.assets.size() == 1);
+    CHECK(exported->manifest.assets.front().id == "asset.main");
+}
+
+TEST_CASE("delivery ignores a missing asset used only by an excluded reference device") {
+    TemporaryDirectory directory;
+    Project project = audio_project(directory.root());
+    const std::string referenceAssetId = project.assets[1].id;
+    const std::string mainAssetId = project.assets[0].id;
+    Clip* referenceClip = findClip(project, "clip.reference");
+    REQUIRE(referenceClip != nullptr);
+    referenceClip->assetId = mainAssetId;
+
+    Track* referenceTrack = findTrack(project, "track.reference");
+    REQUIRE(referenceTrack != nullptr);
+    referenceTrack->deviceIds = {"device.reference.sampler"};
+    Device sampler;
+    sampler.id = "device.reference.sampler";
+    sampler.kind = "sampler";
+    sampler.assetIds = {referenceAssetId};
+    SamplePad pad;
+    pad.id = "pad.reference";
+    pad.assetId = referenceAssetId;
+    pad.endFrame = project.assets[1].frames;
+    sampler.pads.push_back(pad);
+    project.devices.push_back(sampler);
+    std::filesystem::remove(directory.root() / project.assets[1].uri);
+
+    ExportPlan plan;
+    plan.destination = directory.root() / "missing-reference-device";
+    plan.endFrame = 2'048;
+    plan.blockFrames = 128;
+    const auto exported = export_snapshot(project, directory.root(), plan);
+    INFO((exported ? "" : exported.error().message));
+    REQUIRE(exported);
+    REQUIRE(exported->manifest.assets.size() == 1);
+    CHECK(exported->manifest.assets.front().id == mainAssetId);
+    CHECK(exported->manifest.devices.empty());
+    for (const auto& entry : std::filesystem::directory_iterator(directory.root())) {
+        CHECK(entry.path().filename().string().find(".divisi-export-tmp-") == std::string::npos);
+    }
+}
+
+TEST_CASE("delivery fails atomically when a required mix asset is missing") {
+    TemporaryDirectory directory;
+    Project project = audio_project(directory.root());
+    std::filesystem::remove(directory.root() / project.assets[0].uri);
+
+    ExportPlan plan;
+    plan.destination = directory.root() / "missing-required-asset";
+    plan.endFrame = 2'048;
+    const auto exported = export_snapshot(project, directory.root(), plan);
+    REQUIRE_FALSE(exported);
+    CHECK(exported.error().code == DeliveryError::Code::mediaError);
+    CHECK_FALSE(std::filesystem::exists(plan.destination));
+    for (const auto& entry : std::filesystem::directory_iterator(directory.root())) {
+        CHECK(entry.path().filename().string().find(".divisi-export-tmp-") == std::string::npos);
+    }
+}
+
+TEST_CASE("delivery retains an asset shared by eligible and excluded reference clips") {
+    TemporaryDirectory directory;
+    Project project = audio_project(directory.root());
+    Clip* referenceClip = findClip(project, "clip.reference");
+    REQUIRE(referenceClip != nullptr);
+    referenceClip->assetId = project.assets[0].id;
+
+    ExportPlan plan;
+    plan.destination = directory.root() / "shared-reference-asset";
+    plan.endFrame = 2'048;
+    plan.blockFrames = 128;
+    const auto exported = export_snapshot(project, directory.root(), plan);
+    REQUIRE(exported);
+    REQUIRE(exported->manifest.assets.size() == 1);
+    CHECK(exported->manifest.assets.front().id == "asset.main");
+    const auto mix = decode_audio_file(exported->directory / "mix.wav");
+    REQUIRE(mix);
+    CHECK(mix->samples[512].l != doctest::Approx(0.0F));
+}
+
+TEST_CASE("excluded reference solo does not mute eligible export audio") {
+    TemporaryDirectory directory;
+    Project project = audio_project(directory.root());
+    Track* referenceTrack = findTrack(project, "track.reference");
+    REQUIRE(referenceTrack != nullptr);
+    referenceTrack->solo = true;
+
+    ExportPlan plan;
+    plan.destination = directory.root() / "reference-solo";
+    plan.endFrame = 2'048;
+    plan.blockFrames = 128;
+    const auto exported = export_snapshot(project, directory.root(), plan);
+    REQUIRE(exported);
+    const auto mix = decode_audio_file(exported->directory / "mix.wav");
+    REQUIRE(mix);
+    CHECK(mix->samples[512].l != doctest::Approx(0.0F));
+}
+
 TEST_CASE("delivery preserves native source frame offsets at 48k to 44.1k and 44.1k to 48k") {
     TemporaryDirectory directory;
     struct RateCase {

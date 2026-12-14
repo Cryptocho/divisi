@@ -198,6 +198,7 @@ if(BUILD_TESTING)
         tests/r2_touch.cpp
         tests/r2_revert.cpp
         tests/r2_drag.cpp
+        tests/r2_scope.cpp
         tests/authorized_jobs.cpp
         tests/observation.cpp
         tests/observation_views.cpp

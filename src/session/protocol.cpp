@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cctype>
 #include <limits>
+#include <map>
 #include <optional>
 #include <set>
 #include <stdexcept>
@@ -169,98 +170,145 @@ template <class ImplType>
            (!image || mediaDeliveryGranted(client, "image/png"));
 }
 
-void addSemanticTarget(std::set<ParameterAddress>& targets, const Project& project,
-                       const ParameterAddress& target) {
+using SemanticDeviceIndex =
+    std::map<std::string, const Device*, std::less<>>;
+
+void indexDevices(SemanticDeviceIndex& index, const Project& project) {
+    for (const auto& device : project.devices) index.emplace(device.id, &device);
+}
+
+void addSemanticTarget(std::set<ParameterAddress>& targets,
+                       const ParameterAddress& target,
+                       const SemanticDeviceIndex& devices) {
     if (target.deviceId.empty() || target.key.empty()) return;
     targets.insert(target);
-    const auto* device = findDevice(project, target.deviceId);
-    if (!device || device->kind != "synth") return;
-    for (const auto& parameter : catalog_parameters(device->kind)) {
+    const auto found = devices.find(target.deviceId);
+    if (found == devices.end() || found->second->kind != "synth") return;
+    for (const auto& parameter : catalog_parameters(found->second->kind)) {
         if (legacy_synth_parent_key(parameter.key) == target.key) {
             targets.insert({target.deviceId, std::string(parameter.key)});
         }
     }
 }
 
-void addDeviceSemanticTargets(std::set<ParameterAddress>& targets, const Project& project,
-                              std::string_view deviceId) {
-    const auto* device = findDevice(project, deviceId);
-    if (!device) return;
-    for (const auto& parameter : catalog_parameters(device->kind)) {
-        addSemanticTarget(targets, project, {device->id, std::string(parameter.key)});
+void addDeviceSemanticTargets(std::set<ParameterAddress>& targets,
+                              std::string_view deviceId,
+                              const SemanticDeviceIndex& devices) {
+    const auto found = devices.find(deviceId);
+    if (found == devices.end()) return;
+    const auto& device = *found->second;
+    for (const auto& parameter : catalog_parameters(device.kind)) {
+        addSemanticTarget(targets, {device.id, std::string(parameter.key)}, devices);
     }
-    for (const auto& [key, value] : device->parameters) {
+    for (const auto& [key, value] : device.parameters) {
         (void)value;
-        addSemanticTarget(targets, project, {device->id, key});
+        addSemanticTarget(targets, {device.id, key}, devices);
     }
 }
 
-void addAutomationTarget(std::set<ParameterAddress>& targets, const Project& project,
-                         std::string_view id) {
-    const auto found = std::find_if(project.automation.begin(), project.automation.end(),
-        [&](const Automation& lane) { return lane.id == id; });
-    if (found != project.automation.end()) addSemanticTarget(targets, project, found->target);
+void addDeviceDirectTargets(std::set<ParameterAddress>& targets,
+                            std::string_view deviceId,
+                            const SemanticDeviceIndex& devices) {
+    const auto found = devices.find(deviceId);
+    if (found == devices.end()) return;
+    const auto& device = *found->second;
+    for (const auto& parameter : catalog_parameters(device.kind)) {
+        targets.insert({device.id, std::string(parameter.key)});
+    }
+    for (const auto& [key, value] : device.parameters) {
+        (void)value;
+        targets.insert({device.id, key});
+    }
 }
 
-void addModulationTarget(std::set<ParameterAddress>& targets, const Project& project,
-                         std::string_view id) {
-    const auto found = std::find_if(project.modulations.begin(), project.modulations.end(),
-        [&](const Modulation& modulation) { return modulation.id == id; });
-    if (found != project.modulations.end()) addSemanticTarget(targets, project, found->target);
+using ObjectTargetMap =
+    std::map<std::string, ParameterAddress, std::less<>>;
+using ModulationTargetMap =
+    std::map<std::string, std::set<ParameterAddress>, std::less<>>;
+
+void addAutomationTargets(ObjectTargetMap& targets, const Project& project) {
+    for (const auto& lane : project.automation) {
+        if (lane.id.empty() || lane.target.deviceId.empty() || lane.target.key.empty()) continue;
+        targets.emplace(lane.id, lane.target);
+    }
 }
 
-void addModulationSourceTargets(std::set<ParameterAddress>& targets, const Project& project,
-                                std::string_view sourceDeviceId) {
+void addModulationTargets(ModulationTargetMap& targets,
+                          ObjectTargetMap& targetsById,
+                          const Project& project) {
     for (const auto& modulation : project.modulations) {
-        if (modulation.sourceDeviceId == sourceDeviceId) {
-            addSemanticTarget(targets, project, modulation.target);
+        if (modulation.id.empty() || modulation.target.deviceId.empty() ||
+            modulation.target.key.empty()) continue;
+        targetsById.emplace(modulation.id, modulation.target);
+        if (!modulation.sourceDeviceId.empty()) {
+            targets[modulation.sourceDeviceId].insert(modulation.target);
         }
     }
 }
 
 [[nodiscard]] std::set<ParameterAddress> computeSemanticallyChangedTargets(
     const Project& before, const Project& after,
-    const std::vector<history::Change>& changes) {
+    const std::vector<history::Change>& changes,
+    std::set<ParameterAddress>* explicitControlTargets = nullptr) {
     using history::ChangeEntity;
     std::set<ParameterAddress> targets;
+    std::set<std::string, std::less<>> changedSourceDevices;
+    SemanticDeviceIndex beforeDevices;
+    SemanticDeviceIndex afterDevices;
+    indexDevices(beforeDevices, before);
+    indexDevices(afterDevices, after);
+    ObjectTargetMap beforeAutomationTargets;
+    ObjectTargetMap afterAutomationTargets;
+    ObjectTargetMap beforeModulationTargets;
+    ObjectTargetMap afterModulationTargets;
+    ModulationTargetMap modulationTargets;
+    addAutomationTargets(beforeAutomationTargets, before);
+    addAutomationTargets(afterAutomationTargets, after);
+    addModulationTargets(modulationTargets, beforeModulationTargets, before);
+    addModulationTargets(modulationTargets, afterModulationTargets, after);
+    if (explicitControlTargets) explicitControlTargets->clear();
+    const auto addTarget = [&](const ParameterAddress& target,
+                               const SemanticDeviceIndex& devices) {
+        if (explicitControlTargets) explicitControlTargets->insert(target);
+        addSemanticTarget(targets, target, devices);
+    };
+    const auto addIndexedTarget = [&](const ObjectTargetMap& index,
+                                      const SemanticDeviceIndex& devices,
+                                      std::string_view id) {
+        const auto found = index.find(std::string(id));
+        if (found != index.end()) addTarget(found->second, devices);
+    };
     for (const auto& change : changes) {
         const auto& selector = change.selector;
         switch (selector.entity) {
         case ChangeEntity::device:
             if (selector.field == "parameters" && !selector.key.empty()) {
                 const ParameterAddress target{selector.id, selector.key};
-                addSemanticTarget(targets, before, target);
-                addSemanticTarget(targets, after, target);
+                addTarget(target, beforeDevices);
+                addTarget(target, afterDevices);
             } else if (selector.field == "$entity" || selector.field == "kind" ||
                        selector.field == "algorithm_version") {
-                addDeviceSemanticTargets(targets, before, selector.id);
-                addDeviceSemanticTargets(targets, after, selector.id);
+                if (explicitControlTargets) {
+                    addDeviceDirectTargets(*explicitControlTargets, selector.id, beforeDevices);
+                    addDeviceDirectTargets(*explicitControlTargets, selector.id, afterDevices);
+                }
+                addDeviceSemanticTargets(targets, selector.id, beforeDevices);
+                addDeviceSemanticTargets(targets, selector.id, afterDevices);
             }
             if (selector.field == "$entity" || selector.field == "kind" ||
                 selector.field == "algorithm_version" || selector.field == "seed" ||
                 selector.field == "parameters" || selector.field == "asset_ids" ||
                 selector.field == "asset_ids/order" || selector.field == "sidechain_track_id" ||
                 selector.field == "sidechain_pre_fader" || selector.field == "pads") {
-                addModulationSourceTargets(targets, before, selector.id);
-                addModulationSourceTargets(targets, after, selector.id);
+                changedSourceDevices.insert(selector.id);
             }
             break;
         case ChangeEntity::automation:
             if (selector.field == "$entity" || selector.field == "target.device_id" ||
                 selector.field == "target.key" || selector.field == "interpolation" ||
                 selector.field == "points") {
-                addAutomationTarget(targets, before, selector.id);
-                addAutomationTarget(targets, after, selector.id);
-                const auto beforeLane = std::find_if(before.automation.begin(), before.automation.end(),
-                    [&](const Automation& lane) { return lane.id == selector.id; });
-                if (beforeLane != before.automation.end()) {
-                    addModulationSourceTargets(targets, before, beforeLane->target.deviceId);
-                }
-                const auto afterLane = std::find_if(after.automation.begin(), after.automation.end(),
-                    [&](const Automation& lane) { return lane.id == selector.id; });
-                if (afterLane != after.automation.end()) {
-                    addModulationSourceTargets(targets, after, afterLane->target.deviceId);
-                }
+                addIndexedTarget(beforeAutomationTargets, beforeDevices, selector.id);
+                addIndexedTarget(afterAutomationTargets, afterDevices, selector.id);
             }
             break;
         case ChangeEntity::modulation:
@@ -268,12 +316,31 @@ void addModulationSourceTargets(std::set<ParameterAddress>& targets, const Proje
                 selector.field == "target.key" || selector.field == "source_device_id" ||
                 selector.field == "source_port" || selector.field == "amount" ||
                 selector.field == "bipolar" || selector.field == "mapping") {
-                addModulationTarget(targets, before, selector.id);
-                addModulationTarget(targets, after, selector.id);
+                addIndexedTarget(beforeModulationTargets, beforeDevices, selector.id);
+                addIndexedTarget(afterModulationTargets, afterDevices, selector.id);
             }
             break;
         default:
             break;
+        }
+    }
+
+    // The before/after control graph is indexed once above. Visit each source
+    // device at most once, so cycles and repeated downstream targets terminate.
+    std::set<std::string, std::less<>> pendingSources = changedSourceDevices;
+    for (const auto& target : targets) pendingSources.insert(target.deviceId);
+    std::set<std::string, std::less<>> visitedSources;
+    while (!pendingSources.empty()) {
+        auto sourceDevice = *pendingSources.begin();
+        pendingSources.erase(pendingSources.begin());
+        if (!visitedSources.insert(sourceDevice).second) continue;
+        const auto outgoing = modulationTargets.find(sourceDevice);
+        if (outgoing == modulationTargets.end()) continue;
+        for (const auto& target : outgoing->second) {
+            if (explicitControlTargets) explicitControlTargets->insert(target);
+            addSemanticTarget(targets, target, beforeDevices);
+            addSemanticTarget(targets, target, afterDevices);
+            pendingSources.insert(target.deviceId);
         }
     }
     return targets;
@@ -283,7 +350,6 @@ void addModulationSourceTargets(std::set<ParameterAddress>& targets, const Proje
     const Project& before, const Project& after) {
     return computeSemanticallyChangedTargets(before, after, history::diff(before, after));
 }
-
 
 [[nodiscard]] std::vector<std::string> affectedTracks(const Project& before,
                                                        const Project& after,
@@ -1142,7 +1208,376 @@ template <class ImplType>
             {"matches", std::move(page)}, {"live", tapContextJson(context)}};
 }
 
+[[nodiscard]] std::string liveEditScopeError(const LiveEditScope& scope) {
+    if (scope.branch.empty() || scope.trackId.empty()) {
+        return "live-edit scope requires one branch and one target track";
+    }
+    if (scope.trackId.find('/') != std::string::npos ||
+        (scope.deviceId && scope.parameterId &&
+         (scope.deviceId->find('/') != std::string::npos ||
+          scope.parameterId->find('/') != std::string::npos))) {
+        return "live-edit track/device/parameter IDs must be slash-free stable identifiers";
+    }
+    if (scope.deviceId.has_value() != scope.parameterId.has_value() ||
+        (scope.deviceId && (scope.deviceId->empty() || scope.parameterId->empty()))) {
+        return "live-edit device and parameter constraints must be supplied together";
+    }
+    if (scope.startQn.has_value() != scope.endQn.has_value()) {
+        return "live-edit QN range requires both inclusive start and exclusive end";
+    }
+    if (scope.startQn &&
+        (scope.startQn->denominator <= 0 || scope.endQn->denominator <= 0 ||
+         scope.startQn->numerator < 0 || scope.endQn->numerator < 0 ||
+         *scope.startQn >= *scope.endQn)) {
+        return "live-edit QN range must be non-negative and half-open with start < end";
+    }
+    if (scope.operations.empty()) return "live-edit scope requires at least one typed operation";
+    for (const auto operation : scope.operations) {
+        switch (operation) {
+        case LiveEditOperation::parameterSet:
+        case LiveEditOperation::automationPoints:
+        case LiveEditOperation::trackNotes:
+            break;
+        default:
+            return "live-edit scope contains an unsupported operation";
+        }
+    }
+    if (scope.startQn && scope.operations.contains(LiveEditOperation::parameterSet)) {
+        return "time-bounded live-edit scope cannot grant timeless parameter.set edits";
+    }
+    if (scope.deviceId && scope.operations.contains(LiveEditOperation::trackNotes)) {
+        return "device/parameter-constrained scope cannot grant track note edits";
+    }
+    if (scope.branch == "main") {
+        if (!scope.mainWriteOptIn || !scope.confirmedMainWrite) {
+            return "main live edits require an explicit opt-in and independent confirmation";
+        }
+    } else if (scope.mainWriteOptIn || scope.confirmedMainWrite) {
+        return "main-write confirmations are valid only for a main-branch scope";
+    }
+    return {};
+}
+
+[[nodiscard]] bool deviceBelongsToTrack(const Project& project,
+                                        std::string_view trackId,
+                                        std::string_view deviceId) {
+    const auto* track = findTrack(project, trackId);
+    return track && std::find(track->deviceIds.begin(), track->deviceIds.end(), deviceId) !=
+                        track->deviceIds.end();
+}
+
+[[nodiscard]] bool targetMatchesScope(const LiveEditScope& scope,
+                                      const ParameterAddress& target) {
+    return (!scope.deviceId || *scope.deviceId == target.deviceId) &&
+           (!scope.parameterId || *scope.parameterId == target.key);
+}
+
+[[nodiscard]] bool notePatternHasSingleScopedClip(const Project& project,
+                                                  std::string_view patternId,
+                                                  const LiveEditScope& scope,
+                                                  const Clip** clipOut = nullptr) {
+    const Clip* result = nullptr;
+    for (const auto& clip : project.clips) {
+        if (clip.patternId != patternId) continue;
+        if (result || clip.trackId != scope.trackId) return false;
+        result = &clip;
+    }
+    if (!result || !findPattern(project, patternId)) return false;
+    if (clipOut) *clipOut = result;
+    return true;
+}
+
+[[nodiscard]] bool notePositionInScope(const Note& note, const Clip& clip,
+                                       const LiveEditScope& scope) {
+    if (!scope.startQn) return true;
+    if (clip.timebase != ClipTimebase::musical || clip.loop ||
+        clip.sourceOffset != MusicalTime{}) return false;
+    const auto start = clip.start + note.start;
+    const auto end = start + note.length;
+    return note.length.numerator > 0 && start >= clip.start &&
+           end <= clip.start + clip.length &&
+           start >= *scope.startQn && end <= *scope.endQn;
+}
+
+[[nodiscard]] const Note* findScopedNote(const Project& project,
+                                         std::string_view patternId,
+                                         std::string_view noteId) {
+    const auto* pattern = findPattern(project, patternId);
+    if (!pattern) return nullptr;
+    const auto found = std::find_if(pattern->notes.begin(), pattern->notes.end(),
+        [&](const Note& note) { return note.id == noteId; });
+    return found == pattern->notes.end() ? nullptr : &*found;
+}
+
+[[nodiscard]] const Automation* findAutomation(const Project& project,
+                                               std::string_view automationId) {
+    const auto found = std::find_if(project.automation.begin(), project.automation.end(),
+        [&](const Automation& lane) { return lane.id == automationId; });
+    return found == project.automation.end() ? nullptr : &*found;
+}
+
+[[nodiscard]] bool automationHasPointAt(const Automation& lane,
+                                        const MusicalTime& at) {
+    return std::any_of(lane.points.begin(), lane.points.end(),
+        [&](const AutomationPoint& point) { return point.at == at; });
+}
+
+void includeLiveEditRange(std::optional<MusicalTime>& start,
+                          std::optional<MusicalTime>& end,
+                          const MusicalTime& eventStart,
+                          const MusicalTime& eventEnd) {
+    if (!start || eventStart < *start) start = eventStart;
+    if (!end || eventEnd > *end) end = eventEnd;
+}
+
+[[nodiscard]] std::optional<MusicalTime> musicalTimeFromJson(const Json& value) {
+    try {
+        if (value.is_number_integer()) return MusicalTime{value.get<std::int64_t>()};
+        if (!value.is_object() || !value.contains("numerator") ||
+            !value.contains("denominator") ||
+            !value.at("numerator").is_number_integer() ||
+            !value.at("denominator").is_number_integer()) return std::nullopt;
+        return MusicalTime{value.at("numerator").get<std::int64_t>(),
+                           value.at("denominator").get<std::int64_t>()};
+    } catch (...) {
+        return std::nullopt;
+    }
+}
+
+[[nodiscard]] std::string validateLiveEditOperations(const LiveEditScope& scope,
+                                                     const Project& before,
+                                                     const Json& operations) {
+    if (const auto error = liveEditScopeError(scope); !error.empty()) return error;
+    if (!operations.is_array() || operations.empty()) {
+        return "live-edit requires at least one typed operation";
+    }
+    for (const auto& operation : operations) {
+        if (!operation.is_object() || !operation.contains("op") ||
+            !operation.at("op").is_string()) {
+            return "live-edit operations must be typed command objects";
+        }
+        const auto kind = operation.at("op").get<std::string>();
+        if (kind == "parameter.set") {
+            if (!scope.operations.contains(LiveEditOperation::parameterSet) || scope.startQn) {
+                return "parameter.set is not granted by this live-edit scope";
+            }
+            if (!operation.contains("target") || !operation.at("target").is_string()) {
+                return "parameter.set requires a stable target address";
+            }
+            ParameterAddress target;
+            try { target = parseParameterAddress(operation.at("target").get<std::string>()); }
+            catch (...) { return "parameter.set target is malformed"; }
+            if (!deviceBelongsToTrack(before, scope.trackId, target.deviceId) ||
+                !targetMatchesScope(scope, target)) {
+                return "parameter.set target is outside the granted track/device/parameter";
+            }
+            continue;
+        }
+        if (kind == "automation.point.add" || kind == "automation.point.set" ||
+            kind == "automation.point.remove") {
+            if (!scope.operations.contains(LiveEditOperation::automationPoints)) {
+                return "automation point edits are not granted by this live-edit scope";
+            }
+            if (!operation.contains("automation_id") &&
+                !operation.contains("lane_id")) return "automation point edit requires an existing lane";
+            const auto laneId = operation.value("automation_id",
+                operation.value("lane_id", std::string{}));
+            const auto* lane = findAutomation(before, laneId);
+            if (!lane || !deviceBelongsToTrack(before, scope.trackId, lane->target.deviceId) ||
+                !targetMatchesScope(scope, lane->target)) {
+                return "automation lane target is outside the granted track/device/parameter";
+            }
+            continue;
+        }
+        if (kind == "note.create" || kind == "note.add" || kind == "note.update" ||
+            kind == "note.set" || kind == "note.remove" || kind == "note.delete") {
+            if (!scope.operations.contains(LiveEditOperation::trackNotes) ||
+                scope.deviceId || !operation.contains("pattern_id") ||
+                !operation.at("pattern_id").is_string() ||
+                !operation.contains("scope") || !operation.at("scope").is_string() ||
+                operation.at("scope") != "shared") {
+                return "only explicitly scoped shared-note operations on a unique target-track pattern are supported";
+            }
+            const auto patternId = operation.at("pattern_id").get<std::string>();
+            if (!notePatternHasSingleScopedClip(before, patternId, scope)) {
+                return "note edits cannot target reused or cross-track patterns";
+            }
+            continue;
+        }
+        return "operation is unsupported by this live-edit scope";
+    }
+    return {};
+}
+
+[[nodiscard]] Json liveEditChangeJson(const LiveEditChange& change) {
+    const auto timeJson = [](const std::optional<MusicalTime>& time) -> Json {
+        if (!time) return nullptr;
+        return {{"numerator", time->numerator}, {"denominator", time->denominator}};
+    };
+    Json operations = Json::array();
+    for (const auto operation : change.operations) {
+        switch (operation) {
+        case LiveEditOperation::parameterSet: operations.push_back("parameter.set"); break;
+        case LiveEditOperation::automationPoints: operations.push_back("automation.points"); break;
+        case LiveEditOperation::trackNotes: operations.push_back("track.notes"); break;
+        }
+    }
+    return {{"branch", change.branch}, {"track_id", change.trackId},
+            {"device_id", change.deviceId ? Json(*change.deviceId) : Json(nullptr)},
+            {"parameter_id", change.parameterId ? Json(*change.parameterId) : Json(nullptr)},
+            {"start_qn", timeJson(change.startQn)}, {"end_qn", timeJson(change.endQn)},
+            {"operations", std::move(operations)}};
+}
+[[nodiscard]] LiveEditValidationResult validateLiveEditCandidateInternal(
+    const LiveEditScope& scope, std::string_view branch,
+    const Project& before, const Project& after) {
+    const auto fail = [](std::string reason) {
+        return LiveEditValidationResult{false, std::move(reason), std::nullopt};
+    };
+    if (const auto error = liveEditScopeError(scope); !error.empty()) return fail(error);
+    if (scope.branch != branch) return fail("candidate branch differs from the granted live-edit branch");
+    if (!findTrack(before, scope.trackId) || !findTrack(after, scope.trackId)) {
+        return fail("granted target track is missing from the candidate");
+    }
+
+    const auto changes = history::diff(before, after);
+    if (changes.empty()) return fail("live-edit candidate contains no authorized changes");
+    std::set<LiveEditOperation> changedOperations;
+    std::optional<MusicalTime> actualStartQn;
+    std::optional<MusicalTime> actualEndQn;
+    for (const auto& change : changes) {
+        const auto& selector = change.selector;
+        switch (selector.entity) {
+        case history::ChangeEntity::device: {
+            if (!scope.operations.contains(LiveEditOperation::parameterSet) || scope.startQn ||
+                selector.field != "parameters" || selector.key.empty() ||
+                !deviceBelongsToTrack(before, scope.trackId, selector.id) ||
+                !deviceBelongsToTrack(after, scope.trackId, selector.id)) {
+                return fail("candidate contains an out-of-scope or structural device change");
+            }
+            const ParameterAddress target{selector.id, selector.key};
+            if (!targetMatchesScope(scope, target)) {
+                return fail("parameter change is outside the granted device/parameter");
+            }
+            changedOperations.insert(LiveEditOperation::parameterSet);
+            break;
+        }
+        case history::ChangeEntity::automation: {
+            if (!scope.operations.contains(LiveEditOperation::automationPoints) ||
+                selector.field != "points" || selector.id.empty()) {
+                return fail("candidate contains unsupported automation structure or fields");
+            }
+            const auto* oldLane = findAutomation(before, selector.id);
+            const auto* newLane = findAutomation(after, selector.id);
+            if (!oldLane || !newLane || oldLane->target != newLane->target ||
+                !deviceBelongsToTrack(before, scope.trackId, oldLane->target.deviceId) ||
+                !deviceBelongsToTrack(after, scope.trackId, newLane->target.deviceId) ||
+                !targetMatchesScope(scope, oldLane->target)) {
+                return fail("automation edit is linked to a missing or out-of-scope parameter");
+            }
+            if (scope.startQn &&
+                (!automationHasPointAt(*oldLane, *scope.startQn) ||
+                 !automationHasPointAt(*oldLane, *scope.endQn) ||
+                 !automationHasPointAt(*newLane, *scope.startQn) ||
+                 !automationHasPointAt(*newLane, *scope.endQn))) {
+                return fail("time-bounded automation requires guard points at both range boundaries");
+            }
+            const auto* point = change.after ? &*change.after :
+                                change.before ? &*change.before : nullptr;
+            if (!point || !point->is_object() || !point->contains("at")) {
+                return fail("automation point edit has no stable position");
+            }
+            const auto at = musicalTimeFromJson(point->at("at"));
+            if (!at) return fail("automation point position is malformed");
+            if (scope.startQn &&
+                (*at < *scope.startQn || *at >= *scope.endQn ||
+                 !selector.intervalStart || !selector.intervalEnd ||
+                 *selector.intervalStart < *scope.startQn ||
+                 *selector.intervalEnd > *scope.endQn)) {
+                return fail("automation point or its curve dependency escapes the granted QN range");
+            }
+            includeLiveEditRange(actualStartQn, actualEndQn,
+                selector.intervalStart.value_or(*at),
+                selector.intervalEnd.value_or(*at));
+            changedOperations.insert(LiveEditOperation::automationPoints);
+            break;
+        }
+        case history::ChangeEntity::note: {
+            static const std::set<std::string, std::less<>> permittedNoteFields{
+                "$entity", "start", "length", "pitch", "cents", "velocity",
+                "pitch_expression", "pressure_expression", "timbre_expression", "channel",
+            };
+            if (!scope.operations.contains(LiveEditOperation::trackNotes) || scope.deviceId ||
+                !permittedNoteFields.contains(selector.field) || selector.parentId.empty()) {
+                return fail("candidate contains unsupported or out-of-scope note changes");
+            }
+            const Clip* oldClip = nullptr;
+            const Clip* newClip = nullptr;
+            if (!notePatternHasSingleScopedClip(before, selector.parentId, scope, &oldClip) ||
+                !notePatternHasSingleScopedClip(after, selector.parentId, scope, &newClip) ||
+                oldClip->id != newClip->id) {
+                return fail("note edit affects a reused pattern or a clip outside the target track");
+            }
+            const auto* oldNote = findScopedNote(before, selector.parentId, selector.id);
+            const auto* newNote = findScopedNote(after, selector.parentId, selector.id);
+            if (!oldNote && !newNote) {
+                return fail("changed note is missing from both candidate snapshots");
+            }
+            if (scope.startQn &&
+                ((oldNote && !notePositionInScope(*oldNote, *oldClip, scope)) ||
+                 (newNote && !notePositionInScope(*newNote, *newClip, scope)))) {
+                return fail("note edit escapes the granted half-open QN range");
+            }
+            const auto includeNoteRange = [&](const Note* note, const Clip* clip) {
+                if (!note || clip->timebase != ClipTimebase::musical || clip->loop ||
+                    clip->sourceOffset != MusicalTime{}) return;
+                const auto start = clip->start + note->start;
+                includeLiveEditRange(actualStartQn, actualEndQn, start,
+                                     start + note->length);
+            };
+            includeNoteRange(oldNote, oldClip);
+            includeNoteRange(newNote, newClip);
+            changedOperations.insert(LiveEditOperation::trackNotes);
+            break;
+        }
+        default:
+            return fail("candidate contains unsupported structural or project changes");
+        }
+    }
+    for (const auto operation : changedOperations) {
+        if (!scope.operations.contains(operation)) {
+            return fail("candidate contains an operation not granted by this live-edit scope");
+        }
+    }
+
+    // Parameter/automation dependencies include linked modulation targets. A
+    // scoped source cannot indirectly affect an object outside the same scope.
+    const auto semanticTargets = computeSemanticallyChangedTargets(before, after, changes);
+    for (const auto& target : semanticTargets) {
+        if (!deviceBelongsToTrack(before, scope.trackId, target.deviceId) ||
+            !deviceBelongsToTrack(after, scope.trackId, target.deviceId) ||
+            !targetMatchesScope(scope, target)) {
+            return fail("linked control dependency escapes the granted track/device/parameter");
+        }
+    }
+
+    LiveEditChange result;
+    result.branch = scope.branch;
+    result.trackId = scope.trackId;
+    result.deviceId = scope.deviceId;
+    result.parameterId = scope.parameterId;
+    result.startQn = actualStartQn ? actualStartQn : scope.startQn;
+    result.endQn = actualEndQn ? actualEndQn : scope.endQn;
+    result.operations = std::move(changedOperations);
+    return {true, {}, std::move(result)};
+}
 } // namespace
+
+LiveEditValidationResult validateLiveEditCandidate(
+    const LiveEditScope& scope, std::string_view branch,
+    const Project& before, const Project& after) {
+    return validateLiveEditCandidateInternal(scope, branch, before, after);
+}
 
 std::set<ParameterAddress> Session::Impl::semanticallyChangedTargets(
     const Project& before, const Project& after) const {
@@ -1384,6 +1819,12 @@ nlohmann::json Session::Impl::dispatch(const nlohmann::json& request,
 
     Json response;
     try {
+        if (client.liveEditScope &&
+            (method == "branch" || method == "merge" || method == "rewind" ||
+             method == "undo" || method == "redo" || method == "execute")) {
+            domainFault("PERMISSION_DENIED",
+                        "this operation is unsupported while an explicit live-edit scope is active");
+        }
         if (method == "branch") {
             if (!permitted(client, Permission::createBranch)) {
                 domainFault("PERMISSION_DENIED", "client cannot create a candidate branch");
@@ -1449,6 +1890,13 @@ nlohmann::json Session::Impl::dispatch(const nlohmann::json& request,
             }
             if (!params.contains("ops") || !params.at("ops").is_array()) paramsFault("ops must be a JSON array");
             const auto before = repository->loadRevision(baseRevision);
+            if (client.liveEditScope) {
+                const auto scopeError = validateLiveEditOperations(
+                    *client.liveEditScope, before, params.at("ops"));
+                if (!scopeError.empty()) {
+                    domainFault("PERMISSION_DENIED", scopeError);
+                }
+            }
             const auto applied = applyOperations(before, params.at("ops"));
             if (!applied.ok()) {
                 Json issues = Json::array();
@@ -1464,6 +1912,16 @@ nlohmann::json Session::Impl::dispatch(const nlohmann::json& request,
                             {{"issues", std::move(issues)}});
             }
             auto candidate = *applied.candidate;
+            if (client.liveEditScope) {
+                const auto validation = validateLiveEditCandidate(
+                    *client.liveEditScope, branch, before, candidate);
+                if (!validation.allowed) {
+                    domainFault("PERMISSION_DENIED",
+                                validation.reason.empty()
+                                    ? "candidate is outside the granted live-edit scope"
+                                    : validation.reason);
+                }
+            }
             if (const auto conflict = timelineLeaseConflict(branch, before, candidate)) {
                 domainFault("HUMAN_OVERRIDE", *conflict,
                             {{"branch", branch}, {"base_revision", baseRevision}});
@@ -1477,7 +1935,9 @@ nlohmann::json Session::Impl::dispatch(const nlohmann::json& request,
                             {{"base_revision", baseRevision}});
             }
             const auto changes = history::diff(before, candidate);
-            const auto semanticTargets = computeSemanticallyChangedTargets(before, candidate, changes);
+            std::set<ParameterAddress> explicitControlTargets;
+            const auto semanticTargets = computeSemanticallyChangedTargets(
+                before, candidate, changes, &explicitControlTargets);
             std::set<ParameterAddress> generationTargets = semanticTargets;
             for (const auto& operation : params.at("ops")) {
                 if (!operation.is_object() ||
@@ -1502,10 +1962,13 @@ nlohmann::json Session::Impl::dispatch(const nlohmann::json& request,
                     return !operation.is_object() ||
                            operation.value("op", std::string{}) != "parameter.set";
                 });
-            if (!client.trustedUser && hasNonParameterOperation) {
+            if (!client.trustedUser) {
+                const auto& stageTargets = hasNonParameterOperation
+                    ? semanticTargets
+                    : explicitControlTargets;
                 for (const auto& [gestureId, gesture] : gestures) {
                     (void)gestureId;
-                    if (gesture.branch == branch && semanticTargets.contains(gesture.target)) {
+                    if (gesture.branch == branch && stageTargets.contains(gesture.target)) {
                         domainFault("HUMAN_OVERRIDE", "target is currently controlled by a human gesture",
                                     {{"target", gesture.formattedTarget},
                                      {"generation", gesture.generation}});
@@ -1626,6 +2089,9 @@ nlohmann::json Session::Impl::dispatch(const nlohmann::json& request,
             Json commitData{{"transaction_id", transactionId}, {"branch", branch},
                             {"revision", result.revisionId}, {"changes", changedJson},
                             {"affected_tracks", tracks}, {"warnings", Json::array()}};
+            if (result.liveEditChange) {
+                commitData["live_edit_change"] = liveEditChangeJson(*result.liveEditChange);
+            }
             if (mergePreview) {
                 commitData["merge"] = true;
                 commitData["base_revision"] = mergeBase;

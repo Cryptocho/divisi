@@ -382,6 +382,40 @@ bool Session::Impl::canReadRevisionFromBranch(const ClientContext& client,
 
 bool Session::Impl::canWrite(const ClientContext& client, std::string_view branch) const {
     if (revokedClients.contains(client.clientId)) return false;
+    if (client.liveEditScope) {
+        const auto& scope = *client.liveEditScope;
+        if (scope.branch.empty() || scope.trackId.empty() ||
+            scope.trackId.find('/') != std::string::npos ||
+            scope.branch != branch || scope.operations.empty() ||
+            scope.deviceId.has_value() != scope.parameterId.has_value() ||
+            scope.startQn.has_value() != scope.endQn.has_value() ||
+            (scope.deviceId &&
+             (scope.deviceId->empty() || scope.parameterId->empty() ||
+              scope.deviceId->find('/') != std::string::npos ||
+              scope.parameterId->find('/') != std::string::npos)) ||
+            (scope.startQn &&
+             (scope.startQn->denominator <= 0 || scope.endQn->denominator <= 0 ||
+              scope.startQn->numerator < 0 || scope.endQn->numerator < 0 ||
+              *scope.startQn >= *scope.endQn))) return false;
+        for (const auto operation : scope.operations) {
+            switch (operation) {
+            case LiveEditOperation::parameterSet:
+            case LiveEditOperation::automationPoints:
+            case LiveEditOperation::trackNotes:
+                break;
+            default:
+                return false;
+            }
+        }
+        if (branch == "main") {
+            return client.permissions.contains(Permission::writeMain) &&
+                   !client.permissions.contains(Permission::writeBranch) &&
+                   scope.mainWriteOptIn && scope.confirmedMainWrite;
+        }
+        return client.permissions.contains(Permission::writeBranch) &&
+               !client.permissions.contains(Permission::writeMain) &&
+               !scope.mainWriteOptIn && !scope.confirmedMainWrite;
+    }
     if (client.trustedUser) return true;
     if (branch == "main") {
         return client.permissions.contains(Permission::writeMain) &&
@@ -632,6 +666,21 @@ SessionResult Session::Impl::commitCandidate(const ClientContext& client,
     if (!canWrite(client, branch) && !(allowMerge && canMerge(client, branch))) {
         return failure("PERMISSION_DENIED", "client cannot write or merge into this branch");
     }
+    std::optional<LiveEditChange> scopedChange;
+    if (client.liveEditScope) {
+        if (allowMerge) {
+            return failure("PERMISSION_DENIED", "live-edit scopes cannot commit merge candidates");
+        }
+        const auto validation = validateLiveEditCandidate(
+            *client.liveEditScope, branch, before, candidate);
+        if (!validation.allowed || !validation.change) {
+            return failure("PERMISSION_DENIED",
+                           validation.reason.empty()
+                               ? "candidate is outside the granted live-edit scope"
+                               : validation.reason);
+        }
+        scopedChange = validation.change;
+    }
     const auto head = repository->head(branch);
     if (head.headRevision != expectedHead) {
         auto result = failure("STALE_REVISION", "branch head changed before commit");
@@ -732,6 +781,7 @@ SessionResult Session::Impl::commitCandidate(const ClientContext& client,
     result.branch = std::string(branch);
     result.revisionId = committed.id;
     result.transactionId = newId("commit");
+    result.liveEditChange = std::move(scopedChange);
     return result;
 }
 

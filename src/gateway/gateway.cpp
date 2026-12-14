@@ -534,6 +534,102 @@ ClientContext defaultClient(std::string clientId) {
     context.readableBranches.insert("main");
     return context;
 }
+std::string_view liveEditOperationName(LiveEditOperation operation) {
+    switch (operation) {
+    case LiveEditOperation::parameterSet: return "parameter.set";
+    case LiveEditOperation::automationPoints: return "automation.points";
+    case LiveEditOperation::trackNotes: return "track.notes";
+    }
+    return {};
+}
+
+Json liveEditScopeJson(const LiveEditScope& scope) {
+    Json operations = Json::array();
+    for (const auto operation : scope.operations) {
+        operations.push_back(std::string(liveEditOperationName(operation)));
+    }
+    const auto timeJson = [](const std::optional<MusicalTime>& time) -> Json {
+        if (!time) return nullptr;
+        return {{"numerator", time->numerator}, {"denominator", time->denominator}};
+    };
+    return {{"branch", scope.branch}, {"track_id", scope.trackId},
+            {"device_id", scope.deviceId ? Json(*scope.deviceId) : Json(nullptr)},
+            {"parameter_id", scope.parameterId ? Json(*scope.parameterId) : Json(nullptr)},
+            {"start_qn", timeJson(scope.startQn)}, {"end_qn", timeJson(scope.endQn)},
+            {"operations", std::move(operations)}};
+}
+
+std::optional<MusicalTime> gatewayTimeFromJson(const Json& value) {
+    try {
+        if (value.is_number_integer()) return MusicalTime{value.get<std::int64_t>()};
+        if (!value.is_object() || !value.contains("numerator") ||
+            !value.contains("denominator") ||
+            !value.at("numerator").is_number_integer() ||
+            !value.at("denominator").is_number_integer()) return std::nullopt;
+        return MusicalTime{value.at("numerator").get<std::int64_t>(),
+                           value.at("denominator").get<std::int64_t>()};
+    } catch (...) {
+        return std::nullopt;
+    }
+}
+
+std::optional<LiveEditChange> parseLiveEditChange(const Json& value,
+                                                   const LiveEditScope& scope) {
+    if (!value.is_object() || !value.contains("branch") ||
+        !value.at("branch").is_string() || value.at("branch") != scope.branch ||
+        !value.contains("track_id") || !value.at("track_id").is_string() ||
+        value.at("track_id") != scope.trackId ||
+        !value.contains("operations") || !value.at("operations").is_array() ||
+        value.at("operations").empty()) return std::nullopt;
+    const auto optionalId = [&](std::string_view key) -> std::optional<std::string> {
+        const auto found = value.find(std::string(key));
+        if (found == value.end() || found->is_null()) return std::nullopt;
+        if (!found->is_string()) throw std::invalid_argument("invalid live-edit activity id");
+        return found->get<std::string>();
+    };
+    LiveEditChange change;
+    change.branch = scope.branch;
+    change.trackId = scope.trackId;
+    try {
+        change.deviceId = optionalId("device_id");
+        change.parameterId = optionalId("parameter_id");
+    } catch (...) {
+        return std::nullopt;
+    }
+    if (change.deviceId != scope.deviceId || change.parameterId != scope.parameterId) {
+        return std::nullopt;
+    }
+    for (const auto& item : value.at("operations")) {
+        if (!item.is_string()) return std::nullopt;
+        const auto label = item.get<std::string>();
+        std::optional<LiveEditOperation> operation;
+        if (label == "parameter.set") operation = LiveEditOperation::parameterSet;
+        else if (label == "automation.points") operation = LiveEditOperation::automationPoints;
+        else if (label == "track.notes") operation = LiveEditOperation::trackNotes;
+        if (!operation || !scope.operations.contains(*operation) ||
+            !change.operations.insert(*operation).second) return std::nullopt;
+    }
+    const auto readTime = [&](std::string_view key, std::optional<MusicalTime>& target) {
+        const auto found = value.find(std::string(key));
+        if (found == value.end() || found->is_null()) {
+            target.reset();
+            return true;
+        }
+        target = gatewayTimeFromJson(*found);
+        return target.has_value();
+    };
+    if (!readTime("start_qn", change.startQn) || !readTime("end_qn", change.endQn) ||
+        change.startQn.has_value() != change.endQn.has_value()) return std::nullopt;
+    if (scope.startQn && (!change.startQn || !change.endQn)) return std::nullopt;
+    if (change.startQn &&
+        (change.startQn->numerator < 0 || change.endQn->numerator < 0 ||
+         *change.startQn > *change.endQn ||
+         (scope.startQn &&
+          (*change.startQn < *scope.startQn || *change.endQn > *scope.endQn)))) {
+        return std::nullopt;
+    }
+    return change;
+}
 GatewayScope clampAnonymousScope(GatewayScope scope) {
     scope.permissions.erase(Permission::writeMain);
     scope.permissions.erase(Permission::merge);
@@ -546,6 +642,7 @@ GatewayScope clampAnonymousScope(GatewayScope scope) {
     scope.sharedMonitor = false;
     scope.jobAuthority.reset();
     scope.jobRevocation.reset();
+    scope.liveEditScope.reset();
     scope.media = GatewayCapabilities{false, false, true, false, false};
     return scope;
 }
@@ -560,6 +657,7 @@ ClientContext defaultScopedClient(std::string clientId, const GatewayScope& scop
     context.readableBranches = scope.readableBranches;
     context.writableBranches = scope.writableBranches;
     context.mergeTargets.clear();
+    context.liveEditScope = scope.liveEditScope;
     context.jobAuthority.reset();
     return context;
 }
@@ -589,9 +687,12 @@ Json scopeJson(const ClientContext& client) {
     for (const auto& branch : client.readableBranches) readable.push_back(branch);
     for (const auto& branch : client.writableBranches) writable.push_back(branch);
     for (const auto& branch : client.mergeTargets) mergeTargets.push_back(branch);
+    Json liveEdit = nullptr;
+    if (client.liveEditScope) liveEdit = liveEditScopeJson(*client.liveEditScope);
     return {{"trusted_user", client.trustedUser}, {"permissions", std::move(permissions)},
             {"readable_branches", std::move(readable)},
             {"writable_branches", std::move(writable)}, {"merge_targets", std::move(mergeTargets)},
+            {"live_edit_scope", std::move(liveEdit)},
             {"shared_monitor", client.sharedMonitor},
             {"audio_media_allowed", client.audioMediaAllowed},
             {"image_media_allowed", client.imageMediaAllowed},
@@ -614,6 +715,7 @@ bool canRender(const ClientContext& client, const GatewayOptions& options) {
 }
 
 bool canExecute(const ClientContext& client, const GatewayOptions& options) {
+    if (client.liveEditScope) return false;
     const bool mainWritable = hasPermission(client, Permission::writeMain) &&
         (client.writableBranches.empty() || client.writableBranches.contains("main"));
     const bool explicitBranchWritable = hasPermission(client, Permission::writeBranch) &&
@@ -631,9 +733,13 @@ Json enabledMethods(const ClientContext& client, const GatewayCapabilities& capa
         (hasPermission(client, Permission::readProject) ||
          hasPermission(client, Permission::writeBranch) ||
          hasPermission(client, Permission::writeMain));
-    const bool canWrite = hasPermission(client, Permission::writeBranch) ||
-                          hasPermission(client, Permission::writeMain) ||
-                          hasPermission(client, Permission::createBranch);
+    const bool scopedLiveEdit = static_cast<bool>(client.liveEditScope);
+    const bool canWrite = scopedLiveEdit
+        ? (hasPermission(client, Permission::writeBranch) ||
+           hasPermission(client, Permission::writeMain))
+        : (hasPermission(client, Permission::writeBranch) ||
+           hasPermission(client, Permission::writeMain) ||
+           hasPermission(client, Permission::createBranch));
     const bool canObserve = hasPermission(client, Permission::observe) && options.observationsAvailable;
     const bool render = canRender(client, options);
     const bool execute = canExecute(client, options);
@@ -642,11 +748,11 @@ Json enabledMethods(const ClientContext& client, const GatewayCapabilities& capa
     const auto add = [&](std::string_view method, bool allowed) {
         if (allowed) methods.push_back(std::string(method));
     };
-    add("branch", hasPermission(client, Permission::createBranch));
+    add("branch", !scopedLiveEdit && hasPermission(client, Permission::createBranch));
     add("edit", canWrite);
     add("commit", canWrite);
-    add("merge", hasPermission(client, Permission::merge) && !client.mergeTargets.empty());
-    add("rewind", hasPermission(client, Permission::createBranch) &&
+    add("merge", !scopedLiveEdit && hasPermission(client, Permission::merge) && !client.mergeTargets.empty());
+    add("rewind", !scopedLiveEdit && hasPermission(client, Permission::createBranch) &&
                   hasPermission(client, Permission::rewind));
     add("history", canRead);
     add("inspect", canRead);
@@ -654,8 +760,8 @@ Json enabledMethods(const ClientContext& client, const GatewayCapabilities& capa
     add("branches", canRead);
     add("diff", canRead);
     add("discard", canWrite);
-    add("undo", canWrite);
-    add("redo", canWrite);
+    add("undo", !scopedLiveEdit && canWrite);
+    add("redo", !scopedLiveEdit && canWrite);
     add("listen", canObserve);
     add("observe", canObserve);
     add("analyze", canObserve && options.analyzeAvailable);
@@ -702,6 +808,70 @@ void validateIdentity(std::string_view identity) {
     }
 }
 
+void validateLiveEditGrant(const GatewayScope& grant) {
+    if (!grant.liveEditScope) return;
+    const auto& scope = *grant.liveEditScope;
+    if (scope.branch.empty() || scope.trackId.empty() ||
+        !grant.readableBranches.contains(scope.branch)) {
+        throw std::invalid_argument("live-edit scope requires a readable exact branch and target track");
+    }
+    validateIdentity(scope.branch);
+    validateIdentity(scope.trackId);
+    if (scope.trackId.find('/') != std::string::npos ||
+        (scope.deviceId && scope.parameterId &&
+         (scope.deviceId->find('/') != std::string::npos ||
+          scope.parameterId->find('/') != std::string::npos))) {
+        throw std::invalid_argument("live-edit target IDs must be slash-free stable identifiers");
+    }
+    if (scope.deviceId.has_value() != scope.parameterId.has_value() ||
+        (scope.deviceId && (scope.deviceId->empty() || scope.parameterId->empty()))) {
+        throw std::invalid_argument("live-edit device and parameter constraints must be supplied together");
+    }
+    if (scope.deviceId) {
+        validateIdentity(*scope.deviceId);
+        validateIdentity(*scope.parameterId);
+    }
+    if (scope.startQn.has_value() != scope.endQn.has_value() ||
+        (scope.startQn &&
+         (scope.startQn->denominator <= 0 || scope.endQn->denominator <= 0 ||
+          scope.startQn->numerator < 0 || scope.endQn->numerator < 0 ||
+          *scope.startQn >= *scope.endQn))) {
+        throw std::invalid_argument("live-edit QN range must be a valid half-open [start,end) interval");
+    }
+    if (scope.operations.empty()) {
+        throw std::invalid_argument("live-edit scope requires at least one typed operation");
+    }
+    for (const auto operation : scope.operations) {
+        if (operation != LiveEditOperation::parameterSet &&
+            operation != LiveEditOperation::automationPoints &&
+            operation != LiveEditOperation::trackNotes) {
+            throw std::invalid_argument("live-edit scope contains an unsupported operation");
+        }
+    }
+    if ((scope.startQn && scope.operations.contains(LiveEditOperation::parameterSet)) ||
+        (scope.deviceId && scope.operations.contains(LiveEditOperation::trackNotes))) {
+        throw std::invalid_argument("live-edit constraints conflict with a timeless or untargeted operation");
+    }
+    if (!grant.writableBranches.empty() || !grant.mergeTargets.empty() ||
+        grant.permissions.contains(Permission::createBranch) ||
+        grant.permissions.contains(Permission::merge) ||
+        grant.permissions.contains(Permission::rewind) ||
+        grant.permissions.contains(Permission::execute) ||
+        grant.permissions.contains(Permission::importAssets)) {
+        throw std::invalid_argument("live-edit grants cannot include broad branch, merge, script, rewind, or asset write authority");
+    }
+    if (scope.branch == "main") {
+        if (!grant.permissions.contains(Permission::writeMain) ||
+            grant.permissions.contains(Permission::writeBranch) ||
+            !scope.mainWriteOptIn || !scope.confirmedMainWrite) {
+            throw std::invalid_argument("main live-edit grants require writeMain, an explicit opt-in, and independent confirmation");
+        }
+    } else if (!grant.permissions.contains(Permission::writeBranch) ||
+               grant.permissions.contains(Permission::writeMain) ||
+               scope.mainWriteOptIn || scope.confirmedMainWrite) {
+        throw std::invalid_argument("non-main live-edit grants require only writeBranch and no main-write confirmation");
+    }
+}
 } // namespace
 
 struct LocalGateway::Impl {
@@ -1102,6 +1272,16 @@ struct LocalGateway::Impl {
             branch.size() <= maxIdentityBytes && revision.size() <= maxIdentityBytes) {
             event.branch = std::move(branch);
             event.revision = std::move(revision);
+        }
+        if (event.method == "commit" && event.success && event.hostGrant && connection &&
+            connection->client.liveEditScope && response.contains("result") &&
+            response["result"].is_object() &&
+            response["result"].value("branch", std::string{}) ==
+                connection->client.liveEditScope->branch &&
+            event.branch == connection->client.liveEditScope->branch &&
+            response["result"].contains("live_edit_change")) {
+            event.liveEditChange = parseLiveEditChange(
+                response["result"]["live_edit_change"], *connection->client.liveEditScope);
         }
         return event;
     }
@@ -2056,6 +2236,10 @@ struct LocalGateway::Impl {
 
     GatewayGrant issueGrant(std::string identity, GatewayScope scope) {
         validateIdentity(identity);
+        if (scope.liveEditScope) {
+            scope.liveEditScope = std::make_shared<const LiveEditScope>(*scope.liveEditScope);
+            validateLiveEditGrant(scope);
+        }
         for (const auto& branch : scope.readableBranches) validateIdentity(branch);
         for (const auto& branch : scope.writableBranches) {
             validateIdentity(branch);
@@ -2107,6 +2291,7 @@ struct LocalGateway::Impl {
         context.writableBranches = scope.writableBranches;
         context.mergeTargets = scope.mergeTargets;
         context.jobAuthority = scope.jobAuthority;
+        context.liveEditScope = scope.liveEditScope;
         const auto uid = options.allowedPeerUid.value_or(::getuid());
         {
             std::lock_guard lock(connectionsMutex);

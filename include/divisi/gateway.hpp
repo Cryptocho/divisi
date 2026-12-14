@@ -43,6 +43,8 @@ struct GatewayScope {
     std::shared_ptr<const JobAuthority> jobAuthority;
     /// The grant owner retains this same revocation handle and calls revoke().
     std::shared_ptr<JobRevocation> jobRevocation;
+    /// Trusted-host live-edit scope; never accepted in RPC handshake parameters.
+    std::shared_ptr<const LiveEditScope> liveEditScope;
     bool sharedMonitor{false};
 };
 
@@ -102,6 +104,8 @@ struct GatewayActivityEvent {
     std::string branch;
     std::string revision;
     std::optional<GatewayFocusRecord> focus;
+    /// Present only for Session-validated committed edits under a host live scope.
+    std::optional<LiveEditChange> liveEditChange;
     GatewayModalityActivity modalityActivity;
 };
 

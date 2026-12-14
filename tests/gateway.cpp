@@ -976,6 +976,7 @@ TEST_CASE("host-selected anonymous default scope is clamped and cannot mutate ma
         .media = {true, true, true, true, true},
         .jobAuthority = {},
         .jobRevocation = {},
+        .liveEditScope = {},
         .sharedMonitor = true,
     };
     gatewayOptions.capabilities.inlineMedia = true;

@@ -41,6 +41,48 @@ struct ObservationAccessError {
     std::string message;
 };
 
+/// Typed live edits granted by trusted host code. RPC params can never create
+/// or widen this immutable scope.
+enum class LiveEditOperation : std::uint8_t {
+    parameterSet,
+    automationPoints,
+    trackNotes,
+};
+
+struct LiveEditScope {
+    std::string branch;
+    std::string trackId;
+    std::optional<std::string> deviceId;
+    std::optional<std::string> parameterId;
+    std::optional<MusicalTime> startQn;
+    std::optional<MusicalTime> endQn;
+    std::set<LiveEditOperation> operations;
+    bool mainWriteOptIn{false};
+    bool confirmedMainWrite{false};
+};
+
+/// Host-validated description of a committed scoped change, safe for UI activity.
+struct LiveEditChange {
+    std::string branch;
+    std::string trackId;
+    std::optional<std::string> deviceId;
+    std::optional<std::string> parameterId;
+    std::optional<MusicalTime> startQn;
+    std::optional<MusicalTime> endQn;
+    std::set<LiveEditOperation> operations;
+};
+
+struct LiveEditValidationResult {
+    bool allowed{false};
+    std::string reason;
+    std::optional<LiveEditChange> change;
+};
+
+/// Checks the full project delta, including semantic dependencies.
+[[nodiscard]] LiveEditValidationResult validateLiveEditCandidate(
+    const LiveEditScope& scope, std::string_view branch,
+    const Project& before, const Project& after);
+
 /// Supplied by an in-process caller or trusted transport adapter; Session never
 /// authenticates a socket itself. Untrusted clients must receive explicit scope.
 struct ClientContext {
@@ -56,6 +98,7 @@ struct ClientContext {
     std::set<std::string, std::less<>> writableBranches;
     std::set<std::string, std::less<>> mergeTargets;
     std::shared_ptr<const JobAuthority> jobAuthority;
+    std::shared_ptr<const LiveEditScope> liveEditScope;
 
     [[nodiscard]] static ClientContext trustedStudio();
 };
@@ -186,6 +229,7 @@ struct SessionResult {
     std::vector<std::string> assetIds;
     std::vector<std::string> padIds;
     std::optional<std::size_t> assetIndex;
+    std::optional<LiveEditChange> liveEditChange;
 };
 
 /// A timed value captured by an explicitly armed parameter gesture. Positions

@@ -136,7 +136,10 @@ enum class PerformanceEventKind : std::uint8_t {
     noteOff,
     sustain,
     allNotesOff,
+    controlChange,
+    pitchBend,
 };
+
 
 /// A sample-offset event for one render block. `token` is a caller-assigned
 /// identity in [1,2^63), paired unchanged across note-on/off; Engine sets the
@@ -153,7 +156,10 @@ struct PerformanceEvent {
     std::uint8_t pitch{};   // MIDI key, 0..127
     float velocity{};
     float controlValue{};
+    std::uint8_t controller{}; // 7-bit MIDI CC number; zero for pitch bend
+    std::uint16_t value{}; // 7-bit CC value or raw 14-bit pitch bend
 };
+
 
 /// One fully expanded Pattern/Clip note, including clipped repetitions.
 struct ScheduledNote {
@@ -172,12 +178,25 @@ struct ScheduledNote {
     double cents{};
     double velocity{};
 };
+/// One fully expanded Pattern/Clip channel control, ordered by frame then source
+/// point order. `value` is 7-bit for CC or unsigned 14-bit for pitch bend.
+struct ScheduledMidiControl {
+    std::string trackId;
+    std::uint64_t frame{};
+    long double quarter{};
+    MidiControlKind kind{MidiControlKind::controlChange};
+    std::uint8_t channel{};
+    std::uint8_t controller{}; // zero for pitch bend
+    std::uint16_t value{};
+};
+
 
 /// Non-owning compiled schedule view; all spans remain valid for Engine lifetime.
 struct EngineScheduleView {
     std::span<const ScheduledNote> notes{};
     std::span<const TempoPoint> tempoMap{};
     std::span<const TimeSignaturePoint> timeSignatures{};
+    std::span<const ScheduledMidiControl> midiControls{};
 };
 /// Immutable, value-owned topology/configuration snapshot for control-thread
 /// compatibility planning. It contains no PCM pointers or mutable voice state.
@@ -264,7 +283,7 @@ public:
     [[nodiscard]] std::uint64_t frame_at(const MusicalTime& time) const;
     /// Resolve stable track ID to an instance-local handle off the audio callback.
     [[nodiscard]] TrackHandle find_track(std::string_view trackId) const noexcept;
-    /// Release only high-bit live-performance voices and sustain on this track.
+    /// Release high-bit live-performance voices, sustain, and channel controls on this track.
     /// Call at a graph-adoption boundary; does not render or advance either clock.
     [[nodiscard]] bool release_live_performance_for_track(TrackHandle track) noexcept;
     /// True at a quiescent block boundary for held/sustained live input or any

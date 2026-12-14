@@ -174,6 +174,7 @@ if(BUILD_TESTING)
         tests/kit.cpp
         tests/effects.cpp
         tests/engine.cpp
+        tests/r2_midirender.cpp
         tests/demo.cpp
         tests/media.cpp
         tests/pipewire.cpp

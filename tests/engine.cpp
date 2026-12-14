@@ -1,4 +1,5 @@
 #include <divisi/engine.hpp>
+#include <divisi/synth.hpp>
 
 #include <doctest/doctest.h>
 #include <nlohmann/json.hpp>
@@ -3119,4 +3120,249 @@ TEST_CASE("Engine graph lifecycle snapshot counts failed builds, checkpoints, mo
     CHECK(concurrentAfter.liveGraphs == concurrentBefore.liveGraphs);
     CHECK(concurrentAfter.totalCreated - concurrentBefore.totalCreated ==
           concurrentAfter.totalDestroyed - concurrentBefore.totalDestroyed);
+}
+
+TEST_CASE("Engine reports isolated synth, sampler and routed drum faults once") {
+    constexpr std::uint32_t sampleRate = 48'000;
+    constexpr float largestFinite = std::numeric_limits<float>::max();
+    std::array<Stereo, 8> wavetable{};
+    wavetable.fill({largestFinite, largestFinite});
+    std::vector<Stereo> pcm(32, Stereo{largestFinite, largestFinite});
+
+    Project project = makeSynthProject(
+        120.0, {makeNote("fault.note", MusicalTime{0, 1}, MusicalTime{4, 1}, 60)});
+    project.assets.push_back({"fault.wavetable", "fault-wave-hash", "audio/wav",
+                              "memory:fault.wavetable", sampleRate, 2, wavetable.size(), {}});
+    project.assets.push_back({"fault.pcm", "fault-pcm-hash", "audio/wav",
+                              "memory:fault.pcm", sampleRate, 2, pcm.size(), {}});
+    const std::array<AudioAssetView, 2> assetViews{{
+        {"fault.wavetable", wavetable.data(), wavetable.size(), sampleRate},
+        {"fault.pcm", pcm.data(), pcm.size(), sampleRate},
+    }};
+
+    Track laneBus;
+    laneBus.id = "fault.lane.bus";
+    laneBus.name = "Fault lane bus";
+    laneBus.kind = TrackKind::bus;
+    laneBus.order = 2;
+    laneBus.outputId = "test.master";
+    project.tracks.push_back(laneBus);
+
+    Track cleanTrack;
+    cleanTrack.id = "fault.clean.track";
+    cleanTrack.name = "Unaffected source";
+    cleanTrack.kind = TrackKind::instrument;
+    cleanTrack.order = 1;
+    cleanTrack.outputId = "test.master";
+    cleanTrack.deviceIds = {"fault.clean.synth"};
+    project.tracks.push_back(cleanTrack);
+
+    const auto makeFaultPad = [&pcm](std::string id, std::string outputTrackId = {}) {
+        Device device;
+        device.id = std::move(id);
+        device.kind = device.id == "fault.drums" ? "drums" : "sampler";
+        device.assetIds = {"fault.pcm"};
+        SamplePad pad;
+        pad.id = device.id + ".pad";
+        pad.key = 60;
+        pad.assetId = "fault.pcm";
+        pad.endFrame = pcm.size();
+        pad.gain = 4.0; // finite control; max-finite PCM overflows in the audio path
+        pad.outputTrackId = std::move(outputTrackId);
+        device.pads.push_back(std::move(pad));
+        return device;
+    };
+    project.devices.push_back(makeFaultPad("fault.sampler"));
+    project.devices.push_back(makeFaultPad("fault.drums", "fault.lane.bus"));
+    project.devices.push_back(makeSynth("fault.clean.synth", 67890));
+
+    Track* instrumentTrack = nullptr;
+    for (Track& track : project.tracks)
+        if (track.id == "test.voice") instrumentTrack = &track;
+    REQUIRE(instrumentTrack != nullptr);
+    instrumentTrack->deviceIds.push_back("fault.sampler");
+    instrumentTrack->deviceIds.push_back("fault.drums");
+
+    Device* synth = findDevice(project, "test.synth");
+    REQUIRE(synth != nullptr);
+    synth->parameters["waveform"] = 5.0;
+    synth->parameters["osc1_level"] = 2.0; // finite control
+    synth->assetIds = {"fault.wavetable"};
+    Clip cleanClip;
+    cleanClip.id = "fault.clean.clip";
+    cleanClip.trackId = "fault.clean.track";
+    cleanClip.start = MusicalTime{0, 1};
+    cleanClip.length = MusicalTime{4, 1};
+    cleanClip.patternId = "fault.clean.pattern";
+    Pattern cleanPattern;
+    cleanPattern.id = "fault.clean.pattern";
+    cleanPattern.loopDuration = MusicalTime{4, 1};
+    cleanPattern.notes = {makeNote("fault.clean.note", MusicalTime{0, 1},
+                                   MusicalTime{4, 1}, 64)};
+    project.patterns.push_back(std::move(cleanPattern));
+    project.clips.push_back(cleanClip);
+
+    EngineCompileOptions options;
+    options.assets = assetViews;
+    EngineConfig config;
+    config.maxFrames = 64;
+    config.faultEventCapacity = 8;
+    std::string error;
+    auto engine = Engine::compile(project, config, options, &error);
+    REQUIRE_MESSAGE(engine != nullptr, error);
+    const auto output = render(*engine, config.maxFrames, config.maxFrames);
+    CHECK(std::any_of(output.begin(), output.end(), [](Stereo sample) {
+        return std::abs(sample.l) > 0.0F;
+    }));
+    CHECK(std::any_of(output.begin(), output.end(), [](Stereo sample) {
+        return std::abs(sample.r) > 0.0F;
+    }));
+    auto repeated = Engine::compile(project, config, options, &error);
+    REQUIRE_MESSAGE(repeated != nullptr, error);
+    const auto repeatedOutput = render(*repeated, config.maxFrames, config.maxFrames);
+    CHECK(std::equal(output.begin(), output.end(), repeatedOutput.begin(),
+                     [](Stereo left, Stereo right) {
+                         return left.l == right.l && left.r == right.r;
+                     }));
+
+    std::array<bool, 3> seen{};
+    bool cleanSourceReported = false;
+    std::size_t faultCount = 0;
+    EngineFault fault;
+    while (engine->consume_fault(fault)) {
+        ++faultCount;
+        CHECK(fault.device);
+        CHECK(fault.code == 2U); // non_finite_output
+        const std::string_view id = engine->device_id(fault.device);
+        if (id == "test.synth") seen[0] = true;
+        else if (id == "fault.sampler") seen[1] = true;
+        else if (id == "fault.drums") seen[2] = true;
+        else if (id == "fault.clean.synth") cleanSourceReported = true;
+    }
+    CHECK(faultCount == 3U);
+    CHECK(seen[0]);
+    CHECK(seen[1]);
+    CHECK(seen[2]);
+    CHECK(engine->dropped_faults() == 0U);
+    CHECK_FALSE(cleanSourceReported);
+
+    config.faultEventCapacity = 1;
+    auto bounded = Engine::compile(project, config, options, &error);
+    REQUIRE_MESSAGE(bounded != nullptr, error);
+    (void)render(*bounded, 1, config.maxFrames);
+    CHECK(bounded->dropped_faults() == 2U);
+    CHECK(bounded->consume_fault(fault));
+    CHECK_FALSE(bounded->consume_fault(fault));
+    (void)render(*bounded, config.maxFrames, config.maxFrames);
+    CHECK(bounded->dropped_faults() == 2U);
+    CHECK_FALSE(bounded->consume_fault(fault));
+}
+
+TEST_CASE("Synth mono faults remove only the failed held note and are not copied") {
+    constexpr double sampleRate = 48'000.0;
+    constexpr float largestFinite = std::numeric_limits<float>::max();
+    constexpr NoteToken priorToken = 0x101U;
+    constexpr NoteToken badToken = 0x102U;
+    constexpr NoteToken laterToken = 0x103U;
+
+    Synthesizer synth{SynthConfig{sampleRate, 16, 777}};
+    SynthParameters parameters = synth.parameters();
+    parameters.playMode = SynthPlayMode::mono;
+    parameters.waveform = SynthWaveform::wavetable;
+    parameters.oscillator1PhaseRandom = false;
+    parameters.oscillator1PhaseStart = 0.0F;
+    parameters.oscillator1PhaseRetrigger = true;
+    parameters.unison = 1;
+    parameters.oscillator2Unison = 1;
+    parameters.oscillator2Level = 0.0F;
+    parameters.subEnabled = false;
+    parameters.subLevel = 0.0F;
+    parameters.attackMs = 0.0F;
+    parameters.releaseMs = 0.0F;
+    parameters.envelope2ReleaseMs = 0.0F;
+    synth.setParameters(parameters);
+
+    std::array<float, 8> wavetable{};
+    wavetable[0] = largestFinite;
+    wavetable[1] = -largestFinite;
+    const SynthWavetableLevel level{
+        std::span<const float>(wavetable.data(), wavetable.size()), 4};
+    const SynthWavetableView view{std::span<const SynthWavetableLevel>(&level, 1)};
+    REQUIRE(synth.bind_wavetable(0, view));
+
+    synth.noteOnWithSeed(0, priorToken, 48, 1.0F, 11);
+    synth.noteOnWithSeed(0, badToken, 60, 1.0F, 12);
+    const Stereo isolated = synth.renderSample();
+    CHECK(isolated.l == 0.0F);
+    CHECK(isolated.r == 0.0F);
+    CHECK(synth.inspect().nonFiniteOutputSeen);
+    CHECK(synth.inspect().faulted);
+    CHECK(synth.inspect().activeVoices == 1U);
+    CHECK(synth.inspectVoice(0).token == priorToken);
+
+    Synthesizer copied{SynthConfig{sampleRate, 16, 777}};
+    copied.copy_state_from(synth);
+    CHECK(copied.consume_fault_code() == EffectFaultCode::none);
+    CHECK(synth.consume_fault_code() == EffectFaultCode::non_finite_output);
+    CHECK(synth.consume_fault_code() == EffectFaultCode::none);
+
+    parameters.waveform = SynthWaveform::sine;
+    synth.setParameters(parameters);
+    const Stereo resumed = synth.renderSample();
+    CHECK(std::isfinite(resumed.l));
+    CHECK(std::isfinite(resumed.r));
+    synth.noteOff(priorToken, 0);
+    CHECK(synth.inspect().activeVoices == 0U);
+
+    synth.noteOnWithSeed(0, laterToken, 72, 1.0F, 13);
+    synth.noteOff(laterToken, 0);
+    CHECK(synth.inspect().activeVoices == 0U);
+    CHECK(synth.consume_fault_code() == EffectFaultCode::none);
+}
+
+TEST_CASE("Engine rejects faulted private restart-from-pre-roll checkpoints") {
+    constexpr std::uint32_t sampleRate = 48'000;
+    constexpr float largestFinite = std::numeric_limits<float>::max();
+    std::vector<Stereo> pcm(32, Stereo{largestFinite, largestFinite});
+    Project project = makeSynthProject(
+        120.0, {makeNote("preRoll.note", MusicalTime{0, 1}, MusicalTime{4, 1}, 60)});
+    project.assets.push_back({"preRoll.fault.pcm", "preRoll-fault-hash", "audio/wav",
+                              "memory:preRoll.fault.pcm", sampleRate, 2, pcm.size(), {}});
+    const AudioAssetView asset{
+        "preRoll.fault.pcm", pcm.data(), pcm.size(), sampleRate};
+    Device sampler;
+    sampler.id = "preRoll.fault.sampler";
+    sampler.kind = "sampler";
+    sampler.assetIds = {"preRoll.fault.pcm"};
+    SamplePad pad;
+    pad.id = "preRoll.fault.pad";
+    pad.key = 60;
+    pad.assetId = "preRoll.fault.pcm";
+    pad.endFrame = pcm.size();
+    pad.gain = 4.0;
+    sampler.pads.push_back(pad);
+    project.devices.push_back(std::move(sampler));
+    project.tracks[1].deviceIds.push_back("preRoll.fault.sampler");
+
+    EngineCompileOptions options;
+    options.assets = std::span<const AudioAssetView>(&asset, 1);
+    EngineConfig config;
+    config.maxFrames = 64;
+    config.faultEventCapacity = 1;
+    std::string error;
+    auto engine = Engine::compile(project, config, options, &error);
+    REQUIRE_MESSAGE(engine != nullptr, error);
+
+    // No main-graph render occurred; only the private checkpoint pre-roll sees the fault.
+    CHECK_FALSE(engine->set_loop({16, 32, LoopMode::restartFromPreRoll}));
+    EngineFault fault;
+    CHECK_FALSE(engine->consume_fault(fault));
+    CHECK(engine->dropped_faults() == 0U);
+
+    config.faultEventCapacity = 0;
+    auto overflowing = Engine::compile(project, config, options, &error);
+    REQUIRE_MESSAGE(overflowing != nullptr, error);
+    CHECK_FALSE(overflowing->set_loop({16, 32, LoopMode::restartFromPreRoll}));
+    CHECK_FALSE(overflowing->consume_fault(fault));
+    CHECK(overflowing->dropped_faults() == 0U);
 }

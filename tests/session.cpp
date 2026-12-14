@@ -37,8 +37,13 @@ struct RecordingLiveSink final : divisi::LiveSink {
     std::vector<std::string> masterTrackIds;
     std::vector<std::vector<std::pair<std::string, std::uint32_t>>> deviceAlgorithmVersions;
     bool acceptPublications{true};
+    std::size_t publicationCount{};
+    std::size_t publicationCountAtGestureBegin{};
+    std::size_t gestureEndCount{};
+    bool gestureEndAfterPublication{};
     bool throwOnPublication{false};
     bool publish_committed_snapshot(divisi::LiveCommittedSnapshot snapshot) override {
+        ++publicationCount;
         publications.emplace_back(snapshot.branch, snapshot.revision);
         projectIds.push_back(snapshot.project ? snapshot.project->id : std::string{});
         trackCounts.push_back(snapshot.project ? snapshot.project->tracks.size() : 0);
@@ -59,10 +64,17 @@ struct RecordingLiveSink final : divisi::LiveSink {
         if (throwOnPublication) throw std::runtime_error("test Live sink exception");
         return acceptPublications;
     }
-    bool parameter_gesture_begin(const divisi::LiveParameterGesture&) noexcept override { return true; }
+    bool parameter_gesture_begin(const divisi::LiveParameterGesture&) noexcept override {
+        publicationCountAtGestureBegin = publicationCount;
+        return true;
+    }
     bool parameter_gesture_change(const divisi::LiveParameterGesture&) noexcept override { return true; }
     bool parameter_gesture_cancel(const divisi::LiveParameterGesture&) noexcept override { return true; }
-    bool parameter_gesture_end(const divisi::LiveParameterGesture&) noexcept override { return true; }
+    bool parameter_gesture_end(const divisi::LiveParameterGesture&) noexcept override {
+        ++gestureEndCount;
+        gestureEndAfterPublication = publicationCount > publicationCountAtGestureBegin;
+        return true;
+    }
     bool submit_agent_parameter(const divisi::LiveParameterGesture&) noexcept override { return true; }
     bool invalidate_agent_target(const divisi::LiveParameterTarget&, std::uint64_t) noexcept override { return true; }
 };
@@ -2616,6 +2628,155 @@ TEST_CASE("Session disconnect preserves staged edits while terminal revocation r
     CHECK(session->state(recovery).headRevision == durableHead);
 }
 
+TEST_CASE("Session gesture ownership detects automation and modulation writes to the same parameter") {
+    ScratchRepository scratch("session-semantic-gesture");
+    auto project = divisi::make_demo_project(divisi::DemoVariant::filter);
+    device(project, "demo.chord_bus.filter").parameters["cutoff"] = 8'000.0;
+    divisi::Automation lane;
+    lane.id = "session.cutoff.automation";
+    lane.target = {"demo.chord_bus.filter", "cutoff"};
+    lane.points.push_back({divisi::MusicalTime{0, 1}, 8'000.0, {}});
+    project.automation.push_back(std::move(lane));
+    auto session = divisi::Session::createNew(scratch.root, std::move(project), testOptions());
+    const auto user = divisi::ClientContext::trustedStudio();
+    auto agent = candidateClient("semantic-agent");
+    agent.permissions.insert(divisi::Permission::writeMain);
+    agent.writableBranches = {"main"};
+    const auto base = session->state(user).headRevision;
+    auto [gesture, begun] = session->beginGesture(
+        user, "main", {"demo.chord_bus.filter", "cutoff"}, 8'000.0);
+    REQUIRE(begun.ok);
+
+    const auto directWrite = rpc(*session, "edit", {
+        {"branch", "main"}, {"base_revision", base}, {"idempotency_key", "semantic-direct"},
+        {"ops", Json::array({{{"op", "parameter.set"},
+            {"target", "demo.chord_bus.filter/cutoff"}, {"value", 9'100.0}, {"unit", "Hz"}}})},
+    }, agent, "semantic-direct");
+    CHECK(errorCode(directWrite) == "HUMAN_OVERRIDE");
+
+    const auto trustedDirectWrite = rpc(*session, "edit", {
+        {"branch", "main"}, {"base_revision", base}, {"idempotency_key", "semantic-trusted-direct"},
+        {"ops", Json::array({{{"op", "parameter.set"},
+            {"target", "demo.chord_bus.filter/cutoff"}, {"value", 9'150.0}, {"unit", "Hz"}}})},
+    }, user, "semantic-trusted-direct");
+    CHECK(errorCode(trustedDirectWrite) == "HUMAN_OVERRIDE");
+
+    const auto automationWrite = rpc(*session, "edit", {
+        {"branch", "main"}, {"base_revision", base}, {"idempotency_key", "semantic-automation"},
+        {"ops", Json::array({{{"op", "automation.point.set"},
+            {"automation_id", "session.cutoff.automation"}, {"at", 0}, {"value", 9'200.0},
+            {"unit", "Hz"}}})},
+    }, agent, "semantic-automation");
+    CHECK(errorCode(automationWrite) == "HUMAN_OVERRIDE");
+
+    const auto modulationWrite = rpc(*session, "edit", {
+        {"branch", "main"}, {"base_revision", base}, {"idempotency_key", "semantic-modulation"},
+        {"ops", Json::array({{{"op", "modulation.update"},
+            {"id", "demo.mod.kick_to_chord_cutoff"}, {"fields", {{"depth", -2.0}}}}})},
+    }, agent, "semantic-modulation");
+    CHECK(errorCode(modulationWrite) == "HUMAN_OVERRIDE");
+    CHECK(session->state(user).headRevision == base);
+    CHECK(session->cancelGesture(user, gesture.value).ok);
+}
+
+TEST_CASE("Session stale semantic stages capture gesture generations and retire their edit replay") {
+    ScratchRepository scratch("session-semantic-generation");
+    auto project = divisi::make_demo_project(divisi::DemoVariant::filter);
+    device(project, "demo.chord_bus.filter").parameters["cutoff"] = 8'000.0;
+    divisi::Automation lane;
+    lane.id = "session.cutoff.automation";
+    lane.target = {"demo.chord_bus.filter", "cutoff"};
+    lane.points.push_back({divisi::MusicalTime{0, 1}, 8'000.0, {}});
+    project.automation.push_back(std::move(lane));
+    auto session = divisi::Session::createNew(scratch.root, std::move(project), testOptions());
+    const auto user = divisi::ClientContext::trustedStudio();
+    auto agent = candidateClient("semantic-generation-agent");
+    agent.permissions.insert(divisi::Permission::writeMain);
+    agent.writableBranches = {"main"};
+    const auto base = session->state(user).headRevision;
+    const Json stageParams = {
+        {"branch", "main"}, {"base_revision", base},
+        {"idempotency_key", "semantic-staged-edit"},
+        {"ops", Json::array({{{"op", "automation.point.set"},
+            {"automation_id", "session.cutoff.automation"}, {"at", 0}, {"value", 9'500.0},
+            {"unit", "Hz"}}})},
+    };
+    const auto stage = rpc(*session, "edit", stageParams, agent, "semantic-staged-edit");
+    REQUIRE(stage.contains("result"));
+    const auto transaction = stage.at("result").at("transaction_id").get<std::string>();
+    auto [gesture, begun] = session->beginGesture(
+        user, "main", {"demo.chord_bus.filter", "cutoff"}, 8'000.0);
+    REQUIRE(begun.ok);
+    const auto blocked = rpc(*session, "commit", {
+        {"branch", "main"}, {"transaction_id", transaction}, {"expected_head", base},
+        {"idempotency_key", "semantic-staged-commit"},
+    }, agent, "semantic-staged-commit");
+    CHECK(errorCode(blocked) == "HUMAN_OVERRIDE");
+    CHECK(errorCode(rpc(*session, "edit", stageParams, agent, "semantic-stage-replay")) ==
+          "IDEMPOTENCY_KEY_EXPIRED");
+    CHECK(session->state(user).headRevision == base);
+    CHECK(session->cancelGesture(user, gesture.value).ok);
+}
+
+TEST_CASE("Session no-op direct parameter stage captures its target generation") {
+    ScratchRepository scratch("session-noop-direct-generation");
+    auto project = divisi::make_demo_project(divisi::DemoVariant::filter);
+    device(project, "demo.chord_bus.filter").parameters["cutoff"] = 8'000.0;
+    auto session = divisi::Session::createNew(scratch.root, std::move(project), testOptions());
+    const auto user = divisi::ClientContext::trustedStudio();
+    auto agent = candidateClient("noop-generation-agent");
+    agent.permissions.insert(divisi::Permission::writeMain);
+    agent.writableBranches = {"main"};
+    const auto base = session->state(user).headRevision;
+    const Json stageParams = {
+        {"branch", "main"}, {"base_revision", base},
+        {"idempotency_key", "noop-direct-edit"},
+        {"ops", Json::array({{{"op", "parameter.set"},
+            {"target", "demo.chord_bus.filter/cutoff"}, {"value", 8'000.0}, {"unit", "Hz"}}})},
+    };
+    const auto stage = rpc(*session, "edit", stageParams, agent, "noop-direct-stage");
+    REQUIRE(stage.contains("result"));
+    const auto transaction = stage.at("result").at("transaction_id").get<std::string>();
+    auto [gesture, begun] = session->beginGesture(
+        user, "main", {"demo.chord_bus.filter", "cutoff"}, 8'000.0);
+    REQUIRE(begun.ok);
+    const auto blocked = rpc(*session, "commit", {
+        {"branch", "main"}, {"transaction_id", transaction}, {"expected_head", base},
+        {"idempotency_key", "noop-direct-commit"},
+    }, agent, "noop-direct-commit");
+    CHECK(errorCode(blocked) == "HUMAN_OVERRIDE");
+    CHECK(session->state(user).headRevision == base);
+    CHECK(session->cancelGesture(user, gesture.value).ok);
+}
+
+
+TEST_CASE("Session stale staged edit cannot replay after its base head advances") {
+    ScratchRepository scratch("session-stale-replay");
+    auto session = divisi::Session::createDemo(scratch.root, testOptions());
+    const auto user = divisi::ClientContext::trustedStudio();
+    const auto base = session->state(user).headRevision;
+    const Json stageParams = {
+        {"branch", "main"}, {"base_revision", base},
+        {"idempotency_key", "stale-stage-edit"},
+        {"ops", Json::array({{{"op", "parameter.set"},
+            {"target", "demo.chord_bus.filter/cutoff"}, {"value", 9'000.0}, {"unit", "Hz"}}})},
+    };
+    const auto staged = rpc(*session, "edit", stageParams, user, "stale-stage-edit");
+    REQUIRE(staged.contains("result"));
+    const auto transaction = staged.at("result").at("transaction_id").get<std::string>();
+    REQUIRE(!commitEdit(*session, user, "main", base,
+        Json::array({{{"op", "parameter.set"}, {"target", "demo.chord_bus.filter/resonance"},
+            {"value", 1.2}, {"unit", "Q"}}}), "stale-stage-advance").empty());
+
+    const auto staleCommit = rpc(*session, "commit", {
+        {"branch", "main"}, {"transaction_id", transaction}, {"expected_head", base},
+        {"idempotency_key", "stale-stage-commit"},
+    }, user, "stale-stage-commit");
+    CHECK(errorCode(staleCommit) == "STALE_REVISION");
+    CHECK(errorCode(rpc(*session, "edit", stageParams, user, "stale-stage-replay")) ==
+          "IDEMPOTENCY_KEY_EXPIRED");
+}
+
 TEST_CASE("Session idempotency bounds replay memory and rejects expired keys without reapplying") {
     ScratchRepository scratch("session-idempotency-bound");
     auto session = divisi::Session::createDemo(scratch.root, testOptions());
@@ -2650,4 +2811,35 @@ TEST_CASE("Session idempotency bounds replay memory and rejects expired keys wit
         {"idempotency_key", "bounded-key-after-eviction"},
     }, user, "bounded-next-mutation");
     CHECK(nextMutation.contains("result"));
+}
+
+TEST_CASE("Session gesture end publishes durable changes before transient handoff release") {
+    ScratchRepository scratch("session-live-gesture-handoff");
+    RecordingLiveSink live;
+    auto options = testOptions();
+    options.live = &live;
+    auto project = divisi::make_demo_project();
+    device(project, "demo.chord_bus.filter").parameters["cutoff"] = 8'000.0;
+    auto session = divisi::Session::createNew(scratch.root, std::move(project), options);
+    const auto user = divisi::ClientContext::trustedStudio();
+    const auto base = session->state(user).headRevision;
+
+    auto [noOpGesture, noOpBegin] = session->beginGesture(
+        user, "main", {"demo.chord_bus.filter", "cutoff"}, 8'000.0);
+    REQUIRE(noOpBegin.ok);
+    REQUIRE(session->endGesture(user, noOpGesture.value).ok);
+    CHECK(session->state(user).headRevision == base);
+    CHECK(live.gestureEndCount == 1);
+    CHECK_FALSE(live.gestureEndAfterPublication);
+
+    auto [changedGesture, changedBegin] = session->beginGesture(
+        user, "main", {"demo.chord_bus.filter", "cutoff"}, 8'000.0);
+    REQUIRE(changedBegin.ok);
+    REQUIRE(session->changeGesture(user, changedGesture.value, 9'000.0).ok);
+    REQUIRE(session->endGesture(user, changedGesture.value).ok);
+    CHECK(session->state(user).headRevision != base);
+    CHECK(live.gestureEndCount == 2);
+    CHECK(live.gestureEndAfterPublication);
+    CHECK(*divisi::findParameter(session->snapshot(user), {"demo.chord_bus.filter", "cutoff"}) ==
+          doctest::Approx(9'000.0));
 }

@@ -554,12 +554,14 @@ SessionResult Session::Impl::commitCandidate(const ClientContext& client,
         return result;
     }
 
+    const auto touchedTargets = semanticallyChangedTargets(before, candidate);
     std::vector<std::string> conflictingGestures;
     for (const auto& [token, gesture] : gestures) {
         if (gesture.branch != branch || token == completingGesture) continue;
         const auto previousValue = resolvedParameterValue(before, gesture.target);
         const auto candidateValue = resolvedParameterValue(candidate, gesture.target);
-        if (!previousValue || *previousValue != gesture.startValue ||
+        if (touchedTargets.contains(gesture.target) ||
+            !previousValue || *previousValue != gesture.startValue ||
             !candidateValue || *candidateValue != gesture.startValue) {
             conflictingGestures.push_back(token);
         }

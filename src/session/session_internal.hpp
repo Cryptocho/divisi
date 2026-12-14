@@ -149,6 +149,8 @@ struct Session::Impl {
                                                 std::string_view completingGesture = {},
                                                 std::string historyAction = "edit",
                                                 std::string historyTarget = {});
+    [[nodiscard]] std::set<ParameterAddress> semanticallyChangedTargets(
+        const Project& before, const Project& after) const;
     [[nodiscard]] std::pair<std::string, std::uint64_t> generationFor(
         std::string_view branch, const ParameterAddress& target) const;
     [[nodiscard]] bool generationsMatch(const StagedTransaction& transaction,
@@ -162,6 +164,7 @@ struct Session::Impl {
     void retireIdempotencyKey(std::string_view clientId, std::string_view key,
                               std::string_view fingerprint = {});
     void forgetIdempotencyForClient(std::string_view clientId);
+    void retireTransactionReplay(std::string_view transactionId);
     [[nodiscard]] nlohmann::json dispatch(const nlohmann::json& request,
                                           const ClientContext& client);
     [[nodiscard]] SessionResult undoOrRedo(const ClientContext& client,

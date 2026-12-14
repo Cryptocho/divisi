@@ -2,6 +2,7 @@
 
 #include <divisi/commands.hpp>
 #include <divisi/authorized_jobs.hpp>
+#include <divisi/catalog.hpp>
 #include <divisi/live.hpp>
 
 #include <algorithm>
@@ -136,6 +137,122 @@ template <class ImplType>
     for (const auto& change : changes) result.push_back(history::changeToJson(change));
     return result;
 }
+
+void addSemanticTarget(std::set<ParameterAddress>& targets, const Project& project,
+                       const ParameterAddress& target) {
+    if (target.deviceId.empty() || target.key.empty()) return;
+    targets.insert(target);
+    const auto* device = findDevice(project, target.deviceId);
+    if (!device || device->kind != "synth") return;
+    for (const auto& parameter : catalog_parameters(device->kind)) {
+        if (legacy_synth_parent_key(parameter.key) == target.key) {
+            targets.insert({target.deviceId, std::string(parameter.key)});
+        }
+    }
+}
+
+void addDeviceSemanticTargets(std::set<ParameterAddress>& targets, const Project& project,
+                              std::string_view deviceId) {
+    const auto* device = findDevice(project, deviceId);
+    if (!device) return;
+    for (const auto& parameter : catalog_parameters(device->kind)) {
+        addSemanticTarget(targets, project, {device->id, std::string(parameter.key)});
+    }
+    for (const auto& [key, value] : device->parameters) {
+        (void)value;
+        addSemanticTarget(targets, project, {device->id, key});
+    }
+}
+
+void addAutomationTarget(std::set<ParameterAddress>& targets, const Project& project,
+                         std::string_view id) {
+    const auto found = std::find_if(project.automation.begin(), project.automation.end(),
+        [&](const Automation& lane) { return lane.id == id; });
+    if (found != project.automation.end()) addSemanticTarget(targets, project, found->target);
+}
+
+void addModulationTarget(std::set<ParameterAddress>& targets, const Project& project,
+                         std::string_view id) {
+    const auto found = std::find_if(project.modulations.begin(), project.modulations.end(),
+        [&](const Modulation& modulation) { return modulation.id == id; });
+    if (found != project.modulations.end()) addSemanticTarget(targets, project, found->target);
+}
+
+void addModulationSourceTargets(std::set<ParameterAddress>& targets, const Project& project,
+                                std::string_view sourceDeviceId) {
+    for (const auto& modulation : project.modulations) {
+        if (modulation.sourceDeviceId == sourceDeviceId) {
+            addSemanticTarget(targets, project, modulation.target);
+        }
+    }
+}
+
+[[nodiscard]] std::set<ParameterAddress> computeSemanticallyChangedTargets(
+    const Project& before, const Project& after,
+    const std::vector<history::Change>& changes) {
+    using history::ChangeEntity;
+    std::set<ParameterAddress> targets;
+    for (const auto& change : changes) {
+        const auto& selector = change.selector;
+        switch (selector.entity) {
+        case ChangeEntity::device:
+            if (selector.field == "parameters" && !selector.key.empty()) {
+                const ParameterAddress target{selector.id, selector.key};
+                addSemanticTarget(targets, before, target);
+                addSemanticTarget(targets, after, target);
+            } else if (selector.field == "$entity" || selector.field == "kind" ||
+                       selector.field == "algorithm_version") {
+                addDeviceSemanticTargets(targets, before, selector.id);
+                addDeviceSemanticTargets(targets, after, selector.id);
+            }
+            if (selector.field == "$entity" || selector.field == "kind" ||
+                selector.field == "algorithm_version" || selector.field == "seed" ||
+                selector.field == "parameters" || selector.field == "asset_ids" ||
+                selector.field == "asset_ids/order" || selector.field == "sidechain_track_id" ||
+                selector.field == "sidechain_pre_fader" || selector.field == "pads") {
+                addModulationSourceTargets(targets, before, selector.id);
+                addModulationSourceTargets(targets, after, selector.id);
+            }
+            break;
+        case ChangeEntity::automation:
+            if (selector.field == "$entity" || selector.field == "target.device_id" ||
+                selector.field == "target.key" || selector.field == "interpolation" ||
+                selector.field == "points") {
+                addAutomationTarget(targets, before, selector.id);
+                addAutomationTarget(targets, after, selector.id);
+                const auto beforeLane = std::find_if(before.automation.begin(), before.automation.end(),
+                    [&](const Automation& lane) { return lane.id == selector.id; });
+                if (beforeLane != before.automation.end()) {
+                    addModulationSourceTargets(targets, before, beforeLane->target.deviceId);
+                }
+                const auto afterLane = std::find_if(after.automation.begin(), after.automation.end(),
+                    [&](const Automation& lane) { return lane.id == selector.id; });
+                if (afterLane != after.automation.end()) {
+                    addModulationSourceTargets(targets, after, afterLane->target.deviceId);
+                }
+            }
+            break;
+        case ChangeEntity::modulation:
+            if (selector.field == "$entity" || selector.field == "target.device_id" ||
+                selector.field == "target.key" || selector.field == "source_device_id" ||
+                selector.field == "source_port" || selector.field == "amount" ||
+                selector.field == "bipolar" || selector.field == "mapping") {
+                addModulationTarget(targets, before, selector.id);
+                addModulationTarget(targets, after, selector.id);
+            }
+            break;
+        default:
+            break;
+        }
+    }
+    return targets;
+}
+
+[[nodiscard]] std::set<ParameterAddress> computeSemanticallyChangedTargets(
+    const Project& before, const Project& after) {
+    return computeSemanticallyChangedTargets(before, after, history::diff(before, after));
+}
+
 
 [[nodiscard]] std::vector<std::string> affectedTracks(const Project& before,
                                                        const Project& after,
@@ -827,6 +944,11 @@ template <class ImplType>
 
 } // namespace
 
+std::set<ParameterAddress> Session::Impl::semanticallyChangedTargets(
+    const Project& before, const Project& after) const {
+    return computeSemanticallyChangedTargets(before, after);
+}
+
 ClientContext ClientContext::trustedStudio() {
     ClientContext context;
     context.clientId = "studio";
@@ -868,6 +990,26 @@ void Session::Impl::forgetIdempotencyForClient(std::string_view clientId) {
     auto retired = idempotencyRetired.lower_bound({ownedClient, {}});
     while (retired != idempotencyRetired.end() && retired->first.first == clientId) {
         retired = idempotencyRetired.erase(retired);
+    }
+}
+
+void Session::Impl::retireTransactionReplay(std::string_view transactionId) {
+    for (auto it = idempotency.begin(); it != idempotency.end();) {
+        const auto& entry = it->second;
+        const bool stagedResponse = entry.method == "edit" ||
+            (entry.method == "merge" && entry.response.is_object() &&
+             entry.response.contains("result") && entry.response.at("result").is_object() &&
+             entry.response.at("result").value("preview", false));
+        const bool referencesTransaction = entry.response.is_object() &&
+            entry.response.contains("result") && entry.response.at("result").is_object() &&
+            entry.response.at("result").value("transaction_id", std::string{}) == transactionId;
+        if (!stagedResponse || !referencesTransaction) {
+            ++it;
+            continue;
+        }
+        idempotencyRetired.emplace(it->first, fingerprintDigest(entry.fingerprint));
+        idempotencyBytes -= std::min(idempotencyBytes, entry.bytes);
+        it = idempotency.erase(it);
     }
 }
 
@@ -983,9 +1125,11 @@ nlohmann::json Session::Impl::dispatch(const nlohmann::json& request,
             }
             if (repository->head(chosen.branch).headRevision != staged.baseRevision) {
                 const auto currentHead = repository->head(chosen.branch).headRevision;
-                if (staged.mergePreview) transactions.erase(transactionIt);
+                const auto baseRevision = staged.baseRevision;
+                retireTransactionReplay(chosen.transactionId);
+                transactions.erase(transactionIt);
                 domainFault("STALE_REVISION", "staged preview target head changed",
-                            {{"branch", chosen.branch}, {"base_revision", staged.baseRevision},
+                            {{"branch", chosen.branch}, {"base_revision", baseRevision},
                              {"current_head", currentHead}});
             }
             for (const auto& source : staged.sourcePins) {
@@ -993,6 +1137,7 @@ nlohmann::json Session::Impl::dispatch(const nlohmann::json& request,
                 if (currentHead != source.revision) {
                     const auto sourceBranch = source.branch;
                     const auto sourceRevision = source.revision;
+                    retireTransactionReplay(chosen.transactionId);
                     transactions.erase(transactionIt);
                     domainFault("STALE_REVISION", "staged merge source head changed",
                                 {{"branch", sourceBranch}, {"source_revision", sourceRevision},
@@ -1127,27 +1272,52 @@ nlohmann::json Session::Impl::dispatch(const nlohmann::json& request,
                             "candidate failed engine compilation: " + *compileError,
                             {{"base_revision", baseRevision}});
             }
-            std::vector<std::pair<std::string, std::uint64_t>> capturedGenerations;
+            const auto changes = history::diff(before, candidate);
+            const auto semanticTargets = computeSemanticallyChangedTargets(before, candidate, changes);
+            std::set<ParameterAddress> generationTargets = semanticTargets;
             for (const auto& operation : params.at("ops")) {
-                if (!operation.is_object() || operation.value("op", std::string{}) != "parameter.set") continue;
-                if (!operation.contains("target") || !operation.at("target").is_string()) continue;
+                if (!operation.is_object() ||
+                    operation.value("op", std::string{}) != "parameter.set" ||
+                    !operation.contains("target") || !operation.at("target").is_string()) continue;
                 ParameterAddress target;
                 try { target = parseParameterAddress(operation.at("target").get<std::string>()); }
                 catch (const std::exception& error) { paramsFault(error.what()); }
-                const auto address = formatParameterAddress(target);
+                generationTargets.insert(target);
                 for (const auto& [gestureId, gesture] : gestures) {
                     (void)gestureId;
                     if (gesture.branch == branch && gesture.target == target) {
                         domainFault("HUMAN_OVERRIDE", "target is currently controlled by a human gesture",
-                                    {{"target", address}, {"generation", gesture.generation}});
+                                    {{"target", formatParameterAddress(target)},
+                                     {"generation", gesture.generation}});
                     }
                 }
-                const auto captured = generationFor(branch, target);
-                capturedGenerations.emplace_back(captured.first, captured.second);
+            }
+            const bool hasNonParameterOperation = std::any_of(
+                params.at("ops").begin(), params.at("ops").end(),
+                [](const Json& operation) {
+                    return !operation.is_object() ||
+                           operation.value("op", std::string{}) != "parameter.set";
+                });
+            if (!client.trustedUser && hasNonParameterOperation) {
+                for (const auto& [gestureId, gesture] : gestures) {
+                    (void)gestureId;
+                    if (gesture.branch == branch && semanticTargets.contains(gesture.target)) {
+                        domainFault("HUMAN_OVERRIDE", "target is currently controlled by a human gesture",
+                                    {{"target", gesture.formattedTarget},
+                                     {"generation", gesture.generation}});
+                    }
+                }
+            }
+            std::vector<std::pair<std::string, std::uint64_t>> capturedGenerations;
+            std::set<std::string, std::less<>> capturedTargets;
+            for (const auto& target : generationTargets) {
+                auto captured = generationFor(branch, target);
+                if (capturedTargets.insert(captured.first).second) {
+                    capturedGenerations.push_back(std::move(captured));
+                }
             }
             const auto label = stringParam(params, "label", false, "Agent edit");
             const auto idValue = newId("tx");
-            auto changes = history::diff(before, candidate);
             const auto changedJson = changeArray(changes);
             const auto tracks = serializeAffected(before, candidate, changes);
             StagedTransaction staged;
@@ -1180,7 +1350,8 @@ nlohmann::json Session::Impl::dispatch(const nlohmann::json& request,
             const auto head = repository->head(branch);
             if (expectedHead != head.headRevision || staged.baseRevision != expectedHead) {
                 const auto baseRevision = staged.baseRevision;
-                if (staged.mergePreview) transactions.erase(transactionIt);
+                retireTransactionReplay(transactionId);
+                transactions.erase(transactionIt);
                 domainFault("STALE_REVISION", "branch head changed since the edit was staged",
                             {{"branch", branch}, {"current_head", head.headRevision},
                              {"expected_head", expectedHead}, {"base_revision", baseRevision}});
@@ -1190,6 +1361,7 @@ nlohmann::json Session::Impl::dispatch(const nlohmann::json& request,
                 if (sourceHead != source.revision) {
                     const auto staleBranch = source.branch;
                     const auto staleRevision = source.revision;
+                    retireTransactionReplay(transactionId);
                     transactions.erase(transactionIt);
                     domainFault("STALE_REVISION", "source branch head changed since merge preview",
                                 {{"branch", staleBranch}, {"expected_revision", staleRevision},
@@ -1201,7 +1373,8 @@ nlohmann::json Session::Impl::dispatch(const nlohmann::json& request,
                 std::uint64_t generation = 0;
                 const auto found = generations.find({branch, conflictTarget});
                 if (found != generations.end()) generation = found->second;
-                if (staged.mergePreview) transactions.erase(transactionIt);
+                retireTransactionReplay(transactionId);
+                transactions.erase(transactionIt);
                 domainFault("HUMAN_OVERRIDE", "a human gesture superseded this staged parameter edit",
                             {{"targets", Json::array({{{"target", conflictTarget}, {"generation", generation}}})}});
             }
@@ -1209,24 +1382,16 @@ nlohmann::json Session::Impl::dispatch(const nlohmann::json& request,
             auto before = staged.before;
             const auto changes = history::diff(before, candidate);
             if (staged.mergePreview) {
+                const auto touchedTargets = computeSemanticallyChangedTargets(before, candidate, changes);
                 for (const auto& [token, gesture] : gestures) {
                     (void)token;
-                    if (gesture.branch != branch) continue;
-                    const auto changedTarget = std::find_if(changes.begin(), changes.end(),
-                        [&](const history::Change& change) {
-                            return change.selector.entity == history::ChangeEntity::device &&
-                                   change.selector.id == gesture.target.deviceId &&
-                                   (change.selector.field != "parameters" ||
-                                    change.selector.key.empty() ||
-                                    change.selector.key == gesture.target.key);
-                        });
-                    if (changedTarget != changes.end()) {
-                        const auto target = gesture.formattedTarget;
-                        const auto generation = gesture.generation;
-                        transactions.erase(transactionIt);
-                        domainFault("HUMAN_OVERRIDE", "merge preview conflicts with an active human gesture",
-                                    {{"targets", Json::array({{{"target", target}, {"generation", generation}}})}});
-                    }
+                    if (gesture.branch != branch || !touchedTargets.contains(gesture.target)) continue;
+                    const auto target = gesture.formattedTarget;
+                    const auto generation = gesture.generation;
+                    retireTransactionReplay(transactionId);
+                    transactions.erase(transactionIt);
+                    domainFault("HUMAN_OVERRIDE", "merge preview conflicts with an active human gesture",
+                                {{"targets", Json::array({{{"target", target}, {"generation", generation}}})}});
                 }
             }
             const auto changedJson = changeArray(changes);
@@ -1238,6 +1403,10 @@ nlohmann::json Session::Impl::dispatch(const nlohmann::json& request,
                 Json data{{"branch", result.branch}, {"current_head", result.revisionId}};
                 if (!result.target.empty()) {
                     data["targets"] = Json::array({{{"target", result.target}, {"generation", result.generation}}});
+                }
+                if (result.code == "HUMAN_OVERRIDE") {
+                    retireTransactionReplay(transactionId);
+                    transactions.erase(transactionIt);
                 }
                 domainFault(result.code.empty() ? "INVALID_EDIT" : result.code,
                             result.message, std::move(data));
@@ -1342,32 +1511,16 @@ nlohmann::json Session::Impl::dispatch(const nlohmann::json& request,
             if (changes.size() > 4096) paramsFault("merge preview exceeds the bounded change limit");
             std::vector<std::pair<std::string, std::uint64_t>> capturedGenerations;
             std::set<std::string, std::less<>> capturedTargets;
-            std::set<std::string, std::less<>> dependencyDevices;
-            for (const auto& change : changes) {
-                if (change.selector.entity != history::ChangeEntity::device) continue;
-                if (change.selector.field == "parameters" && !change.selector.key.empty()) {
-                    ParameterAddress target{change.selector.id, change.selector.key};
-                    auto captured = generationFor(targetBranch, target);
-                    if (capturedTargets.insert(captured.first).second) {
-                        capturedGenerations.push_back(std::move(captured));
-                    }
-                } else if (!change.selector.id.empty()) {
-                    dependencyDevices.insert(change.selector.id);
+            for (const auto& target : computeSemanticallyChangedTargets(current, merged.project, changes)) {
+                auto captured = generationFor(targetBranch, target);
+                if (capturedTargets.insert(captured.first).second) {
+                    capturedGenerations.push_back(std::move(captured));
                 }
             }
-            if (dependencyDevices.size() > 1024) {
+            if (capturedGenerations.size() > 1024) {
                 paramsFault("merge preview exceeds the bounded gesture dependency limit");
             }
-            for (const auto& [key, generation] : generations) {
-                if (key.first != targetBranch) continue;
-                for (const auto& deviceId : dependencyDevices) {
-                    const auto prefix = deviceId + "/";
-                    if (std::string_view(key.second).starts_with(prefix) &&
-                        capturedTargets.insert(key.second).second) {
-                        capturedGenerations.emplace_back(key.second, generation);
-                    }
-                }
-            }
+            std::set<std::string, std::less<>> dependencyDevices;
             const auto transactionId = newId("tx");
             const auto changedJson = changeArray(changes);
             const auto tracks = serializeAffected(current, merged.project, changes);
@@ -1407,6 +1560,7 @@ nlohmann::json Session::Impl::dispatch(const nlohmann::json& request,
                 stringParam(params, "base_revision") != baseRevision) {
                 paramsFault("base_revision does not match the staged transaction");
             }
+            retireTransactionReplay(transactionId);
             transactions.erase(transactionIt);
             response = successResponse(id, {{"transaction_id", transactionId}, {"branch", branch},
                                             {"base_revision", baseRevision}, {"discarded", true}});

@@ -1990,10 +1990,12 @@ struct LiveRuntime::Impl {
         if (batch->remaining != 0) --batch->remaining;
         if (batch->remaining != 0) return;
         if (event.request == desiredRequest.load(std::memory_order_acquire)) {
-            if (batch->failed || event.topologyHash != activeTopologyHash.load(std::memory_order_acquire))
+            if (batch->failed ||
+                event.topologyHash != activeTopologyHash.load(std::memory_order_acquire)) {
                 failedRequest.store(event.request, std::memory_order_release);
-            else if (event.request > activeRequest.load(std::memory_order_acquire))
+            } else if (event.request > activeRequest.load(std::memory_order_acquire)) {
                 activeRequest.store(event.request, std::memory_order_release);
+            }
         }
         *batch = {};
     }
@@ -2114,7 +2116,8 @@ struct LiveRuntime::Impl {
             const std::uint64_t engineFrame = parameterEngine.monotonic_frame_position();
             const bool accepted = pending.baseUpdate
                 ? parameterEngine.enqueue_base_parameter(handle, engineFrame, pending.value)
-                : (pending.phase == LiveGesturePhase::cancel
+                : ((pending.phase == LiveGesturePhase::cancel ||
+                    pending.phase == LiveGesturePhase::end)
                     ? releaseOverride(parameterEngine, handle, engineFrame)
                     : parameterEngine.enqueue_parameter(handle, engineFrame, pending.value));
             if (!accepted) {
@@ -2132,7 +2135,8 @@ struct LiveRuntime::Impl {
             if (pending.baseUpdate) {
                 baseValue = pending.value;
                 overrideActive = false;
-            } else if (pending.phase == LiveGesturePhase::cancel) {
+            } else if (pending.phase == LiveGesturePhase::cancel ||
+                       pending.phase == LiveGesturePhase::end) {
                 overrideActive = false;
             } else {
                 overrideActive = true;
@@ -2144,7 +2148,8 @@ struct LiveRuntime::Impl {
                 target.hasManualValue.store(false, std::memory_order_release);
                 completeBaseEvent(pending, true);
             } else if (pending.manual) {
-                if (pending.phase == LiveGesturePhase::cancel) {
+                if (pending.phase == LiveGesturePhase::cancel ||
+                    pending.phase == LiveGesturePhase::end) {
                     target.hasManualValue.store(false, std::memory_order_release);
                 } else {
                     target.manualValue.store(pending.value, std::memory_order_relaxed);
@@ -3111,7 +3116,7 @@ struct LiveRuntime::Impl {
             if (phase == LiveGesturePhase::begin) target.gestureActive.store(false, std::memory_order_release);
             return false;
         }
-        if (phase == LiveGesturePhase::cancel) {
+        if (phase == LiveGesturePhase::cancel || phase == LiveGesturePhase::end) {
             target.hasManualValue.store(false, std::memory_order_release);
         } else {
             target.manualValue.store(gesture.value, std::memory_order_relaxed);

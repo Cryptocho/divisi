@@ -793,6 +793,77 @@ TEST_CASE("manual gesture cancel releases override back to active automation") {
     CHECK_FALSE(afterCutoff->manualGestureActive);
     CHECK(afterCutoff->baseValue == doctest::Approx(4'000.0).epsilon(1e-5));
 }
+
+TEST_CASE("manual gesture end releases temporary overrides but keeps committed base values") {
+    Project automated = makeLiveProject(1.0);
+    automated.modulations.clear();
+    Automation automation;
+    automation.id = "live.cutoff.end-automation";
+    automation.target = {"live.filter", "cutoff"};
+    automation.interpolation = "linear";
+    automation.points = {{MusicalTime{0, 1}, 4'000.0, {}},
+                         {MusicalTime{8, 1}, 4'000.0, {}}};
+    automated.automation.push_back(std::move(automation));
+
+    LiveRuntime live;
+    REQUIRE(live.publish_committed_snapshot(snapshot(std::move(automated), "end-r1")));
+    CHECK(waitForActive(live, live.graph_status().request, "end-r1"));
+    REQUIRE(live.play());
+    CHECK(waitForActive(live, live.graph_status().request, "end-r1"));
+    const LiveParameterTarget target{"main", ParameterAddress{"live.filter", "cutoff"}};
+    const auto initialParameters = live.parameter_snapshots();
+    const auto initialCutoff = std::find_if(initialParameters.begin(), initialParameters.end(),
+        [&](const auto& item) { return item.target.address == target.address; });
+    REQUIRE(initialCutoff != initialParameters.end());
+    const double automationValue = initialCutoff->effectiveValue;
+    const std::uint64_t generation = live.target_generation(target);
+    REQUIRE(live.parameter_gesture_begin({target, generation, 15'000.0}));
+    REQUIRE(live.parameter_gesture_change({target, generation, 9'000.0}));
+    REQUIRE(live.parameter_gesture_change({target, generation, 4'000.0}));
+    REQUIRE(live.parameter_gesture_end({target, generation, 4'000.0}));
+    std::array<float, kBlock> left{};
+    std::array<float, kBlock> right{};
+    REQUIRE(processBlock(live, left, right));
+    auto parameters = live.parameter_snapshots();
+    auto cutoff = std::find_if(parameters.begin(), parameters.end(), [&](const auto& item) {
+        return item.target.address == target.address;
+    });
+    REQUIRE(cutoff != parameters.end());
+    CHECK_FALSE(cutoff->manualGestureActive);
+    CHECK(cutoff->effectiveValue == doctest::Approx(automationValue).epsilon(1e-5));
+    CHECK(live.active_live_tap_context().activeOverrides.empty());
+
+    Project committed = makeLiveProject(1.0);
+    committed.clips.clear();
+    committed.patterns.clear();
+    committed.modulations.clear();
+    LiveRuntime durable;
+    REQUIRE(durable.publish_committed_snapshot(snapshot(std::move(committed), "durable-r1")));
+    CHECK(waitForActive(durable, durable.graph_status().request, "durable-r1"));
+    REQUIRE(durable.play());
+    CHECK(waitForActive(durable, durable.graph_status().request, "durable-r1"));
+    const std::uint64_t durableGeneration = durable.target_generation(target);
+    REQUIRE(durable.parameter_gesture_begin({target, durableGeneration, 15'000.0}));
+    REQUIRE(processBlock(durable, left, right));
+    Project next = makeLiveProject(1.0);
+    next.clips.clear();
+    next.patterns.clear();
+    next.modulations.clear();
+    findDevice(next, "live.filter")->parameters["cutoff"] = 9'000.0;
+    REQUIRE(durable.publish_committed_snapshot(snapshot(std::move(next), "durable-r2")));
+    REQUIRE(durable.parameter_gesture_end({target, durableGeneration, 9'000.0}));
+    const std::uint64_t request = durable.graph_status().request;
+    CHECK(waitForActive(durable, request, "durable-r2"));
+    REQUIRE(processBlock(durable, left, right));
+    parameters = durable.parameter_snapshots();
+    cutoff = std::find_if(parameters.begin(), parameters.end(), [&](const auto& item) {
+        return item.target.address == target.address;
+    });
+    REQUIRE(cutoff != parameters.end());
+    CHECK_FALSE(cutoff->manualGestureActive);
+    CHECK(cutoff->baseValue == doctest::Approx(9'000.0).epsilon(1e-5));
+    CHECK(cutoff->effectiveValue == doctest::Approx(9'000.0).epsilon(1e-5));
+}
 TEST_CASE("prepared seek play, pause resume, and stop restart preserve transport anchors") {
     LiveRuntime live;
     REQUIRE(live.publish_committed_snapshot(snapshot(makeLiveProject(1.0), "transport-r1")));

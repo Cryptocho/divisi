@@ -476,6 +476,9 @@ TEST_CASE("A02 shared Pattern edits and instance-only edits undo back to shared 
     REQUIRE(commit1.contains("result"));
     REQUIRE(commit2.contains("result"));
     CHECK(commit1.at("result").at("revision") == commit2.at("result").at("revision"));
+    const auto committedEditReplay = rpc(*session, "edit", editParams, user, "a02-edit-after-commit");
+    REQUIRE(committedEditReplay.contains("result"));
+    CHECK(committedEditReplay.at("result").at("transaction_id") == tx);
 
     const auto shared = session->snapshot(user);
     CHECK(std::count_if(shared.clips.begin(), shared.clips.end(), [&](const auto& clip) {
@@ -2556,4 +2559,40 @@ TEST_CASE("Session resolves missing legacy synth B controls from explicit A valu
     REQUIRE(undoneSynth != undone.devices.end());
     CHECK(undoneSynth->parameters.at("unison") == doctest::Approx(1.0));
     CHECK_FALSE(undoneSynth->parameters.contains("osc2_unison"));
+}
+
+TEST_CASE("Session idempotency bounds replay memory and rejects expired keys without reapplying") {
+    ScratchRepository scratch("session-idempotency-bound");
+    auto session = divisi::Session::createDemo(scratch.root, testOptions());
+    const auto user = divisi::ClientContext::trustedStudio();
+    const auto base = session->state(user).headRevision;
+    for (std::size_t index = 0; index < 130; ++index) {
+        const auto name = "bounded-branch-" + std::to_string(index);
+        const auto key = "bounded-key-" + std::to_string(index);
+        const auto created = rpc(*session, "branch", {
+            {"name", name}, {"from_revision", base}, {"private", true},
+            {"idempotency_key", key},
+        }, user, key);
+        REQUIRE(created.contains("result"));
+    }
+    const auto expired = rpc(*session, "branch", {
+        {"name", "bounded-branch-0"}, {"from_revision", base}, {"private", true},
+        {"idempotency_key", "bounded-key-0"},
+    }, user, "bounded-expired-replay");
+    CHECK(errorCode(expired) == "IDEMPOTENCY_KEY_EXPIRED");
+    const auto expiredWithDifferentBody = rpc(*session, "branch", {
+        {"name", "bounded-other-branch"}, {"from_revision", base}, {"private", true},
+        {"idempotency_key", "bounded-key-0"},
+    }, user, "bounded-expired-different-body");
+    CHECK(errorCode(expiredWithDifferentBody) == "IDEMPOTENCY_KEY_REUSED");
+    const auto cachedWithDifferentBody = rpc(*session, "branch", {
+        {"name", "bounded-other-latest"}, {"from_revision", base}, {"private", true},
+        {"idempotency_key", "bounded-key-129"},
+    }, user, "bounded-cached-different-body");
+    CHECK(errorCode(cachedWithDifferentBody) == "IDEMPOTENCY_KEY_REUSED");
+    const auto nextMutation = rpc(*session, "branch", {
+        {"name", "bounded-branch-after-eviction"}, {"from_revision", base}, {"private", true},
+        {"idempotency_key", "bounded-key-after-eviction"},
+    }, user, "bounded-next-mutation");
+    CHECK(nextMutation.contains("result"));
 }

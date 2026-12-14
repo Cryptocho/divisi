@@ -355,7 +355,8 @@ public:
 
     [[nodiscard]] SubscriptionId subscribe(SessionObserver observer);
     void unsubscribe(SubscriptionId id);
-    /// Transport disconnect releases only temporary gestures; staged edits remain resumable.
+    /// Connection release clears that client's replay window and temporary gestures;
+    /// staged edits remain resumable.
     [[nodiscard]] SessionResult releaseClient(std::string_view clientId);
 
 private:

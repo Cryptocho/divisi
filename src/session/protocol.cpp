@@ -93,6 +93,44 @@ struct RpcFault final : std::runtime_error {
     return *it;
 }
 
+constexpr std::size_t kClientReplayEntries = 128;
+constexpr std::size_t kGlobalReplayEntries = 4096;
+constexpr std::size_t kClientReplayBytes = 2U * 1024U * 1024U;
+constexpr std::size_t kGlobalReplayBytes = 16U * 1024U * 1024U;
+constexpr std::size_t kClientIdempotencyKeys = 65'536;
+constexpr std::size_t kGlobalIdempotencyKeys = 262'144;
+constexpr std::size_t kMaxIdempotencyKeyBytes = 256;
+constexpr std::size_t kMaxIdempotencyFingerprintBytes = 1024U * 1024U;
+
+[[nodiscard]] std::pair<std::uint64_t, std::uint64_t> fingerprintDigest(
+    std::string_view fingerprint) noexcept {
+    std::uint64_t first = 14695981039346656037ULL;
+    std::uint64_t second = 0x9e3779b97f4a7c15ULL;
+    for (const unsigned char byte : fingerprint) {
+        first = (first ^ byte) * 1099511628211ULL;
+        second ^= static_cast<std::uint64_t>(byte) + 0x9e3779b97f4a7c15ULL +
+                  (second << 6U) + (second >> 2U);
+    }
+    const auto avalanche = [](std::uint64_t value) noexcept {
+        value ^= value >> 30U;
+        value *= 0xbf58476d1ce4e5b9ULL;
+        value ^= value >> 27U;
+        value *= 0x94d049bb133111ebULL;
+        return value ^ (value >> 31U);
+    };
+    return {avalanche(first ^ fingerprint.size()),
+            avalanche(second + fingerprint.size())};
+}
+
+template <class ImplType>
+[[nodiscard]] bool idempotencyCapacityAvailable(const ImplType& impl,
+                                                std::string_view clientId) {
+    const auto found = impl.idempotencyClientKeyCounts.find(clientId);
+    const auto clientKeys = found == impl.idempotencyClientKeyCounts.end() ? 0 : found->second;
+    return clientKeys < kClientIdempotencyKeys &&
+           impl.idempotencyKeyCount < kGlobalIdempotencyKeys;
+}
+
 [[nodiscard]] Json changeArray(const std::vector<history::Change>& changes) {
     Json result = Json::array();
     for (const auto& change : changes) result.push_back(history::changeToJson(change));
@@ -796,6 +834,43 @@ ClientContext ClientContext::trustedStudio() {
     return context;
 }
 
+void Session::Impl::retireIdempotencyKey(std::string_view clientId,
+                                         std::string_view key,
+                                         std::string_view fingerprint) {
+    const auto mapKey = std::pair{std::string(clientId), std::string(key)};
+    const auto found = idempotency.find(mapKey);
+    const std::string_view retiredFingerprint =
+        found == idempotency.end() ? fingerprint : std::string_view(found->second.fingerprint);
+    const auto [retired, inserted] =
+        idempotencyRetired.emplace(mapKey, fingerprintDigest(retiredFingerprint));
+    (void)retired;
+    if (inserted && found == idempotency.end()) {
+        ++idempotencyClientKeyCounts[std::string(clientId)];
+        ++idempotencyKeyCount;
+    }
+    if (found == idempotency.end()) return;
+    idempotencyBytes -= std::min(idempotencyBytes, found->second.bytes);
+    idempotency.erase(found);
+}
+
+void Session::Impl::forgetIdempotencyForClient(std::string_view clientId) {
+    if (const auto count = idempotencyClientKeyCounts.find(clientId);
+        count != idempotencyClientKeyCounts.end()) {
+        idempotencyKeyCount -= std::min(idempotencyKeyCount, count->second);
+        idempotencyClientKeyCounts.erase(count);
+    }
+    const auto ownedClient = std::string(clientId);
+    auto active = idempotency.lower_bound({ownedClient, {}});
+    while (active != idempotency.end() && active->first.first == clientId) {
+        idempotencyBytes -= std::min(idempotencyBytes, active->second.bytes);
+        active = idempotency.erase(active);
+    }
+    auto retired = idempotencyRetired.lower_bound({ownedClient, {}});
+    while (retired != idempotencyRetired.end() && retired->first.first == clientId) {
+        retired = idempotencyRetired.erase(retired);
+    }
+}
+
 nlohmann::json Session::Impl::dispatch(const nlohmann::json& request,
                                       const ClientContext& client) {
     requireOwnerThread();
@@ -832,8 +907,14 @@ nlohmann::json Session::Impl::dispatch(const nlohmann::json& request,
     if (mutation) {
         try {
             key = stringParam(params, "idempotency_key");
+            if (key.size() > kMaxIdempotencyKeyBytes) {
+                paramsFault("idempotency_key exceeds the supported 256-byte limit");
+            }
             idempotencyKey = {client.clientId, key};
             fingerprint = method + "\n" + params.dump();
+            if (fingerprint.size() > kMaxIdempotencyFingerprintBytes) {
+                paramsFault("mutation request exceeds the bounded idempotency fingerprint limit");
+            }
             if (const auto existing = idempotency.find(idempotencyKey); existing != idempotency.end()) {
                 if (existing->second.fingerprint != fingerprint) {
                     return errorResponse(id, RpcFault(-32000,
@@ -843,6 +924,19 @@ nlohmann::json Session::Impl::dispatch(const nlohmann::json& request,
                 auto replay = existing->second.response;
                 replay["id"] = id;
                 return replay;
+            }
+            if (const auto retired = idempotencyRetired.find(idempotencyKey);
+                retired != idempotencyRetired.end()) {
+                const bool sameBody = retired->second == fingerprintDigest(fingerprint);
+                return errorResponse(id, RpcFault(-32000,
+                    sameBody ? "idempotency key has expired and cannot be applied again"
+                             : "idempotency key was already used with a different request",
+                    sameBody ? "IDEMPOTENCY_KEY_EXPIRED" : "IDEMPOTENCY_KEY_REUSED"));
+            }
+            if (!idempotencyCapacityAvailable(*this, client.clientId)) {
+                return errorResponse(id, RpcFault(-32000,
+                    "client idempotency history reached its bounded lifetime capacity",
+                    "IDEMPOTENCY_CAPACITY"));
             }
         } catch (const RpcFault& error) {
             return errorResponse(id, error);
@@ -1926,7 +2020,55 @@ nlohmann::json Session::Impl::dispatch(const nlohmann::json& request,
     } catch (...) {
         response = errorResponse(id, RpcFault(-32603, "unknown Session dispatch error"));
     }
-    if (mutation) idempotency[idempotencyKey] = IdempotencyEntry{fingerprint, response};
+    if (mutation) {
+        const auto responseBytes = response.dump().size();
+        const auto entryBytes = responseBytes + fingerprint.size() + key.size() +
+                                client.clientId.size() + method.size() + 128U;
+        if (responseBytes > kClientReplayBytes || entryBytes > kClientReplayBytes) {
+            retireIdempotencyKey(client.clientId, key, fingerprint);
+        } else {
+            while (true) {
+                std::size_t clientEntries = 0;
+                std::size_t clientBytes = 0;
+                for (const auto& [storedKey, entry] : idempotency) {
+                    if (storedKey.first == client.clientId) {
+                        ++clientEntries;
+                        clientBytes += entry.bytes;
+                    }
+                }
+                const bool clientOver = clientEntries >= kClientReplayEntries ||
+                    clientBytes + entryBytes > kClientReplayBytes;
+                const bool globalOver = idempotency.size() >= kGlobalReplayEntries ||
+                    idempotencyBytes + entryBytes > kGlobalReplayBytes;
+                if (!clientOver && !globalOver) break;
+
+                auto oldest = idempotency.end();
+                for (auto it = idempotency.begin(); it != idempotency.end(); ++it) {
+                    if (clientOver && it->first.first != client.clientId) continue;
+                    if (oldest == idempotency.end() ||
+                        it->second.sequence < oldest->second.sequence) oldest = it;
+                }
+                if (oldest == idempotency.end()) {
+                    retireIdempotencyKey(client.clientId, key, fingerprint);
+                    break;
+                }
+                const auto evictedClient = oldest->first.first;
+                const auto evictedKey = oldest->first.second;
+                retireIdempotencyKey(evictedClient, evictedKey);
+            }
+            if (!idempotencyRetired.contains(idempotencyKey)) {
+                const auto [cached, inserted] = idempotency.emplace(
+                    idempotencyKey, IdempotencyEntry{
+                        method, fingerprint, response, entryBytes, ++idempotencySequence});
+                (void)cached;
+                if (inserted) {
+                    ++idempotencyClientKeyCounts[client.clientId];
+                    ++idempotencyKeyCount;
+                    idempotencyBytes += entryBytes;
+                }
+            }
+        }
+    }
     return response;
 }
 

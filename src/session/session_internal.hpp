@@ -13,6 +13,7 @@
 #include <thread>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 namespace divisi {
 
@@ -75,8 +76,11 @@ struct Session::Impl {
 
 
     struct IdempotencyEntry {
+        std::string method;
         std::string fingerprint;
         nlohmann::json response;
+        std::size_t bytes{};
+        std::uint64_t sequence{};
     };
 
     std::unique_ptr<Repository> repository;
@@ -94,6 +98,12 @@ struct Session::Impl {
     std::map<std::string, Gesture, std::less<>> gestures;
     std::map<std::pair<std::string, std::string>, std::uint64_t> generations;
     std::map<std::pair<std::string, std::string>, IdempotencyEntry> idempotency;
+    std::map<std::pair<std::string, std::string>,
+             std::pair<std::uint64_t, std::uint64_t>> idempotencyRetired;
+    std::map<std::string, std::size_t, std::less<>> idempotencyClientKeyCounts;
+    std::size_t idempotencyKeyCount{};
+    std::size_t idempotencyBytes{};
+    std::uint64_t idempotencySequence{};
     std::map<std::string, std::vector<std::string>, std::less<>> undoStacks;
     std::map<std::string, std::vector<std::string>, std::less<>> redoStacks;
     std::map<std::string, std::weak_ptr<const DecodedAssets>, std::less<>> decodedAssetCache;
@@ -148,6 +158,9 @@ struct Session::Impl {
                  const Project& project, bool allowDeferredActivation = false,
                  std::string* failureCode = nullptr,
                  std::string* failureMessage = nullptr);
+    void retireIdempotencyKey(std::string_view clientId, std::string_view key,
+                              std::string_view fingerprint = {});
+    void forgetIdempotencyForClient(std::string_view clientId);
     [[nodiscard]] nlohmann::json dispatch(const nlohmann::json& request,
                                           const ClientContext& client);
     [[nodiscard]] SessionResult undoOrRedo(const ClientContext& client,

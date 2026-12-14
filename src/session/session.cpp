@@ -985,6 +985,7 @@ SessionResult Session::releaseClient(std::string_view clientId) {
             ++it;
         }
     }
+    impl_->forgetIdempotencyForClient(clientId);
     impl_->notifyPending();
     return result;
 }

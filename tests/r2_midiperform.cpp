@@ -201,6 +201,111 @@ void addUnrelatedTrack(Project& project, std::string_view suffix) {
     return static_cast<double>(crossings) * 48'000.0 /
            (2.0 * static_cast<double>(samples.size() - 1));
 }
+struct MidiLossResult {
+    bool complete{};
+    std::uint64_t droppedEvents{};
+    std::uint64_t overflowCount{};
+    std::uint64_t overflowEventCount{};
+    bool overflowExact{true};
+    bool upstreamCaptureLossAccepted{};
+    bool rejectedWatermark{};
+};
+
+[[nodiscard]] MidiLossResult runMidiLossScenario(bool callbackOrigin,
+                                                  bool fillCriticalQueue,
+                                                  std::uint64_t takeId) {
+    Project project = makeProject();
+    Device* synth = findDevice(project, "r2.midiperform.synth");
+    if (synth == nullptr) return {};
+    synth->parameters["waveform"] = 0.0;
+    LiveRuntime live;
+    LiveCommittedSnapshot committed = snapshot(
+        std::move(project), callbackOrigin ? "r2-callback-loss" : "r2-direct-loss");
+    committed.compileOptions.engine.performanceEventCapacity = 4096;
+    if (!live.publish_committed_snapshot(std::move(committed)) ||
+        !waitForActive(live, callbackOrigin ? "r2-callback-loss" : "r2-direct-loss") ||
+        !live.set_active_input_track("r2.midiperform.voice") || !live.play())
+        return {};
+    std::array<float, kBlock> left{};
+    std::array<float, kBlock> right{};
+    if (!processBlock(live, left, right) || !live.begin_take(takeId) ||
+        !processBlock(live, left, right)) return {};
+
+    MidiLossResult result;
+    const std::uint64_t eventFrame = live.transport().monotonicFrame;
+    const auto submit = [&](const MidiInputEvent& event) {
+        return callbackOrigin
+            ? LiveRuntime::midi_input_callback(&live, event)
+            : live.submit_midi_input(event);
+    };
+    std::uint64_t nextSourceSequence = 1;
+    std::uint64_t rejectedInputSequence = 0;
+    bool rejectedInput = false;
+    for (std::size_t index = 0; index < 4096; ++index) {
+        const std::uint64_t sequence = nextSourceSequence++;
+        const MidiInputEvent event = input(eventFrame, 0, sequence,
+            MidiInputKind::controlChange, 2, 1,
+            static_cast<std::uint8_t>(index % 128U));
+        if (!submit(event)) {
+            rejectedInput = true;
+            rejectedInputSequence = sequence;
+            break;
+        }
+    }
+    if (!rejectedInput) return {};
+
+    if (callbackOrigin && fillCriticalQueue) {
+        std::size_t acceptedWatermarks = 0;
+        for (; acceptedWatermarks < 1024; ++acceptedWatermarks) {
+            const MidiInputEvent watermark = input(eventFrame, kBlock, nextSourceSequence++,
+                MidiInputKind::watermark);
+            if (!submit(watermark)) {
+                result.rejectedWatermark = true;
+                break;
+            }
+        }
+        if (!result.rejectedWatermark) return {};
+    }
+
+    if (callbackOrigin) {
+        MidiInputEvent loss = input(eventFrame, 0, nextSourceSequence++,
+            MidiInputKind::captureLoss);
+        loss.droppedEventCount = 1;
+        loss.droppedEventCountExact = false;
+        loss.lossStartFrame = eventFrame;
+        loss.lossEndFrame = eventFrame + kBlock;
+        loss.lossFirstSequence = rejectedInputSequence;
+        loss.lossLastSequence = rejectedInputSequence;
+        loss.lossReason = MidiCaptureLossReason::downstreamRejected;
+        result.upstreamCaptureLossAccepted = submit(loss);
+        if (!fillCriticalQueue && !result.upstreamCaptureLossAccepted) return {};
+        if (fillCriticalQueue) {
+            const MidiInputEvent lostWatermark = input(eventFrame, kBlock,
+                nextSourceSequence++, MidiInputKind::watermark);
+            result.rejectedWatermark = !submit(lostWatermark);
+            if (!result.rejectedWatermark) return {};
+        }
+    }
+
+    if (!callbackOrigin || !fillCriticalQueue) {
+        const MidiInputEvent watermark = input(eventFrame, kBlock, nextSourceSequence++,
+            MidiInputKind::watermark);
+        if (!submit(watermark)) return {};
+    }
+    if (!processBlock(live, left, right) || !live.end_take(takeId) ||
+        !processBlock(live, left, right)) return {};
+
+    LiveTakeCaptureEvent captured;
+    while (live.poll_take_capture(captured)) {
+        if (captured.captureKind != LiveTakeCaptureKind::overflow) continue;
+        ++result.overflowCount;
+        result.overflowEventCount = captured.droppedEvents;
+        result.overflowExact = captured.droppedEventsExact;
+    }
+    result.droppedEvents = live.stats().midiInputDroppedEvents;
+    result.complete = true;
+    return result;
+}
 } // namespace
 
 TEST_CASE("live MIDI controls sound, survive note dispatch, and produce an audible Take pattern") {
@@ -766,4 +871,513 @@ TEST_CASE("live pitch bend changes only its MIDI channel and reaches the Engine"
         MidiInputKind::watermark)));
     REQUIRE(processBlock(live, liveLeft, liveRight));
     REQUIRE(processBlock(reference, referenceLeft, referenceRight));
+}
+TEST_CASE("reroute and stop clear cached MIDI controller state") {
+    Project project = makeProject();
+    addUnrelatedTrack(project, "-route");
+    Device* synth = findDevice(project, "r2.midiperform.synth");
+    Device* extraSynth = findDevice(project, "r2.midiperform.extra.synth");
+    REQUIRE(synth != nullptr);
+    REQUIRE(extraSynth != nullptr);
+    synth->parameters["waveform"] = 0.0;
+    synth->parameters["release_ms"] = 0.0;
+    extraSynth->parameters["waveform"] = 0.0;
+    extraSynth->parameters["release_ms"] = 0.0;
+    LiveRuntime live;
+    LiveRuntime reference;
+    REQUIRE(live.publish_committed_snapshot(snapshot(project, "r2-route-stop-live")));
+    REQUIRE(reference.publish_committed_snapshot(snapshot(project, "r2-route-stop-reference")));
+    REQUIRE(waitForActive(live, "r2-route-stop-live"));
+    REQUIRE(waitForActive(reference, "r2-route-stop-reference"));
+    REQUIRE(live.set_active_input_track("r2.midiperform.voice"));
+    REQUIRE(reference.set_active_input_track("r2.midiperform.voice"));
+    REQUIRE(live.play());
+    REQUIRE(reference.play());
+    std::array<float, kBlock> liveLeft{};
+    std::array<float, kBlock> liveRight{};
+    std::array<float, kBlock> referenceLeft{};
+    std::array<float, kBlock> referenceRight{};
+    REQUIRE(processBlock(live, liveLeft, liveRight));
+    REQUIRE(processBlock(reference, referenceLeft, referenceRight));
+
+    std::uint64_t liveFrame = live.transport().monotonicFrame;
+    std::uint64_t referenceFrame = reference.transport().monotonicFrame;
+    REQUIRE(live.submit_midi_input(input(liveFrame, 0, 1,
+        MidiInputKind::controlChange, 2, 7, 0)));
+    REQUIRE(live.submit_midi_input(input(liveFrame, kBlock, 2,
+        MidiInputKind::watermark)));
+    REQUIRE(reference.submit_midi_input(input(referenceFrame, kBlock, 1,
+        MidiInputKind::watermark)));
+    REQUIRE(processBlock(live, liveLeft, liveRight));
+    REQUIRE(processBlock(reference, referenceLeft, referenceRight));
+
+    REQUIRE(live.set_active_input_track("r2.midiperform.extra.track"));
+    REQUIRE(processBlock(live, liveLeft, liveRight));
+    REQUIRE(processBlock(reference, referenceLeft, referenceRight));
+    REQUIRE(live.set_active_input_track("r2.midiperform.voice"));
+    REQUIRE(processBlock(live, liveLeft, liveRight));
+    REQUIRE(processBlock(reference, referenceLeft, referenceRight));
+
+    liveFrame = live.transport().monotonicFrame;
+    referenceFrame = reference.transport().monotonicFrame;
+    REQUIRE(live.submit_midi_input(input(liveFrame, 0, 3,
+        MidiInputKind::noteOn, 2, 60, 100)));
+    REQUIRE(live.submit_midi_input(input(liveFrame, kBlock, 4,
+        MidiInputKind::watermark)));
+    REQUIRE(reference.submit_midi_input(input(referenceFrame, 0, 2,
+        MidiInputKind::noteOn, 2, 60, 100)));
+    REQUIRE(reference.submit_midi_input(input(referenceFrame, kBlock, 3,
+        MidiInputKind::watermark)));
+    REQUIRE(processBlock(live, liveLeft, liveRight));
+    REQUIRE(processBlock(reference, referenceLeft, referenceRight));
+    CHECK(energy(liveLeft, liveRight) > energy(referenceLeft, referenceRight) * 0.65);
+    CHECK(energy(liveLeft, liveRight) < energy(referenceLeft, referenceRight) * 1.4);
+
+    liveFrame = live.transport().monotonicFrame;
+    referenceFrame = reference.transport().monotonicFrame;
+    REQUIRE(live.submit_midi_input(input(liveFrame, 0, 5,
+        MidiInputKind::noteOff, 2, 60, 0)));
+    REQUIRE(live.submit_midi_input(input(liveFrame, kBlock, 6,
+        MidiInputKind::watermark)));
+    REQUIRE(reference.submit_midi_input(input(referenceFrame, 0, 4,
+        MidiInputKind::noteOff, 2, 60, 0)));
+    REQUIRE(reference.submit_midi_input(input(referenceFrame, kBlock, 5,
+        MidiInputKind::watermark)));
+    REQUIRE(processBlock(live, liveLeft, liveRight));
+    REQUIRE(processBlock(reference, referenceLeft, referenceRight));
+
+    liveFrame = live.transport().monotonicFrame;
+    referenceFrame = reference.transport().monotonicFrame;
+    REQUIRE(live.submit_midi_input(input(liveFrame, 0, 7,
+        MidiInputKind::controlChange, 2, 7, 0)));
+    REQUIRE(live.submit_midi_input(input(liveFrame, kBlock, 8,
+        MidiInputKind::watermark)));
+    REQUIRE(reference.submit_midi_input(input(referenceFrame, kBlock, 6,
+        MidiInputKind::watermark)));
+    REQUIRE(processBlock(live, liveLeft, liveRight));
+    REQUIRE(processBlock(reference, referenceLeft, referenceRight));
+    REQUIRE(live.stop(false));
+    REQUIRE(reference.stop(false));
+    REQUIRE(processBlock(live, liveLeft, liveRight));
+    REQUIRE(processBlock(reference, referenceLeft, referenceRight));
+    CHECK(live.transport().state == LiveTransportSnapshot::State::stopped);
+    REQUIRE(waitForActive(live, "r2-route-stop-live"));
+    REQUIRE(waitForActive(reference, "r2-route-stop-reference"));
+
+    REQUIRE(live.play());
+    REQUIRE(reference.play());
+    REQUIRE(waitForActive(live, "r2-route-stop-live"));
+    REQUIRE(waitForActive(reference, "r2-route-stop-reference"));
+    CHECK(live.transport().state == LiveTransportSnapshot::State::playing);
+    CHECK(reference.transport().state == LiveTransportSnapshot::State::playing);
+    REQUIRE(processBlock(live, liveLeft, liveRight));
+    REQUIRE(processBlock(reference, referenceLeft, referenceRight));
+    liveFrame = live.transport().monotonicFrame;
+    referenceFrame = reference.transport().monotonicFrame;
+    REQUIRE(live.submit_midi_input(input(liveFrame, 0, 1,
+        MidiInputKind::noteOn, 2, 60, 100, 1)));
+    REQUIRE(reference.submit_midi_input(input(referenceFrame, 0, 1,
+        MidiInputKind::noteOn, 2, 60, 100, 1)));
+    REQUIRE(processBlock(live, liveLeft, liveRight));
+    REQUIRE(processBlock(reference, referenceLeft, referenceRight));
+    CHECK(live.stats().midiActiveNotes == 1);
+    CHECK(energy(liveLeft, liveRight) > energy(referenceLeft, referenceRight) * 0.65);
+
+    liveFrame = live.transport().monotonicFrame;
+    referenceFrame = reference.transport().monotonicFrame;
+    REQUIRE(live.submit_midi_input(input(liveFrame, 0, 2,
+        MidiInputKind::noteOff, 2, 60, 0, 1)));
+    REQUIRE(reference.submit_midi_input(input(referenceFrame, 0, 2,
+        MidiInputKind::noteOff, 2, 60, 0, 1)));
+    REQUIRE(processBlock(live, liveLeft, liveRight));
+    REQUIRE(processBlock(reference, referenceLeft, referenceRight));
+}
+
+TEST_CASE("monitor replays cached CC state after repeated pause engine resets") {
+    Project project = makeProject();
+    Device* synth = findDevice(project, "r2.midiperform.synth");
+    REQUIRE(synth != nullptr);
+    synth->parameters["waveform"] = 0.0;
+    synth->parameters["release_ms"] = 0.0;
+    LiveRuntime live;
+    REQUIRE(live.publish_committed_snapshot(snapshot(project, "r2-monitor-controls")));
+    REQUIRE(waitForActive(live, "r2-monitor-controls"));
+    REQUIRE(live.set_active_input_track("r2.midiperform.voice"));
+    REQUIRE(live.play());
+    std::array<float, kBlock> left{};
+    std::array<float, kBlock> right{};
+    REQUIRE(processBlock(live, left, right));
+
+    const std::uint64_t controlFrame = live.transport().monotonicFrame;
+    REQUIRE(live.submit_midi_input(input(controlFrame, 0, 1,
+        MidiInputKind::controlChange, 2, 7, 0)));
+    REQUIRE(live.submit_midi_input(input(controlFrame, kBlock, 2,
+        MidiInputKind::watermark)));
+    REQUIRE(processBlock(live, left, right));
+    REQUIRE(live.pause());
+    REQUIRE(processBlock(live, left, right));
+    CHECK(live.transport().state == LiveTransportSnapshot::State::paused);
+
+    const std::uint64_t firstNoteFrame = live.transport().monotonicFrame;
+    REQUIRE(live.submit_midi_input(input(firstNoteFrame, 0, 3,
+        MidiInputKind::noteOn, 2, 60, 100)));
+    REQUIRE(live.submit_midi_input(input(firstNoteFrame, kBlock, 4,
+        MidiInputKind::watermark)));
+    REQUIRE(processBlock(live, left, right));
+    const double firstMonitorEnergy = energy(left, right);
+    REQUIRE(live.stats().midiActiveNotes == 1);
+    const std::uint64_t firstOffFrame = live.transport().monotonicFrame;
+    REQUIRE(live.submit_midi_input(input(firstOffFrame, 0, 5,
+        MidiInputKind::noteOff, 2, 60, 0)));
+    REQUIRE(live.submit_midi_input(input(firstOffFrame, kBlock, 6,
+        MidiInputKind::watermark)));
+    REQUIRE(processBlock(live, left, right));
+    REQUIRE(live.stats().midiActiveNotes == 0);
+
+    REQUIRE(live.play());
+    REQUIRE(processBlock(live, left, right));
+    CHECK(live.transport().state == LiveTransportSnapshot::State::playing);
+    REQUIRE(live.pause());
+    REQUIRE(processBlock(live, left, right));
+    CHECK(live.transport().state == LiveTransportSnapshot::State::paused);
+    const std::uint64_t secondNoteFrame = live.transport().monotonicFrame;
+    REQUIRE(live.submit_midi_input(input(secondNoteFrame, 0, 7,
+        MidiInputKind::noteOn, 2, 60, 100)));
+    REQUIRE(live.submit_midi_input(input(secondNoteFrame, kBlock, 8,
+        MidiInputKind::watermark)));
+    REQUIRE(processBlock(live, left, right));
+    const double secondMonitorEnergy = energy(left, right);
+    CHECK(firstMonitorEnergy < 1.0e-10);
+    CHECK(secondMonitorEnergy < 1.0e-10);
+    const std::uint64_t secondOffFrame = live.transport().monotonicFrame;
+    REQUIRE(live.submit_midi_input(input(secondOffFrame, 0, 9,
+        MidiInputKind::noteOff, 2, 60, 0)));
+    REQUIRE(live.submit_midi_input(input(secondOffFrame, kBlock, 10,
+        MidiInputKind::watermark)));
+    REQUIRE(processBlock(live, left, right));
+    CHECK(live.stats().midiActiveNotes == 0);
+}
+
+TEST_CASE("disconnecting successive sources never resurrects an offline CC value") {
+    Project project = makeProject();
+    Device* synth = findDevice(project, "r2.midiperform.synth");
+    REQUIRE(synth != nullptr);
+    synth->parameters["waveform"] = 0.0;
+    synth->parameters["release_ms"] = 0.0;
+    LiveRuntime live;
+    LiveRuntime reference;
+    REQUIRE(live.publish_committed_snapshot(snapshot(project, "r2-owner-live")));
+    REQUIRE(reference.publish_committed_snapshot(snapshot(project, "r2-owner-reference")));
+    REQUIRE(waitForActive(live, "r2-owner-live"));
+    REQUIRE(waitForActive(reference, "r2-owner-reference"));
+    REQUIRE(live.set_active_input_track("r2.midiperform.voice"));
+    REQUIRE(reference.set_active_input_track("r2.midiperform.voice"));
+    REQUIRE(live.play());
+    REQUIRE(reference.play());
+    std::array<float, kBlock> liveLeft{};
+    std::array<float, kBlock> liveRight{};
+    std::array<float, kBlock> referenceLeft{};
+    std::array<float, kBlock> referenceRight{};
+    REQUIRE(processBlock(live, liveLeft, liveRight));
+    REQUIRE(processBlock(reference, referenceLeft, referenceRight));
+
+    std::uint64_t frame = live.transport().monotonicFrame;
+    REQUIRE(live.submit_midi_input(input(frame, 0, 1,
+        MidiInputKind::controlChange, 2, 7, 0, 0)));
+    REQUIRE(live.submit_midi_input(input(frame, kBlock, 2,
+        MidiInputKind::watermark, 0, 0, 0, 0)));
+    REQUIRE(processBlock(live, liveLeft, liveRight));
+    REQUIRE(processBlock(reference, referenceLeft, referenceRight));
+    REQUIRE(live.disconnect_midi_source(0));
+    REQUIRE(processBlock(live, liveLeft, liveRight));
+    REQUIRE(processBlock(reference, referenceLeft, referenceRight));
+
+    frame = live.transport().monotonicFrame;
+    REQUIRE(live.submit_midi_input(input(frame, 0, 1,
+        MidiInputKind::controlChange, 2, 7, 100, 1)));
+    REQUIRE(live.submit_midi_input(input(frame, kBlock, 2,
+        MidiInputKind::watermark, 0, 0, 0, 1)));
+    REQUIRE(processBlock(live, liveLeft, liveRight));
+    REQUIRE(processBlock(reference, referenceLeft, referenceRight));
+    REQUIRE(live.disconnect_midi_source(1));
+    REQUIRE(processBlock(live, liveLeft, liveRight));
+    REQUIRE(processBlock(reference, referenceLeft, referenceRight));
+
+    frame = live.transport().monotonicFrame;
+    const std::uint64_t referenceFrame = reference.transport().monotonicFrame;
+    REQUIRE(live.submit_midi_input(input(frame, 0, 1,
+        MidiInputKind::noteOn, 2, 60, 100, 2)));
+    REQUIRE(live.submit_midi_input(input(frame, kBlock, 2,
+        MidiInputKind::watermark, 0, 0, 0, 2)));
+    REQUIRE(reference.submit_midi_input(input(referenceFrame, 0, 1,
+        MidiInputKind::noteOn, 2, 60, 100)));
+    REQUIRE(reference.submit_midi_input(input(referenceFrame, kBlock, 2,
+        MidiInputKind::watermark)));
+    REQUIRE(processBlock(live, liveLeft, liveRight));
+    REQUIRE(processBlock(reference, referenceLeft, referenceRight));
+    const double liveEnergy = energy(liveLeft, liveRight);
+    const double referenceEnergy = energy(referenceLeft, referenceRight);
+    CHECK(liveEnergy > referenceEnergy * 0.65);
+    CHECK(liveEnergy < referenceEnergy * 1.4);
+
+    frame = live.transport().monotonicFrame;
+    const std::uint64_t referenceOffFrame = reference.transport().monotonicFrame;
+    REQUIRE(live.submit_midi_input(input(frame, 0, 3,
+        MidiInputKind::noteOff, 2, 60, 0, 2)));
+    REQUIRE(live.submit_midi_input(input(frame, kBlock, 4,
+        MidiInputKind::watermark, 0, 0, 0, 2)));
+    REQUIRE(reference.submit_midi_input(input(referenceOffFrame, 0, 3,
+        MidiInputKind::noteOff, 2, 60, 0)));
+    REQUIRE(reference.submit_midi_input(input(referenceOffFrame, kBlock, 4,
+        MidiInputKind::watermark)));
+    REQUIRE(processBlock(live, liveLeft, liveRight));
+    REQUIRE(processBlock(reference, referenceLeft, referenceRight));
+}
+
+TEST_CASE("pending controller reset ignores an offline source fallback") {
+    Project project = makeProject();
+    Device* synth = findDevice(project, "r2.midiperform.synth");
+    REQUIRE(synth != nullptr);
+    synth->parameters["waveform"] = 0.0;
+    synth->parameters["release_ms"] = 0.0;
+    LiveCommittedSnapshot committed = snapshot(std::move(project), "r2-owner-pending");
+    committed.compileOptions.engine.performanceEventCapacity = 512;
+    LiveRuntime live;
+    REQUIRE(live.publish_committed_snapshot(std::move(committed)));
+    REQUIRE(waitForActive(live, "r2-owner-pending"));
+    REQUIRE(live.set_active_input_track("r2.midiperform.voice"));
+    REQUIRE(live.play());
+    std::array<float, kBlock> left{};
+    std::array<float, kBlock> right{};
+    REQUIRE(processBlock(live, left, right));
+
+    const std::uint64_t frame = live.transport().monotonicFrame;
+    std::uint64_t sourceASequence = 1;
+    for (std::uint8_t channel = 0; channel < 16; ++channel)
+        REQUIRE(live.submit_midi_input(input(frame, 0, sourceASequence++,
+            MidiInputKind::controlChange, channel, 2, 64, 0)));
+
+    std::uint64_t sourceBSequence = 1;
+    for (std::uint8_t channel = 0; channel < 16; ++channel) {
+        std::size_t controls = 0;
+        std::uint8_t firstController = 0;
+        for (std::uint8_t controller = 0; controller < 128 && controls < 30;
+             ++controller) {
+            if (controller == 2 || controller == 64 || controller == 120 ||
+                controller == 121 || controller == 123) continue;
+            if (controls == 0) firstController = controller;
+            const std::uint8_t value = channel == 2 && controller == 7 ? 0 : 64;
+            REQUIRE(live.submit_midi_input(input(frame, 0, sourceBSequence++,
+                MidiInputKind::controlChange, channel, controller, value, 1)));
+            ++controls;
+        }
+        REQUIRE(controls == 30);
+        if (channel < 15) {
+            REQUIRE(live.submit_midi_input(input(frame, 0, sourceBSequence++,
+                MidiInputKind::controlChange, channel, firstController, 64, 1)));
+        }
+    }
+
+    MidiInputEvent sourceATerminated = input(frame, 0, sourceASequence,
+        MidiInputKind::sourceTerminated, 0, 0, 0, 0);
+    sourceATerminated.terminationReason = MidiSourceTerminationReason::disconnected;
+    REQUIRE(live.submit_midi_input(sourceATerminated));
+    REQUIRE(processBlock(live, left, right));
+    CHECK(live.stats().midiInputDroppedEvents >= 496);
+    REQUIRE(live.disconnect_midi_source(1));
+
+    const std::uint64_t noteFrame = live.transport().monotonicFrame;
+    REQUIRE(live.submit_midi_input(input(noteFrame, 0, 1,
+        MidiInputKind::noteOn, 2, 60, 100, 2)));
+    REQUIRE(processBlock(live, left, right));
+    CHECK(live.stats().midiActiveNotes == 1);
+    CHECK(energy(left, right) > 1.0e-8);
+
+    const std::uint64_t offFrame = live.transport().monotonicFrame;
+    REQUIRE(live.submit_midi_input(input(offFrame, 0, 2,
+        MidiInputKind::noteOff, 2, 60, 0, 2)));
+    REQUIRE(processBlock(live, left, right));
+    CHECK(live.stats().midiActiveNotes == 0);
+}
+
+TEST_CASE("same-frame source termination reset preserves the later source CC in rendered audio") {
+    Project project = makeProject();
+    Device* synth = findDevice(project, "r2.midiperform.synth");
+    REQUIRE(synth != nullptr);
+    synth->parameters["waveform"] = 0.0;
+    LiveRuntime live;
+    LiveRuntime reference;
+    REQUIRE(live.publish_committed_snapshot(snapshot(project, "r2-terminal-order-live")));
+    REQUIRE(reference.publish_committed_snapshot(snapshot(project, "r2-terminal-order-reference")));
+    REQUIRE(waitForActive(live, "r2-terminal-order-live"));
+    REQUIRE(waitForActive(reference, "r2-terminal-order-reference"));
+    REQUIRE(live.set_active_input_track("r2.midiperform.voice"));
+    REQUIRE(reference.set_active_input_track("r2.midiperform.voice"));
+    REQUIRE(live.play());
+    REQUIRE(reference.play());
+    std::array<float, kBlock> liveLeft{};
+    std::array<float, kBlock> liveRight{};
+    std::array<float, kBlock> referenceLeft{};
+    std::array<float, kBlock> referenceRight{};
+    REQUIRE(processBlock(live, liveLeft, liveRight));
+    REQUIRE(processBlock(reference, referenceLeft, referenceRight));
+
+    const std::uint64_t liveFrame = live.transport().monotonicFrame;
+    REQUIRE(live.submit_midi_input(input(liveFrame, 0, 1,
+        MidiInputKind::controlChange, 2, 7, 100, 0)));
+    MidiInputEvent terminated = input(liveFrame, 0, 2,
+        MidiInputKind::sourceTerminated, 0, 0, 0, 0);
+    terminated.terminationReason = MidiSourceTerminationReason::disconnected;
+    REQUIRE(live.submit_midi_input(terminated));
+    REQUIRE(live.submit_midi_input(input(liveFrame, 0, 1,
+        MidiInputKind::controlChange, 2, 7, 0, 1)));
+    REQUIRE(live.submit_midi_input(input(liveFrame, 16, 2,
+        MidiInputKind::noteOn, 2, 60, 100, 1)));
+    REQUIRE(live.submit_midi_input(input(liveFrame, kBlock, 3,
+        MidiInputKind::watermark, 0, 0, 0, 1)));
+
+    const std::uint64_t referenceFrame = reference.transport().monotonicFrame;
+    REQUIRE(reference.submit_midi_input(input(referenceFrame, 0, 1,
+        MidiInputKind::controlChange, 2, 7, 0)));
+    REQUIRE(reference.submit_midi_input(input(referenceFrame, 16, 2,
+        MidiInputKind::noteOn, 2, 60, 100)));
+    REQUIRE(reference.submit_midi_input(input(referenceFrame, kBlock, 3,
+        MidiInputKind::watermark)));
+    REQUIRE(processBlock(live, liveLeft, liveRight));
+    REQUIRE(processBlock(reference, referenceLeft, referenceRight));
+    CHECK(live.stats().midiActiveNotes == 1);
+    CHECK(reference.stats().midiActiveNotes == 1);
+    CHECK(energy(liveLeft, liveRight) < 1.0e-10);
+    CHECK(energy(referenceLeft, referenceRight) < 1.0e-10);
+
+    const std::uint64_t liveOffFrame = live.transport().monotonicFrame;
+    const std::uint64_t referenceOffFrame = reference.transport().monotonicFrame;
+    REQUIRE(live.submit_midi_input(input(liveOffFrame, 0, 4,
+        MidiInputKind::noteOff, 2, 60, 0, 1)));
+    REQUIRE(live.submit_midi_input(input(liveOffFrame, kBlock, 5,
+        MidiInputKind::watermark, 0, 0, 0, 1)));
+    REQUIRE(reference.submit_midi_input(input(referenceOffFrame, 0, 4,
+        MidiInputKind::noteOff, 2, 60, 0)));
+    REQUIRE(reference.submit_midi_input(input(referenceOffFrame, kBlock, 5,
+        MidiInputKind::watermark)));
+    REQUIRE(processBlock(live, liveLeft, liveRight));
+    REQUIRE(processBlock(reference, referenceLeft, referenceRight));
+    CHECK(live.stats().midiActiveNotes == 0);
+}
+
+TEST_CASE("external CC121 releases sustained voices but preserves held keys and Take data") {
+    Project project = makeProject();
+    Device* synth = findDevice(project, "r2.midiperform.synth");
+    REQUIRE(synth != nullptr);
+    synth->parameters["waveform"] = 0.0;
+    synth->parameters["release_ms"] = 0.0;
+    LiveRuntime live;
+    LiveRuntime reference;
+    REQUIRE(live.publish_committed_snapshot(snapshot(project, "r2-cc121-live")));
+    REQUIRE(reference.publish_committed_snapshot(snapshot(project, "r2-cc121-reference")));
+    REQUIRE(waitForActive(live, "r2-cc121-live"));
+    REQUIRE(waitForActive(reference, "r2-cc121-reference"));
+    REQUIRE(live.set_active_input_track("r2.midiperform.voice"));
+    REQUIRE(reference.set_active_input_track("r2.midiperform.voice"));
+    REQUIRE(live.play());
+    REQUIRE(reference.play());
+    std::array<float, kBlock> liveLeft{};
+    std::array<float, kBlock> liveRight{};
+    std::array<float, kBlock> referenceLeft{};
+    std::array<float, kBlock> referenceRight{};
+    REQUIRE(processBlock(live, liveLeft, liveRight));
+    REQUIRE(processBlock(reference, referenceLeft, referenceRight));
+    constexpr std::uint64_t takeId = 901;
+    REQUIRE(live.begin_take(takeId));
+    REQUIRE(processBlock(live, liveLeft, liveRight));
+    REQUIRE(processBlock(reference, referenceLeft, referenceRight));
+
+    const std::uint64_t liveFrame = live.transport().monotonicFrame;
+    REQUIRE(live.submit_midi_input(input(liveFrame, 0, 1,
+        MidiInputKind::noteOn, 2, 60, 100)));
+    REQUIRE(live.submit_midi_input(input(liveFrame, 0, 2,
+        MidiInputKind::sustain, 2, 64, 127)));
+    REQUIRE(live.submit_midi_input(input(liveFrame, 32, 3,
+        MidiInputKind::noteOff, 2, 60, 0)));
+    REQUIRE(live.submit_midi_input(input(liveFrame, 64, 4,
+        MidiInputKind::noteOn, 2, 64, 100)));
+    REQUIRE(live.submit_midi_input(input(liveFrame, kBlock, 5,
+        MidiInputKind::watermark)));
+    const std::uint64_t referenceFrame = reference.transport().monotonicFrame;
+    REQUIRE(reference.submit_midi_input(input(referenceFrame, 64, 1,
+        MidiInputKind::noteOn, 2, 64, 100)));
+    REQUIRE(reference.submit_midi_input(input(referenceFrame, kBlock, 2,
+        MidiInputKind::watermark)));
+    REQUIRE(processBlock(live, liveLeft, liveRight));
+    REQUIRE(processBlock(reference, referenceLeft, referenceRight));
+    REQUIRE(live.stats().midiActiveNotes == 1);
+
+    const std::uint64_t resetFrame = live.transport().monotonicFrame;
+    REQUIRE(live.submit_midi_input(input(resetFrame, 0, 6,
+        MidiInputKind::controlChange, 2, 121, 0)));
+    REQUIRE(live.submit_midi_input(input(resetFrame, kBlock, 7,
+        MidiInputKind::watermark)));
+    const std::uint64_t referenceWatermarkFrame = reference.transport().monotonicFrame;
+    REQUIRE(reference.submit_midi_input(input(referenceWatermarkFrame, kBlock, 3,
+        MidiInputKind::watermark)));
+    REQUIRE(processBlock(live, liveLeft, liveRight));
+    REQUIRE(processBlock(reference, referenceLeft, referenceRight));
+    CHECK(live.stats().midiActiveNotes == 1);
+    double liveEnergy = energy(liveLeft, liveRight);
+    double referenceEnergy = energy(referenceLeft, referenceRight);
+    for (int block = 1; block < 8; ++block) {
+        REQUIRE(processBlock(live, liveLeft, liveRight));
+        REQUIRE(processBlock(reference, referenceLeft, referenceRight));
+        liveEnergy += energy(liveLeft, liveRight);
+        referenceEnergy += energy(referenceLeft, referenceRight);
+    }
+    CHECK(liveEnergy > referenceEnergy * 0.65);
+    CHECK(liveEnergy < referenceEnergy * 1.35);
+
+    const std::uint64_t liveOffFrame = live.transport().monotonicFrame;
+    const std::uint64_t referenceOffFrame = reference.transport().monotonicFrame;
+    REQUIRE(live.submit_midi_input(input(liveOffFrame, 0, 8,
+        MidiInputKind::noteOff, 2, 64, 0)));
+    REQUIRE(live.submit_midi_input(input(liveOffFrame, kBlock, 9,
+        MidiInputKind::watermark)));
+    REQUIRE(reference.submit_midi_input(input(referenceOffFrame, 0, 4,
+        MidiInputKind::noteOff, 2, 64, 0)));
+    REQUIRE(reference.submit_midi_input(input(referenceOffFrame, kBlock, 5,
+        MidiInputKind::watermark)));
+    REQUIRE(processBlock(live, liveLeft, liveRight));
+    REQUIRE(processBlock(reference, referenceLeft, referenceRight));
+    CHECK(live.stats().midiActiveNotes == 0);
+
+    REQUIRE(live.end_take(takeId));
+    REQUIRE(processBlock(live, liveLeft, liveRight));
+    LiveTakeCaptureEvent captured;
+    std::size_t cc121Events = 0;
+    while (live.poll_take_capture(captured))
+        if (captured.captureKind == LiveTakeCaptureKind::midi &&
+            captured.midiKind == MidiInputKind::controlChange &&
+            captured.controller == 121)
+            ++cc121Events;
+    CHECK(cc121Events == 1);
+}
+
+TEST_CASE("MIDI loss ownership counts direct, upstream, and full-critical rejection once") {
+    const MidiLossResult direct = runMidiLossScenario(false, false, 9101);
+    const MidiLossResult upstream = runMidiLossScenario(true, false, 9102);
+    const MidiLossResult fullCritical = runMidiLossScenario(true, true, 9103);
+    CHECK(direct.complete);
+    CHECK(direct.droppedEvents == 1);
+    CHECK(direct.overflowCount == 1);
+    CHECK(direct.overflowEventCount == 1);
+    CHECK(direct.overflowExact);
+    CHECK(upstream.complete);
+    CHECK(upstream.upstreamCaptureLossAccepted);
+    CHECK(upstream.droppedEvents == 1);
+    CHECK(upstream.overflowCount == 1);
+    CHECK(!upstream.overflowExact);
+    CHECK(fullCritical.complete);
+    CHECK(!fullCritical.upstreamCaptureLossAccepted);
+    CHECK(fullCritical.rejectedWatermark);
+    CHECK(fullCritical.droppedEvents == 1);
+    CHECK(fullCritical.overflowCount == 1);
+    CHECK(!fullCritical.overflowExact);
 }

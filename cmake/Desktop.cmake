@@ -81,6 +81,7 @@ qt_add_resources(divisi studio_surface
         app/desktop/qml/PhraseInspector.qml
         app/desktop/qml/PresetShelf.qml
         app/desktop/qml/ProductionDock.qml
+        app/desktop/qml/ReviewDock.qml
         app/desktop/qml/RoutePicker.qml
         app/desktop/qml/RouteSend.qml
         app/desktop/qml/RoutingPanel.qml

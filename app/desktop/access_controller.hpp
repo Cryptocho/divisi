@@ -4,7 +4,9 @@
 
 #include <QJsonArray>
 #include <QJsonObject>
+#include <QElapsedTimer>
 #include <QObject>
+#include <QTimer>
 #include <QString>
 #include <QStringList>
 
@@ -90,6 +92,8 @@ public:
     Q_INVOKABLE void stop();
     Q_INVOKABLE void issue(const QJsonObject& scope, const QString& absoluteFile);
     Q_INVOKABLE void revoke(const QString& id);
+    /// Publishes a bounded, read-only Studio snapshot for eligible monitor grants.
+    Q_INVOKABLE void publishStudioSnapshot(const QJsonObject& snapshot);
 
 signals:
     void changed();
@@ -115,6 +119,10 @@ private:
     void drainGatewayActivity(quint64 runtimeGeneration);
     void appendActivity(const divisi::GatewayActivityEvent& event);
     void applyFocusEvent(const divisi::GatewayActivityEvent& event);
+    void clearStudioSnapshot();
+    [[nodiscard]] bool hasSharedMonitorGrantForBranch(const QString& branch) const;
+    void configureMonitorSnapshotPublishing();
+    void publishCurrentMonitorSnapshot(bool force);
 
     AccessHostDispatch dispatcher_;
     std::shared_ptr<SharedState> shared_;
@@ -123,6 +131,15 @@ private:
     QJsonArray grants_;
     QJsonArray activity_;
     QJsonArray presenters_;
+    QJsonObject latestStudioSnapshot_;
+    QJsonObject lastPublishedStudioSnapshot_;
+    QElapsedTimer monitorSnapshotClock_;
+    QTimer monitorSnapshotChangeTimer_;
+    QTimer monitorSnapshotHeartbeatTimer_;
+    QString referenceTrackCacheProjectId_;
+    QString referenceTrackCacheRevision_;
+    std::set<std::string, std::less<>> referenceTrackIds_;
+    qint64 lastMonitorSnapshotPublishMs_{-1};
     std::map<std::string, quint64, std::less<>> focusSequences_;
     std::map<std::string, QJsonObject, std::less<>> focusRecords_;
     std::map<std::string, std::string, std::less<>> sessionClientIds_;

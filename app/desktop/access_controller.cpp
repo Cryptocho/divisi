@@ -566,9 +566,17 @@ AccessController::AccessController(QObject* parent)
     shared_->controller = this;
     capabilities_ = makeCapabilitiesProjection();
     statusText_ = QStringLiteral("本地网关已关闭；默认仅授权凭据可访问");
+    monitorSnapshotClock_.start();
+    monitorSnapshotChangeTimer_.setSingleShot(true);
+    QObject::connect(&monitorSnapshotChangeTimer_, &QTimer::timeout, this,
+                     [this] { publishCurrentMonitorSnapshot(false); });
+    monitorSnapshotHeartbeatTimer_.setInterval(1000);
+    QObject::connect(&monitorSnapshotHeartbeatTimer_, &QTimer::timeout, this,
+                     [this] { publishCurrentMonitorSnapshot(true); });
 }
 
 AccessController::~AccessController() {
+    clearStudioSnapshot();
     shared_->alive.store(false, std::memory_order_release);
     shutdownRuntime(true);
     shared_->controller.clear();
@@ -631,6 +639,7 @@ void AccessController::setHostCapabilities(const divisi::GatewayCapabilities& ca
 
 QStringList AccessController::projectAboutToBeReplaced(quint64 nextEpoch) {
     if (nextEpoch <= epoch_) {
+        clearStudioSnapshot();
         setError(QStringLiteral("工程 epoch 必须严格递增；拒绝保留网关授权"));
         shutdownRuntime(true);
         enabledRequested_ = false;
@@ -640,6 +649,7 @@ QStringList AccessController::projectAboutToBeReplaced(quint64 nextEpoch) {
         emit changed();
         return takePendingReleaseClientIds();
     }
+    clearStudioSnapshot();
     const bool invalidated = !gateway_ || invalidateRuntimeProject(*gateway_, nextEpoch);
     shared_->epoch.store(nextEpoch, std::memory_order_release);
     epoch_ = nextEpoch;
@@ -674,6 +684,7 @@ QStringList AccessController::takePendingReleaseClientIds() {
 void AccessController::projectReplaced(const QString& root, quint64 newEpoch,
                                        const QStringList& branches) {
     if (newEpoch != epoch_) {
+        clearStudioSnapshot();
         setError(QStringLiteral("工程服务 epoch 与 Access 网关不一致；保持关闭"));
         shutdownRuntime(true);
         enabledRequested_ = false;
@@ -681,6 +692,7 @@ void AccessController::projectReplaced(const QString& root, quint64 newEpoch,
         return;
     }
     if (!projectRoot_.isEmpty() && projectRoot_ != root) {
+        clearStudioSnapshot();
         setError(QStringLiteral("工程根目录改变但未先失效旧 epoch；拒绝启动网关"));
         shutdownRuntime(true);
         enabledRequested_ = false;
@@ -688,6 +700,7 @@ void AccessController::projectReplaced(const QString& root, quint64 newEpoch,
         return;
     }
     if (root.isEmpty()) {
+        clearStudioSnapshot();
         setError(QStringLiteral("工程根目录为空；网关保持关闭"));
         shutdownRuntime(true);
         enabledRequested_ = false;
@@ -939,6 +952,8 @@ void AccessController::startRuntime() {
 void AccessController::shutdownRuntime(bool clearActivity) {
     shared_->runtimeGeneration.fetch_add(1, std::memory_order_acq_rel);
     shared_->focusGeneration.fetch_add(1, std::memory_order_acq_rel);
+    monitorSnapshotChangeTimer_.stop();
+    monitorSnapshotHeartbeatTimer_.stop();
     {
         std::lock_guard lock(shared_->activityMutex);
         shared_->activityQueue.clear();
@@ -966,7 +981,593 @@ void AccessController::shutdownRuntime(bool clearActivity) {
     busy_ = false;
     capabilities_ = makeCapabilitiesProjection();
 }
+void AccessController::clearStudioSnapshot() {
+    monitorSnapshotChangeTimer_.stop();
+    monitorSnapshotHeartbeatTimer_.stop();
+    latestStudioSnapshot_ = {};
+    lastPublishedStudioSnapshot_ = {};
+    referenceTrackCacheProjectId_.clear();
+    referenceTrackCacheRevision_.clear();
+    referenceTrackIds_.clear();
+    lastMonitorSnapshotPublishMs_ = -1;
+}
 
+bool AccessController::hasSharedMonitorGrantForBranch(const QString& branch) const {
+    if (branch.isEmpty()) return false;
+    const std::string branchName = utf8(branch);
+    return std::any_of(grantRecords_.begin(), grantRecords_.end(),
+        [this, &branchName](const GrantRecord& grant) {
+            return grant.epoch == epoch_ && grant.scope.sharedMonitor &&
+                   grant.scope.readableBranches.contains(branchName);
+        });
+}
+
+void AccessController::configureMonitorSnapshotPublishing() {
+    const QString branch = latestStudioSnapshot_.value(QStringLiteral("branch")).toString();
+    if (!running_ || !gateway_ || latestStudioSnapshot_.isEmpty() ||
+        !hasSharedMonitorGrantForBranch(branch)) {
+        monitorSnapshotChangeTimer_.stop();
+        monitorSnapshotHeartbeatTimer_.stop();
+        return;
+    }
+    if (!monitorSnapshotHeartbeatTimer_.isActive())
+        monitorSnapshotHeartbeatTimer_.start();
+}
+
+void AccessController::publishCurrentMonitorSnapshot(bool force) {
+    if (!running_ || !gateway_ || latestStudioSnapshot_.isEmpty()) return;
+    QObject* studio = parent();
+    if (!studio) {
+        clearStudioSnapshot();
+        return;
+    }
+    const QJsonObject project = studio->property("project").value<QJsonObject>();
+    QObject* review = studio->property("review").value<QObject*>();
+    if (!review || review->property("blind").toBool()) {
+        clearStudioSnapshot();
+        return;
+    }
+
+    const QString branch = studio->property("branchName").toString();
+    const QString revision = studio->property("revisionId").toString();
+    const QString projectId = project.value(QStringLiteral("id")).toString();
+    const double sampleRate = project.value(QStringLiteral("sample_rate")).toDouble();
+    const auto snapshotEpoch = latestStudioSnapshot_.value(QStringLiteral("project_epoch")).toDouble(-1);
+    if (projectRoot_.isEmpty() || branch.isEmpty() || revision.isEmpty() ||
+        !branches_.contains(branch) || snapshotEpoch != static_cast<double>(epoch_) ||
+        studio->property("projectEpoch").toULongLong() != epoch_ ||
+        latestStudioSnapshot_.value(QStringLiteral("branch")).toString() != branch ||
+        latestStudioSnapshot_.value(QStringLiteral("revision")).toString() != revision ||
+        latestStudioSnapshot_.value(QStringLiteral("project_id")).toString() != projectId ||
+        latestStudioSnapshot_.value(QStringLiteral("sample_rate")).toDouble(-1) != sampleRate) {
+        clearStudioSnapshot();
+        return;
+    }
+    if (!hasSharedMonitorGrantForBranch(branch)) {
+        configureMonitorSnapshotPublishing();
+        return;
+    }
+
+    QJsonObject snapshot = latestStudioSnapshot_;
+    const bool otherMonitoring = review->property("monitorActive").toBool() ||
+        review->property("tapBusy").toBool() || review->property("analysisBusy").toBool();
+    if (otherMonitoring) {
+        snapshot.remove(QStringLiteral("selected_track_id"));
+        snapshot.remove(QStringLiteral("selected_clip_id"));
+        snapshot.remove(QStringLiteral("reference_context"));
+        snapshot.remove(QStringLiteral("transport"));
+        snapshot.remove(QStringLiteral("meters"));
+    }
+    if (!otherMonitoring && snapshot.contains(QStringLiteral("reference_context"))) {
+        QJsonObject context = snapshot.value(QStringLiteral("reference_context")).toObject();
+        if (context.contains(QStringLiteral("marker_frame"))) {
+            const auto safeExactInteger = [](const QJsonValue& value, double minimum,
+                                             double maximum, double& result) {
+                if (!value.isDouble()) return false;
+                result = value.toDouble();
+                return std::isfinite(result) && result >= minimum && result <= maximum &&
+                    std::floor(result) == result;
+            };
+            const QJsonObject analysis = review->property("analysis").value<QJsonObject>();
+            const QJsonObject provenance =
+                review->property("analysisProvenance").value<QJsonObject>();
+            const QJsonObject requested =
+                provenance.value(QStringLiteral("requestedContext")).toObject();
+            const QJsonObject signal = analysis.value(QStringLiteral("signal")).toObject();
+            double markerFrame = 0.0;
+            double resultStart = 0.0;
+            double resultEnd = 0.0;
+            double resultRate = 0.0;
+            constexpr double maxExactInteger = 9007199254740991.0;
+            const QString trackId = context.value(QStringLiteral("track_id")).toString();
+            const bool currentReferenceTap =
+                safeExactInteger(context.value(QStringLiteral("marker_frame")), 0.0,
+                                 maxExactInteger, markerFrame) &&
+                referenceTrackCacheProjectId_ == projectId &&
+                referenceTrackCacheRevision_ == revision &&
+                referenceTrackIds_.contains(utf8(trackId)) &&
+                !review->property("analysisStale").toBool() &&
+                analysis.value(QStringLiteral("state")).toString() == QStringLiteral("completed") &&
+                analysis.value(QStringLiteral("branch")).toString() == branch &&
+                analysis.value(QStringLiteral("revision")).toString() == revision &&
+                analysis.value(QStringLiteral("project_id")).toString() == projectId &&
+                analysis.value(QStringLiteral("projectEpoch")).toDouble(-1.0) ==
+                    static_cast<double>(epoch_) &&
+                requested.value(QStringLiteral("context")).toString() ==
+                    QStringLiteral("reference") &&
+                signal.value(QStringLiteral("kind")).toString() == QStringLiteral("track") &&
+                signal.value(QStringLiteral("track_id")).toString() == trackId &&
+                safeExactInteger(analysis.value(QStringLiteral("frame_start")), 0.0,
+                                 maxExactInteger, resultStart) &&
+                safeExactInteger(analysis.value(QStringLiteral("frame_end")), 1.0,
+                                 maxExactInteger, resultEnd) &&
+                safeExactInteger(analysis.value(QStringLiteral("sample_rate")), 8000.0,
+                                 768000.0, resultRate) &&
+                resultRate == sampleRate && resultEnd > resultStart &&
+                markerFrame >= resultStart && markerFrame < resultEnd;
+            if (!currentReferenceTap) {
+                context.remove(QStringLiteral("marker_frame"));
+                snapshot.insert(QStringLiteral("reference_context"), context);
+            }
+        }
+    }
+    const qint64 now = monitorSnapshotClock_.elapsed();
+    if (!force && lastMonitorSnapshotPublishMs_ >= 0 &&
+        now - lastMonitorSnapshotPublishMs_ < 250) {
+        if (!monitorSnapshotChangeTimer_.isActive())
+            monitorSnapshotChangeTimer_.start(
+                static_cast<int>(250 - (now - lastMonitorSnapshotPublishMs_)));
+        return;
+    }
+    if (!force && snapshot == lastPublishedStudioSnapshot_) return;
+
+    Json event{
+        {"kind", "studio_snapshot"},
+        {"project_epoch", static_cast<std::uint64_t>(epoch_)},
+        {"branch", utf8(branch)},
+        {"revision", utf8(revision)},
+        {"project_id", utf8(projectId)},
+        {"sample_rate", static_cast<std::uint64_t>(sampleRate)},
+        {"loop_enabled", studio->property("loopEnabled").toBool()},
+    };
+
+    const auto tempoMap = project.value(QStringLiteral("tempo_map")).toArray();
+    if (tempoMap.size() == 1) {
+        const QJsonObject tempo = tempoMap.first().toObject();
+        const QJsonValue tempoAt = tempo.value(QStringLiteral("at"));
+        double firstTempoQn = tempoAt.toDouble(0.0);
+        if (tempoAt.isObject()) {
+            const QJsonObject rational = tempoAt.toObject();
+            const double denominator = rational.value(QStringLiteral("denominator")).toDouble(1.0);
+            if (denominator == 0.0) firstTempoQn = std::numeric_limits<double>::quiet_NaN();
+            else firstTempoQn = rational.value(QStringLiteral("numerator")).toDouble() / denominator;
+        }
+        const double bpm = tempo.value(QStringLiteral("bpm")).toDouble();
+        const double loopStart = studio->property("loopStartQuarterNotes").toDouble();
+        const double loopEnd = studio->property("loopEndQuarterNotes").toDouble();
+        if (std::isfinite(firstTempoQn) && firstTempoQn == 0.0 &&
+            std::isfinite(bpm) && bpm > 0.0 && std::isfinite(loopStart) &&
+            std::isfinite(loopEnd) && loopStart >= 0.0 && loopEnd > loopStart) {
+            const double framesPerBeat = sampleRate * 60.0 / bpm;
+            const double frameStart = std::round(loopStart * framesPerBeat);
+            const double frameEnd = std::round(loopEnd * framesPerBeat);
+            constexpr double maxSafeInteger = 9007199254740991.0;
+            if (std::isfinite(frameStart) && std::isfinite(frameEnd) &&
+                frameStart >= 0.0 && frameEnd > frameStart &&
+                frameEnd <= maxSafeInteger) {
+                event["frame_start"] = static_cast<std::uint64_t>(frameStart);
+                event["frame_end"] = static_cast<std::uint64_t>(frameEnd);
+            }
+        }
+    }
+    if (snapshot.contains(QStringLiteral("review_window"))) {
+        const QJsonObject window = snapshot.value(QStringLiteral("review_window")).toObject();
+        event["review_window"] = {
+            {"frame_start", static_cast<std::uint64_t>(window.value(QStringLiteral("frame_start")).toDouble())},
+            {"frame_end", static_cast<std::uint64_t>(window.value(QStringLiteral("frame_end")).toDouble())},
+            {"sample_rate", static_cast<std::uint64_t>(window.value(QStringLiteral("sample_rate")).toDouble())},
+        };
+    }
+    if (snapshot.contains(QStringLiteral("selected_track_id"))) {
+        const QString selected = studio->property("selectedTrackId").toString();
+        if (!selected.isEmpty() &&
+            snapshot.value(QStringLiteral("selected_track_id")).toString() == selected)
+            event["selected_track_id"] = utf8(selected);
+    }
+    if (snapshot.contains(QStringLiteral("selected_clip_id"))) {
+        const QString selected = studio->property("selectedClipId").toString();
+        if (!selected.isEmpty() &&
+            snapshot.value(QStringLiteral("selected_clip_id")).toString() == selected)
+            event["selected_clip_id"] = utf8(selected);
+    }
+    if (snapshot.contains(QStringLiteral("reference_context"))) {
+        const QJsonObject context = snapshot.value(QStringLiteral("reference_context")).toObject();
+        Json reference{
+            {"track_id", utf8(context.value(QStringLiteral("track_id")).toString())},
+            {"work_frame", static_cast<std::int64_t>(context.value(QStringLiteral("work_frame")).toDouble())},
+            {"reference_frame", static_cast<std::int64_t>(context.value(QStringLiteral("reference_frame")).toDouble())},
+            {"offset_frames", static_cast<std::int64_t>(context.value(QStringLiteral("offset_frames")).toDouble())},
+        };
+        if (context.contains(QStringLiteral("clip_id")))
+            reference["clip_id"] = utf8(context.value(QStringLiteral("clip_id")).toString());
+        if (context.contains(QStringLiteral("marker_frame")))
+            reference["marker_frame"] =
+                static_cast<std::uint64_t>(context.value(QStringLiteral("marker_frame")).toDouble());
+        event["reference_context"] = std::move(reference);
+    }
+    if (snapshot.contains(QStringLiteral("transport"))) {
+        event["transport"] = {
+            {"playing", studio->property("playing").toBool()},
+            {"playhead_qn", studio->property("playheadQuarterNotes").toDouble()},
+        };
+    }
+    if (snapshot.contains(QStringLiteral("meters"))) {
+        const double left = studio->property("masterPeakLeft").toDouble();
+        const double right = studio->property("masterPeakRight").toDouble();
+        if (studio->property("capabilities").toJsonObject()
+                .value(QStringLiteral("meters_available")).toBool() &&
+            std::isfinite(left) && std::isfinite(right) && left >= 0.0 && right >= 0.0 &&
+            left <= 64.0 && right <= 64.0) {
+            event["meters"] = {{"master_peak_left", left}, {"master_peak_right", right}};
+        }
+    }
+
+    gateway_->publishMonitorEvent(std::move(event));
+    lastPublishedStudioSnapshot_ = std::move(snapshot);
+    lastMonitorSnapshotPublishMs_ = now;
+    monitorSnapshotChangeTimer_.stop();
+}
+
+void AccessController::publishStudioSnapshot(const QJsonObject& input) {
+    if (QThread::currentThread() != thread()) {
+        (void)QMetaObject::invokeMethod(this,
+            [this, input] { publishStudioSnapshot(input); }, Qt::QueuedConnection);
+        return;
+    }
+    QObject* studio = parent();
+    if (!studio || projectRoot_.isEmpty()) {
+        clearStudioSnapshot();
+        return;
+    }
+    QObject* review = studio->property("review").value<QObject*>();
+    if (!review || review->property("blind").toBool()) {
+        clearStudioSnapshot();
+        return;
+    }
+    static const QSet<QString> allowedKeys{
+        QStringLiteral("kind"), QStringLiteral("project_epoch"), QStringLiteral("branch"),
+        QStringLiteral("revision"), QStringLiteral("loop_enabled"),
+        QStringLiteral("loop_start_qn"),
+        QStringLiteral("loop_end_qn"), QStringLiteral("selected_track_id"),
+        QStringLiteral("selected_clip_id"), QStringLiteral("review_window"),
+        QStringLiteral("reference_context"), QStringLiteral("transport"),
+        QStringLiteral("meters")};
+    const auto reject = [this] { clearStudioSnapshot(); };
+    for (const auto& key : objectKeys(input)) {
+        if (!allowedKeys.contains(key)) {
+            reject();
+            return;
+        }
+    }
+    if (input.value(QStringLiteral("kind")).toString() != QStringLiteral("studio_snapshot")) {
+        reject();
+        return;
+    }
+
+    const auto safeText = [](const QJsonValue& value, QString& result) {
+        if (!value.isString()) return false;
+        result = value.toString();
+        if (result.isEmpty() || result.size() > 128 || utf8(result).size() > 128) return false;
+        for (const QChar character : result) {
+            const ushort code = character.unicode();
+            if (code <= 0x1f || (code >= 0x7f && code <= 0x9f) ||
+                (code >= 0x2028 && code <= 0x202e) ||
+                (code >= 0x2066 && code <= 0x2069)) return false;
+        }
+        return true;
+    };
+    const auto safeNumber = [](const QJsonValue& value, double minimum, double maximum,
+                               double& result) {
+        if (!value.isDouble()) return false;
+        result = value.toDouble();
+        return std::isfinite(result) && result >= minimum && result <= maximum;
+    };
+    const auto safeInteger = [&safeNumber](const QJsonValue& value, qint64 minimum,
+                                           qint64 maximum, qint64& result) {
+        double number = 0.0;
+        constexpr double maxExactInteger = 9007199254740991.0;
+        if (!safeNumber(value, static_cast<double>(minimum),
+                        std::min(static_cast<double>(maximum), maxExactInteger), number) ||
+            std::floor(number) != number) return false;
+        result = static_cast<qint64>(number);
+        return true;
+    };
+    const auto closeEnough = [](double left, double right) {
+        return std::isfinite(left) && std::isfinite(right) &&
+            std::abs(left - right) <= 1e-9 *
+                std::max({1.0, std::abs(left), std::abs(right)});
+    };
+
+    double suppliedEpoch = 0.0;
+    if (!safeNumber(input.value(QStringLiteral("project_epoch")), 0.0,
+                    9007199254740991.0, suppliedEpoch) ||
+        std::floor(suppliedEpoch) != suppliedEpoch ||
+        static_cast<quint64>(suppliedEpoch) != epoch_ ||
+        studio->property("projectEpoch").toULongLong() != epoch_) {
+        clearStudioSnapshot();
+        return;
+    }
+
+    const QJsonObject project = studio->property("project").value<QJsonObject>();
+    QString branch;
+    QString revision;
+    QString projectId;
+    double sampleRate = 0.0;
+    double loopStart = 0.0;
+    double loopEnd = 0.0;
+    const double projectSampleRate = project.value(QStringLiteral("sample_rate")).toDouble(-1.0);
+    const QString currentBranch = studio->property("branchName").toString();
+    const QString currentRevision = studio->property("revisionId").toString();
+    const QString currentProjectId = project.value(QStringLiteral("id")).toString();
+    if (project.isEmpty() || currentBranch.isEmpty() || currentRevision.isEmpty() ||
+        !safeText(QJsonValue(currentProjectId), projectId) || !branches_.contains(currentBranch) ||
+        !safeText(input.value(QStringLiteral("branch")), branch) ||
+        !safeText(input.value(QStringLiteral("revision")), revision) ||
+        !safeNumber(QJsonValue(projectSampleRate), 8000.0, 768000.0, sampleRate) ||
+        std::floor(projectSampleRate) != projectSampleRate ||
+        std::floor(sampleRate) != sampleRate || branch != currentBranch ||
+        revision != currentRevision || !input.value(QStringLiteral("loop_enabled")).isBool() ||
+        input.value(QStringLiteral("loop_enabled")).toBool() != studio->property("loopEnabled").toBool() ||
+        !safeNumber(input.value(QStringLiteral("loop_start_qn")), 0.0, 1.0e9, loopStart) ||
+        !safeNumber(input.value(QStringLiteral("loop_end_qn")), 0.0, 1.0e9, loopEnd) ||
+        !closeEnough(loopStart, studio->property("loopStartQuarterNotes").toDouble()) ||
+        !closeEnough(loopEnd, studio->property("loopEndQuarterNotes").toDouble())) {
+        reject();
+        return;
+    }
+
+    const bool otherMonitoring = review->property("monitorActive").toBool() ||
+        review->property("tapBusy").toBool() || review->property("analysisBusy").toBool();
+    QJsonObject normalized{
+        {QStringLiteral("kind"), QStringLiteral("studio_snapshot")},
+        {QStringLiteral("project_epoch"), static_cast<double>(epoch_)},
+        {QStringLiteral("branch"), branch},
+        {QStringLiteral("revision"), revision},
+        {QStringLiteral("project_id"), projectId},
+        {QStringLiteral("sample_rate"), sampleRate},
+        {QStringLiteral("loop_enabled"), input.value(QStringLiteral("loop_enabled")).toBool()},
+        {QStringLiteral("loop_start_qn"), loopStart},
+        {QStringLiteral("loop_end_qn"), loopEnd},
+    };
+
+    if (input.contains(QStringLiteral("review_window"))) {
+        const QJsonValue windowValue = input.value(QStringLiteral("review_window"));
+        static const QSet<QString> windowKeys{
+            QStringLiteral("frame_start"), QStringLiteral("frame_end"),
+            QStringLiteral("sample_rate")};
+        if (!windowValue.isObject()) {
+            reject();
+            return;
+        }
+        const QJsonObject window = windowValue.toObject();
+        for (const auto& key : objectKeys(window)) {
+            if (!windowKeys.contains(key)) {
+                reject();
+                return;
+            }
+        }
+        qint64 start = 0;
+        qint64 end = 0;
+        qint64 windowRate = 0;
+        const double maxFrames = 9007199254740991.0;
+        if (safeInteger(window.value(QStringLiteral("frame_start")), 0,
+                        static_cast<qint64>(maxFrames), start) &&
+            safeInteger(window.value(QStringLiteral("frame_end")), 1,
+                        static_cast<qint64>(maxFrames), end) &&
+            safeInteger(window.value(QStringLiteral("sample_rate")), 8000, 768000, windowRate) &&
+            end > start && end - start <= windowRate * 3600 &&
+            windowRate == static_cast<qint64>(sampleRate)) {
+            normalized.insert(QStringLiteral("review_window"), QJsonObject{
+                {QStringLiteral("frame_start"), static_cast<double>(start)},
+                {QStringLiteral("frame_end"), static_cast<double>(end)},
+                {QStringLiteral("sample_rate"), static_cast<double>(windowRate)},
+            });
+        }
+    }
+
+    if (!otherMonitoring) {
+        const auto addSelectedId = [&](QStringView key, QStringView studioProperty) {
+            if (!input.contains(key.toString())) return true;
+            QString supplied;
+            if (!safeText(input.value(key.toString()), supplied)) return false;
+            const QString current = studio->property(studioProperty.toString().toUtf8().constData()).toString();
+            if (!current.isEmpty() && supplied == current)
+                normalized.insert(key.toString(), supplied);
+            return true;
+        };
+        if (!addSelectedId(u"selected_track_id", u"selectedTrackId") ||
+            !addSelectedId(u"selected_clip_id", u"selectedClipId")) {
+            reject();
+            return;
+        }
+
+        if (input.contains(QStringLiteral("reference_context"))) {
+            const QJsonValue referenceValue = input.value(QStringLiteral("reference_context"));
+            static const QSet<QString> referenceKeys{
+                QStringLiteral("track_id"), QStringLiteral("clip_id"),
+                QStringLiteral("marker_frame"), QStringLiteral("work_frame"),
+                QStringLiteral("reference_frame"), QStringLiteral("offset_frames")};
+            if (!referenceValue.isObject()) {
+                reject();
+                return;
+            }
+            const QJsonObject reference = referenceValue.toObject();
+            for (const auto& key : objectKeys(reference)) {
+                if (!referenceKeys.contains(key)) {
+                    reject();
+                    return;
+                }
+            }
+            QString trackId;
+            QString clipId;
+            qint64 workFrame = 0;
+            qint64 referenceFrame = 0;
+            qint64 offsetFrames = 0;
+            constexpr qint64 maxExactInteger = 9007199254740991LL;
+            if (safeText(reference.value(QStringLiteral("track_id")), trackId) &&
+                safeInteger(reference.value(QStringLiteral("work_frame")), 0,
+                            maxExactInteger, workFrame) &&
+                safeInteger(reference.value(QStringLiteral("reference_frame")), 0,
+                            maxExactInteger, referenceFrame) &&
+                safeInteger(reference.value(QStringLiteral("offset_frames")), -maxExactInteger,
+                            maxExactInteger, offsetFrames) &&
+                referenceFrame - workFrame == offsetFrames) {
+                QJsonObject safeReference{
+                    {QStringLiteral("track_id"), trackId},
+                    {QStringLiteral("work_frame"), static_cast<double>(workFrame)},
+                    {QStringLiteral("reference_frame"), static_cast<double>(referenceFrame)},
+                    {QStringLiteral("offset_frames"), static_cast<double>(offsetFrames)},
+                };
+                if (referenceTrackCacheProjectId_ != projectId ||
+                    referenceTrackCacheRevision_ != revision) {
+                    referenceTrackCacheProjectId_ = projectId;
+                    referenceTrackCacheRevision_ = revision;
+                    referenceTrackIds_.clear();
+                    for (const auto& trackValue :
+                         project.value(QStringLiteral("tracks")).toArray()) {
+                        const QJsonObject track = trackValue.toObject();
+                        if (track.value(QStringLiteral("kind")).toString() ==
+                            QStringLiteral("reference")) {
+                            const QString id = track.value(QStringLiteral("id")).toString();
+                            if (!id.isEmpty() && id.size() <= 128)
+                                referenceTrackIds_.insert(utf8(id));
+                        }
+                    }
+                }
+                const bool isReferenceTrack = referenceTrackIds_.contains(utf8(trackId));
+                if (!isReferenceTrack) {
+                    reject();
+                    return;
+                }
+                if (reference.contains(QStringLiteral("clip_id"))) {
+                    const QString selectedTrack = studio->property("selectedTrackId").toString();
+                    const QString selectedClip = studio->property("selectedClipId").toString();
+                    if (!safeText(reference.value(QStringLiteral("clip_id")), clipId) ||
+                        clipId != selectedClip || selectedTrack != trackId) {
+                        reject();
+                        return;
+                    }
+                    safeReference.insert(QStringLiteral("clip_id"), clipId);
+                }
+                if (reference.contains(QStringLiteral("marker_frame"))) {
+                    qint64 markerFrame = 0;
+                    if (safeInteger(reference.value(QStringLiteral("marker_frame")), 0,
+                                    maxExactInteger, markerFrame)) {
+                        const QJsonObject analysis = review->property("analysis").value<QJsonObject>();
+                        const QJsonObject provenance =
+                            review->property("analysisProvenance").value<QJsonObject>();
+                        const QJsonObject requested =
+                            provenance.value(QStringLiteral("requestedContext")).toObject();
+                        const QJsonObject signal = analysis.value(QStringLiteral("signal")).toObject();
+                        qint64 resultStart = -1;
+                        qint64 resultEnd = -1;
+                        qint64 resultRate = -1;
+                        const bool currentReferenceTap =
+                            !review->property("analysisStale").toBool() &&
+                            analysis.value(QStringLiteral("state")).toString() ==
+                                QStringLiteral("completed") &&
+                            analysis.value(QStringLiteral("branch")).toString() == branch &&
+                            analysis.value(QStringLiteral("revision")).toString() == revision &&
+                            analysis.value(QStringLiteral("project_id")).toString() == projectId &&
+                            analysis.value(QStringLiteral("projectEpoch")).toDouble(-1.0) ==
+                                static_cast<double>(epoch_) &&
+                            requested.value(QStringLiteral("context")).toString() ==
+                                QStringLiteral("reference") &&
+                            signal.value(QStringLiteral("kind")).toString() == QStringLiteral("track") &&
+                            signal.value(QStringLiteral("track_id")).toString() == trackId &&
+                            safeInteger(analysis.value(QStringLiteral("frame_start")), 0,
+                                        maxExactInteger, resultStart) &&
+                            safeInteger(analysis.value(QStringLiteral("frame_end")), 1,
+                                        maxExactInteger, resultEnd) &&
+                            safeInteger(analysis.value(QStringLiteral("sample_rate")), 8000,
+                                        768000, resultRate) &&
+                            resultRate == static_cast<qint64>(sampleRate) &&
+                            resultEnd > resultStart && markerFrame >= resultStart &&
+                            markerFrame < resultEnd;
+                        if (currentReferenceTap)
+                            safeReference.insert(QStringLiteral("marker_frame"),
+                                                 static_cast<double>(markerFrame));
+                    }
+                }
+                normalized.insert(QStringLiteral("reference_context"), safeReference);
+            }
+        }
+
+        if (input.contains(QStringLiteral("transport"))) {
+            const QJsonValue transportValue = input.value(QStringLiteral("transport"));
+            static const QSet<QString> transportKeys{
+                QStringLiteral("playing"), QStringLiteral("playhead_qn")};
+            if (!transportValue.isObject()) {
+                reject();
+                return;
+            }
+            const QJsonObject transport = transportValue.toObject();
+            for (const auto& key : objectKeys(transport)) {
+                if (!transportKeys.contains(key)) {
+                    reject();
+                    return;
+                }
+            }
+            double playhead = 0.0;
+            if (transport.value(QStringLiteral("playing")).isBool() &&
+                safeNumber(transport.value(QStringLiteral("playhead_qn")), 0.0, 1.0e9, playhead) &&
+                transport.value(QStringLiteral("playing")).toBool() ==
+                    studio->property("playing").toBool() &&
+                closeEnough(playhead, studio->property("playheadQuarterNotes").toDouble())) {
+                normalized.insert(QStringLiteral("transport"), QJsonObject{
+                    {QStringLiteral("playing"), transport.value(QStringLiteral("playing")).toBool()},
+                    {QStringLiteral("playhead_qn"), playhead},
+                });
+            }
+        }
+
+        if (input.contains(QStringLiteral("meters"))) {
+            const QJsonValue metersValue = input.value(QStringLiteral("meters"));
+            static const QSet<QString> meterKeys{
+                QStringLiteral("master_peak_left"), QStringLiteral("master_peak_right")};
+            if (!metersValue.isObject()) {
+                reject();
+                return;
+            }
+            const QJsonObject meters = metersValue.toObject();
+            for (const auto& key : objectKeys(meters)) {
+                if (!meterKeys.contains(key)) {
+                    reject();
+                    return;
+                }
+            }
+            double left = 0.0;
+            double right = 0.0;
+            if (safeNumber(meters.value(QStringLiteral("master_peak_left")), 0.0, 64.0, left) &&
+                safeNumber(meters.value(QStringLiteral("master_peak_right")), 0.0, 64.0, right) &&
+                closeEnough(left, studio->property("masterPeakLeft").toDouble()) &&
+                closeEnough(right, studio->property("masterPeakRight").toDouble())) {
+                normalized.insert(QStringLiteral("meters"), QJsonObject{
+                    {QStringLiteral("master_peak_left"), left},
+                    {QStringLiteral("master_peak_right"), right},
+                });
+            }
+        }
+    }
+
+    if (normalized == latestStudioSnapshot_) {
+        configureMonitorSnapshotPublishing();
+        return;
+    }
+    latestStudioSnapshot_ = std::move(normalized);
+    configureMonitorSnapshotPublishing();
+    publishCurrentMonitorSnapshot(false);
+}
 void AccessController::issue(const QJsonObject& input, const QString& absoluteFile) {
     if (QThread::currentThread() != thread()) {
         (void)QMetaObject::invokeMethod(this,
@@ -1174,6 +1775,8 @@ void AccessController::issue(const QJsonObject& input, const QString& absoluteFi
         errorText_.clear();
         statusText_ = QStringLiteral("授权凭据已安全写入用户选择的 0600 新文件");
         emit changed();
+        configureMonitorSnapshotPublishing();
+        publishCurrentMonitorSnapshot(true);
         emit grantIssued(id);
     } catch (const std::exception& exception) {
         if (pendingJobRevocation) pendingJobRevocation->revoke();
@@ -1272,6 +1875,7 @@ void AccessController::revoke(const QString& id) {
     scrub(found->token);
     grantRecords_.erase(found);
     refreshGrantProjection();
+    configureMonitorSnapshotPublishing();
     errorText_.clear();
     statusText_ = QStringLiteral("授权已撤销；活动连接和进行中的请求已关闭");
     emit changed();
@@ -1350,6 +1954,9 @@ void AccessController::handleGatewayActivity(const divisi::GatewayActivityEvent&
     if (event.projectEpoch != static_cast<std::uint64_t>(epoch_) ||
         shared_->runtimeGeneration.load(std::memory_order_acquire) != runtimeGeneration) return;
     appendActivity(event);
+    if (event.kind == divisi::GatewayActivityKind::connected &&
+        event.hostGrant && event.sharedMonitor)
+        publishCurrentMonitorSnapshot(true);
     if (shared_->focusGeneration.load(std::memory_order_acquire) == focusGeneration)
         applyFocusEvent(event);
 }

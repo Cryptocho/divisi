@@ -189,6 +189,7 @@ if(BUILD_TESTING)
         tests/history.cpp
         tests/p3_clock.cpp
         tests/p3_engine_clock.cpp
+        tests/p3_session_clock.cpp
         tests/p3_io_clock.cpp
         tests/p3_time_ops.cpp
         tests/p3_elastic.cpp

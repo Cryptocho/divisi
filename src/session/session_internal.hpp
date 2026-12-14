@@ -1,7 +1,7 @@
 #pragma once
 
 #include <divisi/session.hpp>
-
+#include <divisi/timeline_clock.hpp>
 #include <divisi/journal.hpp>
 #include <divisi/media.hpp>
 #include <divisi/history.hpp>
@@ -90,7 +90,7 @@ struct Session::Impl {
         std::optional<Automation> automationLaneSnapshot;
         double automationInitialValue{};
         std::uint32_t automationSampleRate{};
-        double automationTempoBpm{120.0};
+        std::optional<TimelineClock> automationClock;
         std::vector<GestureAutomationSample> automationSamples;
         bool automationCaptureInvalid{};
     };

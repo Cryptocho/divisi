@@ -3,6 +3,7 @@
 
 #include <divisi/commands.hpp>
 #include <divisi/media.hpp>
+#include <divisi/timeline_clock.hpp>
 
 #include <algorithm>
 #include <cctype>
@@ -215,6 +216,25 @@ void collectIds(const Project& project, std::set<std::string, std::less<>>& ids)
     return std::max<std::uint64_t>(1, static_cast<std::uint64_t>(std::ceil(exact)));
 }
 
+[[nodiscard]] MusicalTime clockMusicalLengthForFrames(
+    const TimelineClock& clock, std::uint64_t startFrame, std::uint64_t durationFrames) {
+    if (durationFrames == 0 ||
+        durationFrames > std::numeric_limits<std::uint64_t>::max() - startFrame) {
+        throw std::runtime_error("audio clip duration is invalid");
+    }
+    const long double beats = clock.at_frame(startFrame + durationFrames).qn -
+                              clock.at_frame(startFrame).qn;
+    constexpr std::int64_t denominator = 1'000'000;
+    if (!std::isfinite(beats) || beats <= 0.0L ||
+        beats > static_cast<long double>(std::numeric_limits<std::int64_t>::max()) /
+                    static_cast<long double>(denominator)) {
+        throw std::runtime_error("audio clip duration cannot be represented as musical time");
+    }
+    const auto numerator = std::max<std::int64_t>(1, static_cast<std::int64_t>(std::llround(
+        beats * static_cast<long double>(denominator))));
+    return MusicalTime{numerator, denominator};
+}
+
 [[nodiscard]] std::int32_t nextTrackOrder(const Project& project) {
     std::int64_t maximum = -1;
     for (const auto& track : project.tracks) maximum = std::max(maximum, static_cast<std::int64_t>(track.order));
@@ -375,13 +395,13 @@ SessionResult Session::importAudioClip(const ClientContext& client,
         if (request.sourceStartFrame >= endFrame || endFrame > metadata.frames) {
             return finish(failed("INVALID_EDIT", "audio source trim must be a non-empty range within original source frames"));
         }
-        const auto segments = tempoSegments(before);
-        const std::uint32_t outputRate = before.sampleRate == 0 ? 48'000U : before.sampleRate;
-        const std::uint64_t startFrame = frameAtBeat(segments, request.start, outputRate);
-        const std::uint64_t durationFrames = outputDurationFrames(endFrame - request.sourceStartFrame,
-                                                                  metadata.sampleRate, outputRate);
-        const MusicalTime clipLength = musicalLengthForFrames(
-            segments, FrameInterval{startFrame, durationFrames}, outputRate);
+        const TimelineClock clock(before, before.sampleRate);
+        const std::uint32_t outputRate = clock.sample_rate();
+        const std::uint64_t startFrame = clock.frame_at(request.start);
+        const std::uint64_t durationFrames = outputDurationFrames(
+            endFrame - request.sourceStartFrame, metadata.sampleRate, outputRate);
+        const MusicalTime clipLength =
+            clockMusicalLengthForFrames(clock, startFrame, durationFrames);
 
         Project operationBase = before;
         std::set<std::string, std::less<>> usedIds;

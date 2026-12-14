@@ -1,5 +1,6 @@
 #include <divisi/demo.hpp>
 #include <divisi/session.hpp>
+#include <divisi/timeline_clock.hpp>
 
 #include <doctest/doctest.h>
 
@@ -351,17 +352,60 @@ TEST_CASE("R2 Touch preserves the step lane at both frame-aligned handoff guards
     CHECK(handoff->value == 6'000.0);
 }
 
-TEST_CASE("R2 Touch refuses multi-tempo capture instead of mapping to the wrong curve branch") {
+TEST_CASE("R2 Touch captures through tempo changes and preserves exact frame handoff guards") {
     ScratchRepository scratch("multi-tempo-touch");
     auto project = projectFixture();
-    project.tempoMap.push_back({divisi::MusicalTime{4}, 84.0, {}});
+    project.tempoMap = {
+        {divisi::MusicalTime{0}, 120.0, {}},
+        {divisi::MusicalTime{4}, 90.0, {}},
+        {divisi::MusicalTime{7}, 150.0, {}},
+    };
+    project.timeSignatureMap = {
+        {divisi::MusicalTime{0}, 4, 4, {}},
+        {divisi::MusicalTime{4}, 3, 4, {}},
+        {divisi::MusicalTime{7}, 7, 8, {}},
+    };
+    auto& originalLane = project.automation.front();
+    originalLane.points = {
+        {divisi::MusicalTime{3}, 1'000.0, {}},
+        {divisi::MusicalTime{5}, 8'000.0, {}},
+    };
     auto session = divisi::Session::createNew(scratch.root, std::move(project), options());
     const auto user = divisi::ClientContext::trustedStudio();
     const auto head = session->state(user).headRevision;
-    const auto [gesture, begun] = session->beginGesture(
-        user, "main", kTarget, 8'000.0, kLaneId, 3.0, 48'000);
-    CHECK_FALSE(begun.ok);
-    CHECK(begun.code == "AUTOMATION_CAPTURE_UNSUPPORTED");
-    CHECK_FALSE(static_cast<bool>(gesture));
-    CHECK(session->state(user).headRevision == head);
+    auto [gesture, begun] = session->beginGesture(
+        user, "main", kTarget, 2'500.0, kLaneId, 3.5, 48'000);
+    REQUIRE(begun.ok);
+    REQUIRE(session->changeGesture(user, gesture.value, 9'000.0, 4.0).ok);
+    const auto committed = session->endGesture(
+        user, gesture.value, "Multi-tempo Touch write", 4.25);
+    REQUIRE(committed.ok);
+    CHECK(committed.revisionId != head);
+
+    const auto written = session->snapshot(user);
+    const auto& lane = laneFor(written);
+    CHECK(lane.interpolation == "linear");
+    const divisi::TimelineClock clock(written, 48'000);
+    const auto pointAtFrame = [&](std::uint64_t frame) {
+        return std::find_if(lane.points.begin(), lane.points.end(), [&](const auto& point) {
+            return clock.frame_at(point.at) == frame;
+        });
+    };
+    const auto guard = pointAtFrame(83'999);
+    REQUIRE(guard != lane.points.end());
+    CHECK(guard->value == doctest::Approx(2'499.875));
+    const auto start = pointAtFrame(84'000);
+    REQUIRE(start != lane.points.end());
+    CHECK(start->value == 2'500.0);
+    const auto touched = pointAtFrame(96'000);
+    REQUIRE(touched != lane.points.end());
+    CHECK(touched->value == 9'000.0);
+    const auto handoff = pointAtFrame(104'000);
+    REQUIRE(handoff != lane.points.end());
+    CHECK(handoff->value == 5'000.0);
+    const auto& device = *std::find_if(written.devices.begin(), written.devices.end(), [](const auto& value) {
+        return value.id == kDeviceId;
+    });
+    CHECK(device.parameters.at("cutoff") == doctest::Approx(8'000.0));
+    CHECK(session->state(user).activeBranch == "main");
 }

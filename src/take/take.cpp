@@ -1,5 +1,6 @@
 #include <divisi/take.hpp>
 
+#include <divisi/timeline_clock.hpp>
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -15,64 +16,27 @@ namespace {
 using Json = nlohmann::json;
 constexpr std::int64_t kBeatTicks = 1'000'000'000;
 
-struct TempoSegment {
-    long double beat{};
-    long double seconds{};
-    long double bpm{120.0L};
-};
-
-class TakeTempoMap {
-public:
-    TakeTempoMap(const Project& project, double sampleRate) : sampleRate_(sampleRate) {
-        if (!std::isfinite(sampleRate) || sampleRate <= 0.0)
-            throw std::invalid_argument("take sample rate must be finite and positive");
-        auto points = project.tempoMap;
-        if (points.empty()) points.push_back({MusicalTime{0, 1}, 120.0, {}});
-        std::stable_sort(points.begin(), points.end(), [](const TempoPoint& a, const TempoPoint& b) {
-            return a.at < b.at;
-        });
-        long double seconds = 0.0L;
-        long double previousBeat = beatValue(points.front().at);
-        double previousBpm = points.front().bpm;
-        if (!std::isfinite(previousBpm) || previousBpm <= 0.0)
-            throw std::invalid_argument("tempo map contains an invalid BPM");
-        segments_.push_back({previousBeat, seconds, static_cast<long double>(previousBpm)});
-        for (std::size_t index = 1; index < points.size(); ++index) {
-            const long double beat = beatValue(points[index].at);
-            const double bpm = points[index].bpm;
-            if (beat <= previousBeat || !std::isfinite(bpm) || bpm <= 0.0)
-                throw std::invalid_argument("tempo map contains duplicate positions or invalid BPM");
-            seconds += (beat - previousBeat) * (60.0L / static_cast<long double>(previousBpm));
-            previousBeat = beat;
-            previousBpm = bpm;
-            segments_.push_back({beat, seconds, static_cast<long double>(bpm)});
-        }
-        if (segments_.front().beat > 0.0L) {
-            segments_.insert(segments_.begin(), {0.0L, 0.0L, segments_.front().bpm});
-        } else if (segments_.front().beat < 0.0L) {
-            const long double shift = -segments_.front().beat * (60.0L / segments_.front().bpm);
-            for (auto& segment : segments_) segment.seconds += shift;
-        }
+[[nodiscard]] std::uint32_t takeSampleRate(double sampleRate) {
+    if (!std::isfinite(sampleRate) || sampleRate <= 0.0 ||
+        std::floor(sampleRate) != sampleRate ||
+        sampleRate > static_cast<double>(std::numeric_limits<std::uint32_t>::max())) {
+        throw std::invalid_argument("take sample rate must be a finite positive integer");
     }
+    return static_cast<std::uint32_t>(sampleRate);
+}
 
-    [[nodiscard]] long double beatAtFrame(std::uint64_t frame) const {
-        const long double seconds = static_cast<long double>(frame) /
-                                    static_cast<long double>(sampleRate_);
-        const auto it = std::upper_bound(segments_.begin(), segments_.end(), seconds,
-            [](long double value, const TempoSegment& segment) { return value < segment.seconds; });
-        const TempoSegment& segment = it == segments_.begin() ? segments_.front() : *(it - 1);
-        return segment.beat + (seconds - segment.seconds) * (segment.bpm / 60.0L);
-    }
+[[nodiscard]] TimelineClock takeClock(const Project& project, double sampleRate) {
+    Project clockProject = project;
+    if (clockProject.tempoMap.empty())
+        clockProject.tempoMap.push_back({MusicalTime{0, 1}, 120.0, {}});
+    if (clockProject.timeSignatureMap.empty())
+        clockProject.timeSignatureMap.push_back({MusicalTime{0, 1}, 4, 4, {}});
+    return TimelineClock(clockProject, takeSampleRate(sampleRate));
+}
 
-private:
-    static long double beatValue(const MusicalTime& time) noexcept {
-        return static_cast<long double>(time.numerator) /
-               static_cast<long double>(time.denominator);
-    }
-
-    long double sampleRate_{};
-    std::vector<TempoSegment> segments_;
-};
+[[nodiscard]] long double qnAtFrame(const TimelineClock& clock, std::uint64_t frame) noexcept {
+    return clock.at_frame(frame).qn;
+}
 
 [[nodiscard]] MusicalTime rationalBeat(long double beat) {
     if (!std::isfinite(beat) || beat < -1.0e-12L ||
@@ -153,11 +117,10 @@ struct ClosedNote {
 } // namespace
 
 struct MidiTakeRecorder::Impl {
-    explicit Impl(MidiTakeStart value) : start(std::move(value)), tempo(start.project, start.sampleRate) {
+    explicit Impl(MidiTakeStart value)
+        : start(std::move(value)), clock(takeClock(start.project, start.sampleRate)) {
         if (start.takeId.empty() || start.branch.empty() || start.headRevision.empty() || start.trackId.empty())
             throw std::invalid_argument("take id, branch, head revision, and track id are required");
-        if (!std::isfinite(start.sampleRate) || start.sampleRate <= 0.0)
-            throw std::invalid_argument("take sample rate must be finite and positive");
         const Track* targetTrack = findTrack(start.project, start.trackId);
         if (!targetTrack)
             throw std::invalid_argument("take target track does not exist in the frozen project");
@@ -230,7 +193,7 @@ struct MidiTakeRecorder::Impl {
     }
 
     MidiTakeStart start;
-    TakeTempoMap tempo;
+    TimelineClock clock;
     std::vector<CapturedEvent> events;
     std::uint64_t nextArrival{};
     std::uint64_t droppedEvents{};
@@ -471,11 +434,10 @@ TakePlan MidiTakeRecorder::finish(MidiTakeBoundary stop) {
         plan.closedAtStop = closedAtStop;
         plan.operations = Json::array();
 
-        const long double clipStartBeat = state.tempo.beatAtFrame(
-            state.start.loop ? state.start.loop->startFrame : normalizedStart.timelineFrame);
-        const long double clipEndBeat = state.start.loop
-            ? state.tempo.beatAtFrame(state.start.loop->endFrame)
-            : state.tempo.beatAtFrame(normalizedStop.timelineFrame);
+        const long double clipStartBeat = qnAtFrame(
+            state.clock, state.start.loop ? state.start.loop->startFrame : normalizedStart.timelineFrame);
+        const long double clipEndBeat = qnAtFrame(
+            state.clock, state.start.loop ? state.start.loop->endFrame : normalizedStop.timelineFrame);
         const long double clipLengthBeat = clipEndBeat - clipStartBeat;
         if (!std::isfinite(clipLengthBeat) || clipLengthBeat <= 0.0L)
             return fail("take duration is zero or invalid in musical time");
@@ -500,7 +462,7 @@ TakePlan MidiTakeRecorder::finish(MidiTakeBoundary stop) {
         };
 
         if (state.start.loop) {
-            const long double loopStartBeat = state.tempo.beatAtFrame(state.start.loop->startFrame);
+            const long double loopStartBeat = qnAtFrame(state.clock, state.start.loop->startFrame);
             const std::uint64_t loopLength = state.start.loop->endFrame - state.start.loop->startFrame;
             for (const auto& note : closed) {
                 const std::uint64_t onCoordinate = state.loopCoordinate(
@@ -518,8 +480,8 @@ TakePlan MidiTakeRecorder::finish(MidiTakeBoundary stop) {
                     const std::uint64_t available = loopLength - offset;
                     const std::uint64_t frames = std::min(available, offCoordinate - cursor);
                     const std::uint64_t frameEnd = frameStart + frames;
-                    const long double noteStartBeat = state.tempo.beatAtFrame(frameStart) - loopStartBeat;
-                    const long double noteEndBeat = state.tempo.beatAtFrame(frameEnd) - loopStartBeat;
+                    const long double noteStartBeat = qnAtFrame(state.clock, frameStart) - loopStartBeat;
+                    const long double noteEndBeat = qnAtFrame(state.clock, frameEnd) - loopStartBeat;
                     appendNote(note, noteStartBeat, noteEndBeat - noteStartBeat,
                                state.start.loopPassStart + passDelta);
                     cursor += frames;
@@ -527,8 +489,8 @@ TakePlan MidiTakeRecorder::finish(MidiTakeBoundary stop) {
             }
         } else {
             for (const auto& note : closed) {
-                const long double onsetBeat = state.tempo.beatAtFrame(note.onset.timelineFrame);
-                const long double releaseBeat = state.tempo.beatAtFrame(note.release.timelineFrame);
+                const long double onsetBeat = qnAtFrame(state.clock, note.onset.timelineFrame);
+                const long double releaseBeat = qnAtFrame(state.clock, note.release.timelineFrame);
                 if (releaseBeat < onsetBeat)
                     return fail("paired MIDI note ends before it starts in the take");
                 appendNote(note, onsetBeat - clipStartBeat, releaseBeat - onsetBeat, 0);
@@ -536,7 +498,7 @@ TakePlan MidiTakeRecorder::finish(MidiTakeBoundary stop) {
         }
 
         const long double loopStartBeat = state.start.loop
-            ? state.tempo.beatAtFrame(state.start.loop->startFrame) : 0.0L;
+            ? qnAtFrame(state.clock, state.start.loop->startFrame) : 0.0L;
         const std::uint64_t loopLength = state.start.loop
             ? state.start.loop->endFrame - state.start.loop->startFrame : 0;
         for (const MidiTakeEvent& event : controlEvents) {
@@ -552,9 +514,9 @@ TakePlan MidiTakeRecorder::finish(MidiTakeBoundary stop) {
                                     state.start.loopPassStart)
                     return fail("loop pass counter overflow while folding MIDI controls");
                 pass = state.start.loopPassStart + passDelta;
-                beat = state.tempo.beatAtFrame(position.timelineFrame) - loopStartBeat;
+                beat = qnAtFrame(state.clock, position.timelineFrame) - loopStartBeat;
             } else {
-                beat = state.tempo.beatAtFrame(position.timelineFrame) - clipStartBeat;
+                beat = qnAtFrame(state.clock, position.timelineFrame) - clipStartBeat;
             }
             TakeMidiControl control;
             control.at = rationalBeat(beat);

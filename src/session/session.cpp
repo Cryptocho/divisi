@@ -91,44 +91,42 @@ constexpr std::int64_t kMaximumGestureWholeQuarterNotes =
 }
 
 [[nodiscard]] std::optional<std::uint64_t> gestureFrame(
-    double quarterNotes, std::uint32_t sampleRate, double bpm) {
-    if (!std::isfinite(quarterNotes) || quarterNotes < 0.0 ||
-        sampleRate == 0 || !std::isfinite(bpm) || bpm <= 0.0) return std::nullopt;
-    const long double frame = static_cast<long double>(quarterNotes) * 60.0L *
-        static_cast<long double>(sampleRate) / static_cast<long double>(bpm);
-    if (frame < 0.0L ||
-        frame > static_cast<long double>(std::numeric_limits<std::uint64_t>::max() - 1))
+    double quarterNotes, const TimelineClock& clock) noexcept {
+    if (!std::isfinite(quarterNotes) || quarterNotes < 0.0) return std::nullopt;
+    return clock.frame_at_qn_rt(static_cast<long double>(quarterNotes));
+}
+[[nodiscard]] std::optional<std::uint64_t> gestureFrame(
+    const MusicalTime& time, const TimelineClock& clock) noexcept {
+    try {
+        return clock.frame_at(time);
+    } catch (...) {
         return std::nullopt;
-    return static_cast<std::uint64_t>(std::floor(frame + 0.5L));
+    }
 }
 
 [[nodiscard]] std::optional<MusicalTime> gestureTimeAtFrame(
-    std::uint64_t frame, std::uint32_t sampleRate, double bpm) {
-    if (sampleRate == 0 || !std::isfinite(bpm) || bpm <= 0.0) return std::nullopt;
-    const long double qn = static_cast<long double>(frame) * static_cast<long double>(bpm) /
-        (60.0L * static_cast<long double>(sampleRate));
-    if (!std::isfinite(qn) || qn < 0.0L ||
-        qn > static_cast<long double>(std::numeric_limits<double>::max())) return std::nullopt;
-    const auto at = gestureTime(static_cast<double>(qn));
-    if (!at) return std::nullopt;
-    const auto mappedFrame = gestureFrame(at->quarterNotes(), sampleRate, bpm);
-    return mappedFrame && *mappedFrame == frame ? at : std::nullopt;
+    std::uint64_t frame, const TimelineClock& clock) noexcept {
+    try {
+        return clock.time_at_frame(frame);
+    } catch (...) {
+        return std::nullopt;
+    }
 }
+
 [[nodiscard]] std::optional<double> automationValueAtFrame(
-    const Automation& lane, std::uint64_t frame,
-    std::uint32_t sampleRate, double bpm) {
+    const Automation& lane, std::uint64_t frame, const TimelineClock& clock) {
     if (lane.points.empty()) return std::nullopt;
     std::vector<std::uint64_t> frames;
     frames.reserve(lane.points.size());
     for (const auto& point : lane.points) {
-        const auto pointFrame = gestureFrame(point.at.quarterNotes(), sampleRate, bpm);
+        const auto pointFrame = gestureFrame(point.at, clock);
         if (!pointFrame) return std::nullopt;
         frames.push_back(*pointFrame);
     }
     if (frame < frames.front() || frame > frames.back()) return std::nullopt;
     if (frame == frames.back()) return lane.points.back().value;
     std::size_t leftIndex = 0;
-    std::size_t rightIndex = lane.points.size();
+    std::size_t rightIndex = frames.size();
     for (std::size_t i = 1; i < frames.size(); ++i) {
         if (frames[i] > frame) {
             rightIndex = i;
@@ -136,7 +134,7 @@ constexpr std::int64_t kMaximumGestureWholeQuarterNotes =
         }
         leftIndex = i;
     }
-    if (lane.interpolation == "step" || rightIndex == lane.points.size() ||
+    if (lane.interpolation == "step" || rightIndex == frames.size() ||
         frames[rightIndex] <= frames[leftIndex]) return lane.points[leftIndex].value;
     const double alpha = static_cast<double>(frame - frames[leftIndex]) /
         static_cast<double>(frames[rightIndex] - frames[leftIndex]);
@@ -146,12 +144,12 @@ constexpr std::int64_t kMaximumGestureWholeQuarterNotes =
 
 [[nodiscard]] std::optional<AutomationPoint> automationPointAtFrame(
     const Automation& original, std::uint64_t frame, double value,
-    std::uint32_t sampleRate, double bpm) {
-    const auto at = gestureTimeAtFrame(frame, sampleRate, bpm);
+    const TimelineClock& clock) {
+    const auto at = gestureTimeAtFrame(frame, clock);
     if (!at) return std::nullopt;
     JsonExtensions extensions;
     for (const auto& point : original.points) {
-        const auto pointFrame = gestureFrame(point.at.quarterNotes(), sampleRate, bpm);
+        const auto pointFrame = gestureFrame(point.at, clock);
         if (pointFrame && *pointFrame == frame) {
             extensions = point.extensions;
             break;
@@ -172,6 +170,34 @@ constexpr std::int64_t kMaximumGestureWholeQuarterNotes =
             a.extensions.rawValues != b.extensions.rawValues) return false;
     }
     return true;
+}
+
+[[nodiscard]] bool sameClockMaps(const Project& project, const TimelineClock& clock) noexcept {
+    const auto& tempo = clock.tempo_map();
+    if (project.tempoMap.size() != tempo.size()) return false;
+    for (std::size_t i = 0; i < tempo.size(); ++i) {
+        if (!(project.tempoMap[i].at == tempo[i].at) ||
+            project.tempoMap[i].bpm != tempo[i].bpm) return false;
+    }
+    const auto& meter = clock.meter_map();
+    if (project.timeSignatureMap.size() != meter.size()) return false;
+    for (std::size_t i = 0; i < meter.size(); ++i) {
+        if (!(project.timeSignatureMap[i].at == meter[i].at) ||
+            project.timeSignatureMap[i].numerator != meter[i].numerator ||
+            project.timeSignatureMap[i].denominator != meter[i].denominator) return false;
+    }
+    return true;
+}
+
+[[nodiscard]] bool liveClockRateMatches(
+    LiveInspector* inspector, std::uint32_t sampleRate) noexcept {
+    if (!inspector) return true;
+    try {
+        const auto context = inspector->active_live_tap_context();
+        return context.transport.sampleRate == sampleRate;
+    } catch (...) {
+        return false;
+    }
 }
 
 
@@ -516,8 +542,10 @@ std::optional<std::string> Session::Impl::compile(const Project& project) {
     const auto views = make_audio_asset_views(*decoded);
     EngineCompileOptions options;
     options.assets = views;
+    EngineConfig engineConfig;
+    engineConfig.sampleRate = static_cast<double>(project.sampleRate);
     std::string error;
-    auto compiled = Engine::compile(project, {}, options, &error);
+    auto compiled = Engine::compile(project, engineConfig, options, &error);
     if (!compiled) return error.empty() ? std::optional<std::string>("engine compilation failed")
                                         : std::optional<std::string>(std::move(error));
     return std::nullopt;
@@ -606,6 +634,7 @@ bool Session::Impl::publish(std::string_view branch, std::string_view revision,
         snapshot.branch = std::string(branch);
         snapshot.revision = std::string(revision);
         snapshot.compileOptions.assets = make_audio_asset_views(*decoded);
+        snapshot.compileOptions.engine.sampleRate = static_cast<double>(project.sampleRate);
         snapshot.compileOptions.assetOwner = decoded;
         if (!options.live->publish_committed_snapshot(std::move(snapshot))) {
             return fail("LIVE_PUBLISH_REJECTED",
@@ -1416,17 +1445,25 @@ std::pair<GestureToken, SessionResult> Session::beginGesture(
         if (!validGestureValue(*spec, initialValue)) {
             return {{}, failure("INVALID_EDIT", "initial gesture value is outside the target's valid range")};
         }
-        double automationTempoBpm = 120.0;
+        std::optional<TimelineClock> automationClock;
+        std::uint32_t captureSampleRate = automationSampleRate;
         std::optional<Automation> laneSnapshot;
         std::optional<std::uint64_t> captureFrame;
         if (!automationLaneId.empty()) {
-            if (automationSampleRate == 0)
+            if (impl_->options.liveInspector) {
+                const auto context = impl_->options.liveInspector->active_live_tap_context();
+                if (context.transport.sampleRate == 0 ||
+                    (captureSampleRate != 0 && captureSampleRate != context.transport.sampleRate) ||
+                    context.graph.activeRevision != project.revisionId) {
+                    return {{}, failure("AUTOMATION_CAPTURE_INVALID",
+                        "Live 图尚未与当前工程快照和采样率同步，未写入")};
+                }
+                captureSampleRate = context.transport.sampleRate;
+            }
+            if (captureSampleRate == 0)
                 return {{}, failure("AUTOMATION_CAPTURE_INVALID", "实时引擎采样率不可用，未写入")};
-            if (project.tempoMap.size() > 1)
-                return {{}, failure("AUTOMATION_CAPTURE_UNSUPPORTED", "多段速度曲线暂不支持安全写入")};
-            automationTempoBpm = project.tempoMap.empty() ? 120.0 : project.tempoMap.front().bpm;
-            const auto frame = gestureFrame(
-                *automationAtQuarterNotes, automationSampleRate, automationTempoBpm);
+            automationClock.emplace(project, captureSampleRate);
+            const auto frame = gestureFrame(*automationAtQuarterNotes, *automationClock);
             if (!frame) return {{}, failure("INVALID_EDIT", "automation capture position is invalid")};
             captureFrame = frame;
             const auto lane = std::find_if(project.automation.begin(), project.automation.end(),
@@ -1443,8 +1480,7 @@ std::pair<GestureToken, SessionResult> Session::beginGesture(
             }
             std::optional<std::uint64_t> previousLaneFrame;
             for (const auto& point : lane->points) {
-                const auto pointFrame = gestureFrame(
-                    point.at.quarterNotes(), automationSampleRate, automationTempoBpm);
+                const auto pointFrame = gestureFrame(point.at, *automationClock);
                 if (!pointFrame || (previousLaneFrame && *pointFrame <= *previousLaneFrame)) {
                     return {{}, failure("AUTOMATION_CAPTURE_UNSUPPORTED",
                         "曲线存在无法区分的引擎采样帧点；为保护曲线形状，当前不能写入")};
@@ -1452,10 +1488,10 @@ std::pair<GestureToken, SessionResult> Session::beginGesture(
                 previousLaneFrame = pointFrame;
             }
             const auto laneStartFrame = lane->points.size() >= 2
-                ? gestureFrame(lane->points.front().at.quarterNotes(), automationSampleRate, automationTempoBpm)
+                ? gestureFrame(lane->points.front().at, *automationClock)
                 : std::optional<std::uint64_t>{};
             const auto laneEndFrame = lane->points.size() >= 2
-                ? gestureFrame(lane->points.back().at.quarterNotes(), automationSampleRate, automationTempoBpm)
+                ? gestureFrame(lane->points.back().at, *automationClock)
                 : std::optional<std::uint64_t>{};
             if (!laneStartFrame || !laneEndFrame ||
                 *frame < *laneStartFrame || !(*frame < *laneEndFrame)) {
@@ -1492,7 +1528,7 @@ std::pair<GestureToken, SessionResult> Session::beginGesture(
         auto [gesture, inserted] = impl_->gestures.emplace(token.value, Impl::Gesture{token.value, client.clientId,
             branch, target, address, generation, *parameter, initialValue, spec->unit,
             spec->minimum, spec->maximum, spec->valueType, revision, {}, std::nullopt,
-            initialValue, automationSampleRate, automationTempoBpm, {}, false});
+            initialValue, captureSampleRate, std::move(automationClock), {}, false});
         (void)inserted;
         if (laneSnapshot) {
             gesture->second.automationLaneId = laneSnapshot->id;
@@ -1535,9 +1571,8 @@ SessionResult Session::changeGesture(const ClientContext& client, std::string_vi
     if (!gesture.automationLaneId.empty() && !gesture.automationCaptureInvalid) {
         const auto sampleAt = automationAtQuarterNotes
             ? gestureTime(*automationAtQuarterNotes) : std::optional<MusicalTime>{};
-        const auto sampleFrame = automationAtQuarterNotes
-            ? gestureFrame(*automationAtQuarterNotes, gesture.automationSampleRate,
-                           gesture.automationTempoBpm)
+        const auto sampleFrame = automationAtQuarterNotes && gesture.automationClock
+            ? gestureFrame(*automationAtQuarterNotes, *gesture.automationClock)
             : std::optional<std::uint64_t>{};
         if (!sampleAt || !sampleFrame) {
             gesture.automationCaptureInvalid = true;
@@ -1692,20 +1727,20 @@ SessionResult Session::endGesture(const ClientContext& client, std::string_view 
 
     if (writingAutomation) {
         if (gesture.automationCaptureInvalid || !automationAtQuarterNotes ||
-            !gestureTime(*automationAtQuarterNotes)) {
+            !gestureTime(*automationAtQuarterNotes) || !gesture.automationClock) {
             return finishWithoutCommit(
                 "自动化录制期间播放位置、循环或节拍映射发生变化，或采样上限/时间无效；已恢复读态，未写入", true);
         }
-        if (before.tempoMap.size() > 1 ||
-            (!before.tempoMap.empty() && before.tempoMap.front().bpm != gesture.automationTempoBpm)) {
-            return finishWithoutCommit("速度映射已变化或包含多个速度段；自动化写入已取消", true);
+        const auto& clock = *gesture.automationClock;
+        if (!sameClockMaps(before, clock) ||
+            !liveClockRateMatches(impl_->options.liveInspector, gesture.automationSampleRate)) {
+            return finishWithoutCommit(
+                "速度、拍号或实时采样率在手势期间发生变化；自动化写入已取消", true);
         }
         if (gesture.automationSamples.empty()) {
             return finishWithoutCommit("自动化录制没有有效样本；未写入", true);
         }
-        const auto releaseFrame = gestureFrame(
-            *automationAtQuarterNotes, gesture.automationSampleRate,
-            gesture.automationTempoBpm);
+        const auto releaseFrame = gestureFrame(*automationAtQuarterNotes, clock);
         if (!releaseFrame) {
             return finishWithoutCommit("自动化释放位置无法映射到引擎采样帧；未写入", true);
         }
@@ -1739,11 +1774,9 @@ SessionResult Session::endGesture(const ClientContext& client, std::string_view 
             return finishWithoutCommit("曲线没有可安全衔接的区间；未写入", true);
         }
         const auto laneStartFrame = gestureFrame(
-            original.points.front().at.quarterNotes(), gesture.automationSampleRate,
-            gesture.automationTempoBpm);
+            original.points.front().at, clock);
         const auto laneEndFrame = gestureFrame(
-            original.points.back().at.quarterNotes(), gesture.automationSampleRate,
-            gesture.automationTempoBpm);
+            original.points.back().at, clock);
         if (!laneStartFrame || !laneEndFrame || startFrame < *laneStartFrame ||
             startFrame >= *laneEndFrame) {
             return finishWithoutCommit("手势起点超出已有曲线；不会填补曲线前后空白", true);
@@ -1756,12 +1789,9 @@ SessionResult Session::endGesture(const ClientContext& client, std::string_view 
             return finishWithoutCommit(
                 "手势区间超出已有曲线；不会填补曲线前后空白，未写入", true);
         }
-        const auto startAt = gestureTimeAtFrame(
-            startFrame, gesture.automationSampleRate, gesture.automationTempoBpm);
-        const auto endAt = gestureTimeAtFrame(
-            endFrame, gesture.automationSampleRate, gesture.automationTempoBpm);
-        const auto handoffValue = automationValueAtFrame(
-            original, endFrame, gesture.automationSampleRate, gesture.automationTempoBpm);
+        const auto startAt = gestureTimeAtFrame(startFrame, clock);
+        const auto endAt = gestureTimeAtFrame(endFrame, clock);
+        const auto handoffValue = automationValueAtFrame(original, endFrame, clock);
         if (!startAt || !endAt || !handoffValue) {
             return finishWithoutCommit(
                 "无法在引擎采样帧上精确恢复曲线边界；未填补空白，未写入", true);
@@ -1783,9 +1813,7 @@ SessionResult Session::endGesture(const ClientContext& client, std::string_view 
         if (captured.back().sampleFrame == finalCaptureFrame) {
             captured.back().value = gesture.value;
         } else {
-            const auto finalCaptureAt = gestureTimeAtFrame(
-                finalCaptureFrame, gesture.automationSampleRate,
-                gesture.automationTempoBpm);
+            const auto finalCaptureAt = gestureTimeAtFrame(finalCaptureFrame, clock);
             if (!finalCaptureAt) {
                 return finishWithoutCommit("录制结束位置无法精确映射到引擎采样帧；未写入", true);
             }
@@ -1804,9 +1832,7 @@ SessionResult Session::endGesture(const ClientContext& client, std::string_view 
         std::vector<std::uint64_t> originalFrames;
         originalFrames.reserve(original.points.size());
         for (const auto& point : original.points) {
-            const auto pointFrame = gestureFrame(
-                point.at.quarterNotes(), gesture.automationSampleRate,
-                gesture.automationTempoBpm);
+            const auto pointFrame = gestureFrame(point.at, clock);
             if (!pointFrame) {
                 return finishWithoutCommit("原曲线无法映射到当前引擎采样率；未写入", true);
             }
@@ -1819,12 +1845,9 @@ SessionResult Session::endGesture(const ClientContext& client, std::string_view 
             const bool guardExists = std::find(originalFrames.begin(), originalFrames.end(),
                                                guardFrame) != originalFrames.end();
             if (!guardExists) {
-                const auto oldValue = automationValueAtFrame(
-                    original, guardFrame, gesture.automationSampleRate,
-                    gesture.automationTempoBpm);
+                const auto oldValue = automationValueAtFrame(original, guardFrame, clock);
                 const auto guardPoint = oldValue
-                    ? automationPointAtFrame(original, guardFrame, *oldValue,
-                        gesture.automationSampleRate, gesture.automationTempoBpm)
+                    ? automationPointAtFrame(original, guardFrame, *oldValue, clock)
                     : std::optional<AutomationPoint>{};
                 if (!guardPoint) {
                     return finishWithoutCommit(
@@ -1835,8 +1858,7 @@ SessionResult Session::endGesture(const ClientContext& client, std::string_view 
         }
 
         for (const auto& sample : captured) {
-            const auto point = automationPointAtFrame(original, sample.sampleFrame, sample.value,
-                gesture.automationSampleRate, gesture.automationTempoBpm);
+            const auto point = automationPointAtFrame(original, sample.sampleFrame, sample.value, clock);
             if (!point) {
                 return finishWithoutCommit("自动化样本无法精确映射到引擎采样帧；未写入", true);
             }
@@ -1845,8 +1867,7 @@ SessionResult Session::endGesture(const ClientContext& client, std::string_view 
         const bool handoffExists = std::find(originalFrames.begin(), originalFrames.end(),
                                              endFrame) != originalFrames.end();
         if (!handoffExists) {
-            const auto handoffPoint = automationPointAtFrame(original, endFrame, *handoffValue,
-                gesture.automationSampleRate, gesture.automationTempoBpm);
+            const auto handoffPoint = automationPointAtFrame(original, endFrame, *handoffValue, clock);
             if (!handoffPoint) {
                 return finishWithoutCommit("无法在曲线释放边界精确恢复原值；未写入", true);
             }

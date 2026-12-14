@@ -810,6 +810,9 @@ struct StudioController::Worker {
     bool havePreviousLiveStats{};
     divisi::LiveStats pressurePreviousLiveStats{};
     bool havePressurePreviousLiveStats{};
+    std::uint64_t lastEngineFaultNoticeSequence{};
+    QString engineFaultNotice;
+    std::chrono::steady_clock::time_point engineFaultNoticeUntil{};
     divisi::ClientContext client{divisi::ClientContext::trustedStudio()};
     divisi::SubscriptionId subscription{};
     std::uint64_t rpcId{1};
@@ -3079,8 +3082,24 @@ struct StudioController::Worker {
             {QStringLiteral("save_as"), true},
         };
         bool liveRevisionPending = false;
+        divisi::LiveFaultDiagnostics currentFaultDiagnostics;
         if (live) {
             auto currentStats = live->stats();
+            currentFaultDiagnostics = live->fault_diagnostics();
+            if (currentFaultDiagnostics.total < lastEngineFaultNoticeSequence)
+                lastEngineFaultNoticeSequence = 0;
+            if (!currentFaultDiagnostics.recent.empty()) {
+                const auto& latestFault = currentFaultDiagnostics.recent.back();
+                if (latestFault.sequence > lastEngineFaultNoticeSequence) {
+                    lastEngineFaultNoticeSequence = latestFault.sequence;
+                    engineFaultNotice = QStringLiteral("%1 检测到 DSP 故障（代码 %2）")
+                        .arg(latestFault.monitor ? QStringLiteral("Live 监听器")
+                                                 : QStringLiteral("Live 引擎"))
+                        .arg(static_cast<int>(latestFault.code));
+                    engineFaultNoticeUntil = std::chrono::steady_clock::now() +
+                                             std::chrono::seconds(5);
+                }
+            }
             const auto graph = live->graph_status();
             const auto graphTransport = live->transport();
             const bool requestedTargetMatches =
@@ -3392,6 +3411,29 @@ struct StudioController::Worker {
                     {QStringLiteral("source_sample_rate"), static_cast<int>(midiDeviceStats.source_sample_rate)},
                 }},
             };
+            QJsonArray recentFaults;
+            for (const auto& fault : currentFaultDiagnostics.recent) {
+                recentFaults.append(QJsonObject{
+                    {QStringLiteral("device_id"), qString(fault.deviceId)},
+                    {QStringLiteral("code"), static_cast<int>(fault.code)},
+                    {QStringLiteral("engine"), fault.monitor
+                        ? QStringLiteral("monitor") : QStringLiteral("main")},
+                    {QStringLiteral("graph_request"), count(fault.graphRequest)},
+                    {QStringLiteral("sequence"), count(fault.sequence)},
+                });
+            }
+            state.engineStats.insert(QStringLiteral("dsp_faults"), QJsonObject{
+                {QStringLiteral("total"), count(currentFaultDiagnostics.total)},
+                {QStringLiteral("main_queue_overflows"),
+                    count(currentFaultDiagnostics.mainQueueOverflows)},
+                {QStringLiteral("monitor_queue_overflows"),
+                    count(currentFaultDiagnostics.monitorQueueOverflows)},
+                {QStringLiteral("history_overflows"),
+                    count(currentFaultDiagnostics.historyOverflows)},
+                {QStringLiteral("diagnostic_drops"),
+                    count(currentFaultDiagnostics.diagnosticDrops)},
+                {QStringLiteral("recent"), recentFaults},
+            });
             state.engineStats.insert(QStringLiteral("observations_available"),
                                      observationsAvailable);
             state.engineStats.insert(QStringLiteral("media_chunk_available"),
@@ -3435,6 +3477,11 @@ struct StudioController::Worker {
                 ? QStringLiteral("实时音频负载持续偏高，后台分析已受限且界面刷新已降速；建议冻结高负载轨道")
                 : QStringLiteral("实时音频负载偏高，后台分析并发已受限；建议冻结高负载轨道");
         };
+        const auto applyEngineFaultNotice = [&] {
+            if (state.errorText.isEmpty() && !engineFaultNotice.isEmpty() &&
+                std::chrono::steady_clock::now() < engineFaultNoticeUntil)
+                state.statusText = engineFaultNotice;
+        };
         if (demoTransportPending && audioAvailable) {
             state.loading = true;
             const QString pipewireState = state.engineStats.value(QStringLiteral("pipewire"))
@@ -3457,6 +3504,7 @@ struct StudioController::Worker {
             }
             applyDeferredRevisionNotice();
             applyPressureNotice();
+            applyEngineFaultNotice();
             return state;
         }
         if (resetSelection || demoSelectionPending) {
@@ -3468,6 +3516,7 @@ struct StudioController::Worker {
         }
         applyDeferredRevisionNotice();
         applyPressureNotice();
+        applyEngineFaultNotice();
         return state;
     }
 
@@ -3502,16 +3551,30 @@ struct StudioController::Worker {
                current.pipewire.pipewire_xruns > pressurePreviousLiveStats.pipewire.pipewire_xruns)
             : (current.pipewire.xruns != 0 || current.pipewire.callback_overruns != 0 ||
                current.pipewire.pipewire_xruns != 0);
-        const double blockBudgetNs = current.pipewire.sample_rate != 0 &&
-                current.pipewire.last_block_frames != 0
+        const bool haveBlockBudget = current.pipewire.sample_rate != 0 &&
+            current.pipewire.last_block_frames != 0;
+        const double blockBudgetNs = haveBlockBudget
             ? 1'000'000'000.0 * static_cast<double>(current.pipewire.last_block_frames) /
                 static_cast<double>(current.pipewire.sample_rate)
             : 0.0;
         const double callbackLoad = blockBudgetNs > 0.0
             ? static_cast<double>(current.pipewire.p99_callback_ns) / blockBudgetNs : 0.0;
         callbackLoadFraction = std::isfinite(callbackLoad) ? callbackLoad : 0.0;
-        const bool highLoad = blockBudgetNs > 0.0 && callbackLoad > 0.80;
-        const bool lowLoad = blockBudgetNs > 0.0 && callbackLoad < 0.60;
+        const std::uint64_t scaledBlockBudget =
+            static_cast<std::uint64_t>(current.pipewire.last_block_frames) * 1'000'000'000ULL;
+        const std::uint64_t highThresholdDenominator =
+            static_cast<std::uint64_t>(current.pipewire.sample_rate) * 5U;
+        const std::uint64_t highThresholdFloorNs = haveBlockBudget
+            ? (scaledBlockBudget * 4U) / highThresholdDenominator : 0U;
+        const std::uint64_t lowThresholdNumerator = scaledBlockBudget * 3U;
+        const std::uint64_t lowThresholdCeilNs = haveBlockBudget
+            ? lowThresholdNumerator / highThresholdDenominator +
+                (lowThresholdNumerator % highThresholdDenominator == 0 ? 0U : 1U)
+            : 0U;
+        const bool highLoad = haveBlockBudget &&
+            current.pipewire.p99_callback_ns > highThresholdFloorNs;
+        const bool lowLoad = haveBlockBudget &&
+            current.pipewire.p99_callback_ns < lowThresholdCeilNs;
         const bool wasPressured = realtimePressure;
         if (newXrun) {
             realtimePressure = true;

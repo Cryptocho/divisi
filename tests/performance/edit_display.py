@@ -10,6 +10,7 @@ import json
 import math
 import os
 import signal
+import stat
 import subprocess
 import tempfile
 import sys
@@ -24,6 +25,7 @@ WORKFLOW = ROOT / "tests/workflow"
 PIPEWIRE_RUNNER = ROOT / "tests/pipewire/run-private.sh"
 OUT_ROOT = ROOT / "build/Bench/edit-display"
 SCREEN = (2560, 1440, 24)
+AF_UNIX_SUN_PATH_BYTES = 108  # Linux sun_path includes the trailing NUL byte.
 RATE, QUANTUM = 48_000, 128
 TRACK = "demo.chord_bus"
 DEVICE, PARAM = "demo.chord_bus.filter", "cutoff"
@@ -59,6 +61,60 @@ def reject_symlink_components(path: Path) -> None:
         current /= part
         if current.is_symlink():
             raise ValueError(f"refusing symlink path component: {current}")
+
+
+def create_debug_socket_path() -> tuple[Path, Path]:
+    runtime = Path(os.environ["XDG_RUNTIME_DIR"])
+    reject_symlink_components(runtime)
+    if not runtime.is_absolute() or not runtime.is_dir() or runtime.is_symlink():
+        raise RuntimeError("private test runtime is not a real directory")
+    if runtime.stat().st_mode & 0o077:
+        raise RuntimeError("private test runtime permissions are not restricted")
+    socket_dir = Path(tempfile.mkdtemp(prefix="d-", dir=runtime))
+    try:
+        socket_path = socket_dir / "s"
+        encoded_length = len(os.fsencode(socket_path))
+        if encoded_length + 1 > AF_UNIX_SUN_PATH_BYTES:
+            raise ValueError(
+                "private DebugBridge socket path exceeds the AF_UNIX limit "
+                f"({encoded_length} encoded bytes plus NUL)")
+        if socket_path.is_symlink() or socket_path.exists():
+            raise FileExistsError(f"refusing to reuse DebugBridge socket: {socket_path}")
+        return socket_dir, socket_path
+    except BaseException:
+        try:
+            socket_dir.rmdir()
+        except OSError:
+            pass
+        raise
+
+
+def cleanup_debug_socket(socket_dir: Path, socket_path: Path) -> dict[str, Any]:
+    cleanup: dict[str, Any] = {
+        "socket_removed": False, "socket_absent": False, "directory_removed": False}
+    try:
+        socket_info = socket_path.lstat()
+    except FileNotFoundError:
+        cleanup["socket_absent"] = True
+    else:
+        if stat.S_ISSOCK(socket_info.st_mode):
+            try:
+                socket_path.unlink()
+                cleanup["socket_removed"] = True
+            except FileNotFoundError:
+                cleanup["socket_absent"] = True
+            except OSError as error:
+                cleanup["socket_error"] = str(error)
+        else:
+            cleanup["socket_error"] = "refusing to unlink a non-socket path"
+    try:
+        socket_dir.rmdir()
+        cleanup["directory_removed"] = True
+    except FileNotFoundError:
+        cleanup["directory_removed"] = True
+    except OSError as error:
+        cleanup["directory_error"] = str(error)
+    return cleanup
 
 
 def prepare_output(requested: Path | None) -> tuple[Path, Path]:
@@ -369,25 +425,25 @@ def run_private(args: argparse.Namespace, out: Path, binary: Path) -> dict[str, 
     for path in (private, private / "home", private / "xdg", private / "xdg/config",
                  private / "xdg/data", private / "xdg/cache", private / "xdg/state"):
         private_dir(path)
-    debug_socket = private / "debug.sock"
+    debug_socket_dir, debug_socket = create_debug_socket_path()
     gateway_socket = private / "gateway-runtime" / "gateway.sock"
-    if debug_socket.exists():
-        raise RuntimeError(f"stale DebugBridge socket: {debug_socket}")
-    env = workflow.phase_env("edit-display", out)
-    env.update(QT_QPA_PLATFORM="xcb", QT_SCALE_FACTOR="1", QSG_RHI_BACKEND="opengl",
-               LIBGL_ALWAYS_SOFTWARE="1", DIVISI_DEV_BRIDGE="1")
-    for key in ("DISPLAY", "WAYLAND_DISPLAY", "QT_QUICK_BACKEND"):
-        env.pop(key, None)
-    app_args = [str(binary), "--demo", "--debug-socket", str(debug_socket)]
-    command = ["xvfb-run", "-a", "-s", f"-screen 0 {SCREEN[0]}x{SCREEN[1]}x{SCREEN[2]}", *app_args]
     log_path = out / "desktop.log"
-    log = log_path.open("wb")
-    os.chmod(log_path, 0o600)
     proc = bridge = probe = None
     app_pid = None
+    log = None
     result: dict[str, Any] = {"status": "failed"}
     close_result: dict[str, Any] = {"requested": False}
     try:
+        env = workflow.phase_env("edit-display", out)
+        env.update(QT_QPA_PLATFORM="xcb", QT_SCALE_FACTOR="1", QSG_RHI_BACKEND="opengl",
+                   LIBGL_ALWAYS_SOFTWARE="1", DIVISI_DEV_BRIDGE="1")
+        for key in ("DISPLAY", "WAYLAND_DISPLAY", "QT_QUICK_BACKEND"):
+            env.pop(key, None)
+        app_args = [str(binary), "--demo", "--debug-socket", str(debug_socket)]
+        command = ["xvfb-run", "-a", "-s",
+                   f"-screen 0 {SCREEN[0]}x{SCREEN[1]}x{SCREEN[2]}", *app_args]
+        log = log_path.open("wb")
+        os.chmod(log_path, 0o600)
         nodes = workflow.call(["pw-cli", "ls", "Node"], timeout=10)
         require("divisi-test-sink" in nodes, "private PipeWire null sink is missing")
         workflow.call(["pw-metadata", "-n", "settings", "0", "clock.force-rate",
@@ -396,7 +452,6 @@ def run_private(args: argparse.Namespace, out: Path, binary: Path) -> dict[str, 
                        str(QUANTUM), "Spa:Int"], timeout=10)
         proc = subprocess.Popen(command, cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
                                 stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
-
         def connect() -> DebugBridgeClient:
             if proc and proc.poll() is not None:
                 raise RuntimeError(f"xvfb-run exited early ({proc.returncode})")
@@ -577,8 +632,13 @@ def run_private(args: argparse.Namespace, out: Path, binary: Path) -> dict[str, 
                                   "orderly_wm_delete_exit": orderly}
             if not orderly:
                 result["status"] = "failed"
-        log.close()
-        (private / "debug.sock").unlink(missing_ok=True)
+        if log is not None:
+            log.close()
+        result["debug_socket_cleanup"] = cleanup_debug_socket(debug_socket_dir, debug_socket)
+        cleanup = result["debug_socket_cleanup"]
+        if not ((cleanup["socket_removed"] or cleanup["socket_absent"]) and
+                cleanup["directory_removed"]):
+            result["status"] = "failed"
         import shutil
         shutil.rmtree(private, ignore_errors=True)
     return result

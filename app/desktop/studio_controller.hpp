@@ -73,6 +73,8 @@ class StudioController final : public QObject {
     Q_PROPERTY(QJsonArray branches READ branches NOTIFY historyChanged)
     Q_PROPERTY(QJsonObject capabilities READ capabilities NOTIFY capabilitiesChanged)
     Q_PROPERTY(QJsonArray midiTakes READ midiTakes NOTIFY midiTakesChanged)
+    Q_PROPERTY(QJsonObject audioRecording READ audioRecording NOTIFY audioRecordingChanged)
+    Q_PROPERTY(QJsonObject audioBake READ audioBake NOTIFY audioBakeChanged)
     Q_PROPERTY(QJsonArray assetStatuses READ assetStatuses NOTIFY assetStatusesChanged)
     Q_PROPERTY(QJsonArray midiInputDevices READ midiInputDevices NOTIFY midiDevicesChanged)
     Q_PROPERTY(QString midiInputDeviceId READ midiInputDeviceId NOTIFY midiDevicesChanged)
@@ -133,6 +135,8 @@ public:
     [[nodiscard]] QJsonObject capabilities() const;
     [[nodiscard]] QJsonArray midiTakes() const;
     [[nodiscard]] QJsonArray assetStatuses() const;
+    [[nodiscard]] QJsonObject audioRecording() const;
+    [[nodiscard]] QJsonObject audioBake() const;
     [[nodiscard]] QJsonArray midiInputDevices() const;
     [[nodiscard]] QString midiInputDeviceId() const;
     [[nodiscard]] QString midiInputDeviceName() const;
@@ -237,6 +241,8 @@ public:
     Q_INVOKABLE void selectMidiInputDevice(const QString& sourceId, int sourceSlot);
     Q_INVOKABLE void refreshAudioOutputDevices();
     Q_INVOKABLE void selectAudioOutputDevice(const QString& deviceId);
+    Q_INVOKABLE void audioRecordingAction(const QString& action, const QJsonObject& options);
+    Q_INVOKABLE void audioBakeAction(const QString& action, const QJsonObject& options);
     Q_INVOKABLE void armMidiTake(const QString& trackId);
     Q_INVOKABLE void beginMidiTake();
     Q_INVOKABLE void endMidiTake();
@@ -354,6 +360,8 @@ signals:
                             qint64 sourceFrameCount);
     void waveformPeaksFailed(const QString& sourceId, const QString& requestId,
                              const QString& error);
+    void audioRecordingChanged();
+    void audioBakeChanged();
     void operationFinished(bool ok, const QString& error);
     void serviceResult(const QString& method, const QJsonObject& result);
     void stagedMergePreviewChanged();
@@ -437,6 +445,8 @@ private:
     QString midiInputDeviceName_;
     QString midiInputError_;
     QJsonArray audioOutputDevices_;
+    QJsonObject audioRecording_;
+    QJsonObject audioBake_;
     QString audioOutputDeviceId_;
     QString audioOutputError_;
     QString armedMidiTrackId_;

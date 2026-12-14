@@ -1,4 +1,5 @@
 #include "studio_controller.hpp"
+#include "audio_workspace.hpp"
 #include "timeline/project_clock.hpp"
 #include "delivery_controller.hpp"
 #include "access_controller.hpp"
@@ -78,6 +79,36 @@ std::filesystem::path fsPath(const QString& text) {
 
 QString qString(const std::string& text) {
     return QString::fromUtf8(text.data(), static_cast<qsizetype>(text.size()));
+}
+
+QJsonObject emptyAudioRecordingState() {
+    return {
+        {QStringLiteral("active"), false},
+        {QStringLiteral("phase"), QStringLiteral("idle")},
+        {QStringLiteral("message"), QString{}},
+        {QStringLiteral("error"), QString{}},
+        {QStringLiteral("captured_frames"), QStringLiteral("0")},
+        {QStringLiteral("dropped_frames"), QStringLiteral("0")},
+        {QStringLiteral("start_frame"), QStringLiteral("0")},
+        {QStringLiteral("end_frame"), QStringLiteral("0")},
+        {QStringLiteral("sources"), QJsonArray{}},
+        {QStringLiteral("takes"), QJsonArray{}},
+    };
+}
+
+QJsonObject emptyAudioBakeState() {
+    return {
+        {QStringLiteral("busy"), false},
+        {QStringLiteral("kind"), QString{}},
+        {QStringLiteral("clip_id"), QString{}},
+        {QStringLiteral("status"), QStringLiteral("idle")},
+        {QStringLiteral("error"), QString{}},
+        {QStringLiteral("available"), false},
+        {QStringLiteral("restore_available"), false},
+        {QStringLiteral("recipe"), QJsonObject{}},
+        {QStringLiteral("progress"), -1.0},
+        {QStringLiteral("cancellable"), false},
+    };
 }
 
 QJsonObject toQJsonObject(const Json& json) {
@@ -643,6 +674,8 @@ struct StudioController::State {
     QJsonObject capabilities;
     QJsonObject engineStats;
     QJsonArray midiTakes;
+    QJsonObject audioRecording;
+    QJsonObject audioBake;
     QJsonArray assetStatuses;
     QJsonArray midiInputDevices;
     QString midiInputDeviceId;
@@ -820,6 +853,10 @@ struct StudioController::Worker {
     LaunchOptions options;
     std::unique_ptr<divisi::Session> session;
     std::unique_ptr<divisi::LiveRuntime> live;
+    std::unique_ptr<AudioWorkspace> audioWorkspace;
+    std::string audioSessionIdentity;
+    bool audioWorkspaceAttached{};
+    bool audioWorkspaceTransition{};
     std::shared_ptr<divisi::IndependentObservationProvider> observations;
     std::unique_ptr<divisi::MidiInput> midiInput;
     QString midiInputError;
@@ -1228,6 +1265,136 @@ struct StudioController::Worker {
                                               : ScheduledAutomation{};
         }
         return cachedClock ? &*cachedClock : nullptr;
+    }
+
+    [[nodiscard]] AudioWorkspaceHostContext audioWorkspaceHostContext() const {
+        AudioWorkspaceHostContext host;
+        host.session = session.get();
+        host.live = live.get();
+        host.client = client;
+        host.epoch = projectEpoch;
+        host.sessionIdentity = audioSessionIdentity;
+        host.audioAvailable = audioAvailable;
+        host.activeMidiTake = activeTake.has_value();
+        host.gestureActive = parameterGestureActive || !gestureKind.isEmpty() ||
+            !timelineGestureLeaseToken.empty();
+        host.transportPending = deferredTransportAction || deferredLiveActivationPending ||
+            demoTransportPending;
+        host.auditionOrBlind = auditionLease.has_value() ||
+            (owner && owner->reviewBlind_.load(std::memory_order_acquire));
+        host.replacingOrShuttingDown = audioWorkspaceTransition ||
+            (owner && owner->shuttingDown_.load(std::memory_order_acquire));
+        return host;
+    }
+
+    [[nodiscard]] bool audioRecordingActive() const {
+        return audioWorkspace && audioWorkspaceAttached &&
+            audioWorkspace->audioRecording().value(QStringLiteral("active")).toBool(false);
+    }
+
+
+    void updateAudioWorkspaceContext() {
+        if (audioWorkspace) audioWorkspace->updateHostContext(audioWorkspaceHostContext());
+    }
+
+    void mountAudioWorkspace(divisi::Session* mountedSession) {
+        if (!audioWorkspace || !mountedSession) return;
+        const std::string identity = uuid().toStdString();
+        AudioWorkspaceHostContext host = audioWorkspaceHostContext();
+        host.session = mountedSession;
+        host.sessionIdentity = identity;
+        host.epoch = projectEpoch;
+        host.replacingOrShuttingDown =
+            owner && owner->shuttingDown_.load(std::memory_order_acquire);
+        host.activeMidiTake = false;
+        host.gestureActive = false;
+        audioWorkspaceTransition = true;
+        try {
+            if (audioWorkspaceAttached) audioWorkspace->reset(std::move(host));
+            else {
+                audioWorkspace->attach(std::move(host));
+                audioWorkspaceAttached = true;
+            }
+            audioSessionIdentity = identity;
+        } catch (...) {
+            audioWorkspaceTransition = false;
+            throw;
+        }
+        audioWorkspaceTransition = false;
+    }
+
+    void unmountAudioWorkspace() {
+        if (!audioWorkspace || !audioWorkspaceAttached) return;
+        audioWorkspaceTransition = true;
+        try {
+            audioWorkspace->reset({});
+            audioWorkspaceAttached = false;
+            audioSessionIdentity.clear();
+        } catch (...) {
+            audioWorkspaceTransition = false;
+            throw;
+        }
+        audioWorkspaceTransition = false;
+    }
+
+    void dispatchAudioWorkspaceAction(bool recording, const QString& qualifiedAction,
+                                      const QJsonObject& options) {
+        const QString prefix = recording ? QStringLiteral("recording.") : QStringLiteral("bake.");
+        if (!qualifiedAction.startsWith(prefix)) {
+            fail(QStringLiteral("音频工作区操作类型无效"));
+            return;
+        }
+        const QString action = qualifiedAction.mid(prefix.size());
+        if (!audioWorkspace) {
+            fail(QStringLiteral("Studio 音频工作区尚未就绪"));
+            return;
+        }
+        updateAudioWorkspaceContext();
+        if (recording && action == QStringLiteral("start") &&
+            (deferredTransportAction || deferredLiveActivationPending || demoTransportPending)) {
+            const QString error = QStringLiteral("传输或实时工程切换尚未稳定，暂不能启动音频录制");
+            lastError = error;
+            postResult(false, error);
+            State state = captureState(false);
+            state.audioRecording.insert(QStringLiteral("error"), error);
+            state.audioRecording.insert(QStringLiteral("message"), error);
+            postState(std::move(state));
+            return;
+        }
+        if (recording && action == QStringLiteral("stop") && audioWorkspaceAttached) {
+            const QJsonObject current = audioWorkspace->audioRecording();
+            if (current.value(QStringLiteral("active")).toBool(false) &&
+                current.value(QStringLiteral("phase")).toString() == QStringLiteral("stopping")) {
+                lastError.clear();
+                postResult(true, {});
+                publishState(false);
+                return;
+            }
+        }
+        const AudioWorkspaceResult result = audioWorkspace->dispatch(qualifiedAction, options);
+        updateAudioWorkspaceContext();
+        if (!result.accepted) {
+            const QString error = result.error.isEmpty()
+                ? QStringLiteral("音频工作区未接受此操作") : result.error;
+            lastError = error;
+            postResult(false, error);
+            publishState(false, result.projectChanged);
+            return;
+        }
+        lastError.clear();
+        postResult(true, {});
+        publishState(false, result.projectChanged);
+    }
+
+    void refreshAudioBakeRecipe(const QString& clipId) {
+        if (!audioWorkspace || !audioWorkspaceAttached) return;
+        updateAudioWorkspaceContext();
+        const AudioWorkspaceResult result = audioWorkspace->dispatch(
+            QStringLiteral("bake.refresh"),
+            QJsonObject{{QStringLiteral("clip_id"), clipId}});
+        updateAudioWorkspaceContext();
+        if (result.projectChanged) publishState(false, true);
+        else if (result.userVisibleChanged || !result.error.isEmpty()) publishState(false);
     }
 
 
@@ -2321,6 +2488,10 @@ struct StudioController::Worker {
                                  int memberIndex, qint64 startFrame,
                                  bool matching, bool repeat) {
         if (epoch != projectEpoch) return false;
+        if (audioRecordingActive()) {
+            postMonitorError(groupId, epoch, QStringLiteral("音频录制期间不能开始 Compare 试听"));
+            return false;
+        }
         if (!owner) {
             postMonitorError(groupId, epoch, QStringLiteral("比较试听宿主不可用"));
             return false;
@@ -2626,6 +2797,10 @@ struct StudioController::Worker {
     void startAnalysisAudition(const QString& providerJobId,
                                const QString& observationId, std::uint64_t epoch) {
         if (epoch != projectEpoch) return;
+        if (audioRecordingActive()) {
+            postMonitorError(providerJobId, epoch, QStringLiteral("音频录制期间不能开始 Analysis 试听"));
+            return;
+        }
         if (!owner) {
             postMonitorError(providerJobId, epoch, QStringLiteral("分析试听宿主不可用"));
             return;
@@ -3085,6 +3260,10 @@ struct StudioController::Worker {
         state.engineStats.insert(QStringLiteral("pressure_low_ticks"), pressureLowTicks);
         state.trackPeaks = {};
         state.midiTakes = takeStateArray();
+        state.audioRecording = audioWorkspace && audioWorkspaceAttached
+            ? audioWorkspace->audioRecording() : emptyAudioRecordingState();
+        state.audioBake = audioWorkspace && audioWorkspaceAttached
+            ? audioWorkspace->audioBake() : emptyAudioBakeState();
         state.assetStatuses = assetStatuses;
         state.midiInputDevices = midiInputDevices;
         state.midiInputDeviceId = midiInputDeviceId;
@@ -3716,7 +3895,20 @@ struct StudioController::Worker {
         pollTapJobs();
         pollAuditionStatus();
         updateRealtimePressure();
-        if (shouldPublishVisualState()) publishState(false);
+        bool audioStatePublished = false;
+        if (audioWorkspace && audioWorkspaceAttached) {
+            updateAudioWorkspaceContext();
+            const AudioWorkspaceResult result = audioWorkspace->tick();
+            updateAudioWorkspaceContext();
+            if (result.projectChanged) {
+                publishState(false, true);
+                audioStatePublished = true;
+            } else if (result.userVisibleChanged) {
+                publishState(false);
+                audioStatePublished = true;
+            }
+        }
+        if (!audioStatePublished && shouldPublishVisualState()) publishState(false);
     }
 
     void subscribeSession() {
@@ -3766,6 +3958,10 @@ struct StudioController::Worker {
     }
 
     bool rejectProjectSwitchDuringTake(const QString& operation) {
+        if (audioRecordingActive()) {
+            fail(QStringLiteral("音频录制期间不能%1；请先使用录音停止操作").arg(operation));
+            return true;
+        }
         if (!activeTake) return false;
         const QString phase = activeTake->stopRequested ? QStringLiteral("正在结束")
             : activeTake->awaitingTransportStart ? QStringLiteral("正在等待播放启动")
@@ -4070,6 +4266,8 @@ struct StudioController::Worker {
                            std::shared_ptr<divisi::IndependentObservationProvider> candidateObservations,
                            bool resetSelection) {
         if (!candidate) return QStringLiteral("候选工程服务为空");
+        if (audioRecordingActive())
+            return QStringLiteral("音频录制期间不能替换工程；请先使用录音停止操作");
         bool sameContent = false;
         std::filesystem::path previousRoot;
         const std::filesystem::path incomingRoot = candidate->projectRoot();
@@ -4147,6 +4345,7 @@ struct StudioController::Worker {
         cancelEditGesture();
         if (session && subscription) session->unsubscribe(subscription);
         subscription = 0;
+        mountAudioWorkspace(candidate.get());
         session = std::move(candidate);
         if (!sameContent && live) {
             if (live->transport().state == divisi::LiveTransportSnapshot::State::playing &&
@@ -4370,6 +4569,7 @@ struct StudioController::Worker {
         try {
             observations = std::make_shared<divisi::IndependentObservationProvider>();
             live = std::make_unique<divisi::LiveRuntime>();
+            audioWorkspace = std::make_unique<AudioWorkspace>();
             if (!options.projectPath.isEmpty()) openPath(options.projectPath, true);
             else createDemoProject();
             refreshAudioOutputDevices();
@@ -4513,6 +4713,10 @@ struct StudioController::Worker {
 
     void selectAudioOutputDevice(const QString& deviceId) {
         if (activeTake) { fail(QStringLiteral("录制期间不能切换音频输出设备")); return; }
+        if (audioRecordingActive()) {
+            fail(QStringLiteral("音频录制期间不能切换输出设备；请先使用录音停止操作"));
+            return;
+        }
         if (!deviceId.isEmpty()) {
             bool found = false;
             for (const auto& item : audioOutputDevices) {
@@ -4736,6 +4940,10 @@ struct StudioController::Worker {
     }
 
     void startMidiTake(const QString& trackId) {
+        if (audioRecordingActive()) {
+            fail(QStringLiteral("音频录制期间不能开始 MIDI Take；请先停止音频录制"));
+            return;
+        }
         if (!session || !live || !audioAvailable) {
             fail(QStringLiteral("MIDI Take 需要已连接的音频引擎"));
             return;
@@ -4984,6 +5192,7 @@ struct StudioController::Worker {
         if (savedBranch.isEmpty() || savedRevision.isEmpty() || savedProjectId.isEmpty() ||
             savedBranch != qString(savedState.activeBranch) ||
             savedRevision != qString(savedState.headRevision)) {
+            mountAudioWorkspace(session.get());
             subscribeSession();
             fail(QStringLiteral("另存为已完成，但Session返回的分支/版本与保存结果不一致"));
             publishState(false, true);
@@ -5003,6 +5212,7 @@ struct StudioController::Worker {
                 throw std::runtime_error("另存为重开未恢复Session确认的分支与版本");
             return reopened;
         };
+        unmountAudioWorkspace();
         session.reset(); // Release the single repository writer before reopening with a fresh provider.
         std::shared_ptr<divisi::IndependentObservationProvider> nextObservations;
         QString reopenError;
@@ -5034,6 +5244,7 @@ struct StudioController::Worker {
         if (previousObservations && !usingFallbackObservations &&
             previousObservations != observations)
             previousObservations->shutdown();
+        mountAudioWorkspace(session.get());
         subscribeSession();
         clearMidiArm();
         cachedProject = {};
@@ -5399,12 +5610,21 @@ struct StudioController::Worker {
 
     void selectBranchNamed(const QString& name) {
         if (!session) { fail(QStringLiteral("没有打开的工程")); return; }
+        if (audioRecordingActive()) {
+            fail(QStringLiteral("音频录制期间不能切换分支；请先使用录音停止操作"));
+            return;
+        }
         cancelEditGesture();
         if (parameterGestureActive && parameterGestureAutomationWriting)
             finishParameterGesture(false);
         clearAutomationWriteArm();
         const auto result = session->selectBranch(name.toStdString(), client);
         if (!result.ok) { fail(errorMessage(result)); return; }
+        updateAudioWorkspaceContext();
+        if (audioWorkspace && audioWorkspaceAttached) {
+            (void)audioWorkspace->dispatch(QStringLiteral("recording.refreshTakes"), QJsonObject{});
+            updateAudioWorkspaceContext();
+        }
         publishState(true, true);
         succeed(QStringLiteral("已切换分支：%1").arg(name));
     }
@@ -5434,6 +5654,10 @@ struct StudioController::Worker {
 
     void setTransport(const std::function<bool(divisi::LiveRuntime&)>& action,
                       const QString& label, bool closeTakeFirst = false) {
+        if (audioRecordingActive()) {
+            fail(QStringLiteral("音频录制期间不能操作传输；请先使用录音停止操作"));
+            return;
+        }
         if (!audioAvailable || !live) {
             fail(QStringLiteral("音频设备不可用；请检查 PipeWire 或使用正常音频启动"));
             return;
@@ -5464,6 +5688,10 @@ struct StudioController::Worker {
     }
 
     void seek(double qn) {
+        if (audioRecordingActive()) {
+            fail(QStringLiteral("音频录制期间不能定位；请先使用录音停止操作"));
+            return;
+        }
         if (!audioAvailable || !live || !session) { fail(QStringLiteral("音频设备不可用")); return; }
         if (!std::isfinite(qn) || qn < 0.0) { fail(QStringLiteral("播放位置无效")); return; }
         if (parameterGestureActive && parameterGestureAutomationWriting)
@@ -5485,6 +5713,10 @@ struct StudioController::Worker {
     }
 
     void loop(bool enabled, double startQn, double endQn) {
+        if (audioRecordingActive()) {
+            fail(QStringLiteral("音频录制期间不能更改循环；请先使用录音停止操作"));
+            return;
+        }
         if (!session) { fail(QStringLiteral("没有打开的工程")); return; }
         const bool validRange = std::isfinite(startQn) && std::isfinite(endQn) &&
             startQn >= 0.0 && endQn > startQn;
@@ -6408,6 +6640,10 @@ struct StudioController::Worker {
     }
 
     void beginEditGesture(const QString& kind, const QJsonObject& target, const QJsonObject& initial) {
+        if (audioRecordingActive()) {
+            fail(QStringLiteral("音频录制期间不能开始编辑手势"));
+            return;
+        }
         if (!gestureKind.isEmpty() || !timelineGestureLeaseToken.empty()) cancelEditGesture();
         if (!session) { fail(QStringLiteral("没有打开的工程")); return; }
 
@@ -6700,6 +6936,10 @@ struct StudioController::Worker {
     }
 
     void setAutomationWriteArmed(bool armed, const QString& target) {
+        if (armed && audioRecordingActive()) {
+            fail(QStringLiteral("音频录制期间不能布防自动化写入"));
+            return;
+        }
         const QString nextTarget = armed ? target : QString{};
         if (automationWriteArmed == armed && automationWriteTarget == nextTarget) return;
         automationWriteArmed = armed;
@@ -6758,7 +6998,10 @@ struct StudioController::Worker {
     }
 
     void beginParameterGesture(const QString& deviceId, const QString& key, double value) {
-        if (!session) { fail(QStringLiteral("没有打开的工程")); return; }
+        if (audioRecordingActive()) {
+            fail(QStringLiteral("音频录制期间不能开始参数手势"));
+            return;
+        }
         if (!std::isfinite(value)) { fail(QStringLiteral("参数值无效")); return; }
         try {
             const auto service = session->state(client);
@@ -7263,6 +7506,15 @@ struct StudioController::Worker {
         }
     }
     void cleanup(const QStringList& releaseClients = {}) {
+        if (audioWorkspace) {
+            audioWorkspaceTransition = true;
+            updateAudioWorkspaceContext();
+            audioWorkspace->close();
+            audioWorkspaceAttached = false;
+            audioWorkspace.reset();
+            audioSessionIdentity.clear();
+            audioWorkspaceTransition = false;
+        }
         QString tapDrainError = cancelOldReviewWork();
         if (!tapDrainError.isEmpty() && live) {
             live->stop_pipewire();
@@ -7312,6 +7564,8 @@ StudioController::StudioController(LaunchOptions options, QObject* parent)
     deviceCatalog_ = createDeviceCatalog();
     modulationSourceCatalog_ = createModulationSourceCatalog();
     synthModulationSourceCatalog_ = createSynthModulationSourceCatalog();
+    audioRecording_ = emptyAudioRecordingState();
+    audioBake_ = emptyAudioBakeState();
     delivery_ = new DeliveryController(this);
     musicTime_ = new ProjectMusicTime(this);
     review_ = new ReviewController(this);
@@ -7709,6 +7963,18 @@ void StudioController::refreshAudioOutputDevices() {
 void StudioController::selectAudioOutputDevice(const QString& deviceId) {
     invokeWorker([deviceId](Worker& worker) { worker.selectAudioOutputDevice(deviceId); });
 }
+void StudioController::audioRecordingAction(const QString& action, const QJsonObject& options) {
+    invokeWorker([action, options](Worker& worker) {
+        worker.dispatchAudioWorkspaceAction(
+            true, QStringLiteral("recording.") + action, options);
+    });
+}
+void StudioController::audioBakeAction(const QString& action, const QJsonObject& options) {
+    invokeWorker([action, options](Worker& worker) {
+        worker.dispatchAudioWorkspaceAction(
+            false, QStringLiteral("bake.") + action, options);
+    });
+}
 void StudioController::armMidiTake(const QString& trackId) {
     invokeWorker([trackId](Worker& worker) { worker.armMidiTrack(trackId); });
 }
@@ -7779,6 +8045,12 @@ void StudioController::pause() {
 }
 void StudioController::stop() {
     invokeWorker([](Worker& worker) {
+        if (worker.audioRecordingActive()) {
+            worker.releaseKeyboardMidiNotes();
+            worker.dispatchAudioWorkspaceAction(
+                true, QStringLiteral("recording.stop"), QJsonObject{});
+            return;
+        }
         worker.releaseKeyboardMidiNotes();
         worker.setTransport([](divisi::LiveRuntime& live) { return live.stop(true); },
                             QStringLiteral("停止"), true);
@@ -7797,6 +8069,7 @@ void StudioController::selectBranch(const QString& name) {
 void StudioController::selectTrack(const QString& id) {
     if (selectedTrackId_ == id) return;
     selectedTrackId_ = id;
+    const QString previousClip = selectedClipId_;
     const QJsonArray clips = project_.value(QStringLiteral("clips")).toArray();
     const auto found = std::find_if(clips.begin(), clips.end(), [&](const QJsonValue& value) {
         return value.toObject().value(QStringLiteral("id")).toString() == selectedClipId_ &&
@@ -7804,6 +8077,10 @@ void StudioController::selectTrack(const QString& id) {
     });
     if (found == clips.end()) selectedClipId_.clear();
     emit selectionChanged();
+    if (previousClip != selectedClipId_) {
+        const QString clipId = selectedClipId_;
+        invokeWorker([clipId](Worker& worker) { worker.refreshAudioBakeRecipe(clipId); });
+    }
 }
 
 void StudioController::selectClip(const QString& id) {
@@ -7819,6 +8096,8 @@ void StudioController::selectClip(const QString& id) {
         }
     }
     emit selectionChanged();
+    const QString clipId = selectedClipId_;
+    invokeWorker([clipId](Worker& worker) { worker.refreshAudioBakeRecipe(clipId); });
 }
 
 void StudioController::setViewport(double start, double scale, double verticalOffset) {
@@ -8092,6 +8371,8 @@ DIVISI_GETTER(history, history_, QJsonArray)
 DIVISI_GETTER(branches, branches_, QJsonArray)
 DIVISI_GETTER(capabilities, capabilities_, QJsonObject)
 DIVISI_GETTER(midiTakes, midiTakes_, QJsonArray)
+DIVISI_GETTER(audioRecording, audioRecording_, QJsonObject)
+DIVISI_GETTER(audioBake, audioBake_, QJsonObject)
 DIVISI_GETTER(assetStatuses, assetStatuses_, QJsonArray)
 DIVISI_GETTER(midiInputDevices, midiInputDevices_, QJsonArray)
 DIVISI_GETTER(midiInputDeviceId, midiInputDeviceId_, QString)
@@ -8145,6 +8426,8 @@ void StudioController::applyState(State state) {
         history_ != state.history || branches_ != state.branches;
     const bool capabilitiesChanged = capabilities_ != state.capabilities;
     const bool midiTakesChanged = midiTakes_ != state.midiTakes;
+    const bool audioRecordingChanged = audioRecording_ != state.audioRecording;
+    const bool audioBakeChanged = audioBake_ != state.audioBake;
     const bool midiDevicesChanged = midiInputDevices_ != state.midiInputDevices ||
         midiInputDeviceId_ != state.midiInputDeviceId ||
         midiInputDeviceName_ != state.midiInputDeviceName ||
@@ -8183,6 +8466,8 @@ void StudioController::applyState(State state) {
     branches_ = std::move(state.branches);
     capabilities_ = std::move(state.capabilities);
     midiTakes_ = std::move(state.midiTakes);
+    audioRecording_ = std::move(state.audioRecording);
+    audioBake_ = std::move(state.audioBake);
     assetStatuses_ = std::move(state.assetStatuses);
     midiInputDevices_ = std::move(state.midiInputDevices);
     midiInputDeviceId_ = std::move(state.midiInputDeviceId);
@@ -8259,6 +8544,8 @@ void StudioController::applyState(State state) {
     if (historyChanged) emit this->historyChanged();
     if (capabilitiesChanged) emit this->capabilitiesChanged();
     if (midiTakesChanged) emit this->midiTakesChanged();
+    if (audioRecordingChanged) emit this->audioRecordingChanged();
+    if (audioBakeChanged) emit this->audioBakeChanged();
     if (assetStatusesChanged) emit this->assetStatusesChanged();
     if (midiDevicesChanged) emit this->midiDevicesChanged();
     if (audioDevicesChanged) emit this->audioDevicesChanged();
@@ -8296,6 +8583,11 @@ void StudioController::applyState(State state) {
         }
     }
     if (selectionWasChanged) emit selectionChanged();
+    if (!shuttingDown_.load(std::memory_order_acquire) &&
+        (projectChanged || revisionChanged || selectionWasChanged)) {
+        const QString clipId = selectedClipId_;
+        invokeWorker([clipId](Worker& worker) { worker.refreshAudioBakeRecipe(clipId); });
+    }
 }
 
 } // namespace divisi::desktop

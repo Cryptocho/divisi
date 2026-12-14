@@ -10,6 +10,10 @@ Window {
     required property var studio
     readonly property bool blind: !!studio.review.blind
     readonly property bool monitoring: !!studio.review.monitorActive
+    readonly property var audioRecordingState: studio?.audioRecording || ({})
+    readonly property bool audioRecordingActive: !!audioRecordingState.active
+    readonly property var pendingAudioTakes: Array.isArray(audioRecordingState.takes) ? audioRecordingState.takes : []
+    readonly property bool audioRecordingAttention: audioRecordingActive || pendingAudioTakes.length > 0
     readonly property string algorithmProblem: {
         const raw = blind ? '' : studio.errorText || ''
         if (!raw.startsWith('unsupported_device_algorithm_version:')) return ''
@@ -43,7 +47,7 @@ Window {
     readonly property bool shortcuts: !typing && !blind && !keymap.blockShortcuts && !confirm.visible
         && !sources.modal && !displayMenu.visible && !production.keyboardActive
     readonly property bool reviewEditor: ['analysis','compare','access'].includes(editor)
-    readonly property bool extendedDock: reviewEditor || ['audio','routing','automation','performance','delivery'].includes(editor)
+    readonly property bool extendedDock: reviewEditor || ['audio','recording','routing','automation','performance','delivery'].includes(editor)
     ShortcutEditor {
         id: keymap
         actions: defaults
@@ -125,8 +129,15 @@ Window {
         target: win.studio.access
         function onChanged() { win.updateFocus() }
     }
+    Connections {
+        target: win.studio.review
+        function onMonitorChanged() {
+            if (win.monitoring) win.stopAudioRecording()
+        }
+    }
     onBlindChanged: {
         if (!blind) return
+        stopAudioRecording()
         pendingHistoryComparison = null
         stopFollowing()
         desk.ToolTip.toolTip.hide()
@@ -240,6 +251,10 @@ Window {
         rack.choose(deviceId)
     }
     function scrollTo(value) { arrange.scrollY = S.clamp(Math.round(value),0,upper.maximum) * textScale }
+    function stopAudioRecording() {
+        if (!audioRecordingActive || typeof studio?.audioRecordingAction !== 'function') return
+        studio.audioRecordingAction('stop', ({}))
+    }
     function confirmRemoval(label,operation) {
         const branch = studio.branchName, head = studio.revisionId
         confirm.ask(label + '？', () => studio.dispatchBatch([operation],label,head,branch))
@@ -298,7 +313,7 @@ Window {
     Connections {
         target: win.studio
         function onRevisionChanged() { win.stopFollowing() }
-        function onProjectAboutToBeReplaced() { win.stopFollowing(); win.pendingHistoryComparison = null }
+        function onProjectAboutToBeReplaced() { win.stopAudioRecording(); win.stopFollowing(); win.pendingHistoryComparison = null }
         function onProjectEpochChanged() { win.stopFollowing(); win.pendingHistoryComparison = null }
         function onSelectionChanged() {
             if (win.compose && !win.pattern && win.track) { win.editor = 'rack'; win.workspace = 0 }
@@ -617,7 +632,7 @@ Window {
                     id: editors
                     x: 8; anchors.verticalCenter: parent.verticalCenter; spacing: 4
                     Repeater {
-                        model: [['rack','设备链'],['piano','钢琴卷帘'],['audio','音频','wave'],['mix','混音台'],
+                        model: [['rack','设备链'],['piano','钢琴卷帘'],['audio','音频','wave'],['recording','录音','record'],['mix','混音台'],
                                 ['routing','路由','route'],['automation','自动化','scope'],['performance','演奏','keys'],
                                 ['delivery','交付','export'],['analysis','分析','analyze'],['compare','对比','compare'],['access','授权','access']]
                         delegate: Pad {
@@ -825,6 +840,32 @@ Window {
                 label: '停止跟随 · ' + win.followingName.slice(0,16)
                 onClicked: win.stopFollowing()
             }
+            Row {
+                visible: !win.blind && win.audioRecordingAttention
+                anchors.verticalCenter: parent.verticalCenter
+                spacing: 4
+                Pad {
+                    objectName: 'audioRecord.status.badge'
+                    height: 23; pixels: 10; glyphSize: 14
+                    icon: 'record'; tint: win.audioRecordingActive ? S.red : S.amber
+                    accent: win.audioRecordingActive ? S.red : S.amber
+                    label: win.audioRecordingActive ? '录音中'
+                        : '恢复 ' + (win.pendingAudioTakes.length > 99 ? '99+' : win.pendingAudioTakes.length)
+                    checked: true
+                    hint: win.audioRecordingActive ? '正在录音 · 点击打开录音面板；停止按钮始终在此可用'
+                        : '有 ' + win.pendingAudioTakes.length + ' 段录音待检查/恢复 · 点击打开录音面板'
+                    onClicked: win.showDock('recording')
+                }
+                Pad {
+                    objectName: 'audioRecord.status.stop'
+                    visible: win.audioRecordingActive
+                    height: 23; pixels: 10; glyphSize: 13
+                    icon: 'stop'; label: '停止'; tint: S.red; accent: S.red; solid: true
+                    hint: '立即停止并保留可恢复录音，无论当前打开哪个编辑器'
+                    enabled: typeof win.studio.audioRecordingAction === 'function'
+                    onClicked: win.stopAudioRecording()
+                }
+            }
             Ink {
                 visible: !win.blind && desk.width >= 1180 && !win.monitoring
                 text: win.tracks.length + ' 轨道    ' + (win.studio.project.clips?.length || 0) + ' 片段'
@@ -901,6 +942,7 @@ Window {
     KeyBinding { action: 'workspace.studio'; onActivated: win.setWorkspace(5) }
     KeyBinding { action: 'sidebar.collaboration'; onActivated: win.collaboration = !win.collaboration }
     KeyBinding { action: 'dock.audio'; onActivated: win.showDock('audio') }
+    KeyBinding { action: 'dock.recording'; onActivated: win.showDock('recording') }
     KeyBinding { action: 'dock.routing'; onActivated: win.showDock('routing') }
     KeyBinding { action: 'dock.automation'; onActivated: win.showDock('automation') }
     KeyBinding { action: 'dock.performance'; onActivated: win.showDock('performance') }

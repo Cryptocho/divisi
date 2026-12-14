@@ -67,6 +67,15 @@ Item {
         Component.onCompleted: if (visible) active = true
         sourceComponent: performance
     }
+    Loader {
+        id: recordingPanelLoader
+        anchors.fill: parent
+        visible: root.visible && root.editor === 'recording'
+        active: false
+        onVisibleChanged: if (visible) active = true
+        Component.onCompleted: if (visible) active = true
+        sourceComponent: recording
+    }
 
     clip: true
     enabled: visible
@@ -122,6 +131,13 @@ Item {
         id: performance
         PerformancePanel {
             studio: root.studio; track: root.track; accent: root.accent; densityScale: root.densityScale
+        }
+    }
+    Component {
+        id: recording
+        AudioRecordPanel {
+            studio: root.studio; densityScale: root.densityScale; accent: root.accent
+            panelSelected: recordingPanelLoader.visible
         }
     }
 }

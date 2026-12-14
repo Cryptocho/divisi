@@ -668,6 +668,23 @@ void DebugBridge::handleRequest(QLocalSocket *client, const QJsonObject &request
     if (op == QStringLiteral("stats")) {
         QJsonObject stats{{QStringLiteral("controller"), controllerSnapshot()},
                           {QStringLiteral("frame"), static_cast<qint64>(frameNumber_)}};
+        if (request.value(QStringLiteral("audioWorkspace")).toBool(false)) {
+            QJsonObject audioWorkspace;
+            if (controller_) {
+                const QStringList names{QStringLiteral("audioRecording"), QStringLiteral("audioBake"),
+                                        QStringLiteral("trackFreeze"), QStringLiteral("liveGraphStatus")};
+                for (const QString &name : names) {
+                    const int index = controller_->metaObject()->indexOfProperty(name.toUtf8().constData());
+                    if (index < 0 ||
+                        controller_->metaObject()->property(index).metaType().id() != QMetaType::QJsonObject)
+                        continue;
+                    QString ignored;
+                    const QJsonValue value = safeProperties(controller_, {name}, &ignored).value(name);
+                    if (value.isObject()) audioWorkspace.insert(name, value);
+                }
+            }
+            stats.insert(QStringLiteral("audioWorkspace"), audioWorkspace);
+        }
         if (callbacks_.engineStats) {
             try {
                 stats.insert(QStringLiteral("engine"), callbacks_.engineStats());

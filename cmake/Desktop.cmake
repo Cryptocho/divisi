@@ -7,10 +7,10 @@ find_package(Qt6 6.6 REQUIRED COMPONENTS ${divisi_qt_components})
 add_library(divisi_desktop_timeline STATIC
     app/desktop/timeline/timeline_canvas.cpp
     app/desktop/timeline/timeline_canvas.hpp
-    app/desktop/timeline/project_clock.cpp
-    app/desktop/timeline/project_clock.hpp
     app/desktop/timeline/timeline_qml.cpp
     app/desktop/timeline/timeline_qml.hpp
+    app/desktop/timeline/project_clock.cpp
+    app/desktop/timeline/project_clock.hpp
 )
 set_target_properties(divisi_desktop_timeline PROPERTIES AUTOMOC ON)
 target_link_libraries(divisi_desktop_timeline PUBLIC Qt6::Core Qt6::Gui Qt6::Quick divisi::model PRIVATE Qt6::Qml)
@@ -26,6 +26,8 @@ add_executable(divisi
     app/desktop/access_controller.hpp
     app/desktop/review_controller.cpp
     app/desktop/review_controller.hpp
+    app/desktop/audio_workspace.cpp
+    app/desktop/audio_workspace.hpp
 )
 set_target_properties(divisi PROPERTIES AUTOMOC ON)
 target_link_libraries(divisi PRIVATE
@@ -34,7 +36,7 @@ target_link_libraries(divisi PRIVATE
     divisi::audition divisi::authorized_jobs divisi::commands divisi::delivery
     divisi::demo divisi::effects divisi::gateway
     divisi::journal divisi::live divisi::media divisi::observation divisi::pipewire
-    divisi::sampler divisi::script divisi::session divisi::synth divisi::take
+    divisi::sampler divisi::script divisi::session divisi::synth divisi::take divisi::recording
 )
 divisi_target_options(divisi)
 
@@ -53,6 +55,7 @@ qt_add_resources(divisi studio_surface
         app/desktop/qml/AnalysisSources.qml
         app/desktop/qml/AnalysisViewer.qml
         app/desktop/qml/AudioEditor.qml
+        app/desktop/qml/AudioRecordPanel.qml
         app/desktop/qml/AudioWaveform.qml
         app/desktop/qml/AutomationCurve.qml
         app/desktop/qml/AutomationPanel.qml
@@ -104,6 +107,7 @@ qt_add_resources(divisi studio_surface
         app/desktop/qml/TrackHeaders.qml
         app/desktop/qml/Transport.qml
         app/desktop/qml/Style.js
+        app/desktop/qml/StretchEditor.qml
         app/desktop/qml/divisi.svg
         app/desktop/timeline/Arrangement.qml
         app/desktop/timeline/PianoRoll.qml

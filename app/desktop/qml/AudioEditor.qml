@@ -479,7 +479,12 @@ Rectangle {
             requestPeaks()
             songRuler.requestPaint()
             Qt.callLater(function() {
-                if (!root.visible || !root.validSource) return
+                if (!root.visible) return
+                // Asset/project bindings can settle after the source-key notification;
+                // re-sync the frame range before allowing StretchEditor to act on it.
+                root.syncClipState(true)
+                if (!root.validSource) { root.requestPeaks(); return }
+                if (!root.peaksForCurrentSource && !root.peaksPending) root.requestPeaks()
                 waveform.selectionStartFrame = root.regionStartFrame
                 waveform.selectionEndFrame = root.regionEndFrame
                 waveform.fitSource()
@@ -519,6 +524,18 @@ Rectangle {
         syncClipState(false)
         if (visible && !peaksForCurrentSource && !peaksPending) requestPeaks()
         if (visible) songRuler.requestPaint()
+    }
+    onValidSourceChanged: {
+        if (!validSource) return
+        // Source metadata may arrive after the clip/project change signal.
+        // Re-sync its frame interval before enabling dependent editing panels.
+        syncClipState(true)
+        if (visible && !peaksForCurrentSource && !peaksPending) requestPeaks()
+        if (visible && waveform) {
+            waveform.selectionStartFrame = regionStartFrame
+            waveform.selectionEndFrame = regionEndFrame
+            waveform.fitSource()
+        }
     }
     onVisibleStartQuarterNotesChanged: songRuler.requestPaint()
     onPixelsPerQuarterChanged: songRuler.requestPaint()
@@ -803,8 +820,18 @@ Rectangle {
                     enabled: root.validAudioTrack && !root.operationPending
                     onCommit: next => root.applyTrackPan(next)
                 }
+                StretchEditor {
+                    width: 138 * root.densityScale
+                    height: 23 * root.densityScale
+                    studio: root.studio
+                    audioClip: root.audioClip
+                    trackKind: root.track ? String(root.track.kind || "") : ""
+                    editorPending: root.operationPending || root.pendingRange
+                    densityScale: root.densityScale
+                    accent: root.accent
+                }
                 Ink {
-                    width: Math.max(40, parent.width - 407 * root.densityScale)
+                    width: Math.max(40 * root.densityScale, parent.width - 551 * root.densityScale)
                     text: root.isReference ? "参考轨不进主混音；到「分析」选择「参考曲」试听。" : ""
                     color: S.lilac
                     font.pixelSize: 11

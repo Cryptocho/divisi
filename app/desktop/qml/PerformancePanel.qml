@@ -11,6 +11,9 @@ Item {
     required property var track
     property color accent: S.amber
     property real densityScale: 1
+    readonly property string projectContextKey: JSON.stringify([
+        String(studio.project?.id || ""), Number(studio.projectEpoch || 0)
+    ])
     readonly property bool selectedInstrument: !!track && track.kind === 'instrument'
     readonly property bool audioReady: !!studio.capabilities?.audio && !studio.audioOutputError
     readonly property bool selectedArmed: selectedInstrument && studio.armedMidiTrackId === track.id
@@ -197,7 +200,17 @@ Item {
             studio.keyboardMidiNote(pitch, velocity, pressed)
         else studio.auditionMidiNote(keyboardTargetTrackId, pitch, velocity, pressed)
     }
-    onVisibleChanged: if (!visible && keyboard) keyboard.resetCapture()
+    onVisibleChanged: if (!visible) {
+        if (keyboard) keyboard.resetCapture()
+        if (discardDialog) discardDialog.close()
+        discardRequestId = ''
+    }
+    onProjectContextKeyChanged: {
+        keyboardOctaveOffset = 0
+        if (keyboard) keyboard.resetCapture()
+        if (discardDialog) discardDialog.close()
+        discardRequestId = ''
+    }
     onTrackChanged: if (keyboard) keyboard.releaseAll()
     onSelectedArmedChanged: if (keyboard) keyboard.releaseAll()
     onKeyboardTargetTrackIdChanged: {

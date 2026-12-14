@@ -647,6 +647,7 @@ struct StudioController::Worker {
         std::uint64_t droppedEvents{};
         std::set<std::uint32_t> sourceSlots;
         std::uint64_t observedNoteOns{};
+        std::uint64_t observedControlCount{};
         std::optional<double> startQuarterNotes;
         bool awaitingTransportStart{};
         bool startedTransportForTake{};
@@ -2809,6 +2810,7 @@ struct StudioController::Worker {
                 {QStringLiteral("base_revision"), qString(activeTake->expectedHead)},
                 {QStringLiteral("project_id"), qString(activeTake->projectId)},
                 {QStringLiteral("note_count"), static_cast<qint64>(activeTake->observedNoteOns)},
+                {QStringLiteral("control_count"), static_cast<qint64>(activeTake->observedControlCount)},
                 {QStringLiteral("start_qn"), activeTake->startQuarterNotes
                     ? QJsonValue(*activeTake->startQuarterNotes) : QJsonValue(QJsonValue::Null)},
                 {QStringLiteral("end_qn"), QJsonValue(QJsonValue::Null)},
@@ -2883,6 +2885,7 @@ struct StudioController::Worker {
                 {QStringLiteral("termination_reason"), retained.terminationReason},
                 {QStringLiteral("project_id"), qString(plan.projectId)},
                 {QStringLiteral("note_count"), static_cast<qint64>(plan.notes.size())},
+                {QStringLiteral("control_count"), static_cast<qint64>(plan.midiControls.size())},
                 {QStringLiteral("start_qn"), start},
                 {QStringLiteral("end_qn"), end},
                 {QStringLiteral("reason"), reason},
@@ -6548,6 +6551,12 @@ struct StudioController::Worker {
                 case divisi::MidiInputKind::noteOff: kind = divisi::MidiTakeEventKind::noteOff; break;
                 case divisi::MidiInputKind::sustain: kind = divisi::MidiTakeEventKind::sustain; break;
                 case divisi::MidiInputKind::allNotesOff: kind = divisi::MidiTakeEventKind::allNotesOff; break;
+                case divisi::MidiInputKind::controlChange:
+                    kind = divisi::MidiTakeEventKind::controlChange;
+                    break;
+                case divisi::MidiInputKind::pitchBend:
+                    kind = divisi::MidiTakeEventKind::pitchBend;
+                    break;
                 case divisi::MidiInputKind::captureLoss:
                     recordCaptureLoss(take, captured);
                     continue;
@@ -6558,8 +6567,6 @@ struct StudioController::Worker {
                         live->end_take(take.numericId)) take.stopRequested = true;
                     continue;
                 case divisi::MidiInputKind::watermark:
-                case divisi::MidiInputKind::controlChange:
-                case divisi::MidiInputKind::pitchBend:
                     continue;
                 }
                 if (!take.recorder) {
@@ -6575,7 +6582,8 @@ struct StudioController::Worker {
                 take.sourceSlots.insert(captured.sourceSlot);
                 const divisi::MidiTakeEvent event{
                     *kind, captured.channel, captured.pitch, captured.velocity, captured.token,
-                    captured.sequence, captured.monotonicFrame, captured.timelineFrame, captured.loopPass};
+                    captured.sequence, captured.monotonicFrame, captured.timelineFrame,
+                    captured.loopPass, captured.controller, captured.value};
                 try {
                     if (!take.recorder->record(event)) {
                         take.recorder->markOverflow();
@@ -6585,6 +6593,9 @@ struct StudioController::Worker {
                         take.error = QStringLiteral("部分 MIDI 输入事件无法纳入 Take");
                     } else if (*kind == divisi::MidiTakeEventKind::noteOn && captured.velocity != 0) {
                         ++take.observedNoteOns;
+                    } else if (*kind == divisi::MidiTakeEventKind::controlChange ||
+                               *kind == divisi::MidiTakeEventKind::pitchBend) {
+                        ++take.observedControlCount;
                     }
                 } catch (const std::exception& error) {
                     take.recorder->markOverflow();

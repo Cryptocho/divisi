@@ -195,6 +195,7 @@ if(BUILD_TESTING)
         tests/script.cpp
         tests/delivery.cpp
         tests/session.cpp
+        tests/r2_touch.cpp
         tests/r2_drag.cpp
         tests/authorized_jobs.cpp
         tests/observation.cpp

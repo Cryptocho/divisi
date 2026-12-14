@@ -86,6 +86,13 @@ struct Session::Impl {
         double maximum{};
         std::string valueType;
         std::string baseRevision;
+        std::string automationLaneId;
+        std::optional<Automation> automationLaneSnapshot;
+        double automationInitialValue{};
+        std::uint32_t automationSampleRate{};
+        double automationTempoBpm{120.0};
+        std::vector<GestureAutomationSample> automationSamples;
+        bool automationCaptureInvalid{};
     };
 
 

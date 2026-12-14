@@ -188,6 +188,14 @@ struct SessionResult {
     std::optional<std::size_t> assetIndex;
 };
 
+/// A timed value captured by an explicitly armed parameter gesture. Positions
+/// are absolute quarter notes; capture remains bounded by the session.
+struct GestureAutomationSample {
+    double quarterNotes{};
+    double value{};
+    std::uint64_t sampleFrame{};
+};
+
 struct GestureToken {
     std::string value;
     std::uint64_t generation{};
@@ -357,16 +365,23 @@ public:
 
     /// Gesture begin claims a target generation immediately. Previews are live-only;
     /// end rebases over unrelated commits and writes one transaction when non-no-op.
+    /// An optional lane enables bounded timed automation capture without changing
+    /// the parameter's immutable base value.
     [[nodiscard]] std::pair<GestureToken, SessionResult> beginGesture(
         const ClientContext& client, std::string_view branch,
-        const ParameterAddress& target, double initialValue);
+        const ParameterAddress& target, double initialValue,
+        std::string_view automationLaneId = {},
+        std::optional<double> automationAtQuarterNotes = std::nullopt,
+        std::uint32_t automationSampleRate = 0);
     [[nodiscard]] SessionResult changeGesture(const ClientContext& client,
-                                              std::string_view token, double value);
+                                              std::string_view token, double value,
+                                              std::optional<double> automationAtQuarterNotes = std::nullopt);
     [[nodiscard]] SessionResult cancelGesture(const ClientContext& client,
                                               std::string_view token);
     [[nodiscard]] SessionResult endGesture(const ClientContext& client,
                                            std::string_view token,
-                                           std::string label = "Manual parameter gesture");
+                                           std::string label = "Manual parameter gesture",
+                                           std::optional<double> automationAtQuarterNotes = std::nullopt);
 
     [[nodiscard]] SubscriptionId subscribe(SessionObserver observer);
     void unsubscribe(SubscriptionId id);

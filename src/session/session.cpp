@@ -13,6 +13,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <atomic>
+#include <string_view>
 #include <chrono>
 
 namespace divisi {
@@ -545,6 +546,12 @@ SessionResult Session::Impl::commitCandidate(const ClientContext& client,
         result.branch = std::string(branch);
         return result;
     }
+    if (const auto conflict = timelineLeaseConflict(branch, before, candidate)) {
+        auto result = failure("HUMAN_OVERRIDE", *conflict);
+        result.branch = std::string(branch);
+        result.revisionId = head.headRevision;
+        return result;
+    }
     if (const auto compileError = compile(candidate)) {
         const bool unresolved = compileError->find("asset loading failed") != std::string::npos ||
             compileError->starts_with("unsupported_device_algorithm_version:");
@@ -628,6 +635,83 @@ SessionResult Session::Impl::commitCandidate(const ClientContext& client,
     result.transactionId = newId("commit");
     return result;
 }
+
+std::optional<std::string> Session::Impl::timelineLeaseConflict(
+    std::string_view branch, const Project& before, const Project& candidate) const {
+    std::vector<const TimelineLeasePin*> activePins;
+    std::set<std::string, std::less<>> requiredClips;
+    std::set<std::string, std::less<>> requiredPatterns;
+    std::set<std::pair<std::string, std::string>> requiredNotes;
+    for (const auto& [token, lease] : timelineLeases) {
+        (void)token;
+        if (lease.branch != branch) continue;
+        for (const auto& pin : lease.pins) {
+            activePins.push_back(&pin);
+            if (pin.note) {
+                requiredPatterns.insert(pin.patternId);
+                requiredNotes.emplace(pin.patternId, pin.id);
+            } else {
+                requiredClips.insert(pin.id);
+            }
+        }
+    }
+    if (activePins.empty()) return std::nullopt;
+
+    const auto beforeJson = toJson(before);
+    const auto candidateJson = toJson(candidate);
+    struct SnapshotIndex {
+        std::map<std::string, const nlohmann::json*, std::less<>> clips;
+        std::map<std::pair<std::string, std::string>, const nlohmann::json*> notes;
+    };
+    const auto indexObjects = [&](const nlohmann::json& encoded) {
+        SnapshotIndex index;
+        const auto clips = encoded.find("clips");
+        if (clips != encoded.end() && clips->is_array()) {
+            for (const auto& item : *clips) {
+                if (!item.is_object()) continue;
+                auto id = item.value("id", std::string{});
+                if (requiredClips.contains(id)) index.clips.emplace(std::move(id), &item);
+            }
+        }
+        const auto patterns = encoded.find("patterns");
+        if (patterns == encoded.end() || !patterns->is_array()) return index;
+        for (const auto& pattern : *patterns) {
+            if (!pattern.is_object()) continue;
+            const auto patternId = pattern.value("id", std::string{});
+            if (!requiredPatterns.contains(patternId)) continue;
+            const auto notes = pattern.find("notes");
+            if (notes == pattern.end() || !notes->is_array()) continue;
+            for (const auto& note : *notes) {
+                if (!note.is_object()) continue;
+                auto noteId = note.value("id", std::string{});
+                const auto key = std::pair{patternId, noteId};
+                if (requiredNotes.contains(key)) index.notes.emplace(key, &note);
+            }
+        }
+        return index;
+    };
+    const auto beforeIndex = indexObjects(beforeJson);
+    const auto candidateIndex = indexObjects(candidateJson);
+    const auto valueFor = [](const SnapshotIndex& index, const TimelineLeasePin& pin)
+        -> const nlohmann::json* {
+        if (!pin.note) {
+            const auto found = index.clips.find(pin.id);
+            return found == index.clips.end() ? nullptr : found->second;
+        }
+        const auto found = index.notes.find({pin.patternId, pin.id});
+        return found == index.notes.end() ? nullptr : found->second;
+    };
+    for (const auto* pin : activePins) {
+        const auto* prior = valueFor(beforeIndex, *pin);
+        const auto* next = valueFor(candidateIndex, *pin);
+        if (!prior || *prior != pin->snapshot || !next || *next != *prior) {
+            return pin->note ? "pattern:" + pin->patternId + "/note:" + pin->id
+                             : "clip:" + pin->id;
+        }
+    }
+    return std::nullopt;
+}
+
 
 std::unique_ptr<Session> Session::createNew(const std::filesystem::path& root,
                                             Project initialProject,
@@ -893,6 +977,141 @@ bool Session::canRedo(const ClientContext& client, std::string_view branch) cons
     }
 }
 
+std::pair<std::string, SessionResult> Session::beginTimelineObjectLease(
+    const ClientContext& client, std::string_view branchName, std::string_view expectedHead,
+    const std::vector<std::string>& clipIds, std::string_view noteClipId,
+    std::string_view notePatternId, const std::vector<std::string>& noteIds) {
+    impl_->requireOwnerThread();
+    if (!client.trustedUser || client.clientId != "studio" ||
+        impl_->revokedClients.contains(client.clientId)) {
+        return {{}, failure("PERMISSION_DENIED", "timeline object leases are restricted to trusted Studio")};
+    }
+    try {
+        const auto branch = impl_->resolveBranch(branchName, client);
+        const auto head = impl_->repository->head(branch).headRevision;
+        if (head != expectedHead)
+            return {{}, failure("STALE_REVISION", "timeline gesture base no longer matches the branch head")};
+        if (!impl_->canWrite(client, branch))
+            return {{}, failure("PERMISSION_DENIED", "Studio cannot edit this timeline branch")};
+        const bool hasNoteTarget = !noteClipId.empty() || !notePatternId.empty() || !noteIds.empty();
+        if (hasNoteTarget && (noteClipId.empty() || notePatternId.empty() || noteIds.empty()))
+            return {{}, failure("INVALID_REQUEST", "note lease requires a clip, pattern, and note IDs")};
+        if (clipIds.empty() && !hasNoteTarget)
+            return {{}, failure("INVALID_REQUEST", "timeline object lease has no targets")};
+
+        const auto project = impl_->loadAuthorized(client, branch);
+        const auto encoded = toJson(project);
+        std::set<std::string, std::less<>> requiredClipIds(clipIds.begin(), clipIds.end());
+        if (hasNoteTarget) requiredClipIds.insert(std::string(noteClipId));
+        std::map<std::string, const nlohmann::json*, std::less<>> clipSnapshots;
+        const auto clips = encoded.find("clips");
+        if (clips != encoded.end() && clips->is_array()) {
+            for (const auto& item : *clips) {
+                if (!item.is_object()) continue;
+                auto id = item.value("id", std::string{});
+                if (requiredClipIds.contains(id)) clipSnapshots.emplace(std::move(id), &item);
+            }
+        }
+        std::vector<Impl::TimelineLeasePin> pins;
+        std::set<std::string, std::less<>> pinnedClipIds;
+        const auto appendClip = [&](std::string_view id) -> bool {
+            if (id.empty()) return false;
+            const std::string clipId(id);
+            if (pinnedClipIds.contains(clipId)) return true;
+            const auto clip = clipSnapshots.find(clipId);
+            if (clip == clipSnapshots.end()) return false;
+            pinnedClipIds.insert(clipId);
+            pins.push_back({false, clipId, {}, *clip->second});
+            return true;
+        };
+        for (const auto& id : clipIds) {
+            if (!appendClip(id))
+                return {{}, failure("INVALID_EDIT", "selected timeline clip does not exist: " + id)};
+        }
+        if (hasNoteTarget) {
+            if (!appendClip(noteClipId))
+                return {{}, failure("INVALID_EDIT", "note lease parent clip does not exist")};
+            const std::string targetPattern(notePatternId);
+            const auto parent = clipSnapshots.find(std::string(noteClipId));
+            if (parent == clipSnapshots.end() ||
+                parent->second->value("pattern_id", std::string{}) != targetPattern)
+                return {{}, failure("HUMAN_OVERRIDE", "note pattern is no longer mapped by its parent clip")};
+            const auto patterns = encoded.find("patterns");
+            if (patterns == encoded.end() || !patterns->is_array())
+                return {{}, failure("INVALID_EDIT", "note lease pattern does not exist")};
+            const auto pattern = std::find_if(patterns->begin(), patterns->end(),
+                [&](const nlohmann::json& item) {
+                    return item.is_object() && item.value("id", std::string{}) == targetPattern;
+                });
+            if (pattern == patterns->end() || !pattern->contains("notes") ||
+                !pattern->at("notes").is_array())
+                return {{}, failure("INVALID_EDIT", "note lease pattern has no note list")};
+            std::set<std::string, std::less<>> seenNotes;
+            for (const auto& id : noteIds) {
+                if (id.empty() || !seenNotes.insert(id).second)
+                    return {{}, failure("INVALID_REQUEST", "note lease contains an empty or duplicate ID")};
+            }
+            std::map<std::string, const nlohmann::json*, std::less<>> noteSnapshots;
+            for (const auto& note : pattern->at("notes")) {
+                if (!note.is_object()) continue;
+                auto id = note.value("id", std::string{});
+                if (seenNotes.contains(id)) noteSnapshots.emplace(std::move(id), &note);
+            }
+            for (const auto& id : noteIds) {
+                const auto note = noteSnapshots.find(id);
+                if (note == noteSnapshots.end())
+                    return {{}, failure("INVALID_EDIT", "selected timeline note does not exist: " + id)};
+                pins.push_back({true, id, targetPattern, *note->second});
+            }
+        }
+        std::set<std::string, std::less<>> activeClips;
+        std::set<std::pair<std::string, std::string>> activeNotes;
+        for (const auto& [token, active] : impl_->timelineLeases) {
+            (void)token;
+            if (active.branch != branch) continue;
+            for (const auto& pin : active.pins) {
+                if (pin.note) activeNotes.emplace(pin.patternId, pin.id);
+                else activeClips.insert(pin.id);
+            }
+        }
+        for (const auto& requested : pins) {
+            const bool alreadyLeased = requested.note
+                ? activeNotes.contains({requested.patternId, requested.id})
+                : activeClips.contains(requested.id);
+            if (alreadyLeased)
+                return {{}, failure("HUMAN_OVERRIDE", "timeline object is already controlled by another gesture")};
+        }
+        const auto token = impl_->newId("timeline-lease");
+        impl_->timelineLeases.emplace(token, Impl::TimelineObjectLease{
+            token, client.clientId, branch, std::move(pins)});
+        SessionResult result;
+        result.ok = true;
+        result.branch = branch;
+        result.revisionId = head;
+        return {token, std::move(result)};
+    } catch (const std::exception& error) {
+        return {{}, failure("INVALID_REQUEST", error.what())};
+    }
+}
+
+SessionResult Session::endTimelineObjectLease(const ClientContext& client,
+                                             std::string_view token) {
+    impl_->requireOwnerThread();
+    if (!client.trustedUser || client.clientId != "studio")
+        return failure("PERMISSION_DENIED", "timeline object leases are restricted to trusted Studio");
+    const auto found = impl_->timelineLeases.find(token);
+    if (found == impl_->timelineLeases.end())
+        return failure("NOT_FOUND", "timeline object lease is no longer active");
+    if (found->second.clientId != client.clientId)
+        return failure("PERMISSION_DENIED", "timeline object lease belongs to another client");
+    SessionResult result;
+    result.ok = true;
+    result.branch = found->second.branch;
+    result.revisionId = impl_->repository->head(found->second.branch).headRevision;
+    impl_->timelineLeases.erase(found);
+    return result;
+}
+
 SessionResult Session::selectBranch(std::string_view branch, const ClientContext& client) {
     impl_->requireOwnerThread();
     SessionResult result;
@@ -901,6 +1120,7 @@ SessionResult Session::selectBranch(std::string_view branch, const ClientContext
             return failure("PERMISSION_DENIED", "only an active trusted Studio client may change the active view branch");
         }
         const auto head = impl_->repository->head(branch);
+        impl_->timelineLeases.clear();
         impl_->activeBranch = std::string(branch);
         const auto project = impl_->repository->loadRevision(head.headRevision);
         impl_->publish(branch, head.headRevision, project);
@@ -976,6 +1196,10 @@ SessionResult Session::releaseClient(std::string_view clientId) {
                            gesture.branch, head.headRevision, {},
                            formatParameterAddress(gesture.target), gesture.generation, {}, {}});
         it = impl_->gestures.erase(it);
+    }
+    for (auto it = impl_->timelineLeases.begin(); it != impl_->timelineLeases.end();) {
+        if (it->second.clientId == clientId) it = impl_->timelineLeases.erase(it);
+        else ++it;
     }
     for (auto it = impl_->tapCaptures.begin(); it != impl_->tapCaptures.end();) {
         if (it->second.clientId != clientId) {

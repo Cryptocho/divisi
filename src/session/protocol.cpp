@@ -1294,6 +1294,10 @@ nlohmann::json Session::Impl::dispatch(const nlohmann::json& request,
                             {{"issues", std::move(issues)}});
             }
             auto candidate = *applied.candidate;
+            if (const auto conflict = timelineLeaseConflict(branch, before, candidate)) {
+                domainFault("HUMAN_OVERRIDE", *conflict,
+                            {{"branch", branch}, {"base_revision", baseRevision}});
+            }
             if (const auto compileError = compile(candidate)) {
                 const bool unresolved =
                     compileError->find("asset loading failed") != std::string::npos ||

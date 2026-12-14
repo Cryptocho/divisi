@@ -314,6 +314,16 @@ public:
         std::string_view revision = {}) const;
     [[nodiscard]] bool canUndo(const ClientContext& client, std::string_view branch = {}) const;
     [[nodiscard]] bool canRedo(const ClientContext& client, std::string_view branch = {}) const;
+    /// Trusted Studio-only transient lease used by timeline object drags.
+    /// A note lease pins both selected note IDs in a pattern and the parent
+    /// clip mapping; clip IDs may be leased independently for multi-drag.
+    [[nodiscard]] std::pair<std::string, SessionResult> beginTimelineObjectLease(
+        const ClientContext& client, std::string_view branch, std::string_view expectedHead,
+        const std::vector<std::string>& clipIds,
+        std::string_view noteClipId = {}, std::string_view notePatternId = {},
+        const std::vector<std::string>& noteIds = {});
+    [[nodiscard]] SessionResult endTimelineObjectLease(
+        const ClientContext& client, std::string_view token);
 
     /// Trusted local filesystem operations; no source path is exposed in dispatch().
     [[nodiscard]] SessionResult importAudioClip(const ClientContext& client,

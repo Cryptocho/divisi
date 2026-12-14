@@ -57,6 +57,20 @@ struct Session::Impl {
         std::optional<nlohmann::json> initialPage{};
         std::optional<nlohmann::json> lastStatusPage{};
     };
+    struct TimelineLeasePin {
+        bool note{};
+        std::string id;
+        std::string patternId;
+        nlohmann::json snapshot;
+    };
+
+    struct TimelineObjectLease {
+        std::string token;
+        std::string clientId;
+        std::string branch;
+        std::vector<TimelineLeasePin> pins;
+    };
+
 
     struct Gesture {
         std::string token;
@@ -95,6 +109,7 @@ struct Session::Impl {
     std::map<std::string, std::string, std::less<>> branchOwners;
     std::map<std::string, StagedTransaction, std::less<>> transactions;
     std::map<std::string, TapCapture, std::less<>> tapCaptures;
+    std::map<std::string, TimelineObjectLease, std::less<>> timelineLeases;
     std::map<std::string, Gesture, std::less<>> gestures;
     std::map<std::pair<std::string, std::string>, std::uint64_t> generations;
     std::map<std::pair<std::string, std::string>, IdempotencyEntry> idempotency;
@@ -155,6 +170,8 @@ struct Session::Impl {
         std::string_view branch, const ParameterAddress& target) const;
     [[nodiscard]] bool generationsMatch(const StagedTransaction& transaction,
                                         std::string* conflictTarget = nullptr) const;
+    [[nodiscard]] std::optional<std::string> timelineLeaseConflict(
+        std::string_view branch, const Project& before, const Project& candidate) const;
     void queueEvent(SessionEvent event);
     void notifyPending();
     bool publish(std::string_view branch, std::string_view revision,

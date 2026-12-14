@@ -1167,7 +1167,7 @@ struct LocalGateway::Impl {
     }
 
     static void enqueueRpcResponse(const std::shared_ptr<Connection>& connection,
-                                   const Json& request, Json response,
+                                   const Json& request, const Json& response,
                                    std::vector<GatewayActivityEvent> additional = {}) {
         RequestState state;
         state.request = request;
@@ -1754,7 +1754,6 @@ struct LocalGateway::Impl {
         std::weak_ptr<Connection> weak = connection;
         const auto capabilities = connection->capabilities;
         const auto methodName = state->method;
-        const auto params = requestParams;
         const auto chunkBudget = inlineChunkBudget(options);
         const auto registry = jobSources;
         const auto clientId = connection->client.clientId;
@@ -1762,7 +1761,7 @@ struct LocalGateway::Impl {
         const bool observationsAvailable = options.observationsAvailable;
         const bool clientCanObserve = hasPermission(connection->client, Permission::observe);
         GatewayCompletion completion = [weak, state, id, capabilities, methodName,
-                                        params, chunkBudget, registry, clientId,
+                                        params = requestParams, chunkBudget, registry, clientId,
                                         projectEpoch, observationsAvailable,
                                         clientCanObserve](Json response) mutable {
             auto live = weak.lock();

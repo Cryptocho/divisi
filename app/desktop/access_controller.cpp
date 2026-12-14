@@ -75,7 +75,7 @@ std::filesystem::path canonicalTrustedExportDirectory(
     const std::filesystem::path& projectRoot,
     const std::filesystem::path& requestedGrantFile,
     const std::filesystem::path& runtimeDirectory) {
-    const auto native = requestedDirectory.native();
+    const auto& native = requestedDirectory.native();
     if (native.find('\0') != std::string::npos || !requestedDirectory.is_absolute())
         throw std::invalid_argument("导出目录必须是绝对路径");
 
@@ -115,7 +115,7 @@ std::filesystem::path canonicalTrustedExportDirectory(
     if (pathsOverlap(canonicalProject, exportDirectory))
         throw std::invalid_argument("导出目录不得与当前工程重叠");
 
-    const auto grantFileNative = requestedGrantFile.native();
+    const auto& grantFileNative = requestedGrantFile.native();
     if (grantFileNative.find('\0') != std::string::npos || !requestedGrantFile.is_absolute() ||
         requestedGrantFile.filename().empty()) {
         throw std::invalid_argument("授权文件路径未通过安全校验");
@@ -304,7 +304,7 @@ void writeAll(int fd, std::string_view bytes) {
 void writeNewGrantFile(const std::filesystem::path& requestedFile,
                        const std::filesystem::path& projectRoot,
                        std::string_view token) {
-    const auto requestedNative = requestedFile.native();
+    const auto& requestedNative = requestedFile.native();
     if (requestedNative.find('\0') != std::string::npos)
         throw std::invalid_argument("授权文件路径包含无效字符");
     if (!requestedFile.is_absolute() || requestedFile.filename().empty() ||
@@ -516,8 +516,8 @@ QJsonObject eventCapabilities(const divisi::GatewayActivityEvent& event) {
 QJsonArray eventModalities(const divisi::GatewayActivityEvent& event) {
     QJsonArray result;
     if (event.modalityActivity.metricsDelivered) result.append(QStringLiteral("metrics"));
-    const auto append = [&result](QString modality) {
-        if (!result.contains(modality)) result.append(std::move(modality));
+    const auto append = [&result](const QString& modality) {
+        if (!result.contains(modality)) result.append(modality);
     };
     const auto audio = event.modalityActivity.audioDelivery;
     const auto image = event.modalityActivity.imageDelivery;

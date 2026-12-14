@@ -57,6 +57,10 @@ struct LiveTransportSnapshot {
     std::uint64_t monotonicFrame{};
     std::optional<LoopRegion> loop;
     std::uint64_t loopPass{};
+    std::uint32_t sampleRate{};
+    std::uint64_t transportGeneration{};
+    bool seekPending{};
+    bool graphPending{};
 };
 
 struct LiveGraphStatus {
@@ -132,6 +136,8 @@ struct LiveTakeCaptureEvent {
     bool interrupted{};
     bool partial{};
     bool sourceTerminal{};
+    std::uint8_t controller{}; ///< CC number; zero for pitch bend.
+    std::uint16_t value{};     ///< 7-bit CC value or raw unsigned 14-bit pitch bend.
 };
 
 /// A control-thread copy of an Engine DSP diagnostic. `deviceId` remains valid

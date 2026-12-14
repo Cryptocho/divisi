@@ -188,6 +188,7 @@ if(BUILD_TESTING)
         tests/history.cpp
         tests/r2_mididata.cpp
         tests/live.cpp
+        tests/r2_midiperform.cpp
         tests/take.cpp
         tests/analysis.cpp
         tests/audition.cpp

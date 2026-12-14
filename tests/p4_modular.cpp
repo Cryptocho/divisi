@@ -203,6 +203,32 @@ TEST_CASE("modular all-notes-off clears pedal holds and preserves release tails"
     CHECK(rms(tail.data(), 128) > rms(tail.data() + 896, 128));
     CHECK(renderer.active_voices() == 0);
 }
+TEST_CASE("modular channel all-notes-off releases only its channel") {
+    const CompileResult compiled = compile(envelope_patch(), {48000.0, 1024, 2, 457});
+    REQUIRE(compiled);
+    Renderer renderer{};
+    REQUIRE(renderer.prepare(compiled.patch));
+    std::array<float, 512> held{};
+    const std::array<MidiEvent, 2> events{{
+        {EventType::note_on, 0, 910, 0, 60, 1.0F},
+        {EventType::note_on, 0, 911, 1, 67, 1.0F},
+    }};
+    REQUIRE(renderer.render(held.data(), held.size(), events));
+    REQUIRE(renderer.active_voices() == 2);
+
+    renderer.all_notes_off(1);
+    std::array<float, 1024> releasedChannel{};
+    REQUIRE(renderer.render(releasedChannel.data(), releasedChannel.size()));
+    CHECK(renderer.active_voices() == 1);
+    CHECK(rms(releasedChannel.data(), 128) > 0.0F);
+
+    renderer.all_notes_off();
+    CHECK(renderer.active_voices() == 1);
+    std::array<float, 1024> finalTail{};
+    REQUIRE(renderer.render(finalTail.data(), finalTail.size()));
+    CHECK(renderer.active_voices() == 0);
+}
+
 
 
 TEST_CASE("modular rendering is seed-stable and independent of block boundaries") {

@@ -175,6 +175,8 @@ public:
     [[nodiscard]] bool prepare(const CompiledPatch& patch) noexcept;
     // Release held/sustained notes without cutting their envelope tails; reset() is an immediate clear.
     void all_notes_off() noexcept;
+    // Channel-scoped MIDI all-notes-off; channels outside [0, 15] are ignored.
+    void all_notes_off(std::uint8_t channel) noexcept;
     void reset() noexcept;
     // Events must be sorted by sampleOffset. An invalid event list within the compiled block bound
     // zeroes output and returns false; callers must discard any output when render() fails.

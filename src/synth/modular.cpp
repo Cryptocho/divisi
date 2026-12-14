@@ -585,6 +585,13 @@ void Renderer::all_notes_off() noexcept {
         if (voices_[i].active) begin_release(voices_[i]);
     }
 }
+void Renderer::all_notes_off(std::uint8_t channel) noexcept {
+    if (channel >= kMaxChannels) return;
+    sustainPedal_[channel] = false;
+    for (std::uint8_t i = 0; i < patch_.maxVoices; ++i) {
+        if (voices_[i].active && voices_[i].channel == channel) begin_release(voices_[i]);
+    }
+}
 
 std::uint32_t Renderer::active_voices() const noexcept {
     std::uint32_t count = 0;

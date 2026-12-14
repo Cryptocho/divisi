@@ -5,6 +5,7 @@
 
 #include <divisi/engine.hpp>
 #include <divisi/media.hpp>
+#include <divisi/timeline_clock.hpp>
 
 #include <cairo/cairo.h>
 #include <pango/pangocairo.h>
@@ -183,67 +184,25 @@ void rejectObservationCacheAssets(const Project& project, const std::filesystem:
     return static_cast<long double>(time.numerator) / static_cast<long double>(time.denominator);
 }
 
-struct TempoSegment {
-    long double beat{};
-    long double second{};
-    double bpm{120.0};
-};
-
-class ObservationTempoMap {
-public:
-    explicit ObservationTempoMap(const Project& project) {
-        auto points = project.tempoMap;
-        if (points.empty()) points.push_back({MusicalTime{0, 1}, 120.0, {}});
-        std::stable_sort(points.begin(), points.end(), [](const TempoPoint& left, const TempoPoint& right) {
-            return left.at < right.at;
-        });
-        long double second = 0.0L;
-        long double previousBeat = beatValue(points.front().at);
-        double previousBpm = points.front().bpm;
-        segments_.push_back({previousBeat, second, previousBpm});
-        for (std::size_t index = 1; index < points.size(); ++index) {
-            const long double beat = beatValue(points[index].at);
-            if (beat <= previousBeat || !std::isfinite(points[index].bpm) || points[index].bpm <= 0.0) {
-                throw std::invalid_argument("tempo map has invalid positions or BPM");
-            }
-            second += (beat - previousBeat) * (60.0L / previousBpm);
-            previousBeat = beat;
-            previousBpm = points[index].bpm;
-            segments_.push_back({beat, second, previousBpm});
-        }
-        if (segments_.front().beat > 0.0L) {
-            segments_.insert(segments_.begin(), {0.0L, 0.0L, segments_.front().bpm});
-        } else if (segments_.front().beat < 0.0L) {
-            const long double offset = -segments_.front().beat * (60.0L / segments_.front().bpm);
-            for (auto& segment : segments_) segment.second += offset;
-        }
+[[nodiscard]] Json musicalRange(const TimelineClock& clock, std::uint64_t startFrame,
+                                std::uint64_t endFrame) {
+    if (!clock.time_at_frame(startFrame) || !clock.time_at_frame(endFrame)) {
+        throw std::overflow_error("observation frame range cannot be represented on the project timeline");
     }
+    const auto start = clock.at_frame(startFrame);
+    const auto end = clock.at_frame(endFrame);
+    const auto startBar = clock.bar_at_qn(start.qn);
+    const auto endBar = clock.bar_at_qn(end.qn);
+    const auto position = [](const TimelineClock::Position& time,
+                             const TimelineClock::BarPosition& bar) {
+        return Json{{"qn", static_cast<double>(time.qn)}, {"bar", bar.bar}, {"beat", bar.beat},
+                    {"fraction", static_cast<double>(bar.fraction)}, {"bpm", time.bpm}};
+    };
+    return Json{{"space", "quarter_notes"}, {"sample_rate", clock.sample_rate()},
+                {"frame_start", startFrame}, {"frame_end", endFrame},
+                {"start", position(start, startBar)}, {"end", position(end, endBar)}};
+}
 
-    [[nodiscard]] long double beatAtFrame(std::uint64_t frame, std::uint32_t sampleRate) const {
-        if (sampleRate == 0) return 0.0L;
-        const long double seconds = static_cast<long double>(frame) / sampleRate;
-        const auto it = std::upper_bound(segments_.begin(), segments_.end(), seconds,
-            [](long double value, const TempoSegment& segment) { return value < segment.second; });
-        const TempoSegment& segment = it == segments_.begin() ? segments_.front() : *(it - 1);
-        return segment.beat + (seconds - segment.second) * (segment.bpm / 60.0L);
-    }
-
-    [[nodiscard]] std::uint64_t frameAtBeat(long double beat, std::uint32_t sampleRate) const {
-        const auto it = std::upper_bound(segments_.begin(), segments_.end(), beat,
-            [](long double value, const TempoSegment& segment) { return value < segment.beat; });
-        const TempoSegment& segment = it == segments_.begin() ? segments_.front() : *(it - 1);
-        const long double seconds = segment.second + (beat - segment.beat) * (60.0L / segment.bpm);
-        const long double frames = seconds * sampleRate;
-        if (!std::isfinite(static_cast<double>(frames)) || frames < 0.0L ||
-            frames > static_cast<long double>(std::numeric_limits<std::uint64_t>::max())) {
-            return 0;
-        }
-        return static_cast<std::uint64_t>(std::floor(frames + 0.5L));
-    }
-
-private:
-    std::vector<TempoSegment> segments_;
-};
 
 [[nodiscard]] std::string errorText(const MediaError& error) {
     return error.message.empty() ? "media operation failed" : error.message;
@@ -1016,7 +975,8 @@ struct IndependentObservationProvider::Impl {
                           "gain_db", "format", "channel", "track_id", "track_ids", "solo", "bus_id",
                           "device_id", "stage", "tap_id", "include_reference", "branch", "revision"});
             } else {
-                copyKeys({"view", "width", "height", "start_beat", "duration_beats", "branch", "revision"});
+                copyKeys({"view", "width", "height", "start_beat", "duration_beats",
+                          "sample_rate", "branch", "revision"});
             }
             preparedJob->params = std::move(capturedParams);
         }
@@ -1292,7 +1252,7 @@ struct IndependentObservationProvider::Impl {
 
     [[nodiscard]] std::optional<Json> validateObserve(const Json& params, const Project& project) const {
         if (!objectHasOnlyKeys(params, {"view", "width", "height", "start_beat", "duration_beats",
-                                        "branch", "revision"})) {
+                                        "sample_rate", "branch", "revision"})) {
             return failure("INVALID_PARAMS", "observe contains an unknown key or is not an object");
         }
         if (params.contains("view") && !params.at("view").is_string()) {
@@ -1319,6 +1279,13 @@ struct IndependentObservationProvider::Impl {
         const auto duration = number(params, "duration_beats");
         if (params.contains("duration_beats") && (!duration || *duration <= 0.0 || *duration > 1024.0)) {
             return failure("INVALID_PARAMS", "duration_beats must be finite and within 0..1024");
+        }
+        const auto requestedRate = unsignedInteger(params, "sample_rate");
+        if (params.contains("sample_rate") &&
+            (!requestedRate || *requestedRate > std::numeric_limits<std::uint32_t>::max() ||
+             *requestedRate < options.minimumSampleRate ||
+             *requestedRate > options.maximumSampleRate)) {
+            return failure("INVALID_PARAMS", "sample_rate is outside the configured safe range");
         }
         for (const std::string_view key : {"branch", "revision"}) {
             if (params.contains(std::string(key)) &&
@@ -2454,6 +2421,7 @@ struct IndependentObservationProvider::Impl {
             analysisResult = analyzeWindow(job, params, rendered.pcm, sampleRate, needSpectrum);
         }
 
+        TimelineClock analysisClock(project, sampleRate);
         Json result{{"observation_id", job->id}, {"job_id", job->id},
                     {"project_id", project.id},
                     {"revision", project.revisionId}, {"render_mode", "offline"},
@@ -2465,6 +2433,7 @@ struct IndependentObservationProvider::Impl {
                     {"channel_layout", stringValue(params, "channel", "stereo") == "stereo" ? "stereo" : "dual_mono"},
                     {"channels", 2}, {"gain_db", number(params, "gain_db").value_or(0.0)},
                     {"delay_compensation_frames", 0}, {"listening_claim", false}};
+        result["musical_range"] = musicalRange(analysisClock, startFrame, endFrame);
         const std::string branch = stringValue(params, "branch");
         if (!branch.empty()) result["branch"] = branch;
         if (!project.revisionId.empty()) result["candidate_revision"] = project.revisionId;
@@ -2581,6 +2550,7 @@ struct IndependentObservationProvider::Impl {
             const std::string revision = preview ? stringValue(memberSpec, "base_revision") :
                                                   stringValue(memberSpec, "revision");
             std::optional<analysis::Analysis> analysisResult;
+            TimelineClock memberClock(project, sampleRate);
             if (!scalarPrimary && needAnalysis) {
                 const bool needSpectrum = hasViews &&
                     (arrayContains(params, "views", "spectrum") ||
@@ -2600,6 +2570,7 @@ struct IndependentObservationProvider::Impl {
                         {"channel_layout", stringValue(params, "channel", "stereo") == "stereo" ? "stereo" : "dual_mono"},
                         {"channels", 2}, {"gain_db", number(params, "gain_db").value_or(0.0)},
                         {"delay_compensation_frames", 0}, {"listening_claim", false}};
+            member["musical_range"] = musicalRange(memberClock, startFrame, endFrame);
             if (preview) {
                 member["base_revision"] = stringValue(memberSpec, "base_revision");
                 member["transaction_id"] = stringValue(memberSpec, "transaction_id");
@@ -3197,6 +3168,8 @@ struct IndependentObservationProvider::Impl {
             throw std::invalid_argument("listen frame range exceeds the configured safe limit");
         }
         const std::uint64_t endFrame = startFrame + frameCount;
+        TimelineClock listenClock(project, sampleRate);
+        const Json listenRange = musicalRange(listenClock, startFrame, endFrame);
         const double gainDb = number(params, "gain_db").value_or(0.0);
         const double gain = std::pow(10.0, gainDb / 20.0);
         const std::string format = stringValue(params, "format", "float32");
@@ -3342,6 +3315,7 @@ struct IndependentObservationProvider::Impl {
             Json{{"format", format}, {"sample_rate", sampleRate}});
         const Artifact& artifact = job->artifacts.back();
         Json result = provenance(*job, sampleRate, startFrame, endFrame, tapId, "audio/wav", gainDb);
+        result["musical_range"] = listenRange;
         result["channel"] = channel;
         result["channel_layout"] = channel == "stereo" ? "stereo" : "dual_mono";
         result["pre_roll_frames"] = startFrame;
@@ -3411,18 +3385,21 @@ struct IndependentObservationProvider::Impl {
             if (a->order != b->order) return a->order < b->order;
             return a->id < b->id;
         });
-        const std::uint32_t sampleRate = std::clamp(project.sampleRate,
-                                                    options.minimumSampleRate, options.maximumSampleRate);
-        ObservationTempoMap tempo(project);
+        const std::uint32_t sampleRate = chosenSampleRate(params, project);
+        TimelineClock tempo(project, sampleRate);
+        TimelineClock projectClock(project, project.sampleRate);
         long double endBeat = 16.0L;
         for (const auto& clip : project.clips) {
             long double start = beatValue(clip.start);
             long double end = start + beatValue(clip.length);
             if (clip.timebase == ClipTimebase::absolute) {
-                start = tempo.beatAtFrame(clip.absoluteFrameAnchor, project.sampleRate);
+                start = projectClock.at_frame(clip.absoluteFrameAnchor).qn;
                 const auto duration = clip.absoluteDurationFrames != 0 ? clip.absoluteDurationFrames :
                                       clip.sourceEndFrame > clip.sourceStartFrame ? clip.sourceEndFrame - clip.sourceStartFrame : 0;
-                end = tempo.beatAtFrame(clip.absoluteFrameAnchor + duration, project.sampleRate);
+                if (duration > std::numeric_limits<std::uint64_t>::max() - clip.absoluteFrameAnchor) {
+                    throw std::overflow_error("absolute clip range exceeds the project frame domain");
+                }
+                end = projectClock.at_frame(clip.absoluteFrameAnchor + duration).qn;
             }
             endBeat = std::max(endBeat, end);
         }
@@ -3436,8 +3413,9 @@ struct IndependentObservationProvider::Impl {
         const double bottom = static_cast<double>(height) - 28.0;
         const double laneHeight = tracks.empty() ? bottom - top : (bottom - top) / static_cast<double>(tracks.size());
         const double pixelsPerBeat = (right - left) / static_cast<double>(durationBeats);
-        const std::uint64_t frameStart = tempo.frameAtBeat(startBeat, sampleRate);
-        const std::uint64_t frameEnd = tempo.frameAtBeat(visibleEnd, sampleRate);
+        const std::uint64_t frameStart = tempo.frame_at_qn(startBeat);
+        const std::uint64_t frameEnd = tempo.frame_at_qn(visibleEnd);
+        if (frameEnd <= frameStart) throw std::invalid_argument("observation window is not representable at the selected sample rate");
 
         const auto path = artifactPath(job, ".png");
         const int descriptor = ::open(path.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
@@ -3469,19 +3447,36 @@ struct IndependentObservationProvider::Impl {
                      16, y + std::max(1.0, laneHeight / 2.0 - 7.0), left - 24,
                      std::min(20.0, laneHeight), tracks[index]->enabled ? "#d8dee8" : "#727985");
         }
-        const int firstBeat = static_cast<int>(std::floor(startBeat));
-        const int lastBeat = static_cast<int>(std::ceil(visibleEnd));
-        for (int beat = firstBeat; beat <= lastBeat; ++beat) {
-            const double x = left + (static_cast<double>(beat) - static_cast<double>(startBeat)) * pixelsPerBeat;
-            if (x < left || x > right) continue;
-            const bool bar = beat % 4 == 0;
-            cairo_set_source_rgba(cairo, bar ? 0.62 : 0.40, bar ? 0.65 : 0.43, bar ? 0.70 : 0.46,
-                                  bar ? 0.42 : 0.18);
-            cairo_set_line_width(cairo, bar ? 1.0 : 0.6);
+        const auto firstMeter = tempo.bar_at_qn(startBeat);
+        const long double beatLength = 4.0L / firstMeter.denominator;
+        long double gridQn = firstMeter.barStart +
+            std::ceil((startBeat - firstMeter.barStart) / beatLength) * beatLength;
+        gridQn = std::min(gridQn, firstMeter.barEnd);
+        Json meterGrid = Json::array();
+        while (gridQn < visibleEnd) {
+            const auto position = tempo.bar_at_qn(gridQn);
+            const bool accent = position.beat == 1;
+            const double x = left + static_cast<double>(gridQn - startBeat) * pixelsPerBeat;
+            cairo_set_source_rgba(cairo, accent ? 0.62 : 0.40, accent ? 0.65 : 0.43,
+                                  accent ? 0.70 : 0.46, accent ? 0.42 : 0.18);
+            cairo_set_line_width(cairo, accent ? 1.0 : 0.6);
             cairo_move_to(cairo, x, top);
             cairo_line_to(cairo, x, bottom);
             cairo_stroke(cairo);
-            if (bar) drawText(cairo, std::to_string(beat / 4 + 1), x + 3, 39, 40, 14, "#a7b0bc");
+            if (accent) drawText(cairo, std::to_string(position.bar), x + 3, 39, 40, 14, "#a7b0bc");
+            if (meterGrid.size() >= 16'384) {
+                throw std::length_error("arrangement meter grid exceeds the rendering limit");
+            }
+            meterGrid.push_back({{"qn", static_cast<double>(gridQn)},
+                                 {"frame", tempo.frame_at_qn(gridQn)},
+                                 {"bar", position.bar}, {"beat", position.beat},
+                                 {"numerator", position.numerator},
+                                 {"denominator", position.denominator},
+                                 {"accent", accent}, {"x", x}});
+            long double nextQn = std::min(gridQn + 4.0L / position.denominator, position.barEnd);
+            // barEnd already truncates this beat at the next meter change.
+            if (!(nextQn > gridQn)) throw std::logic_error("meter grid did not advance");
+            gridQn = nextQn;
         }
         std::map<std::string, std::size_t, std::less<>> rowByTrack;
         for (std::size_t index = 0; index < tracks.size(); ++index) rowByTrack.emplace(tracks[index]->id, index);
@@ -3491,10 +3486,13 @@ struct IndependentObservationProvider::Impl {
             long double clipStart = beatValue(clip.start);
             long double clipEnd = clipStart + beatValue(clip.length);
             if (clip.timebase == ClipTimebase::absolute) {
-                clipStart = tempo.beatAtFrame(clip.absoluteFrameAnchor, project.sampleRate);
+                clipStart = projectClock.at_frame(clip.absoluteFrameAnchor).qn;
                 const auto duration = clip.absoluteDurationFrames != 0 ? clip.absoluteDurationFrames :
                                       clip.sourceEndFrame > clip.sourceStartFrame ? clip.sourceEndFrame - clip.sourceStartFrame : 0;
-                clipEnd = tempo.beatAtFrame(clip.absoluteFrameAnchor + duration, project.sampleRate);
+                if (duration > std::numeric_limits<std::uint64_t>::max() - clip.absoluteFrameAnchor) {
+                    throw std::overflow_error("absolute clip range exceeds the project frame domain");
+                }
+                clipEnd = projectClock.at_frame(clip.absoluteFrameAnchor + duration).qn;
             }
             if (clipEnd <= startBeat || clipStart >= visibleEnd) continue;
             const long double clippedStart = std::max(clipStart, startBeat);
@@ -3532,14 +3530,19 @@ struct IndependentObservationProvider::Impl {
             Json{{"view", "arrangement"}, {"width", width}, {"height", height}});
         const Artifact& artifact = job->artifacts.back();
         Json result = provenance(*job, sampleRate, frameStart, frameEnd, "arrangement", "image/png", 0.0);
+        result["musical_range"] = musicalRange(tempo, frameStart, frameEnd);
         result["view"] = "arrangement";
         result["media"] = {{"path", path.string()}, {"artifact_id", artifactId},
                            {"mime_type", "image/png"}, {"bytes", bytes},
                            {"sha256", artifact.sha256}, {"width", width}, {"height", height},
                            {"retained_until_seconds", options.artifactLifetime.count()}};
-        result["coordinate_transform"] = {{"space", "quarter_notes"}, {"start", static_cast<double>(startBeat)},
+        result["coordinate_transform"] = {{"space", "quarter_notes"},
+                                           {"sample_rate", sampleRate},
+                                           {"frame_start", frameStart}, {"frame_end", frameEnd},
+                                           {"start", static_cast<double>(startBeat)},
                                            {"end", static_cast<double>(visibleEnd)},
                                            {"x_origin", left}, {"pixels_per_quarter", pixelsPerBeat},
+                                           {"meter_grid", std::move(meterGrid)},
                                            {"lanes", std::move(lanes)}};
         result["listening_claim"] = false;
         updateProgress(job, 0.98);

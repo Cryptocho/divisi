@@ -1,6 +1,7 @@
 #include <divisi/observation_views.hpp>
 
 #include <divisi/catalog.hpp>
+#include <divisi/timeline_clock.hpp>
 
 #include <cairo/cairo.h>
 #include <pango/pangocairo.h>
@@ -83,6 +84,7 @@ cairo_status_t appendPng(void* context, const unsigned char* data, unsigned int 
 class Page {
 public:
     const Request& r;
+    const TimelineClock& clock;
     const double s, margin, left, right, top, bottom, width, height, pixelsPerFrame;
     Image image;
     Json& axes = image.coordinateTransform;
@@ -91,8 +93,8 @@ public:
     std::unique_ptr<PangoLayout, decltype(&g_object_unref)> layout;
     std::unique_ptr<PangoFontDescription, decltype(&pango_font_description_free)> font;
 
-    explicit Page(const Request& request)
-        : r(request), s(std::clamp(std::min(r.width / 1280.0, r.height / 720.0), .75, 2.25)),
+    Page(const Request& request, const TimelineClock& timeline)
+        : r(request), clock(timeline), s(std::clamp(std::min(r.width / 1280.0, r.height / 720.0), .75, 2.25)),
           margin(std::round(28 * s)), left(std::round(94 * s)), right(r.width - margin),
           top(std::round((r.height < 320 ? 95 : 114) * s)), bottom(r.height - std::round(56 * s)),
           width(right - left), height(bottom - top), pixelsPerFrame(width / (r.endFrame - r.startFrame)),
@@ -197,12 +199,28 @@ public:
         const bool frames = count < r.sampleRate / 100;
         const int ticks = static_cast<int>(std::min<std::uint64_t>(count,
             std::clamp(static_cast<int>(width / (132 * s)), 2, 16)));
-        text(frames ? "+帧" : "秒", 0, top - 17 * s, left - 17 * s, 14, amber, PANGO_ALIGN_RIGHT);
+        text(frames ? "帧 · 小节:拍" : "秒 · 小节:拍", 0, top - 17 * s,
+             left - 17 * s, 14, amber, PANGO_ALIGN_RIGHT);
+        axes["time_labels"] = Json::array();
         for (int i = 0; i <= ticks; ++i) {
             const auto frame = r.startFrame + count * i / ticks;
             const auto px = x(frame);
             const auto w = width / ticks * (i == 0 || i == ticks ? .55 : .86);
-            const auto str = frames ? std::to_string(frame - r.startFrame) : std::format("{:.4f}", double(frame) / r.sampleRate);
+            const auto time = clock.at_frame(frame);
+            const auto position = clock.bar_at_qn(time.qn);
+            const auto musical = position.fraction > 0.0005L
+                ? std::format("{}:{}+{:.2}", position.bar, position.beat,
+                              static_cast<double>(position.fraction))
+                : std::format("{}:{}", position.bar, position.beat);
+            const auto timeText = frames ? std::to_string(frame - r.startFrame)
+                                         : std::format("{:.4f}", double(frame) / r.sampleRate);
+            const auto str = std::format("{} · {}", timeText, musical);
+            axes["time_labels"].push_back({
+                {"frame", frame}, {"seconds", static_cast<double>(frame) / r.sampleRate},
+                {"qn", static_cast<double>(time.qn)}, {"bar", position.bar},
+                {"beat", position.beat}, {"fraction", static_cast<double>(position.fraction)},
+                {"numerator", position.numerator}, {"denominator", position.denominator},
+                {"bpm", time.bpm}});
             const auto pos = i == 0 ? px : i == ticks ? px - w : px - w / 2;
             text(str, pos, top - 17 * s, w, 14, secondary,
                  i == 0 ? PANGO_ALIGN_LEFT : i == ticks ? PANGO_ALIGN_RIGHT : PANGO_ALIGN_CENTER);
@@ -817,7 +835,8 @@ analysis::Result<Image> render(const Project& project, const Request& r) {
         } else {
             require(r.view == "mixer" || r.view == "device_chain", "unknown observation view");
         }
-        Page page(r);
+        TimelineClock clock(project, r.sampleRate);
+        Page page(r, clock);
         page.axes["source"] = measured ? "measured" : "project";
         if (measured) {
             page.axes["signal"] = id(r.signal);

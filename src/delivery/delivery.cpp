@@ -1,4 +1,5 @@
 #include <divisi/delivery.hpp>
+#include <divisi/timeline_clock.hpp>
 
 #include <nlohmann/json.hpp>
 
@@ -400,66 +401,16 @@ struct StagingDirectory {
     return {};
 }
 
-struct TempoSegment {
-    long double beat{};
-    long double seconds{};
-    double bpm{120.0};
-};
-
-class TempoTimeline {
-public:
-    TempoTimeline(std::span<const TempoPoint> points, std::uint32_t sampleRate) : sampleRate_(sampleRate) {
-        if (points.empty()) throw std::invalid_argument("schedule has no tempo map");
-        segments_.reserve(points.size());
-        long double beat = static_cast<long double>(points.front().at.numerator) / points.front().at.denominator;
-        if (beat != 0.0L) throw std::invalid_argument("tempo map must begin at quarter zero");
-        double bpm = points.front().bpm;
-        segments_.push_back({beat, 0.0L, bpm});
-        for (std::size_t i = 1; i < points.size(); ++i) {
-            const long double nextBeat = static_cast<long double>(points[i].at.numerator) /
-                                         points[i].at.denominator;
-            if (nextBeat <= beat || !std::isfinite(points[i].bpm) || points[i].bpm <= 0.0) {
-                throw std::invalid_argument("invalid tempo map in compiled schedule");
-            }
-            const long double nextSeconds = segments_.back().seconds +
-                (nextBeat - beat) * (60.0L / static_cast<long double>(bpm));
-            beat = nextBeat;
-            bpm = points[i].bpm;
-            segments_.push_back({beat, nextSeconds, bpm});
-        }
+[[nodiscard]] std::uint64_t midi_tick(long double beat, long double originBeat,
+                                     std::uint16_t ppqn) {
+    long double raw = (beat - originBeat) * ppqn;
+    if (raw < 0.0L && raw > -0.000001L) raw = 0.0L;
+    if (!std::isfinite(raw) || raw < 0.0L ||
+        raw > static_cast<long double>(std::numeric_limits<std::uint64_t>::max() - 1)) {
+        throw std::overflow_error("MIDI tick position is outside the supported range");
     }
-
-    [[nodiscard]] long double frame_to_beat(std::uint64_t frame) const {
-        const long double seconds = static_cast<long double>(frame) / sampleRate_;
-        auto it = std::upper_bound(segments_.begin(), segments_.end(), seconds,
-            [](long double value, const TempoSegment& segment) { return value < segment.seconds; });
-        const TempoSegment& segment = it == segments_.begin() ? segments_.front() : *(it - 1);
-        return segment.beat + (seconds - segment.seconds) *
-            (static_cast<long double>(segment.bpm) / 60.0L);
-    }
-
-    [[nodiscard]] std::uint64_t tick(long double beat, long double originBeat,
-                                     std::uint16_t ppqn) const {
-        long double raw = (beat - originBeat) * ppqn;
-        if (raw < 0.0L && raw > -0.000001L) raw = 0.0L;
-        if (raw < 0.0L || raw > static_cast<long double>(std::numeric_limits<std::uint64_t>::max() - 1)) {
-            throw std::overflow_error("MIDI tick position is outside the supported range");
-        }
-        return static_cast<std::uint64_t>(std::floor(raw + 0.5L));
-    }
-
-    [[nodiscard]] double bpm_at(std::span<const TempoPoint> points, long double beat) const {
-        const auto it = std::upper_bound(points.begin(), points.end(), beat,
-            [](long double value, const TempoPoint& point) {
-                return value < static_cast<long double>(point.at.numerator) / point.at.denominator;
-            });
-        return it == points.begin() ? points.front().bpm : (it - 1)->bpm;
-    }
-
-private:
-    std::uint32_t sampleRate_{};
-    std::vector<TempoSegment> segments_;
-};
+    return static_cast<std::uint64_t>(std::floor(raw + 0.5L));
+}
 
 void append_be16(std::vector<std::uint8_t>& out, std::uint16_t value) {
     out.push_back(static_cast<std::uint8_t>(value >> 8U));
@@ -528,11 +479,14 @@ void append_meta(SmfEvent& event, std::uint8_t type, std::span<const std::uint8_
     if (plan.midiPpqn == 0 || plan.midiPpqn > 32767U) {
         throw std::invalid_argument("midiPpqn must be in [1,32767]");
     }
-    TempoTimeline timeline(schedule.tempoMap, sampleRate);
-    const long double originBeat = timeline.frame_to_beat(plan.startFrame);
-    const long double endBeat = timeline.frame_to_beat(plan.endFrame);
+    TimelineClock clock(project, sampleRate);
+    if (!clock.time_at_frame(plan.startFrame) || !clock.time_at_frame(plan.endFrame)) {
+        throw std::overflow_error("MIDI selection cannot be represented on the project timeline");
+    }
+    const long double originBeat = clock.at_frame(plan.startFrame).qn;
+    const long double endBeat = clock.at_frame(plan.endFrame).qn;
     if (!(endBeat > originBeat)) throw std::invalid_argument("MIDI selection must have positive musical duration");
-    const std::uint64_t endTick = timeline.tick(endBeat, originBeat, plan.midiPpqn);
+    const std::uint64_t endTick = midi_tick(endBeat, originBeat, plan.midiPpqn);
 
     std::vector<const Track*> tracks;
     for (const Track* track : sorted_tracks(project)) {
@@ -559,8 +513,8 @@ void append_meta(SmfEvent& event, std::uint8_t type, std::span<const std::uint8_
             ? originBeat : note.startQuarter;
         const long double stopBeat = note.endFrame >= plan.endFrame
             ? endBeat : note.endQuarter;
-        const std::uint64_t onTick = timeline.tick(startBeat, originBeat, plan.midiPpqn);
-        const std::uint64_t offTick = timeline.tick(stopBeat, originBeat, plan.midiPpqn);
+        const std::uint64_t onTick = midi_tick(startBeat, originBeat, plan.midiPpqn);
+        const std::uint64_t offTick = midi_tick(stopBeat, originBeat, plan.midiPpqn);
         if (offTick <= onTick) continue;
         const auto velocity = static_cast<std::uint8_t>(std::clamp<long>(
             std::lround(note.velocity * 127.0), 1L, 127L));
@@ -660,7 +614,7 @@ void append_meta(SmfEvent& event, std::uint8_t type, std::span<const std::uint8_
 
         const long double eventBeat = std::clamp(control.quarter, originBeat, endBeat);
         SmfEvent event;
-        event.tick = timeline.tick(eventBeat, originBeat, plan.midiPpqn);
+        event.tick = midi_tick(eventBeat, originBeat, plan.midiPpqn);
         // Match engine ordering at a shared tick: note-off, controls, then note-on.
         event.priority = 1U;
         if (isControlChange) {
@@ -745,7 +699,7 @@ void append_meta(SmfEvent& event, std::uint8_t type, std::span<const std::uint8_
             static_cast<std::uint8_t>((micros >> 8U) & 0xffU),
             static_cast<std::uint8_t>(micros & 0xffU)};
         SmfEvent event;
-        event.tick = timeline.tick(beat, originBeat, plan.midiPpqn);
+        event.tick = midi_tick(beat, originBeat, plan.midiPpqn);
         event.priority = 0;
         append_meta(event, 0x51U, payload);
         conductorEvents.push_back(std::move(event));
@@ -760,30 +714,29 @@ void append_meta(SmfEvent& event, std::uint8_t type, std::span<const std::uint8_
         const std::array<std::uint8_t, 4> payload{
             static_cast<std::uint8_t>(numerator), exponent, 24U, 8U};
         SmfEvent event;
-        event.tick = timeline.tick(beat, originBeat, plan.midiPpqn);
+        event.tick = midi_tick(beat, originBeat, plan.midiPpqn);
         event.priority = 1;
         append_meta(event, 0x58U, payload);
         conductorEvents.push_back(std::move(event));
     };
 
     const auto tempoPoints = schedule.tempoMap;
-    addTempo(originBeat, timeline.bpm_at(tempoPoints, originBeat));
+    addTempo(originBeat, clock.at_frame(plan.startFrame).bpm);
     for (const TempoPoint& point : tempoPoints) {
         const long double beat = static_cast<long double>(point.at.numerator) / point.at.denominator;
-        if (beat > originBeat && beat < endBeat) addTempo(beat, point.bpm);
+        const std::uint64_t frame = clock.frame_at(point.at);
+        if (frame > plan.startFrame && frame < plan.endFrame) addTempo(beat, point.bpm);
     }
     const auto signaturePoints = schedule.timeSignatures;
     if (signaturePoints.empty()) throw std::invalid_argument("schedule has no time-signature map");
-    auto signature = std::upper_bound(signaturePoints.begin(), signaturePoints.end(), originBeat,
-        [](long double beat, const TimeSignaturePoint& point) {
-            return beat < static_cast<long double>(point.at.numerator) / point.at.denominator;
-        });
-    if (signature == signaturePoints.begin()) signature = signaturePoints.begin();
-    else --signature;
-    addSignature(originBeat, signature->numerator, signature->denominator);
+    const auto initialMeter = clock.bar_at_qn(originBeat);
+    addSignature(originBeat, initialMeter.numerator, initialMeter.denominator);
     for (const TimeSignaturePoint& point : signaturePoints) {
         const long double beat = static_cast<long double>(point.at.numerator) / point.at.denominator;
-        if (beat > originBeat && beat < endBeat) addSignature(beat, point.numerator, point.denominator);
+        const std::uint64_t frame = clock.frame_at(point.at);
+        if (frame > plan.startFrame && frame < plan.endFrame) {
+            addSignature(beat, point.numerator, point.denominator);
+        }
     }
 
     std::vector<std::vector<std::uint8_t>> chunks;

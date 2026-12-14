@@ -2609,6 +2609,126 @@ class ProductionHarness(Harness):
                 f"PerformancePanel 未暴露可检查的 MIDI Take 状态：{values!r}")
         return states
 
+    def verify_take_switch_clean_stop(self, source_project: dict[str, Any],
+                                      selected_input: dict[str, Any],
+                                      record_start: dict[str, Any],
+                                      start_time: float) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Prove the ordinary Record-stop path commits one valid take before the conflict probe."""
+        require(self.client is not None, "Python SDK 未连接")
+        before_summary = self.sdk_summary(self.client, branch="main")
+        before_revision = str(before_summary.get("revision", ""))
+        require(source_project.get("id") == before_summary.get("id") and
+                source_project.get("revision_id") == before_revision,
+                f"Clean-stop Take did not start from the current main head: "
+                f"{source_project.get('id')!r}/{source_project.get('revision_id')!r} "
+                f"!= {before_summary.get('id')!r}/{before_revision!r}")
+        before_counts = project_counts(source_project)
+        before_notes = sum(len(pattern.get("notes", [])) for pattern in source_project.get("patterns", []))
+        before_pattern_ids = set(pattern_control_data(source_project))
+        active_take = self.wait_for("first real Take captured notes and controllers before Stop", lambda: (
+            take if (take := next((item for item in self.midi_take_states()
+                                   if item.get("status") == "recording" and
+                                   int(item.get("note_count", 0)) >= 4 and
+                                   int(item.get("control_count", 0)) > 0), None)) else None), timeout=12)
+        require(active_take.get("project_id") == before_summary.get("id") and
+                active_take.get("base_revision") == before_revision,
+                f"Clean-stop Take did not freeze its starting project identity/head: {active_take!r}")
+        remaining = max(0.0, 5.2 - (time.monotonic() - start_time))
+        if remaining:
+            time.sleep(remaining)
+        record_end = self.transport()
+        require(record_end.get("playing") is True and record_end.get("loopEnabled") is True and
+                float(record_end.get("playheadQuarterNotes", 0)) !=
+                float(record_start.get("playheadQuarterNotes", 0)),
+                f"Clean-stop Take did not span advancing loop playback: "
+                f"start={record_start!r}, end={record_end!r}")
+        active_at_stop = next((item for item in self.midi_take_states()
+                               if item.get("id") == active_take.get("id")), None)
+        require(active_at_stop is not None and active_at_stop.get("status") == "recording" and
+                int(active_at_stop.get("note_count", 0)) >= 4 and
+                int(active_at_stop.get("control_count", 0)) > 0,
+                f"Clean-stop Take lost its real note/controller capture before Stop: {active_at_stop!r}")
+        self.click("transport.record")
+        self.wait_for("first real Record stop turned off the recording control", lambda: (
+            value if (value := self.read("transport.record", "checked")).get("checked") is False else None))
+
+        def committed() -> tuple[dict[str, Any], dict[str, Any]] | None:
+            summary = self.sdk_summary(self.client, branch="main")
+            revision = str(summary.get("revision", ""))
+            if not revision or revision == before_revision:
+                return None
+            project = self.sdk_project(self.client, branch="main", revision=revision)
+            counts = project_counts(project)
+            notes = sum(len(pattern.get("notes", [])) for pattern in project.get("patterns", []))
+            if counts["patterns"] != before_counts["patterns"] + 1 or notes <= before_notes:
+                return None
+            return summary, project
+
+        accepted_summary, accepted_project = self.wait_for(
+            "ordinary Record Stop auto-committed exactly one new Take Pattern",
+            committed, timeout=20)
+        def take_removed_after_commit() -> dict[str, Any] | None:
+            states = self.midi_take_states()
+            return {"states": states} if not any(item.get("id") == active_take.get("id")
+                                                for item in states) else None
+
+        settled_states = self.wait_for(
+            "successful Stop removed the auto-committed Take plan", take_removed_after_commit, timeout=12)
+        accepted_meta, _, accepted_snapshot = self.snapshot("take-switch-clean-stop-committed")
+        require(accepted_summary.get("id") == before_summary.get("id") and
+                accepted_meta.get("revision") == accepted_summary.get("revision") and
+                accepted_project.get("revision_id") == accepted_summary.get("revision"),
+                f"Clean Stop changed project identity or returned an inconsistent head: "
+                f"{accepted_summary!r}, {accepted_meta!r}")
+        after_counts = project_counts(accepted_project)
+        require(after_counts["patterns"] == before_counts["patterns"] + 1 and
+                after_counts["clips"] == before_counts["clips"] + 1 and
+                all(after_counts[key] == before_counts[key]
+                    for key in before_counts if key not in {"patterns", "clips"}),
+                f"One ordinary Take Stop changed an unexpected number of project objects: "
+                f"{before_counts!r} -> {after_counts!r}")
+        new_patterns = [pattern for pattern in accepted_project.get("patterns", [])
+                        if str(pattern.get("id", "")) not in before_pattern_ids]
+        require(len(new_patterns) == 1, f"Clean Stop did not create exactly one new Pattern: {new_patterns!r}")
+        pattern = new_patterns[0]
+        notes = pattern.get("notes", [])
+        require(isinstance(notes, list) and notes and
+                all(isinstance(note, dict) and isinstance(note.get("id"), str) and note.get("id") and
+                    type(note.get("pitch")) is int and 0 <= note["pitch"] <= 127 and
+                    type(note.get("channel")) is int and 0 <= note["channel"] <= 15 and
+                    type(note.get("velocity")) in (int, float) and math.isfinite(note["velocity"]) and
+                    0.0 < note["velocity"] <= 1.0 and
+                    point_time(note.get("start")) >= 0 and point_time(note.get("length")) > 0
+                    for note in notes) and
+                len({note["id"] for note in notes}) == len(notes),
+                f"Clean-stop Pattern does not contain valid captured MIDI note data: {pattern!r}")
+        new_clips = [clip for clip in accepted_project.get("clips", [])
+                     if str(clip.get("id", "")) not in
+                     {str(item.get("id", "")) for item in source_project.get("clips", [])}]
+        require(len(new_clips) == 1 and new_clips[0].get("pattern_id") == pattern.get("id") and
+                new_clips[0].get("track_id") == active_take.get("track_id"),
+                f"Clean-stop Take Pattern is not linked by exactly one clip on its frozen track: "
+                f"{new_clips!r}, {active_take!r}")
+        control_observation = observe_recorded_midi_controls(source_project, accepted_project)
+        require(control_observation["pattern_id"] == pattern.get("id") and
+                control_observation["midi_control_count"] > 0 and
+                int(active_take.get("control_count", 0)) > 0,
+                f"Clean-stop Take did not preserve captured MIDI controller data: "
+                f"{active_take!r}, {control_observation!r}")
+        self.record("gui_take_switch_clean_stop_auto_commits_one_valid_pattern", {
+            "take_id": active_take.get("id"), "take_state_before_stop": active_at_stop,
+            "source_project_id": before_summary.get("id"),
+            "source_revision": before_revision, "committed_revision": accepted_summary.get("revision"),
+            "source_counts": before_counts, "committed_counts": after_counts,
+            "new_pattern_id": pattern.get("id"), "new_pattern_note_count": len(notes),
+            "new_clip": new_clips[0], "controller_data": control_observation,
+            "settled_take_states": settled_states, "record_start_transport": record_start,
+            "record_end_transport": record_end, "selected_private_input": selected_input,
+            "committed_project_snapshot": accepted_snapshot,
+        })
+        self.capture("midi-switch-00-clean-stop-created-one-pattern")
+        return accepted_summary, accepted_project
+
     def save_as_copy_via_gui(self, target: Path, *, previous_path: Path | None = None) -> dict[str, Any]:
         if target.exists():
             require(target.is_dir() and not any(target.iterdir()),
@@ -3018,6 +3138,80 @@ class ProductionHarness(Harness):
         self.capture("midi-switch-07-original-undo-clone-unchanged")
         return result
 
+    def perform_take_switch_public_gui_edit(self, source_project: dict[str, Any],
+                                            source_summary: dict[str, Any],
+                                            active_take: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+        """Use the real Synth parameter editor to advance main while a Take is recording."""
+        require(self.client is not None, "Python SDK 未连接")
+        base_revision = str(source_summary.get("revision", ""))
+        require(base_revision and source_project.get("id") == source_summary.get("id") and
+                source_project.get("revision_id") == base_revision,
+                f"Concurrent GUI edit did not start from the Take's current source head: "
+                f"{source_summary!r}, project={source_project.get('revision_id')!r}")
+        require(active_take.get("status") == "recording" and
+                active_take.get("project_id") == source_summary.get("id") and
+                active_take.get("base_revision") == base_revision,
+                f"Concurrent public edit requires an active Take frozen at the source head: {active_take!r}")
+        synth = find_device(source_project, "synth")
+        device_id = str(synth.get("id", ""))
+        original_value = self.parameter_value(source_project, device_id, "osc1_level")
+        new_value = 0.73 if not math.isclose(original_value, 0.73, abs_tol=1e-9) else 0.74
+        entry = f"dialValue:{device_id}/osc1_level"
+        entry_bounds = self.dbg("bounds", objectName=entry)
+        performance_panel_before_edit = self.dbg("bounds", objectName="performance.panel")
+        if entry_bounds.get("visible") is not True or entry_bounds.get("enabled") is not True:
+            self.click("dock.rack")
+            entry_bounds = self.wait_for("real Synth oscillator level editor visible during Take", lambda: (
+                item if (item := self.dbg("bounds", objectName=entry)).get("visible") is True
+                and item.get("enabled") is True else None), timeout=12)
+        gui_click = self.click(entry)
+        input_text = self.dbg("key", objectName=entry + ".input", text=f"{new_value:g}")
+        input_submit = self.dbg("key", objectName=entry + ".input", key="Enter")
+        after_summary = self.wait_for("real GUI Synth edit advanced main before Take Stop", lambda: (
+            summary if (summary := self.sdk_summary(self.client, branch="main")).get("revision") !=
+            base_revision else None), timeout=15)
+        committed_revision = str(after_summary.get("revision", ""))
+        after_project = self.sdk_project(self.client, branch="main", revision=committed_revision)
+        require(after_summary.get("id") == source_summary.get("id") and
+                after_project.get("id") == source_summary.get("id") and
+                after_project.get("revision_id") == committed_revision and
+                math.isclose(self.parameter_value(after_project, device_id, "osc1_level"),
+                             new_value, abs_tol=1e-9) and
+                project_digest(after_project) != project_digest(source_project),
+                f"Independent public GUI edit did not persist its sole intended Synth value: "
+                f"{after_summary!r}, {self.parameter_value(after_project, device_id, 'osc1_level')!r}")
+        performance_panel = self.dbg("bounds", objectName="performance.panel")
+        if performance_panel.get("visible") is not True:
+            self.click("dock.performance")
+            performance_panel = self.wait_for("PerformancePanel restored after GUI edit while Take is active",
+                                               lambda: (item if (item := self.dbg(
+                                                   "bounds", objectName="performance.panel")).get("visible") is True
+                                                        else None), timeout=12)
+        still_recording = next((item for item in self.midi_take_states()
+                                if item.get("id") == active_take.get("id")), None)
+        require(still_recording is not None and still_recording.get("status") == "recording" and
+                still_recording.get("project_id") == source_summary.get("id") and
+                still_recording.get("base_revision") == base_revision and
+                int(still_recording.get("note_count", 0)) >= 4 and
+                int(still_recording.get("control_count", 0)) > 0,
+                f"Independent GUI edit changed or interrupted the Take frozen at its original head: "
+                f"{still_recording!r}")
+        result = {
+            "edit_route": "real GUI dialValue click, text entry, and Enter on the public main project",
+            "take_id": active_take.get("id"), "take_state_after_edit": still_recording,
+            "project_id": source_summary.get("id"), "base_revision": base_revision,
+            "concurrent_revision": committed_revision, "device_id": device_id,
+            "parameter": "osc1_level", "value_before": original_value, "value_after": new_value,
+            "control": entry, "control_bounds": entry_bounds,
+            "performance_panel_before_edit": performance_panel_before_edit,
+            "gui_click": gui_click, "text_entry": input_text, "enter_submit": input_submit,
+            "performance_panel_after_edit": performance_panel,
+            "project_digest_before": project_digest(source_project),
+            "project_digest_after": project_digest(after_project),
+        }
+        self.record("gui_public_main_edit_committed_during_real_take", result)
+        return after_summary, after_project, result
+
     def verify_take_target_switch(self, source_project: dict[str, Any], selected_input: dict[str, Any],
                                   record_start: dict[str, Any], start_time: float, *,
                                   disconnect_source_during_take: bool = False,
@@ -3027,9 +3221,18 @@ class ProductionHarness(Harness):
                   if item.get("status") == "recording" and int(item.get("note_count", 0)) >= 4), None)),
             timeout=12)
         source_summary = self.sdk_summary(self.client, branch="main")
-        require(source_project.get("id") == source_summary.get("id"),
-                f"MIDI take source project changed before Save As probe: {source_project.get('id')!r} != {source_summary.get('id')!r}")
+        require(source_project.get("id") == source_summary.get("id") and
+                source_project.get("revision_id") == source_summary.get("revision"),
+                f"MIDI take source project/head changed before Save As probe: "
+                f"{source_project.get('id')!r}/{source_project.get('revision_id')!r} != "
+                f"{source_summary.get('id')!r}/{source_summary.get('revision')!r}")
+        if not disconnect_source_during_take:
+            require(active_before.get("project_id") == source_summary.get("id") and
+                    active_before.get("base_revision") == source_summary.get("revision"),
+                    f"Second Take did not freeze the clean-stop source head: {active_before!r}, {source_summary!r}")
         source_digest = project_digest(self.read_project())
+        require(source_digest == project_digest(source_project),
+                "MIDI Take source project read differs from its captured main-head snapshot")
         target = self.take_copy_path
         if disconnect_source_during_take:
             require(original_project_path is not None and original_project_path.is_dir() and
@@ -3094,6 +3297,16 @@ class ProductionHarness(Harness):
 
         active_after_block = next((item for item in after_block_states
                                    if item.get("status") in {"starting", "recording", "stopping"}), None)
+        concurrent_edit = None
+        edited_summary = None
+        edited_project = None
+        if not disconnect_source_during_take:
+            require(active_after_block is not None and active_after_block.get("status") == "recording",
+                    f"Concurrent edit requires the second real Take still recording after blocked Save As: "
+                    f"{active_after_block!r}")
+            edited_summary, edited_project, concurrent_edit = self.perform_take_switch_public_gui_edit(
+                source_project, source_summary, active_after_block)
+            active_after_block = concurrent_edit["take_state_after_edit"]
         disconnected_take = None
         sender_stop = None
         midi_state_after_disconnect = None
@@ -3168,32 +3381,73 @@ class ProductionHarness(Harness):
         retained = next((item for item in settled
                          if int(item.get("note_count", 0)) > 0 and
                          item.get("status") in {"ready", "incomplete", "stale", "failed"}), None)
+        source_after_stop_summary = None
+        source_after_stop_project = None
         if disconnect_source_during_take:
             require(retained is not None and is_disconnected_incomplete_take(retained) and
                     int(retained.get("note_count", 0)) >= 4,
                     f"私有 MIDI source 断开后必须留下实际非空 incomplete Take：{settled!r}")
+        else:
+            require(retained is not None and retained.get("status") in {"stale", "failed"} and
+                    bool(retained.get("reason")) and
+                    retained.get("submission_attempted") is True and
+                    int(retained.get("attempts", 0)) >= 1 and
+                    int(retained.get("note_count", 0)) >= 4 and
+                    int(retained.get("control_count", 0)) > 0 and
+                    retained.get("partial") is False and
+                    retained.get("project_id") == source_summary.get("id") and
+                    retained.get("branch") == "main" and
+                    retained.get("base_revision") == source_summary.get("revision") and
+                    retained.get("base_revision") != (edited_summary or {}).get("revision") and
+                    isinstance(retained.get("operations"), list) and bool(retained.get("operations")),
+                    f"Concurrent public edit did not leave a nonempty attempted frozen-head CAS failure: "
+                    f"take={retained!r}, source={source_summary!r}, edited={edited_summary!r}")
+            require(edited_summary is not None and edited_project is not None and concurrent_edit is not None,
+                    "Take Switch has no recorded authorized public edit evidence")
+            source_after_stop_summary = self.sdk_summary(self.client, branch="main")
+            source_after_stop_project = self.sdk_project(
+                self.client, branch="main", revision=str(source_after_stop_summary.get("revision", "")))
+            require(source_after_stop_summary.get("id") == edited_summary.get("id") and
+                    source_after_stop_summary.get("revision") == edited_summary.get("revision") and
+                    project_digest(source_after_stop_project) == project_digest(edited_project) and
+                    self.read("transport.record", "checked").get("checked") is False,
+                    "CAS-rejected Stop changed main project data or Save As was reached before recording stopped")
+            self.record("gui_take_switch_stop_retained_expected_head_cas_failure", {
+                "take_id": retained.get("id"), "take_after_stop": retained,
+                "frozen_project_id": retained.get("project_id"),
+                "frozen_base_revision": retained.get("base_revision"),
+                "source_head_before_edit": source_summary.get("revision"),
+                "source_head_after_public_edit": edited_summary.get("revision"),
+                "source_head_after_stop": source_after_stop_summary.get("revision"),
+                "public_edit": concurrent_edit,
+                "main_digest_after_public_edit": project_digest(edited_project),
+                "main_digest_after_stop": project_digest(source_after_stop_project),
+            })
         self.record("gui_take_stop_completed_before_copy", {
             "take_states_after_stop": settled,
             "transport_after_stop": self.transport(),
+            "concurrent_public_edit": concurrent_edit,
+            "retained_plan_after_stop": retained,
         })
 
-        # Only after the active Take has ended may this GUI action switch roots.
+        # The project clone is created only after the real second Take has stopped.
+        require(self.read("transport.record", "checked").get("checked") is False and not target.exists(),
+                "Save As clone must not begin while recording or before the stop has settled")
         saved_summary = self.save_as_copy_via_gui(target)
         require(saved_summary.get("id") == source_summary.get("id"),
                 f"Save As copy did not preserve project identity: {source_summary!r} -> {saved_summary!r}")
         _, copy_baseline, copy_meta = self.snapshot("take-switch-copy-after-save-as")
         copy_digest = project_digest(copy_baseline)
-        copy_bundle_before = self.project_bundle_fingerprint(target) if disconnect_source_during_take else None
-        if retained is None:
-            self.gap("take-switch:retained-accept-retry",
-                     "Take was committed or not retained after Stop; there is no retained plan to exercise against the Save As clone.")
-            self.record("take_switch_retained_plan_not_available", {
-                "take_states_after_stop": settled, "copy_path": str(target),
-                "copy_revision": saved_summary.get("revision"),
-                "copy_digest": copy_digest,
-            })
-            self.capture("midi-switch-03-copy-after-stop-no-retained-take")
-            return
+        copy_bundle_before = self.project_bundle_fingerprint(target)
+        expected_copy_revision = (source_after_stop_summary or source_summary).get("revision")
+        require(saved_summary.get("revision") == expected_copy_revision and
+                copy_meta.get("revision") == expected_copy_revision,
+                f"Save As clone did not preserve the settled source head: "
+                f"{expected_copy_revision!r} -> {saved_summary!r}/{copy_meta!r}")
+        if not disconnect_source_during_take:
+            require(source_after_stop_project is not None and
+                    copy_digest == project_digest(source_after_stop_project),
+                    "Save As clone data differs from the unchanged post-stop source project")
 
         take_id = str(retained.get("id", ""))
         require(take_id, f"Retained Take has no stable ID: {retained!r}")
@@ -3207,6 +3461,17 @@ class ProductionHarness(Harness):
                     int(still_retained.get("note_count", 0)) == int(retained.get("note_count", 0)) and
                     still_retained.get("source_terminal") == retained.get("source_terminal"),
                     f"Save As clone 中没有保留原样的 disconnected partial Take：{still_retained!r}")
+        else:
+            require(still_retained.get("status") in {"stale", "failed"} and
+                    still_retained.get("submission_attempted") is True and
+                    bool(still_retained.get("reason")) and
+                    still_retained.get("project_id") == retained.get("project_id") and
+                    still_retained.get("base_revision") == retained.get("base_revision") and
+                    int(still_retained.get("note_count", 0)) == int(retained.get("note_count", 0)) and
+                    int(still_retained.get("control_count", 0)) == int(retained.get("control_count", 0)) and
+                    still_retained.get("operations") == retained.get("operations"),
+                    f"Save As clone did not preserve the nonempty stale CAS Take's frozen identity/plan: "
+                    f"{retained!r} -> {still_retained!r}")
 
         def attempt_state(attempts_before: int, previous: dict[str, Any]) -> dict[str, Any] | None:
             current = next((item for item in self.midi_take_states() if item.get("id") == take_id), None)
@@ -3222,6 +3487,44 @@ class ProductionHarness(Harness):
                         f"Rejected accept/retry changed the frozen Take contents: {retained!r} -> {current!r}")
                 return current
             return None
+        def assert_frozen_stale_identity(current: dict[str, Any], previous: dict[str, Any],
+                                         label: str) -> None:
+            require(current.get("status") == "stale" and bool(current.get("reason")) and
+                    current.get("submission_attempted") is True and
+                    int(current.get("attempts", 0)) >= int(retained.get("attempts", 0)) and
+                    int(current.get("attempts", 0)) <= int(previous.get("attempts", 0)) + 1 and
+                    current.get("project_id") == retained.get("project_id") == source_summary.get("id") and
+                    current.get("base_revision") == retained.get("base_revision") ==
+                    active_before.get("base_revision") and current.get("branch") == "main" and
+                    current.get("track_id") == retained.get("track_id") and
+                    int(current.get("note_count", 0)) == int(retained.get("note_count", 0)) and
+                    int(current.get("control_count", 0)) == int(retained.get("control_count", 0)) and
+                    current.get("operations") == retained.get("operations"),
+                    f"{label} did not reject while preserving the frozen project/head/Take plan: "
+                    f"{retained!r} -> {current!r}")
+
+        def stable_clone_retry_state(previous: dict[str, Any]) -> dict[str, Any]:
+            stable = {"signature": None, "since": 0.0}
+
+            def poll() -> dict[str, Any] | None:
+                current = next((item for item in self.midi_take_states() if item.get("id") == take_id), None)
+                if (not current or current.get("status") != "stale" or not current.get("reason") or
+                        current.get("submission_attempted") is not True or
+                        int(current.get("attempts", 0)) < int(previous.get("attempts", 0)) or
+                        int(current.get("attempts", 0)) > int(previous.get("attempts", 0)) + 1 or
+                        int(current.get("note_count", 0)) != int(retained.get("note_count", 0))):
+                    stable["signature"] = None
+                    return None
+                signature = (current.get("status"), current.get("reason"), current.get("attempts"),
+                             current.get("submission_attempted"), current.get("base_revision"),
+                             current.get("project_id"), current.get("note_count"))
+                now = time.monotonic()
+                if signature != stable["signature"]:
+                    stable["signature"], stable["since"] = signature, now
+                    return None
+                return current if now - stable["since"] >= 0.25 else None
+
+            return self.wait_for("repeated explicit clone Retry remains stably rejected", poll, timeout=5)
         def stable_stale_state(*, attempts: int, submission_attempted: bool) -> dict[str, Any] | None:
             stable = {"signature": None, "since": 0.0}
 
@@ -3243,9 +3546,25 @@ class ProductionHarness(Harness):
 
             return self.wait_for("frozen-base Take rejection remains stably stale", poll, timeout=5)
 
-        action = "retry" if still_retained.get("submission_attempted") else "accept"
+        if disconnect_source_during_take:
+            action = "retry" if still_retained.get("submission_attempted") else "accept"
+            first_retry_bounds = None
+        else:
+            require(still_retained.get("status") in {"stale", "failed"} and
+                    still_retained.get("submission_attempted") is True,
+                    f"Expected-head CAS conflict did not expose a retained submitted plan for Retry: "
+                    f"{still_retained!r}")
+            action = "retry"
+            retry_name = f"performance.take.retry.{take_id}"
+            first_retry_bounds = self.wait_for(
+                "Save As clone exposes the actual enabled Retry control after the retained CAS failure",
+                lambda: (item if (item := self.dbg("bounds", objectName=retry_name)).get("visible") is True
+                         and item.get("enabled") is True else None), timeout=12)
         attempted_before = int(still_retained.get("attempts", 0))
-        self.click(f"performance.take.{action}.{take_id}")
+        clone_retry_clicks: list[dict[str, Any]] = []
+        first_clone_retry_click = self.click(f"performance.take.{action}.{take_id}")
+        if action == "retry" and not disconnect_source_during_take:
+            clone_retry_clicks.append(first_clone_retry_click)
         if disconnect_source_during_take and still_retained.get("status") == "stale":
             after_accept = stable_stale_state(
                 attempts=int(still_retained.get("attempts", 0)),
@@ -3253,18 +3572,29 @@ class ProductionHarness(Harness):
         else:
             after_accept = self.wait_for(f"retained Take {action} rejected against the Save As root", lambda: (
                 state if (state := attempt_state(attempted_before, still_retained)) is not None else None), timeout=20)
-        _, after_accept_project, after_accept_meta = self.snapshot("take-switch-copy-after-accept-attempt")
+        if not disconnect_source_during_take:
+            assert_frozen_stale_identity(after_accept, still_retained, "first clone Retry")
+        first_snapshot_label = ("take-switch-copy-after-clone-retry-1"
+                                if action == "retry" else "take-switch-copy-after-accept-attempt")
+        _, after_accept_project, after_accept_meta = self.snapshot(first_snapshot_label)
         digest_after_accept = project_digest(after_accept_project)
         require(digest_after_accept == copy_digest and after_accept_meta.get("revision") == copy_meta.get("revision"),
                 "Accept/retry of a retained source Take changed the Save As clone")
+        clone_bundle_after_first = self.project_bundle_fingerprint(target)
+        require(clone_bundle_after_first["sha256"] == copy_bundle_before["sha256"],
+                "First clone Accept/Retry changed the Save As bundle")
         if disconnect_source_during_take:
             require(after_accept.get("status") == "stale",
                     f"Clone 上的 Accept/Retry 未将冻结 Take 明确拒绝为 stale：{after_accept!r}")
         self.record("gui_retained_take_rejected_after_save_as", {
             "take_id": take_id, "take_state_after_attempt": after_accept,
-            "attempt": action, "copy_revision_before": copy_meta.get("revision"),
+            "attempt": action, "actual_clone_retry_click": first_clone_retry_click,
+            "actual_retry_control_before_click": first_retry_bounds,
+            "copy_revision_before": copy_meta.get("revision"),
             "copy_revision_after": after_accept_meta.get("revision"),
             "copy_digest_before": copy_digest, "copy_digest_after": digest_after_accept,
+            "clone_bundle_before": copy_bundle_before,
+            "clone_bundle_after_first_attempt": clone_bundle_after_first,
         })
 
         recovery = None
@@ -3311,6 +3641,30 @@ class ProductionHarness(Harness):
                 source_summary=source_summary, source_digest=source_digest, take_id=take_id,
                 retained=retained, copy_path=target, copy_meta=copy_meta,
                 copy_digest=copy_digest, copy_bundle_before=copy_bundle_before)
+        elif action == "retry":
+            clone_followup_action = "retry"
+            followup_name = f"performance.take.retry.{take_id}"
+            followup_bounds = self.wait_for(
+                "clone still exposes the actual enabled Retry control for a second click", lambda: (
+                    item if (item := self.dbg("bounds", objectName=followup_name)).get("visible") is True
+                    and item.get("enabled") is True else None), timeout=12)
+            second_clone_retry_click = self.click(followup_name)
+            clone_retry_clicks.append(second_clone_retry_click)
+            after_retry = stable_clone_retry_state(after_accept)
+            assert_frozen_stale_identity(after_retry, after_accept, "second clone Retry")
+            clone_followup_state = after_retry
+            _, after_repeat_project, after_repeat_meta = self.snapshot(
+                "take-switch-copy-after-clone-retry-2")
+            digest_after_retry = project_digest(after_repeat_project)
+            require(digest_after_retry == copy_digest and
+                    after_repeat_meta.get("revision") == copy_meta.get("revision"),
+                    "Second explicit Retry changed the Save As clone project data or revision")
+            clone_bundle_after_repeat = self.project_bundle_fingerprint(target)
+            require(clone_bundle_after_repeat["sha256"] == copy_bundle_before["sha256"] and
+                    clone_bundle_after_repeat["sha256"] == clone_bundle_after_first["sha256"],
+                    "Second explicit Retry changed the Save As bundle after the first Retry was already rejected")
+            retry_bounds = followup_bounds
+            after_retry_meta = after_repeat_meta
         elif action == "accept":
             retry_name = f"performance.take.retry.{take_id}"
             retry_bounds = self.dbg("bounds", objectName=retry_name)
@@ -3341,6 +3695,12 @@ class ProductionHarness(Harness):
             after_retry = None
             digest_after_retry = copy_digest
             after_retry_meta = copy_meta
+        if not disconnect_source_during_take:
+            require(len(clone_retry_clicks) == 2 and clone_followup_action == "retry" and
+                    after_retry is not None and after_retry.get("status") == "stale" and
+                    after_retry.get("submission_attempted") is True,
+                    f"Take Switch did not execute and retain both actual clone Retry rejections: "
+                    f"clicks={len(clone_retry_clicks)}, state={after_retry!r}")
         if disconnect_source_during_take:
             digest_after_retry = copy_digest
         self.record("gui_take_target_frozen_across_save_as_accept_retry", {
@@ -3365,6 +3725,14 @@ class ProductionHarness(Harness):
             "clone_followup_state": clone_followup_state,
             "clone_bundle_before": copy_bundle_before,
             "clone_bundle_after_repeat": clone_bundle_after_repeat,
+            "concurrent_public_edit": concurrent_edit,
+            "source_head_after_edit": edited_summary.get("revision") if edited_summary else None,
+            "source_head_after_stop": source_after_stop_summary.get("revision")
+            if source_after_stop_summary else source_summary.get("revision"),
+            "take_base_revision": retained.get("base_revision"),
+            "actual_clone_retry_clicks": clone_retry_clicks,
+            "actual_clone_retry_click_count": len(clone_retry_clicks),
+            "clone_bundle_after_first_attempt": clone_bundle_after_first,
             "original_root_recovery": recovery,
         })
         self.capture("midi-switch-08-original-recovery-final" if disconnect_source_during_take
@@ -3438,10 +3806,39 @@ class ProductionHarness(Harness):
                 "recording_checked_after_press": self.read("transport.record", "checked").get("checked"),
             })
         if switch_project_during_take:
-            self.verify_take_target_switch(
-                project, selected, record_start, start_time,
-                disconnect_source_during_take=disconnect_source_during_take,
-                original_project_path=original_project_path)
+            if disconnect_source_during_take:
+                self.verify_take_target_switch(
+                    project, selected, record_start, start_time,
+                    disconnect_source_during_take=True,
+                    original_project_path=original_project_path)
+            else:
+                clean_summary, clean_project = self.verify_take_switch_clean_stop(
+                    project, selected, record_start, start_time)
+                continued_transport = self.wait_for(
+                    "transport continues after clean Take Stop", lambda: (
+                        value if (value := self.transport()).get("playing") is True and
+                        value.get("loopEnabled") is True else None), timeout=8)
+                self.click("transport.record")
+                self.wait_for("second real Take started after the successful clean Stop", lambda: (
+                    value if (value := self.read("transport.record", "checked")).get("checked") is True else None))
+                second_record_start = self.transport()
+                second_start_time = time.monotonic()
+                self.wait_for("second Take froze the clean-stop revision", lambda: (
+                    take if (take := next((item for item in self.midi_take_states()
+                                           if item.get("status") == "recording" and
+                                           item.get("project_id") == clean_summary.get("id") and
+                                           item.get("base_revision") == clean_summary.get("revision")), None))
+                    else None), timeout=12)
+                self.record("gui_take_switch_second_real_take_started", {
+                    "clean_stop_revision": clean_summary.get("revision"),
+                    "clean_stop_project_id": clean_summary.get("id"),
+                    "second_record_start_transport": second_record_start,
+                    "transport_after_first_stop": continued_transport,
+                    "selected_private_input": selected,
+                })
+                self.verify_take_target_switch(
+                    clean_project, selected, second_record_start, second_start_time,
+                    original_project_path=original_project_path)
             return
         time.sleep(5.2)  # More than two 4-QN cycles at the default 120 BPM.
         record_end = self.transport()

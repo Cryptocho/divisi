@@ -19,6 +19,9 @@
 #include <expected>
 
 namespace divisi {
+struct PreparedElasticEdit;
+struct RestoreElasticEditRequest;
+
 
 /// Coarse capabilities are further constrained by the branch sets below.
 enum class Permission {
@@ -391,6 +394,11 @@ public:
     [[nodiscard]] SessionResult replaceAsset(const ClientContext& client,
                                              const AssetReplacementRequest& request);
 
+    /// ElasticEdit owns these definitions and implementations.
+    [[nodiscard]] SessionResult commitElasticEdit(
+        const ClientContext& client, const PreparedElasticEdit& request);
+    [[nodiscard]] SessionResult restoreElasticSource(
+        const ClientContext& client, const RestoreElasticEditRequest& request);
     /// Selects the trusted Studio view branch; it does not change any repository head.
     [[nodiscard]] SessionResult selectBranch(std::string_view branch,
                                              const ClientContext& client);

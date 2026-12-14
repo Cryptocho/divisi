@@ -30,7 +30,7 @@ function(divisi_library name)
     divisi_target_options(divisi_${name})
 endfunction()
 
-divisi_library(model src/model/model.cpp src/model/json.cpp)
+divisi_library(model src/model/model.cpp src/model/json.cpp src/model/timeline_clock.cpp)
 target_link_libraries(divisi_model PUBLIC nlohmann_json::nlohmann_json)
 
 divisi_library(synth
@@ -186,6 +186,7 @@ if(BUILD_TESTING)
         tests/journal.cpp
         tests/pack.cpp
         tests/history.cpp
+        tests/p3_clock.cpp
         tests/r2_mididata.cpp
         tests/live.cpp
         tests/r2_midiperform.cpp
@@ -216,7 +217,11 @@ if(BUILD_TESTING)
         PkgConfig::Cairo LibArchive::LibArchive OpenSSL::Crypto ${divisi_sqlite_target}
     )
     divisi_target_options(divisi-tests)
-    add_test(NAME unit COMMAND divisi-tests "--test-case-exclude=PipeWire*")
+    add_test(NAME unit COMMAND divisi-tests
+        "--test-case-exclude=PipeWire*,TimelineClock*")
+    add_test(NAME p3.clock COMMAND divisi-tests "--test-case=TimelineClock*")
+    set_tests_properties(p3.clock PROPERTIES LABELS "unit;headless;clock" TIMEOUT 30
+        FAIL_REGULAR_EXPRESSION "test cases: *0 ")
     if(DIVISI_BUILD_PRODUCTION_TESTS)
         set_property(TARGET divisi-observation-acceptance PROPERTY EXCLUDE_FROM_ALL FALSE)
         add_test(NAME production.observations COMMAND divisi-observation-acceptance)

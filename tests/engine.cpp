@@ -579,6 +579,231 @@ TEST_CASE("A05: envelope octave modulation is accurate and leaves Sub/gain autom
     CHECK(std::abs(sendEngine->parameter_target(sendCutoff) - 12'000.0 * std::exp2(-3.0 * sendEnvelope)) < 1.0);
 }
 
+TEST_CASE("solo bus retains exact send/lane inputs and detector continuity without dry or sibling bleed") {
+    Project project = makeSynthProject(120.0, {});
+    project.tracks.clear();
+    project.devices.clear();
+    project.patterns.clear();
+    project.clips.clear();
+    project.assets.clear();
+
+    Track master;
+    master.id = "solo.master";
+    master.kind = TrackKind::master;
+    master.order = 100;
+    Track chordBus;
+    chordBus.id = "solo.chord.bus";
+    chordBus.kind = TrackKind::bus;
+    chordBus.order = 20;
+    chordBus.outputId = master.id;
+    chordBus.deviceIds = {"solo.chord.reverb"};
+    Track kickBus;
+    kickBus.id = "solo.kick.bus";
+    kickBus.kind = TrackKind::bus;
+    kickBus.order = 30;
+    kickBus.outputId = master.id;
+    Send kickDouble;
+    kickDouble.id = "solo.kick.bus.send";
+    kickDouble.targetTrackId = master.id;
+    kickDouble.gain = 1.0;
+    kickBus.sends.push_back(kickDouble);
+    Track snareBus;
+    snareBus.id = "solo.snare.bus";
+    snareBus.kind = TrackKind::bus;
+    snareBus.order = 31;
+    snareBus.outputId = master.id;
+    Track rackTrack;
+    rackTrack.id = "solo.rack";
+    rackTrack.kind = TrackKind::instrument;
+    rackTrack.order = 0;
+    rackTrack.outputId = master.id;
+    rackTrack.deviceIds = {"solo.rack.device"};
+    Send alternateDry;
+    alternateDry.id = "solo.rack.dry.send";
+    alternateDry.targetTrackId = master.id;
+    alternateDry.preFader = true;
+    rackTrack.sends.push_back(alternateDry);
+    Track lead;
+    lead.id = "solo.lead";
+    lead.kind = TrackKind::instrument;
+    lead.order = 1;
+    lead.outputId = chordBus.id;
+    lead.deviceIds = {"solo.lead.synth", "solo.lead.envelope", "solo.lead.filter"};
+    Send leadSend;
+    leadSend.id = "solo.lead.send";
+    leadSend.targetTrackId = chordBus.id;
+    leadSend.gain = 0.25;
+    leadSend.preFader = true;
+    lead.sends.push_back(leadSend);
+    project.tracks = {master, chordBus, kickBus, snareBus, rackTrack, lead};
+
+    std::vector<Stereo> kickPcm(8'192, Stereo{0.8F, 0.8F});
+    std::vector<Stereo> snarePcm(8'192, Stereo{0.3F, 0.3F});
+    std::vector<Stereo> dryPcm(8'192, Stereo{0.2F, 0.2F});
+    project.assets = {
+        {"solo.kick.asset", "kick-hash", "audio/wav", "memory:kick", 48'000, 2, kickPcm.size(), {}},
+        {"solo.snare.asset", "snare-hash", "audio/wav", "memory:snare", 48'000, 2, snarePcm.size(), {}},
+        {"solo.dry.asset", "dry-hash", "audio/wav", "memory:dry", 48'000, 2, dryPcm.size(), {}},
+    };
+    const std::array<AudioAssetView, 3> assets{{
+        {"solo.kick.asset", kickPcm.data(), kickPcm.size(), 48'000},
+        {"solo.snare.asset", snarePcm.data(), snarePcm.size(), 48'000},
+        {"solo.dry.asset", dryPcm.data(), dryPcm.size(), 48'000},
+    }};
+
+    Device rack;
+    rack.id = "solo.rack.device";
+    rack.kind = "drums";
+    SamplePad kickPad;
+    kickPad.id = "solo.pad.kick";
+    kickPad.key = 36;
+    kickPad.assetId = "solo.kick.asset";
+    kickPad.rootKey = 36;
+    kickPad.outputTrackId = kickBus.id;
+    kickPad.endFrame = kickPcm.size();
+    SamplePad snarePad;
+    snarePad.id = "solo.pad.snare";
+    snarePad.key = 38;
+    snarePad.assetId = "solo.snare.asset";
+    snarePad.rootKey = 38;
+    snarePad.outputTrackId = snareBus.id;
+    snarePad.endFrame = snarePcm.size();
+    rack.pads = {kickPad, snarePad};
+    rack.assetIds = {"solo.kick.asset", "solo.snare.asset"};
+    Device synth = makeSynth("solo.lead.synth", 8181);
+    synth.parameters["waveform"] = 2.0;
+    Device envelope;
+    envelope.id = "solo.lead.envelope";
+    envelope.kind = "envelope";
+    envelope.sidechainTrackId = kickBus.id;
+    envelope.parameters = {{"attack_ms", 2.0}, {"release_ms", 150.0}};
+    Device filter;
+    filter.id = "solo.lead.filter";
+    filter.kind = "filter";
+    filter.parameters = {{"cutoff", 12'000.0}, {"depth_octaves", 0.0}};
+    Device reverb;
+    reverb.id = "solo.chord.reverb";
+    reverb.kind = "reverb";
+    reverb.parameters = {{"room_size", 0.3}, {"damping", 0.2}, {"wet", 0.25}};
+    project.devices = {rack, synth, envelope, filter, reverb};
+    project.modulations.push_back({"solo.lead.modulation", envelope.id,
+        {filter.id, "cutoff"}, -3.0, false, "octaves", {}});
+
+    Pattern chordPattern;
+    chordPattern.id = "solo.chord.pattern";
+    chordPattern.loopDuration = MusicalTime{8, 1};
+    chordPattern.notes = {
+        makeNote("solo.note.c", MusicalTime{0, 1}, MusicalTime{8, 1}, 60),
+        makeNote("solo.note.e", MusicalTime{0, 1}, MusicalTime{8, 1}, 64),
+        makeNote("solo.note.g", MusicalTime{0, 1}, MusicalTime{8, 1}, 67),
+    };
+    Pattern drumPattern;
+    drumPattern.id = "solo.drum.pattern";
+    drumPattern.loopDuration = MusicalTime{8, 1};
+    drumPattern.notes = {
+        makeNote("solo.note.kick", MusicalTime{0, 1}, MusicalTime{1, 1}, 36),
+        makeNote("solo.note.snare", MusicalTime{0, 1}, MusicalTime{1, 1}, 38),
+    };
+    project.patterns = {chordPattern, drumPattern};
+    Clip chordClip;
+    chordClip.id = "solo.chord.clip";
+    chordClip.trackId = lead.id;
+    chordClip.length = MusicalTime{8, 1};
+    chordClip.patternId = chordPattern.id;
+    Clip drumsClip;
+    drumsClip.id = "solo.drums.clip";
+    drumsClip.trackId = rackTrack.id;
+    drumsClip.length = MusicalTime{8, 1};
+    drumsClip.patternId = drumPattern.id;
+    Clip rackDryClip;
+    rackDryClip.id = "solo.rack.dry.clip";
+    rackDryClip.trackId = rackTrack.id;
+    rackDryClip.length = MusicalTime{8, 1};
+    rackDryClip.assetId = "solo.dry.asset";
+    rackDryClip.sourceEndFrame = dryPcm.size();
+    rackDryClip.loop = true;
+    project.clips = {chordClip, drumsClip, rackDryClip};
+
+    EngineConfig config;
+    config.maxFrames = 128;
+    constexpr std::uint64_t frames = 4'096;
+    auto renderWithTap = [&](Engine& engine, std::string_view tapId) {
+        const TapHandle tapHandle = engine.find_tap(tapId);
+        REQUIRE(tapHandle);
+        std::vector<Stereo> masterPcm(frames);
+        std::vector<Stereo> tapPcm(frames);
+        std::array<float, 128> left{}, right{};
+        std::uint64_t written = 0;
+        while (written < frames) {
+            const auto amount = static_cast<std::uint32_t>(
+                std::min<std::uint64_t>(left.size(), frames - written));
+            REQUIRE(engine.render(left.data(), right.data(), amount));
+            const auto block = engine.tap_buffer(tapHandle);
+            REQUIRE(block.size() == amount);
+            for (std::uint32_t index = 0; index < amount; ++index) {
+                masterPcm[written + index] = {left[index], right[index]};
+                tapPcm[written + index] = block[index];
+            }
+            written += amount;
+        }
+        return std::pair{std::move(masterPcm), std::move(tapPcm)};
+    };
+
+    EngineCompileOptions options;
+    options.assets = assets;
+    std::string error;
+    auto normal = Engine::compile(project, config, options, &error);
+    REQUIRE_MESSAGE(normal != nullptr, error);
+    auto [normalMaster, chordTap] = renderWithTap(*normal, chordBus.id);
+    CHECK(residualRms(normalMaster, chordTap) > 0.01);
+
+    const std::array<std::string_view, 1> chordSolo{chordBus.id};
+    options.soloTrackIds = chordSolo;
+    auto soloChord = Engine::compile(project, config, options, &error);
+    REQUIRE_MESSAGE(soloChord != nullptr, error);
+    const auto [soloChordMaster, ignoredChordTap] =
+        renderWithTap(*soloChord, chordBus.id);
+    (void)ignoredChordTap;
+    CHECK(residualRms(soloChordMaster, chordTap) == 0.0);
+
+    Project modelSolo = project;
+    findTrack(modelSolo, chordBus.id)->solo = true;
+    options.soloTrackIds = std::span<const std::string_view>{};
+    auto modelSoloChord = Engine::compile(modelSolo, config, options, &error);
+    REQUIRE_MESSAGE(modelSoloChord != nullptr, error);
+    const auto [modelSoloMaster, ignoredModelTap] =
+        renderWithTap(*modelSoloChord, chordBus.id);
+    (void)ignoredModelTap;
+    CHECK(residualRms(modelSoloMaster, chordTap) == 0.0);
+
+    const std::array<std::string_view, 1> kickSolo{kickBus.id};
+    options.soloTrackIds = kickSolo;
+    auto soloKick = Engine::compile(project, config, options, &error);
+    REQUIRE_MESSAGE(soloKick != nullptr, error);
+    const auto [soloKickMaster, ignoredKickTap] =
+        renderWithTap(*soloKick, kickBus.id);
+    (void)ignoredKickTap;
+    EngineCompileOptions normalOptions;
+    normalOptions.assets = assets;
+    auto normalForKick = Engine::compile(project, config, normalOptions, &error);
+    REQUIRE_MESSAGE(normalForKick != nullptr, error);
+    const auto [unusedNormalMaster, kickTap] = renderWithTap(*normalForKick, kickBus.id);
+    (void)unusedNormalMaster;
+    std::vector<Stereo> doubledKick(kickTap.size());
+    for (std::size_t index = 0; index < kickTap.size(); ++index)
+        doubledKick[index] = {kickTap[index].l * 2.0F, kickTap[index].r * 2.0F};
+    CHECK(residualRms(soloKickMaster, doubledKick) == 0.0);
+
+    const std::array<std::string_view, 1> rackMuted{"solo.rack"};
+    options.mutedTrackIds = rackMuted;
+    auto mutedSoloKick = Engine::compile(project, config, options, &error);
+    REQUIRE_MESSAGE(mutedSoloKick != nullptr, error);
+    const auto mutedPcm = render(*mutedSoloKick, frames, config.maxFrames);
+    CHECK(std::all_of(mutedPcm.begin(), mutedPcm.end(), [](Stereo sample) {
+        return sample.l == 0.0F && sample.r == 0.0F;
+    }));
+}
+
 TEST_CASE("Engine sampler maps one PCM pad across keys and releases nonlooping notes") {
     Project project;
     project.id = "engine.test.single-sampler";

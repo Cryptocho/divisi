@@ -307,6 +307,7 @@ struct RuntimeDevice {
     std::vector<std::uint32_t> sampleParameters;
     std::vector<std::uint32_t> activeSmoothParameters;
     std::vector<std::size_t> laneTargetTracks; // lane 0 is device chain; lanes 1+ route to buses
+    std::vector<std::uint8_t> soloLaneOutputPath;
     std::vector<Stereo> laneOutput;
     std::vector<std::uint32_t> globalSourceIds;
     std::vector<float> globalSourceValues;
@@ -378,6 +379,7 @@ struct Route {
     bool preFader{};
     bool sidechain{};
     std::string id;
+    bool soloAudioPath{true};
 };
 
 struct RuntimeTrack {
@@ -386,6 +388,7 @@ struct RuntimeTrack {
     std::vector<std::size_t> clips;
     std::vector<Route> sends;
     std::size_t outputTrack{kInvalid};
+    bool soloOutputPath{true};
     bool master{};
     bool soloPath{true};
     bool mutedByOption{};
@@ -660,6 +663,7 @@ struct Engine::Impl {
     std::uint32_t lastTapFrames{};
     std::uint32_t currentProbeBlockFrames{};
     std::size_t masterTrack{kInvalid};
+    bool hasSolo{};
     bool loopActive{};
     bool stopped{};
     LoopRegion loop{};
@@ -1375,6 +1379,7 @@ bool Engine::Impl::buildSamplerDevice(
         runtime.laneTargetTracks.push_back(trackIndex.at(lane));
     }
     runtime.laneOutput.assign(runtime.laneTargetTracks.size(), Stereo{});
+    runtime.soloLaneOutputPath.assign(runtime.laneTargetTracks.size(), 1U);
 
     DrumRack rack{SamplerConfig{config.sampleRate, 16}};
     rack.setChromatic(model.kind == "sampler");
@@ -1883,42 +1888,136 @@ bool Engine::Impl::buildRoutes(std::string& error) {
         }
     }
 
-    // Explicit and model-level solo flags share the same output-isolation behavior.
+    // A solo keeps its own downstream path and only those incoming routes required
+    // to build the selected track. Route flags avoid leaking a dependency's other
+    // sends or sibling sampler lanes into the solo mix.
     if (soloIds.empty()) {
-        for (const RuntimeTrack& track : tracks) if (track.model.solo) soloIds.push_back(track.model.id);
+        for (const RuntimeTrack& track : tracks)
+            if (track.model.solo) soloIds.push_back(track.model.id);
     }
-    const bool anySolo = !soloIds.empty();
-    for (auto& track : tracks) track.soloPath = !anySolo;
-    if (anySolo) {
-        std::vector<std::size_t> pending;
+    hasSolo = !soloIds.empty();
+    for (RuntimeTrack& track : tracks) {
+        track.soloPath = !hasSolo;
+        track.soloOutputPath = !hasSolo;
+        for (Route& route : track.sends) route.soloAudioPath = !hasSolo;
+    }
+    for (RuntimeDevice& device : devices)
+        device.soloLaneOutputPath.assign(device.laneTargetTracks.size(), hasSolo ? 0U : 1U);
+
+    if (hasSolo) {
+        std::vector<std::uint8_t> backwardProcessed(tracks.size());
+        std::vector<std::uint8_t> forwardProcessed(tracks.size());
+        std::vector<std::size_t> backwardPending;
+        std::vector<std::size_t> forwardPending;
+        std::vector<std::size_t> relevantTracks;
+
+        auto markRelevant = [&](std::size_t trackIndex) {
+            if (!tracks[trackIndex].soloPath) {
+                tracks[trackIndex].soloPath = true;
+                relevantTracks.push_back(trackIndex);
+            }
+        };
+        auto markDependency = [&](std::size_t trackIndex) {
+            markRelevant(trackIndex);
+            if (!backwardProcessed[trackIndex]) backwardPending.push_back(trackIndex);
+        };
         for (const std::string& id : soloIds) {
             const auto found = trackById.find(id);
             if (found == trackById.end()) {
                 error = "unknown solo track " + id;
                 return false;
             }
-            if (!tracks[found->second].soloPath) {
-                tracks[found->second].soloPath = true;
-                pending.push_back(found->second);
-            }
+            const std::size_t root = found->second;
+            markDependency(root);
+            forwardPending.push_back(root);
         }
-        // Only ordinary audio routes propagate solo audibility. Sidechain paths are dependencies, not audio.
-        for (std::size_t cursor = 0; cursor < pending.size(); ++cursor) {
-            const std::size_t source = pending[cursor];
-            const RuntimeTrack& track = tracks[source];
-            auto mark = [&](std::size_t destination) {
-                if (!tracks[destination].soloPath) {
-                    tracks[destination].soloPath = true;
-                    pending.push_back(destination);
-                }
+
+        auto markIncoming = [&](std::size_t target) {
+            auto incoming = [&](std::size_t source) {
+                markRelevant(source);
+                if (!backwardProcessed[source]) backwardPending.push_back(source);
             };
-            if (track.outputTrack != kInvalid) mark(track.outputTrack);
-            for (const Route& route : track.sends) if (!route.sidechain) mark(route.target);
-            for (const std::size_t deviceIndex : track.devices) {
-                const RuntimeDevice& device = devices[deviceIndex];
-                for (std::size_t lane = 1; lane < device.laneTargetTracks.size(); ++lane) {
-                    mark(device.laneTargetTracks[lane]);
+            for (std::size_t source = 0; source < tracks.size(); ++source) {
+                RuntimeTrack& track = tracks[source];
+                if (track.outputTrack == target) {
+                    track.soloOutputPath = true;
+                    incoming(source);
                 }
+                for (Route& route : track.sends) {
+                    if (!route.sidechain && route.target == target) {
+                        route.soloAudioPath = true;
+                        incoming(source);
+                    }
+                }
+                for (const std::size_t deviceIndex : track.devices) {
+                    RuntimeDevice& device = devices[deviceIndex];
+                    for (std::size_t lane = 1; lane < device.laneTargetTracks.size(); ++lane) {
+                        if (device.laneTargetTracks[lane] != target) continue;
+                        device.soloLaneOutputPath[lane] = 1U;
+                        incoming(source);
+                    }
+                }
+            }
+        };
+        while (!backwardPending.empty()) {
+            const std::size_t target = backwardPending.back();
+            backwardPending.pop_back();
+            if (backwardProcessed[target]) continue;
+            backwardProcessed[target] = 1;
+            markIncoming(target);
+        }
+
+        auto markOutgoing = [&](std::size_t source) {
+            RuntimeTrack& track = tracks[source];
+            auto outgoing = [&](std::size_t target) {
+                markRelevant(target);
+                if (!forwardProcessed[target]) forwardPending.push_back(target);
+            };
+            if (track.outputTrack != kInvalid) {
+                track.soloOutputPath = true;
+                outgoing(track.outputTrack);
+            }
+            for (Route& route : track.sends) {
+                if (route.sidechain) continue;
+                route.soloAudioPath = true;
+                outgoing(route.target);
+            }
+            for (const std::size_t deviceIndex : track.devices) {
+                RuntimeDevice& device = devices[deviceIndex];
+                for (std::size_t lane = 1; lane < device.laneTargetTracks.size(); ++lane) {
+                    device.soloLaneOutputPath[lane] = 1U;
+                    outgoing(device.laneTargetTracks[lane]);
+                }
+            }
+        };
+        while (!forwardPending.empty()) {
+            const std::size_t source = forwardPending.back();
+            forwardPending.pop_back();
+            if (forwardProcessed[source]) continue;
+            forwardProcessed[source] = 1;
+            markOutgoing(source);
+        }
+
+        // Detector sources are independent dependencies, not audio forwarding
+        // paths. Include their upstream mix but never enable their other outputs.
+        std::size_t scan = 0;
+        while (scan < relevantTracks.size()) {
+            const std::size_t target = relevantTracks[scan++];
+            for (const std::size_t deviceIndex : tracks[target].devices) {
+                const RuntimeDevice& device = devices[deviceIndex];
+                if (device.sidechainTrack != kInvalid) markDependency(device.sidechainTrack);
+            }
+            for (const RuntimeTrack& source : tracks) {
+                for (const Route& route : source.sends) {
+                    if (route.sidechain && route.target == target) markDependency(route.source);
+                }
+            }
+            while (!backwardPending.empty()) {
+                const std::size_t dependency = backwardPending.back();
+                backwardPending.pop_back();
+                if (backwardProcessed[dependency]) continue;
+                backwardProcessed[dependency] = 1;
+                markIncoming(dependency);
             }
         }
     }
@@ -3559,8 +3658,11 @@ void Engine::Impl::processSample(Stereo& output, std::uint32_t blockOffset, bool
                         signal.l += deviceOutput.l;
                         signal.r += deviceOutput.r;
                     }
-                    if (track.model.enabled && !track.model.muted && !track.mutedByOption && allowedBySolo) {
+                    if (track.model.enabled && !track.model.muted && !track.mutedByOption &&
+                        allowedBySolo) {
                         for (std::size_t lane = 1; lane < device.laneOutput.size(); ++lane) {
+                            if (hasSolo && (lane >= device.soloLaneOutputPath.size() ||
+                                            device.soloLaneOutputPath[lane] == 0U)) continue;
                             const std::size_t targetTrack = device.laneTargetTracks[lane];
                             accum[targetTrack].l += device.laneOutput[lane].l;
                             accum[targetTrack].r += device.laneOutput[lane].r;
@@ -3596,12 +3698,14 @@ void Engine::Impl::processSample(Stereo& output, std::uint32_t blockOffset, bool
             if (route.sidechain) {
                 sidechainAccum[route.target].l += scaled.l;
                 sidechainAccum[route.target].r += scaled.r;
-            } else if (allowedBySolo && !track.mutedByOption && (!track.model.muted || route.preFader)) {
+            } else if (allowedBySolo && (!hasSolo || route.soloAudioPath) &&
+                       !track.mutedByOption && (!track.model.muted || route.preFader)) {
                 accum[route.target].l += scaled.l;
                 accum[route.target].r += scaled.r;
             }
         }
-        if (track.outputTrack != kInvalid && allowedBySolo && !track.mutedByOption) {
+        if (track.outputTrack != kInvalid && allowedBySolo &&
+            (!hasSolo || track.soloOutputPath) && !track.mutedByOption) {
             accum[track.outputTrack].l += post.l;
             accum[track.outputTrack].r += post.r;
         }

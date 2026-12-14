@@ -11,6 +11,14 @@ constexpr float kTwoPi = 2.0F * kPi;
 constexpr float kSemitonesToOctaves = 1.0F / 12.0F;
 constexpr double kMinSampleRate = 8000.0;
 constexpr double kMaxSampleRate = 384000.0;
+[[nodiscard]] constexpr bool isUnipolarModulationSource(std::size_t source) noexcept {
+    // Source rows: env1, env2, LFOs, voice LFOs, velocity, keytrack,
+    // pressure, timbre, then macros.
+    switch (source) {
+    case 0U: case 1U: case 6U: case 8U: case 9U: return true;
+    default: return false;
+    }
+}
 
 [[nodiscard]] float polyBlep(float phase, float increment) noexcept {
     if (increment <= 0.0F || increment >= 0.5F) return 0.0F;
@@ -168,12 +176,15 @@ Stereo Synthesizer::renderVoice(Voice& voice) noexcept {
     for (std::size_t source = 0; source < kSynthModSourceCount; ++source) {
         const float sourceValue = sources[source];
         const float bipolar = sourceValue * 2.0F - 1.0F;
+        const float nonLevelMapped = legacyBipolarModulation_ ||
+            !isUnipolarModulationSource(source) ? bipolar : sourceValue;
         for (std::size_t destination = 0; destination < kSynthModDestinationCount; ++destination) {
             const float depth = parameters_.modulationDepths[source][destination];
             if (depth == 0.0F) continue;
-            const float mapped = destination == static_cast<std::size_t>(SynthModDestination::oscillator1Level) ||
-                                 destination == static_cast<std::size_t>(SynthModDestination::oscillator2Level)
-                ? sourceValue : bipolar;
+            const bool levelDestination =
+                destination == static_cast<std::size_t>(SynthModDestination::oscillator1Level) ||
+                destination == static_cast<std::size_t>(SynthModDestination::oscillator2Level);
+            const float mapped = levelDestination ? sourceValue : nonLevelMapped;
             contributions[destination] += depth * mapped;
         }
     }
@@ -426,6 +437,7 @@ void Synthesizer::copy_state_from(const Synthesizer& other) noexcept {
     syncBpm_ = other.syncBpm_;
     syncBeatPosition_ = other.syncBeatPosition_;
     parameters_ = other.parameters_;
+    legacyBipolarModulation_ = other.legacyBipolarModulation_;
     seed_ = other.seed_;
     ageCounter_ = other.ageCounter_;
     renderedFrames_ = other.renderedFrames_;

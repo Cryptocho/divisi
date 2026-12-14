@@ -89,6 +89,123 @@ TEST_CASE("internal modulation depth, note expression and global tempo LFO are o
     }
 }
 
+TEST_CASE("modern modulation keeps unipolar sources neutral and centers LFO, keytrack, and macros") {
+    const SynthConfig config{48000.0, 4, 0xA11CE};
+    SynthParameters parameters{};
+    parameters.attackMs = 1000.0F;
+    parameters.sustain = 1.0F;
+    parameters.envelope2AttackMs = 1000.0F;
+    parameters.envelope2Sustain = 1.0F;
+    // Source rows: env1, env2, lfo1, lfo2, voice LFOs, velocity, keytrack,
+    // pressure, timbre, then macros.
+    parameters.modulationDepths[0][0] = 2.0F;
+    parameters.modulationDepths[1][1] = 2.0F;
+    parameters.modulationDepths[2][4] = 1.0F;
+    parameters.modulationDepths[2][2] = 1.0F;
+    parameters.modulationDepths[6][4] = 1.0F;
+    parameters.modulationDepths[7][0] = 1.0F;
+    parameters.modulationDepths[8][2] = 1.0F;
+    parameters.modulationDepths[9][3] = 1.0F;
+    parameters.modulationDepths[10][1] = 1.0F;
+    parameters.modulationDepths[11][3] = 1.0F;
+
+    Synthesizer neutral(config);
+    neutral.setParameters(parameters);
+    neutral.noteOn(1, 63, 0.001F);
+    (void)neutral.renderSample();
+    const SynthVoiceInfo zero = neutral.inspectVoice(0);
+    CHECK(zero.modulationSources[0] == doctest::Approx(0.0F).epsilon(1e-6));
+    CHECK(zero.modulationSources[1] == doctest::Approx(0.0F).epsilon(1e-6));
+    CHECK(zero.modulationSources[6] == doctest::Approx(0.001F).epsilon(1e-6));
+    CHECK(zero.modulationSources[8] == doctest::Approx(0.0F).epsilon(1e-6));
+    CHECK(zero.modulationSources[9] == doctest::Approx(0.0F).epsilon(1e-6));
+    CHECK(zero.modulationContributions[0] == doctest::Approx(-1.0F / 127.0F).epsilon(0.001));
+    CHECK(zero.modulationContributions[1] == doctest::Approx(0.0F).epsilon(0.001));
+    CHECK(zero.modulationContributions[2] == doctest::Approx(0.5F).epsilon(1e-6));
+    CHECK(zero.modulationContributions[3] == doctest::Approx(0.5F).epsilon(1e-6));
+    CHECK(zero.modulationContributions[4] == doctest::Approx(0.001F).epsilon(1e-6));
+
+    Synthesizer modern(config);
+    modern.setParameters(parameters);
+    modern.noteOn(2, 63, 0.8F);
+    modern.set_note_expression(2, 0.0F, 0.75F, 0.25F);
+    (void)modern.renderSample();
+    const SynthVoiceInfo current = modern.inspectVoice(0);
+    CHECK(current.modulationContributions[0] == doctest::Approx(-1.0F / 127.0F).epsilon(1e-6));
+    CHECK(current.modulationContributions[2] == doctest::Approx(1.25F).epsilon(1e-6));
+    CHECK(current.modulationContributions[3] == doctest::Approx(0.75F).epsilon(1e-6));
+    CHECK(current.modulationContributions[4] == doctest::Approx(0.8F).epsilon(1e-6));
+
+    Synthesizer legacy(config);
+    legacy.set_legacy_bipolar_modulation(true);
+    legacy.setParameters(parameters);
+    legacy.noteOn(3, 63, 0.8F);
+    legacy.set_note_expression(3, 0.0F, 0.75F, 0.25F);
+    (void)legacy.renderSample();
+    const SynthVoiceInfo old = legacy.inspectVoice(0);
+    CHECK(old.modulationContributions[0] == doctest::Approx(-2.0F - 1.0F / 127.0F).epsilon(1e-6));
+    CHECK(old.modulationContributions[1] == doctest::Approx(-2.0F).epsilon(0.001));
+    CHECK(old.modulationContributions[2] == doctest::Approx(1.25F).epsilon(1e-6));
+    CHECK(old.modulationContributions[3] == doctest::Approx(0.75F).epsilon(1e-6));
+    CHECK(old.modulationContributions[4] == doctest::Approx(0.6F).epsilon(1e-6));
+
+    legacy.reset();
+    legacy.noteOn(4, 63, 0.8F);
+    (void)legacy.renderSample();
+    CHECK(legacy.inspectVoice(0).modulationContributions[4] == doctest::Approx(0.6F).epsilon(1e-6));
+    Synthesizer restored(config);
+    restored.copy_state_from(legacy);
+    restored.noteOn(5, 63, 0.8F);
+    (void)restored.renderSample();
+    CHECK(restored.inspectVoice(1).modulationContributions[4] == doctest::Approx(0.6F).epsilon(0.001));
+}
+
+TEST_CASE("neutral unipolar modulation is silent-preserving in modern renders but v1 remains audible") {
+    const SynthConfig config{48000.0, 1, 0xB01D};
+    SynthParameters plainParameters{};
+    plainParameters.unison = 1;
+    plainParameters.oscillator2Unison = 1;
+    plainParameters.oscillator2Level = 0.0F;
+    plainParameters.subEnabled = false;
+    plainParameters.waveform = SynthWaveform::sine;
+    plainParameters.attackMs = 0.0F;
+    plainParameters.decayMs = 0.0F;
+    plainParameters.sustain = 1.0F;
+    plainParameters.oscillator1PhaseRandom = false;
+    SynthParameters modulatedParameters = plainParameters;
+    modulatedParameters.modulationDepths[8][0] = 12.0F; // zero pressure -> pitch
+
+    Synthesizer plain(config);
+    Synthesizer modern(config);
+    Synthesizer legacy(config);
+    plain.setParameters(plainParameters);
+    modern.setParameters(modulatedParameters);
+    legacy.setParameters(modulatedParameters);
+    legacy.set_legacy_bipolar_modulation(true);
+    plain.noteOn(9, 60, 0.8F);
+    modern.noteOn(9, 60, 0.8F);
+    legacy.noteOn(9, 60, 0.8F);
+    std::array<Stereo, 128> plainPcm{};
+    std::array<Stereo, 128> modernPcm{};
+    std::array<Stereo, 128> legacyPcm{};
+    plain.render(plainPcm.data(), static_cast<std::uint32_t>(plainPcm.size()));
+    modern.render(modernPcm.data(), static_cast<std::uint32_t>(modernPcm.size()));
+    legacy.render(legacyPcm.data(), static_cast<std::uint32_t>(legacyPcm.size()));
+    bool legacyAudiblyDifferent = false;
+    for (std::size_t frame = 0; frame < plainPcm.size(); ++frame) {
+        CHECK(modernPcm[frame].l == plainPcm[frame].l);
+        CHECK(modernPcm[frame].r == plainPcm[frame].r);
+        legacyAudiblyDifferent = legacyAudiblyDifferent ||
+            legacyPcm[frame].l != plainPcm[frame].l || legacyPcm[frame].r != plainPcm[frame].r;
+    }
+    CHECK(legacyAudiblyDifferent);
+    CHECK(modern.inspectVoice(0).modulationContributions[0] == doctest::Approx(0.0F));
+    CHECK(legacy.inspectVoice(0).modulationContributions[0] == doctest::Approx(-12.0F));
+    CHECK(modern.inspectVoice(0).frequencyHz == doctest::Approx(261.6255653F).epsilon(1e-5));
+    CHECK(legacy.inspectVoice(0).frequencyHz == doctest::Approx(130.8127827F).epsilon(1e-5));
+}
+
+
 TEST_CASE("legato voice stack glides between notes and restores held token") {
     Synthesizer synth({48000.0, 8, 99});
     SynthParameters parameters{};

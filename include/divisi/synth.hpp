@@ -220,6 +220,8 @@ public:
     // Returns false for an invalid sample rate or voice count.
     [[nodiscard]] bool prepare(const SynthConfig& config) noexcept;
     void setParameters(const SynthParameters& parameters) noexcept;
+    // Use the v1 source mapping when loading serialized legacy synth algorithms.
+    void set_legacy_bipolar_modulation(bool enabled) noexcept { legacyBipolarModulation_ = enabled; }
     [[nodiscard]] SynthParameters parameters() const noexcept;
     void setParameter(SynthParameter parameter, double value) noexcept;
     [[nodiscard]] double parameter(SynthParameter parameter) const noexcept;
@@ -367,6 +369,7 @@ private:
     double syncBpm_{120.0};
     double syncBeatPosition_{};
     SynthParameters parameters_{};
+    bool legacyBipolarModulation_{};
     double sampleRate_{48000.0};
     std::uint32_t maxVoices_{16};
     std::uint64_t seed_{0xD1A1515EEDULL};

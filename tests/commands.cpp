@@ -138,6 +138,32 @@ TEST_CASE("A09 invalid parameters and cyclic routing abort the entire batch with
     CHECK(findTrack(original, "project.blank.master")->sends.empty());
 }
 
+TEST_CASE("new synth device commands default to v2 and preserve explicit algorithm choices") {
+    const auto result = applyOperations(blankProject(), json::array({
+        {{"op", "track.create"}, {"track", {{"id", "track.versions"}, {"name", "Versions"}, {"kind", "instrument"}}}},
+        {{"op", "device.create"}, {"device", {{"id", "device.synth.default"}, {"kind", "synth"}, {"track_id", "track.versions"}}}},
+        {{"op", "device.create"}, {"device", {{"id", "device.synth.v1"}, {"kind", "synth"}, {"track_id", "track.versions"}, {"algorithm_version", 1}}}},
+        {{"op", "device.create"}, {"device", {{"id", "device.synth.v2"}, {"kind", "synth"}, {"track_id", "track.versions"}, {"algorithm_version", 2}}}},
+        {{"op", "device.create"}, {"device", {{"id", "device.filter"}, {"kind", "filter"}, {"track_id", "track.versions"}}}},
+    }));
+    REQUIRE(result.ok());
+    CHECK(findDevice(*result.candidate, "device.synth.default")->algorithmVersion == 2);
+    CHECK(findDevice(*result.candidate, "device.synth.v1")->algorithmVersion == 1);
+    CHECK(findDevice(*result.candidate, "device.synth.v2")->algorithmVersion == 2);
+    CHECK(findDevice(*result.candidate, "device.filter")->algorithmVersion == 1);
+}
+
+TEST_CASE("demo synth factories opt into modern algorithm v2") {
+    const Project demo = make_demo_project();
+    REQUIRE(validate(demo).ok());
+    REQUIRE(findDevice(demo, "demo.kick.synth") != nullptr);
+    REQUIRE(findDevice(demo, "demo.snare.synth") != nullptr);
+    REQUIRE(findDevice(demo, "demo.snare.filter") != nullptr);
+    CHECK(findDevice(demo, "demo.kick.synth")->algorithmVersion == 2);
+    CHECK(findDevice(demo, "demo.snare.synth")->algorithmVersion == 2);
+    CHECK(findDevice(demo, "demo.snare.filter")->algorithmVersion == 1);
+}
+
 TEST_CASE("typed operation parsing accepts the SPEC modulation example and edits the real demo") {
     Project demo = make_demo_project();
     REQUIRE(validate(demo).ok());

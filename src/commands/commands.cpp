@@ -1150,7 +1150,8 @@ void applyOne(Project& p, const Json& op) {
         d.kind = text(body, {"kind"}, "device.kind");
         if (!catalog_device(d.kind))
             fail("device.kind", "capability_missing", "unknown device kind; query deviceCatalog() for supported stable kinds");
-        const auto version = optionalInteger(body, {"algorithm_version", "algorithmVersion"}, 1, "device.algorithm_version");
+        const auto version = optionalInteger(body, {"algorithm_version", "algorithmVersion"},
+                                             d.kind == "synth" ? 2 : 1, "device.algorithm_version");
         if (version <= 0 || version > std::numeric_limits<std::uint32_t>::max()) fail("device.algorithm_version", "out_of_range", "algorithm version must be a positive uint32");
         if (hasAny(body, {"asset_ids", "assetIds"})) {
             d.assetIds = typed<std::vector<Id>>(required(body, {"asset_ids", "assetIds"}, "device.asset_ids"), "device.asset_ids", "array of asset IDs");

@@ -1576,31 +1576,46 @@ TEST_CASE("absolute clip endpoint scaling rejects an unrepresentable render fram
     CHECK(error.find(clip.id) != std::string::npos);
 }
 
-TEST_CASE("Engine renders built-in v1 devices and refuses unavailable known algorithms before render") {
-    Project project = makeSynthProject(120.0,
+TEST_CASE("Engine renders pinned synth v1 and v2 and rejects unsupported built-in algorithms") {
+    Project version1 = makeSynthProject(120.0,
         {makeNote("version.note", MusicalTime{0, 1}, MusicalTime{4, 1}, 60)}, true);
+    version1.patterns.front().notes.front().velocity = 0.5;
+    Device* version1Synth = findDevice(version1, "test.synth");
+    REQUIRE(version1Synth != nullptr);
+    version1Synth->parameters["waveform"] = 2.0;
+    version1Synth->parameters["mod_velocity_pitch_semitones"] = 24.0;
     EngineConfig config;
     config.maxFrames = 128;
     std::string error;
-    auto known = Engine::compile(project, config, {}, &error);
+    auto legacy = Engine::compile(version1, config, {}, &error);
     INFO(error);
-    REQUIRE(known);
-    const auto pcm = render(*known, 512, config.maxFrames);
-    CHECK(std::any_of(pcm.begin(), pcm.end(), [](Stereo sample) {
+    REQUIRE(legacy);
+    const auto legacyPcm = render(*legacy, 512, config.maxFrames);
+    CHECK(std::any_of(legacyPcm.begin(), legacyPcm.end(), [](Stereo sample) {
         return std::abs(sample.l) > 0.001F || std::abs(sample.r) > 0.001F;
     }));
 
-    for (Device& device : project.devices) {
-        if (device.id == "test.synth") device.algorithmVersion = 2;
-        if (device.id == "test.reverb") device.algorithmVersion = 999;
-    }
-    const auto unsupported = Engine::compile(project, config, {}, &error);
+    Project version2 = version1;
+    findDevice(version2, "test.synth")->algorithmVersion = 2;
+    auto current = Engine::compile(version2, config, {}, &error);
+    INFO(error);
+    REQUIRE(current);
+    const auto currentPcm = render(*current, 512, config.maxFrames);
+    CHECK(std::any_of(currentPcm.begin(), currentPcm.end(), [](Stereo sample) {
+        return std::abs(sample.l) > 0.001F || std::abs(sample.r) > 0.001F;
+    }));
+    CHECK(residualRms(legacyPcm, currentPcm) > 1.0e-3);
+
+    Project unsupportedProject = version2;
+    findDevice(unsupportedProject, "test.synth")->algorithmVersion = 999;
+    findDevice(unsupportedProject, "test.reverb")->algorithmVersion = 999;
+    const auto unsupported = Engine::compile(unsupportedProject, config, {}, &error);
     CHECK_FALSE(unsupported);
     CHECK(error.starts_with("unsupported_device_algorithm_version:"));
     CHECK(error.find("test.synth") != std::string::npos);
     CHECK(error.find("test.reverb") != std::string::npos);
-    CHECK(error.find("requested=2") != std::string::npos);
     CHECK(error.find("requested=999") != std::string::npos);
+    CHECK(error.find("supported=1 or 2") != std::string::npos);
     CHECK(error.find("supported=1") != std::string::npos);
     CHECK(error.find("upgrade/supply") != std::string::npos);
     CHECK(error.find("replace") != std::string::npos);
@@ -1618,18 +1633,58 @@ TEST_CASE("Engine renders built-in v1 devices and refuses unavailable known algo
     CHECK(error == "unsupported device kind 'mystery_kind' on device test.unknown");
 }
 
+TEST_CASE("Engine binds valid wavetable input and rejects a missing binding for synth v1 and v2") {
+    constexpr std::size_t tableSize = 32;
+    std::array<Stereo, tableSize> table{};
+    for (std::size_t index = 0; index < table.size(); ++index) {
+        const float sample = static_cast<float>(std::sin(
+            2.0 * 3.14159265358979323846 * static_cast<double>(index) / table.size()));
+        table[index] = {sample, sample};
+    }
+    Project source = makeSynthProject(120.0,
+        {makeNote("wavetable.note", MusicalTime{0, 1}, MusicalTime{4, 1}, 60)});
+    Device* synth = findDevice(source, "test.synth");
+    REQUIRE(synth != nullptr);
+    synth->parameters["waveform"] = 5.0;
+    synth->parameters["wavetable_index"] = 0.0;
+    synth->assetIds = {"engine.wavetable.asset"};
+    source.assets.push_back({"engine.wavetable.asset", "wavetable-hash", "audio/wav",
+                             "memory:wavetable", 48'000, 2, table.size(), {}});
+    const AudioAssetView wavetable{"engine.wavetable.asset", table.data(), table.size(), 48'000};
+    const std::array<AudioAssetView, 1> assets{wavetable};
+    const std::array<std::uint32_t, 2> versions{1, 2};
+    EngineConfig config;
+    config.maxFrames = 128;
+    for (const std::uint32_t version : versions) {
+        Project project = source;
+        findDevice(project, "test.synth")->algorithmVersion = version;
+        std::string error;
+        CHECK(Engine::compile(project, config, {}, &error) == nullptr);
+        CHECK(error.find("synth wavetable has no decoded asset view") != std::string::npos);
+
+        EngineCompileOptions options;
+        options.assets = assets;
+        auto bound = Engine::compile(project, config, options, &error);
+        REQUIRE_MESSAGE(bound != nullptr, error);
+        const auto pcm = render(*bound, 512, config.maxFrames);
+        CHECK(std::any_of(pcm.begin(), pcm.end(), [](Stereo sample) {
+            return std::abs(sample.l) > 0.001F || std::abs(sample.r) > 0.001F;
+        }));
+    }
+}
+
 TEST_CASE("unsupported algorithm diagnostics remain bounded valid UTF-8 for long device IDs") {
     Project project = makeSynthProject(120.0, {});
     std::string longId = "x";
     for (int index = 0; index < 40; ++index) longId += "音";
     project.devices[0].id = longId;
-    project.devices[0].algorithmVersion = 2;
+    project.devices[0].algorithmVersion = 999;
     project.tracks[1].deviceIds[0] = longId;
     std::string error;
     const auto engine = Engine::compile(project, {}, {}, &error);
     CHECK_FALSE(engine);
     CHECK(error.starts_with("unsupported_device_algorithm_version:"));
-    CHECK(error.find("requested=2 supported=1") != std::string::npos);
+    CHECK(error.find("requested=999 supported=1 or 2") != std::string::npos);
     CHECK(error.size() < 2'048);
     CHECK_NOTHROW(nlohmann::json(error).dump());
 }
@@ -1671,6 +1726,35 @@ TEST_CASE("live-performance query ignores arrangement voices and retains release
     CHECK_FALSE(engine->has_live_performance_for_track(track));
     REQUIRE_FALSE(engine->schedule().notes.empty());
     CHECK(engine->frame_position() < engine->schedule().notes.front().endFrame);
+}
+
+TEST_CASE("live performance voice transfer rejects a synth polarity algorithm mismatch") {
+    Project version1 = makeSynthProject(120.0, {});
+    Project version2 = version1;
+    findDevice(version1, "test.synth")->algorithmVersion = 1;
+    findDevice(version2, "test.synth")->algorithmVersion = 2;
+    EngineConfig config;
+    config.maxFrames = 16;
+    auto source = Engine::compile(version1, config);
+    auto candidate = Engine::compile(version2, config);
+    REQUIRE(source);
+    REQUIRE(candidate);
+    const TrackHandle sourceTrack = source->find_track("test.voice");
+    REQUIRE(sourceTrack);
+    PerformanceEvent on;
+    on.track = sourceTrack;
+    on.token = 201;
+    on.kind = PerformanceEventKind::noteOn;
+    on.pitch = 60;
+    on.velocity = 1.0F;
+    std::array<float, 16> left{}, right{};
+    REQUIRE(source->render(left.data(), right.data(), 1,
+                           std::span<const PerformanceEvent>(&on, 1)));
+    const EnginePerformanceStateMetadata metadata = source->performance_state_metadata();
+    REQUIRE(candidate->prepare_live_performance_state_transfer_from(metadata));
+    CHECK_FALSE(candidate->can_apply_live_performance_state_transfer_from(*source));
+    CHECK_FALSE(candidate->apply_live_performance_state_transfer_from(*source));
+    CHECK_FALSE(candidate->has_live_performance_for_track(candidate->find_track("test.voice")));
 }
 
 TEST_CASE("live performance transfer preserves polyphonic voice sustain and retries across unrelated mono topology") {

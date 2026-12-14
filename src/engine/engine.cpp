@@ -238,27 +238,36 @@ using UWide = __uint128_t;
 }
 
 [[nodiscard]] bool validateBuiltinAlgorithmVersions(const Project& project, std::string& error) {
-    constexpr std::uint32_t kSupportedVersion = 1;
+    constexpr std::uint32_t kSynthV1 = 1;
+    constexpr std::uint32_t kSynthV2 = 2;
+    constexpr std::uint32_t kOtherSupportedVersion = 1;
     constexpr std::size_t kMaxReportedDevices = 8;
     constexpr std::size_t kMaxIdentityLength = 96;
     std::size_t affected = 0;
     std::size_t reported = 0;
     std::string details;
     for (const Device& device : project.devices) {
-        if (!isBuiltinDeviceKind(device.kind) || device.algorithmVersion == kSupportedVersion) continue;
+        if (!isBuiltinDeviceKind(device.kind)) continue;
+        const bool synth = device.kind == "synth";
+        const bool supported = synth
+            ? (device.algorithmVersion == kSynthV1 || device.algorithmVersion == kSynthV2)
+            : device.algorithmVersion == kOtherSupportedVersion;
+        const std::string supportedVersions = synth ? "1 or 2"
+            : std::to_string(kOtherSupportedVersion);
+        if (supported) continue;
         ++affected;
         if (reported == kMaxReportedDevices) continue;
         if (reported != 0) details += "; ";
         details += "device '" + boundedUtf8(device.id, kMaxIdentityLength) + "' (kind '" +
                    boundedUtf8(device.kind, kMaxIdentityLength) + "') requested=" +
-                   std::to_string(device.algorithmVersion) + " supported=" +
-                   std::to_string(kSupportedVersion);
+                   std::to_string(device.algorithmVersion) + " supported=" + supportedVersions;
         ++reported;
     }
     if (affected == 0) return true;
     if (affected > reported) details += "; and " + std::to_string(affected - reported) + " more affected device(s)";
     error = "unsupported_device_algorithm_version: " + details +
-            ". Built-in support is version 1 only; upgrade/supply a supported algorithm version or replace the device(s).";
+            ". Synth support is versions 1 and 2; other built-ins support version 1 only. "
+            "upgrade/supply a supported algorithm version or replace the device(s).";
     return false;
 }
 
@@ -1476,7 +1485,9 @@ bool Engine::Impl::buildDevices(std::string& error) {
                 runtime.kind = RuntimeKind::synth;
                 const std::uint64_t seed = model.seed != 0 ? model.seed : mix64(config.seed ^ hashString(model.id));
                 runtime.seed = seed;
-                runtime.state.emplace<Synthesizer>(SynthConfig{config.sampleRate, 16, seed});
+                Synthesizer synth{SynthConfig{config.sampleRate, 16, seed}};
+                synth.set_legacy_bipolar_modulation(model.algorithmVersion == 1);
+                runtime.state.emplace<Synthesizer>(std::move(synth));
                 if (!buildWavetables(runtime, model, error)) return false;
                 known = true;
             } else if (model.kind == "sampler" || model.kind == "drums") {

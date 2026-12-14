@@ -45,7 +45,7 @@ const MusicalTime kSongLength{static_cast<std::int64_t>(kDemoBarCount * 4), 1};
     Device device;
     device.id = id;
     device.kind = kind;
-    device.algorithmVersion = 1;
+    device.algorithmVersion = kind == "synth" ? 2U : 1U;
     device.seed = seed;
     for (const auto& [key, value] : parameters) {
         device.parameters.emplace(key, value);

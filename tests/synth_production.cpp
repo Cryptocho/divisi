@@ -88,6 +88,8 @@ TEST_CASE("subscribed final voice tap matches the one-voice mix without changing
     parameters.subBypassFilter = false;
     parameters.modulationDepths[6][2] = 0.5F; // velocity -> oscillator1_level
     parameters.modulationDepths[6][0] = 2.0F; // velocity -> pitch_semitones
+    reference.set_legacy_bipolar_modulation(true);
+    tapped.set_legacy_bipolar_modulation(true);
     reference.setParameters(parameters);
     tapped.setParameters(parameters);
     tapped.enable_taps(true);

@@ -421,6 +421,26 @@ bool Synthesizer::set_channel_control(std::uint8_t channel, MidiControlKind kind
     }
     return true;
 }
+void Synthesizer::latch_tail_controls() noexcept {
+    for (std::size_t i = 0; i < maxVoices_; ++i) {
+        Voice& voice = voices_[i];
+        if (!voice.active || voice.tailControlsLatched) continue;
+        const ChannelControlState& state =
+            channelControls_[voice.performanceSource ? 1U : 0U][voice.channel];
+        voice.latchedPitchBendSemitones = state.pitchBendSet
+            ? (static_cast<float>(static_cast<int>(state.pitchBend) - 8192) / 8192.0F) *
+              parameters_.pitchBendRange
+            : 0.0F;
+        voice.latchedChannelGain = (state.volumeSet ? state.volume : 1.0F) *
+            (state.expressionSet ? state.expression : 1.0F);
+        voice.latchedPan = state.panSet ? state.pan : 0.0F;
+        voice.latchedTimbre = state.timbreSet ? state.timbre : 0.0F;
+        voice.latchedMacro1 = state.macro1;
+        voice.latchedMacro1Set = state.macro1Set;
+        voice.tailControlsLatched = true;
+    }
+}
+
 
 void Synthesizer::removeMonoNote(std::size_t index) noexcept {
     if (index >= monoNoteCount_) return;

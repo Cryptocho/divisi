@@ -33,6 +33,14 @@ SamplerSlice testSlice(std::uint64_t frames) {
     slice.rootKey = 60;
     return slice;
 }
+template<std::size_t N>
+void fillSine(std::array<Stereo, N>& samples) {
+    for (std::size_t i = 0; i < N; ++i) {
+        const float value = std::sin(6.2831853071795864769F * static_cast<float>(i) /
+                                     static_cast<float>(N));
+        samples[i] = {value, value};
+    }
+}
 } // namespace
 
 TEST_CASE("synth pitch bend is channel and source specific and adds to note expression") {
@@ -331,4 +339,220 @@ TEST_CASE("leaving chromatic mode clears only its melodic controls") {
     CHECK(rack.inspectVoice(0).sourcePosition == doctest::Approx(2.0));
     rack.noteOn(0, 0x721U, 60, 1.0F);
     CHECK(rack.renderSample().l == doctest::Approx(1.0F));
+}
+
+TEST_CASE("synth stop latches muted tails and resets control banks for new notes") {
+    constexpr NoteToken live = kPerformanceTokenBit | 0x801U;
+    constexpr NoteToken newLive = kPerformanceTokenBit | 0x803U;
+    Synthesizer synth({48'000.0, 8, 0x811});
+    synth.setParameters(testSynthParameters());
+    synth.noteOn(0, 0x800U, 69, 1.0F);
+    synth.noteOn(0, live, 69, 1.0F);
+    CHECK(synth.set_channel_control(0, MidiControlKind::controlChange, 7, 0, false));
+    CHECK(synth.set_channel_control(0, MidiControlKind::controlChange, 7, 0, true));
+
+    synth.latch_tail_controls();
+    CHECK(synth.set_channel_control(0, MidiControlKind::controlChange, 7, 127, false));
+    CHECK(synth.set_channel_control(0, MidiControlKind::controlChange, 7, 127, true));
+    synth.latch_tail_controls();
+    synth.allNotesOff(false);
+    CHECK(synth.set_channel_control(0, MidiControlKind::controlChange, 121, 0, false));
+    CHECK(synth.set_channel_control(0, MidiControlKind::controlChange, 121, 0, true));
+    std::array<Stereo, 16> tail{};
+    synth.render(tail.data(), static_cast<std::uint32_t>(tail.size()));
+    for (const Stereo sample : tail) {
+        CHECK(sample.l == doctest::Approx(0.0F));
+        CHECK(sample.r == doctest::Approx(0.0F));
+    }
+
+    synth.noteOn(0, 0x802U, 69, 1.0F);
+    synth.noteOn(0, newLive, 69, 1.0F);
+    std::array<Stereo, 32> newNotes{};
+    synth.render(newNotes.data(), static_cast<std::uint32_t>(newNotes.size()));
+    std::size_t arrangementIndex = synth.maxVoices();
+    std::size_t performanceIndex = synth.maxVoices();
+    for (std::size_t i = 0; i < synth.maxVoices(); ++i) {
+        const SynthVoiceInfo voice = synth.inspectVoice(i);
+        if (voice.token == 0x802U) arrangementIndex = i;
+        if (voice.token == newLive) performanceIndex = i;
+    }
+    REQUIRE(arrangementIndex < synth.maxVoices());
+    REQUIRE(performanceIndex < synth.maxVoices());
+    CHECK(synth.inspectVoice(arrangementIndex).frequencyHz == doctest::Approx(440.0F));
+    CHECK(synth.inspectVoice(performanceIndex).frequencyHz == doctest::Approx(440.0F));
+    CHECK(synth.inspectVoice(arrangementIndex).outputPeak > 0.0F);
+    CHECK(synth.inspectVoice(performanceIndex).outputPeak > 0.0F);
+}
+
+TEST_CASE("synth stop latches arrangement and performance bends across held and releasing voices") {
+    constexpr NoteToken arrangement = 0x811U;
+    constexpr NoteToken releasing = kPerformanceTokenBit | 0x812U;
+    constexpr NoteToken pedalHeld = kPerformanceTokenBit | 0x813U;
+    const SynthConfig config{48'000.0, 8, 0x822};
+    Synthesizer reference(config);
+    Synthesizer latched(config);
+    SynthParameters parameters = testSynthParameters();
+    parameters.modulationDepths[9][static_cast<std::size_t>(SynthModDestination::pitchSemitones)] = 0.25F;
+    parameters.modulationDepths[10][static_cast<std::size_t>(SynthModDestination::pitchSemitones)] = 0.25F;
+    reference.setParameters(parameters);
+    latched.setParameters(parameters);
+    for (Synthesizer* synth : {&reference, &latched}) {
+        synth->noteOn(0, arrangement, 69, 1.0F);
+        synth->noteOn(0, releasing, 69, 1.0F);
+        synth->noteOn(0, pedalHeld, 69, 1.0F);
+        CHECK(synth->set_channel_control(0, MidiControlKind::pitchBend, 0, 16'383, false));
+        CHECK(synth->set_channel_control(0, MidiControlKind::controlChange, 1, 127, false));
+        CHECK(synth->set_channel_control(0, MidiControlKind::controlChange, 7, 96, false));
+        CHECK(synth->set_channel_control(0, MidiControlKind::controlChange, 10, 0, false));
+        CHECK(synth->set_channel_control(0, MidiControlKind::controlChange, 11, 100, false));
+        CHECK(synth->set_channel_control(0, MidiControlKind::controlChange, 74, 127, false));
+        CHECK(synth->set_channel_control(0, MidiControlKind::pitchBend, 0, 0, true));
+        CHECK(synth->set_channel_control(0, MidiControlKind::controlChange, 7, 110, true));
+        CHECK(synth->set_channel_control(0, MidiControlKind::controlChange, 10, 127, true));
+        CHECK(synth->set_channel_control(0, MidiControlKind::controlChange, 11, 96, true));
+    }
+    std::array<Stereo, 8> warmA{};
+    std::array<Stereo, 8> warmB{};
+    reference.render(warmA.data(), static_cast<std::uint32_t>(warmA.size()));
+    latched.render(warmB.data(), static_cast<std::uint32_t>(warmB.size()));
+    reference.noteOff(releasing, 0);
+    latched.noteOff(releasing, 0);
+    reference.set_sustain_pedal(0, true);
+    latched.set_sustain_pedal(0, true);
+    reference.noteOff(pedalHeld, 0);
+    latched.noteOff(pedalHeld, 0);
+    CHECK(latched.inspectVoice(1).stage == SynthEnvelopeStage::release);
+    CHECK(latched.inspectVoice(2).sustained);
+
+    latched.latch_tail_controls();
+    CHECK(latched.set_channel_control(0, MidiControlKind::pitchBend, 0, 8192, false));
+    CHECK(latched.set_channel_control(0, MidiControlKind::pitchBend, 0, 8192, true));
+    latched.latch_tail_controls();
+    CHECK(latched.set_channel_control(0, MidiControlKind::controlChange, 1, 0, false));
+    CHECK(latched.set_channel_control(0, MidiControlKind::controlChange, 7, 127, false));
+    CHECK(latched.set_channel_control(0, MidiControlKind::controlChange, 10, 64, false));
+    CHECK(latched.set_channel_control(0, MidiControlKind::controlChange, 74, 0, false));
+    CHECK(latched.set_channel_control(0, MidiControlKind::controlChange, 7, 0, true));
+    CHECK(latched.set_channel_control(0, MidiControlKind::controlChange, 10, 64, true));
+    reference.allNotesOff(false);
+    latched.allNotesOff(false);
+    CHECK(latched.set_channel_control(0, MidiControlKind::controlChange, 121, 0, false));
+    CHECK(latched.set_channel_control(0, MidiControlKind::controlChange, 121, 0, true));
+    CHECK(latched.inspectVoice(0).frequencyHz == doctest::Approx(
+        440.0F * std::exp2(((8191.0F / 8192.0F) * 2.0F + 0.5F) / 12.0F)).epsilon(1e-5));
+    CHECK(latched.inspectVoice(1).frequencyHz == doctest::Approx(440.0F * std::exp2(-2.0F / 12.0F)).epsilon(1e-5));
+
+    std::array<Stereo, 32> referenceTail{};
+    std::array<Stereo, 32> latchedTail{};
+    reference.render(referenceTail.data(), static_cast<std::uint32_t>(referenceTail.size()));
+    latched.render(latchedTail.data(), static_cast<std::uint32_t>(latchedTail.size()));
+    for (std::size_t i = 0; i < referenceTail.size(); ++i) {
+        CHECK(latchedTail[i].l == referenceTail[i].l);
+        CHECK(latchedTail[i].r == referenceTail[i].r);
+    }
+}
+
+TEST_CASE("sampler stop latches muted tails and reset controls only affect new notes") {
+    std::array<Stereo, 256> samples{};
+    samples.fill({1.0F, 1.0F});
+    Sampler sampler({48'000.0, 8});
+    REQUIRE(sampler.setSlice(0, {samples.data(), samples.size(), 48'000}, testSlice(samples.size())));
+    constexpr NoteToken live = kPerformanceTokenBit | 0x821U;
+    constexpr NoteToken newLive = kPerformanceTokenBit | 0x823U;
+    sampler.noteOn(0, 0x820U, 60, 1.0F);
+    sampler.noteOn(0, live, 60, 1.0F);
+    CHECK(sampler.set_channel_control(0, MidiControlKind::controlChange, 7, 0, false));
+    CHECK(sampler.set_channel_control(0, MidiControlKind::controlChange, 7, 0, true));
+
+    sampler.latch_tail_controls();
+    CHECK(sampler.set_channel_control(0, MidiControlKind::controlChange, 7, 127, false));
+    CHECK(sampler.set_channel_control(0, MidiControlKind::controlChange, 7, 127, true));
+    sampler.latch_tail_controls();
+    sampler.allNotesOff(false);
+    CHECK(sampler.set_channel_control(0, MidiControlKind::controlChange, 121, 0, false));
+    CHECK(sampler.set_channel_control(0, MidiControlKind::controlChange, 121, 0, true));
+    std::array<Stereo, 16> tail{};
+    sampler.render(tail.data(), static_cast<std::uint32_t>(tail.size()));
+    for (const Stereo sample : tail) {
+        CHECK(sample.l == doctest::Approx(0.0F));
+        CHECK(sample.r == doctest::Approx(0.0F));
+    }
+
+    sampler.noteOn(0, 0x822U, 60, 1.0F);
+    sampler.noteOn(0, newLive, 60, 1.0F);
+    std::array<Stereo, 32> newNotes{};
+    sampler.render(newNotes.data(), static_cast<std::uint32_t>(newNotes.size()));
+    CHECK(newNotes[0].l == doctest::Approx(2.0F));
+    CHECK(sampler.inspect().outputPeak > 0.0F);
+    std::size_t arrangementIndex = sampler.maxVoices();
+    std::size_t performanceIndex = sampler.maxVoices();
+    for (std::size_t i = 0; i < sampler.maxVoices(); ++i) {
+        const SamplerVoiceInfo voice = sampler.inspectVoice(i);
+        if (voice.token == 0x822U) arrangementIndex = i;
+        if (voice.token == newLive) performanceIndex = i;
+    }
+    REQUIRE(arrangementIndex < sampler.maxVoices());
+    REQUIRE(performanceIndex < sampler.maxVoices());
+    CHECK(sampler.inspectVoice(arrangementIndex).sourcePosition == doctest::Approx(32.0));
+    CHECK(sampler.inspectVoice(performanceIndex).sourcePosition == doctest::Approx(32.0));
+}
+
+TEST_CASE("sampler stop latches performance and arrangement bends onto held and released PCM tails") {
+    std::array<Stereo, 256> samples{};
+    fillSine(samples);
+    SamplerSlice slice = testSlice(samples.size());
+    slice.loop = true;
+    slice.loopStartFrame = 0;
+    slice.loopEndFrame = samples.size();
+    const SamplerConfig config{48'000.0, 8};
+    Sampler reference(config);
+    Sampler latched(config);
+    REQUIRE(reference.setSlice(0, {samples.data(), samples.size(), 48'000}, slice));
+    REQUIRE(latched.setSlice(0, {samples.data(), samples.size(), 48'000}, slice));
+    constexpr NoteToken arrangement = 0x831U;
+    constexpr NoteToken releasing = kPerformanceTokenBit | 0x832U;
+    constexpr NoteToken pedalHeld = kPerformanceTokenBit | 0x833U;
+    for (Sampler* sampler : {&reference, &latched}) {
+        sampler->noteOn(0, arrangement, 60, 1.0F);
+        sampler->noteOn(0, releasing, 60, 1.0F);
+        sampler->noteOn(0, pedalHeld, 60, 1.0F);
+        CHECK(sampler->set_channel_control(0, MidiControlKind::pitchBend, 0, 16'383, false));
+        CHECK(sampler->set_channel_control(0, MidiControlKind::pitchBend, 0, 0, true));
+        CHECK(sampler->set_channel_control(0, MidiControlKind::controlChange, 7, 96, false));
+        CHECK(sampler->set_channel_control(0, MidiControlKind::controlChange, 10, 0, false));
+        CHECK(sampler->set_channel_control(0, MidiControlKind::controlChange, 11, 100, false));
+        CHECK(sampler->set_channel_control(0, MidiControlKind::controlChange, 7, 110, true));
+        CHECK(sampler->set_channel_control(0, MidiControlKind::controlChange, 10, 127, true));
+        CHECK(sampler->set_channel_control(0, MidiControlKind::controlChange, 11, 96, true));
+    }
+    std::array<Stereo, 8> warmA{};
+    std::array<Stereo, 8> warmB{};
+    reference.render(warmA.data(), static_cast<std::uint32_t>(warmA.size()));
+    latched.render(warmB.data(), static_cast<std::uint32_t>(warmB.size()));
+    reference.noteOff(releasing, 0);
+    latched.noteOff(releasing, 0);
+    reference.setSustainPedal(0, true);
+    latched.setSustainPedal(0, true);
+    reference.noteOff(pedalHeld, 0);
+    latched.noteOff(pedalHeld, 0);
+    CHECK(latched.inspectVoice(1).stage == SamplerEnvelopeStage::release);
+    CHECK(latched.inspectVoice(2).sustained);
+
+    latched.latch_tail_controls();
+    CHECK(latched.set_channel_control(0, MidiControlKind::pitchBend, 0, 8192, false));
+    CHECK(latched.set_channel_control(0, MidiControlKind::pitchBend, 0, 8192, true));
+    latched.latch_tail_controls();
+    reference.allNotesOff(false);
+    latched.allNotesOff(false);
+    CHECK(latched.set_channel_control(0, MidiControlKind::controlChange, 121, 0, false));
+    CHECK(latched.set_channel_control(0, MidiControlKind::controlChange, 121, 0, true));
+
+    std::array<Stereo, 32> referenceTail{};
+    std::array<Stereo, 32> latchedTail{};
+    reference.render(referenceTail.data(), static_cast<std::uint32_t>(referenceTail.size()));
+    latched.render(latchedTail.data(), static_cast<std::uint32_t>(latchedTail.size()));
+    for (std::size_t i = 0; i < referenceTail.size(); ++i) {
+        CHECK(latchedTail[i].l == referenceTail[i].l);
+        CHECK(latchedTail[i].r == referenceTail[i].r);
+    }
 }

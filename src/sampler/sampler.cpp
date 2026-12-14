@@ -153,6 +153,22 @@ bool Sampler::set_channel_control(std::uint8_t channel, MidiControlKind kind,
     }
     return true;
 }
+void Sampler::latch_tail_controls() noexcept {
+    for (std::uint32_t i = 0; i < maxVoices_; ++i) {
+        Voice& voice = voices_[i];
+        if (!voice.active || voice.tailControlsLatched) continue;
+        const ChannelControlState& state =
+            channelControls_[voice.performanceSource ? 1U : 0U][voice.midiChannel];
+        voice.latchedPitchBendSemitones = state.pitchBendSet
+            ? (static_cast<float>(static_cast<int>(state.pitchBend) - 8192) / 8192.0F) * 2.0F
+            : 0.0F;
+        voice.latchedChannelGain = (state.volumeSet ? state.volume : 1.0F) *
+            (state.expressionSet ? state.expression : 1.0F);
+        voice.latchedPan = state.panSet ? state.pan : 0.0F;
+        voice.tailControlsLatched = true;
+    }
+}
+
 
 void Sampler::noteOn(NoteToken token, std::uint8_t midiNote, float velocity,
                      std::uint16_t sliceIndex) noexcept {
@@ -334,6 +350,12 @@ Stereo Sampler::renderVoice(Voice& voice) noexcept {
     const ChannelControlState& channelControl =
         channelControls_[voice.performanceSource ? 1U : 0U][voice.midiChannel];
     if (!voice.active) return {};
+    const float channelGain = voice.tailControlsLatched
+        ? voice.latchedChannelGain
+        : (channelControl.volumeSet ? channelControl.volume : 1.0F) *
+          (channelControl.expressionSet ? channelControl.expression : 1.0F);
+    const float channelPan = voice.tailControlsLatched
+        ? voice.latchedPan : (channelControl.panSet ? channelControl.pan : 0.0F);
     const SamplerSlice& slice = voice.slice;
     const std::uint64_t loopStart = slice.loopStartFrame;
     const std::uint64_t loopEnd = slice.loopEndFrame;
@@ -383,17 +405,14 @@ Stereo Sampler::renderVoice(Voice& voice) noexcept {
     }
     const float velocityGain = static_cast<float>(std::pow(voice.velocity,
         static_cast<double>(parameters_.velocitySensitivity)));
-    const float controlGain = (channelControl.volumeSet ? channelControl.volume : 1.0F) *
-        (channelControl.expressionSet ? channelControl.expression : 1.0F);
+    const float controlGain = channelGain;
     const float gain = static_cast<float>(static_cast<double>(parameters_.level) *
         static_cast<double>(slice.gain) * fade * static_cast<double>(velocityGain) *
         static_cast<double>(voice.envelope) * static_cast<double>(controlGain));
     sample.l *= gain;
     sample.r *= gain;
-    if (channelControl.panSet) {
-        if (channelControl.pan > 0.0F) sample.l *= 1.0F - channelControl.pan;
-        else if (channelControl.pan < 0.0F) sample.r *= 1.0F + channelControl.pan;
-    }
+    if (channelPan > 0.0F) sample.l *= 1.0F - channelPan;
+    else if (channelPan < 0.0F) sample.r *= 1.0F + channelPan;
     if (!finite(sample)) {
         nonFiniteOutputSeen_ = true;
         flag_fault(EffectFaultCode::non_finite_output);
@@ -403,10 +422,12 @@ Stereo Sampler::renderVoice(Voice& voice) noexcept {
     }
     voice.peak = std::max(voice.peak, maxMagnitude(sample));
 
-    const double bendSemitones = channelControl.pitchBendSet
-        ? (static_cast<double>(static_cast<int>(channelControl.pitchBend) - 8192) /
-           8192.0) * 2.0
-        : 0.0;
+    const double bendSemitones = voice.tailControlsLatched
+        ? static_cast<double>(voice.latchedPitchBendSemitones)
+        : channelControl.pitchBendSet
+            ? (static_cast<double>(static_cast<int>(channelControl.pitchBend) - 8192) /
+               8192.0) * 2.0
+            : 0.0;
     const double semitones = static_cast<double>(static_cast<int>(voice.midiNote) -
         static_cast<int>(slice.rootKey)) + static_cast<double>(slice.tuningCents) / 100.0 +
         static_cast<double>(slice.pitchEnvSemitones) * voice.pitchEnvelope + bendSemitones;

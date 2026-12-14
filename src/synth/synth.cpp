@@ -167,10 +167,18 @@ Stereo Synthesizer::renderVoice(Voice& voice, bool& monoNoteRemoved) noexcept {
     if (!voice.active) return {};
     const ChannelControlState& channelControl =
         channelControls_[voice.performanceSource ? 1U : 0U][voice.channel];
-    const float pitchBendSemitones = channelControl.pitchBendSet
-        ? (static_cast<float>(static_cast<int>(channelControl.pitchBend) - 8192) /
-           8192.0F) * parameters_.pitchBendRange
-        : 0.0F;
+    const float pitchBendSemitones = voice.tailControlsLatched
+        ? voice.latchedPitchBendSemitones
+        : channelControl.pitchBendSet
+            ? (static_cast<float>(static_cast<int>(channelControl.pitchBend) - 8192) /
+               8192.0F) * parameters_.pitchBendRange
+            : 0.0F;
+    const float channelTimbre = voice.tailControlsLatched
+        ? voice.latchedTimbre : (channelControl.timbreSet ? channelControl.timbre : 0.0F);
+    const bool channelMacro1Set = voice.tailControlsLatched
+        ? voice.latchedMacro1Set : channelControl.macro1Set;
+    const float channelMacro1 = voice.tailControlsLatched
+        ? voice.latchedMacro1 : channelControl.macro1;
     if (voice.glideSamples != 0) {
         voice.frequencyHz += voice.glideStep;
         if (--voice.glideSamples == 0) voice.frequencyHz = voice.targetFrequencyHz;
@@ -193,11 +201,10 @@ Stereo Synthesizer::renderVoice(Voice& voice, bool& monoNoteRemoved) noexcept {
     sources[6] = voice.velocity;
     sources[7] = static_cast<float>(voice.midiNote) / 127.0F;
     sources[8] = voice.pressure;
-    sources[9] = std::clamp(voice.timbre +
-        (channelControl.timbreSet ? channelControl.timbre : 0.0F), 0.0F, 1.0F);
+    sources[9] = std::clamp(voice.timbre + channelTimbre, 0.0F, 1.0F);
     for (std::size_t i = 0; i < parameters_.macros.size(); ++i)
-        sources[10U + i] = i == 0U && channelControl.macro1Set
-            ? channelControl.macro1 : parameters_.macros[i];
+        sources[10U + i] = i == 0U && channelMacro1Set
+            ? channelMacro1 : parameters_.macros[i];
 
     auto& contributions = voice.modulationContributions;
     contributions.fill(0.0F);
@@ -226,8 +233,12 @@ Stereo Synthesizer::renderVoice(Voice& voice, bool& monoNoteRemoved) noexcept {
     if (parameters_.filterEnabled) voice.filter.set_cutoff(cutoff);
 
     const float velocityGain = voice.velocity * voice.velocity;
-    const float channelGain = (channelControl.volumeSet ? channelControl.volume : 1.0F) *
-        (channelControl.expressionSet ? channelControl.expression : 1.0F);
+    const float channelGain = voice.tailControlsLatched
+        ? voice.latchedChannelGain
+        : (channelControl.volumeSet ? channelControl.volume : 1.0F) *
+          (channelControl.expressionSet ? channelControl.expression : 1.0F);
+    const float channelPan = voice.tailControlsLatched
+        ? voice.latchedPan : (channelControl.panSet ? channelControl.pan : 0.0F);
     const float envelopeGain = voice.envelope * velocityGain * parameters_.level;
     Stereo banks[2]{};
     const std::array<std::uint8_t, 2> unison{parameters_.unison, parameters_.oscillator2Unison};
@@ -320,10 +331,8 @@ Stereo Synthesizer::renderVoice(Voice& voice, bool& monoNoteRemoved) noexcept {
     }
     output.l *= channelGain;
     output.r *= channelGain;
-    if (channelControl.panSet) {
-        if (channelControl.pan > 0.0F) output.l *= 1.0F - channelControl.pan;
-        else if (channelControl.pan < 0.0F) output.r *= 1.0F + channelControl.pan;
-    }
+    if (channelPan > 0.0F) output.l *= 1.0F - channelPan;
+    else if (channelPan < 0.0F) output.r *= 1.0F + channelPan;
     if (!std::isfinite(output.l) || !std::isfinite(output.r)) {
         nonFiniteOutputSeen_ = faulted_ = true;
         flag_fault(EffectFaultCode::non_finite_output);
@@ -452,10 +461,12 @@ SynthVoiceInfo Synthesizer::inspectVoice(std::size_t index) const noexcept {
     result.channel = voice.channel;
     const ChannelControlState& channelControl =
         channelControls_[voice.performanceSource ? 1U : 0U][voice.channel];
-    const float pitchBendSemitones = channelControl.pitchBendSet
-        ? (static_cast<float>(static_cast<int>(channelControl.pitchBend) - 8192) /
-           8192.0F) * parameters_.pitchBendRange
-        : 0.0F;
+    const float pitchBendSemitones = voice.tailControlsLatched
+        ? voice.latchedPitchBendSemitones
+        : channelControl.pitchBendSet
+            ? (static_cast<float>(static_cast<int>(channelControl.pitchBend) - 8192) /
+               8192.0F) * parameters_.pitchBendRange
+            : 0.0F;
     const float pitchSemitones = voice.expressionPitchCents / 100.0F +
         pitchBendSemitones + voice.pitchEnvSemitones * voice.pitchEnv +
         voice.modulationContributions[static_cast<std::size_t>(SynthModDestination::pitchSemitones)];
@@ -467,7 +478,8 @@ SynthVoiceInfo Synthesizer::inspectVoice(std::size_t index) const noexcept {
     result.phase = voice.phase[0][0];
     result.pressure = voice.pressure;
     result.timbre = std::clamp(voice.timbre +
-        (channelControl.timbreSet ? channelControl.timbre : 0.0F), 0.0F, 1.0F);
+        (voice.tailControlsLatched ? voice.latchedTimbre :
+         (channelControl.timbreSet ? channelControl.timbre : 0.0F)), 0.0F, 1.0F);
     result.effectiveCutoffHz = voice.filter.effective_cutoff();
     result.filterInputPeak = std::max(std::abs(voice.filterInputTap.l), std::abs(voice.filterInputTap.r));
     result.filterOutputPeak = std::max(std::abs(voice.filterOutputTap.l), std::abs(voice.filterOutputTap.r));
@@ -571,8 +583,8 @@ bool Synthesizer::can_copy_performance_voices_from(const Synthesizer& source,
                 channelControls_[1][channel])) continue;
         for (std::size_t i = 0; i < maxVoices_; ++i) {
             const Voice& voice = voices_[i];
-            if (voice.active && voice.performanceSource && !selected(voice) &&
-                voice.channel == channel) return false;
+            if (voice.active && voice.performanceSource && !voice.tailControlsLatched &&
+                !selected(voice) && voice.channel == channel) return false;
         }
     }
 

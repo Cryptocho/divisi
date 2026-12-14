@@ -247,6 +247,7 @@ public:
     [[nodiscard]] bool set_channel_control(std::uint8_t channel, MidiControlKind kind,
                                            std::uint8_t controller, std::uint16_t value,
                                            bool performanceSource) noexcept;
+    void latch_tail_controls() noexcept;
     void set_sync_context(double bpm, double quarterNotePosition) noexcept;
     void set_macro(std::size_t index, float value) noexcept;
     [[nodiscard]] float modulation_source_value(SynthModSource source, NoteToken token = 0) const noexcept;
@@ -324,6 +325,13 @@ private:
         float expressionPitchCents{};
         float pressure{};
         float timbre{};
+        float latchedPitchBendSemitones{};
+        float latchedChannelGain{1.0F};
+        float latchedPan{};
+        float latchedTimbre{};
+        float latchedMacro1{};
+        bool latchedMacro1Set{};
+        bool tailControlsLatched{};
         float outputPeak{};
         std::uint64_t age{};
         std::array<std::array<float, kSynthMaxUnison>, 2> phase{};

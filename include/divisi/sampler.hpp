@@ -113,6 +113,7 @@ public:
     [[nodiscard]] bool set_channel_control(std::uint8_t channel, MidiControlKind kind,
                                            std::uint8_t controller, std::uint16_t value,
                                            bool performanceSource) noexcept;
+    void latch_tail_controls() noexcept;
     void noteOff(NoteToken token, std::uint8_t midiChannel) noexcept;
     void setSustainPedal(bool down) noexcept;
     void setSustainPedal(std::uint8_t midiChannel, bool down) noexcept;
@@ -173,6 +174,10 @@ private:
         bool sustained{};
         bool oneShot{};
         bool performanceSource{};
+        float latchedPitchBendSemitones{};
+        float latchedChannelGain{1.0F};
+        float latchedPan{};
+        bool tailControlsLatched{};
     };
 
     void noteOnRouted(std::uint8_t midiChannel, NoteToken token, std::uint8_t midiNote,
@@ -258,6 +263,7 @@ public:
         return chromatic_ && sampler_.set_channel_control(
             channel, kind, controller, value, performanceSource);
     }
+    void latch_tail_controls() noexcept { sampler_.latch_tail_controls(); }
     /// Overwrites chain/lane outputs. Missing routed lane falls back to chain exactly once.
     void render(Stereo* chainOutput, std::span<Stereo*> independentOutputs,
                 std::uint32_t frames) noexcept;

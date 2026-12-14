@@ -1,6 +1,7 @@
-#include <divisi/live.hpp>
+﻿#include <divisi/live.hpp>
 #include <divisi/catalog.hpp>
 #include <divisi/timeline_clock.hpp>
+#include <divisi/live_audio_capture.hpp>
 
 #include <algorithm>
 #include <bit>
@@ -708,6 +709,7 @@ struct TapCaptureState {
 struct LiveRuntime::Impl {
     LiveRuntime* owner{};
     PipeWireOutput pipewire;
+    LiveAudioCapture audioCapture;
     mutable std::mutex auditionMutex;
     std::vector<std::unique_ptr<AuditionMonitor>> auditionOwners;
     std::atomic<AuditionMonitor*> activeAudition{};
@@ -919,7 +921,12 @@ struct LiveRuntime::Impl {
     }
 
     ~Impl() {
+        audioCapture.interrupt(AudioTakeReason::outputUnavailable);
         pipewire.stop();
+        try {
+            (void)audioCapture.drain();
+        } catch (...) {
+        }
         {
             std::lock_guard lock(workerMutex);
             workerExit = true;
@@ -3096,7 +3103,8 @@ struct LiveRuntime::Impl {
     }
 
     [[nodiscard]] bool process(float* left, float* right, std::uint32_t frames,
-                               std::uint32_t sampleRate) noexcept {
+                               std::uint32_t sampleRate,
+                               const AudioCycle* outputCycle = nullptr) noexcept {
         if (left == nullptr || right == nullptr || sampleRate == 0) return false;
         std::fill_n(left, frames, 0.0F);
         std::fill_n(right, frames, 0.0F);
@@ -3105,7 +3113,21 @@ struct LiveRuntime::Impl {
             sampleRate) {
             pendingRuntimeSampleRate.store(sampleRate, std::memory_order_release);
         }
-        if (frames == 0) return true;
+        if (frames == 0) {
+            if (outputCycle != nullptr) {
+                Graph* graph = activeGraph;
+                audioCapture.on_output(*outputCycle,
+                    graph != nullptr ? graph->engine->frame_position()
+                                     : publishedTimeline.load(std::memory_order_relaxed),
+                    0, activeRequest.load(std::memory_order_acquire),
+                    transportState.load(std::memory_order_acquire) ==
+                        LiveTransportSnapshot::State::playing,
+                    graph != nullptr && graph->loop.has_value(),
+                    auditionProcessActive.load(std::memory_order_acquire),
+                    false, true);
+            }
+            return true;
+        }
         const std::size_t currentMeterCount = meterCount.load(std::memory_order_acquire);
         const std::uint64_t blockStart = publishedMonotonic.load(std::memory_order_acquire);
         const std::uint64_t blockEnd = blockStart + frames;
@@ -3383,6 +3405,15 @@ struct LiveRuntime::Impl {
         transportSequence.fetch_add(1, std::memory_order_release);
         renderedCallbacks.fetch_add(1, std::memory_order_relaxed);
         renderedFrames.fetch_add(frames, std::memory_order_relaxed);
+        if (outputCycle != nullptr) {
+            audioCapture.on_output(
+                *outputCycle, timelineStart, frames,
+                activeRequest.load(std::memory_order_acquire),
+                playing, loop.has_value(),
+                auditionMetersIsolated || auditionProcessed ||
+                    auditionProcessActive.load(std::memory_order_acquire),
+                validGraph, rendered);
+        }
         return rendered;
     }
 
@@ -6109,19 +6140,28 @@ bool LiveRuntime::clear_loop() noexcept {
 
 bool LiveRuntime::start_pipewire(PipeWireConfig config) {
     if (config.sample_rate == 0) config.sample_rate = 48'000;
-    return impl_->pipewire.start(config,
+    return impl_->pipewire.start_timed(config,
         [](void* context, float* left, float* right, std::uint32_t frames,
-           std::uint32_t sampleRate) noexcept {
+           std::uint32_t sampleRate, const AudioCycle& cycle) noexcept {
             auto* live = static_cast<LiveRuntime*>(context);
-            return live->process(left, right, frames, sampleRate);
+            return live->impl_->process(left, right, frames, sampleRate, &cycle);
         }, this);
 }
-void LiveRuntime::stop_pipewire() noexcept { impl_->pipewire.stop(); }
+void LiveRuntime::stop_pipewire() noexcept {
+    impl_->audioCapture.interrupt(AudioTakeReason::outputUnavailable);
+    impl_->pipewire.stop();
+    try {
+        (void)impl_->audioCapture.drain();
+    } catch (...) {
+    }
+}
+
 
 bool LiveRuntime::process(float* left, float* right, std::uint32_t frames,
                           std::uint32_t sampleRate) noexcept {
     return impl_->process(left, right, frames, sampleRate);
 }
+LiveAudioCapture& LiveRuntime::audio_capture() noexcept { return impl_->audioCapture; }
 
 LiveTransportSnapshot LiveRuntime::transport() const noexcept { return impl_->transportSnapshot(); }
 LiveGraphStatus LiveRuntime::graph_status() const { return impl_->graphStatus(); }

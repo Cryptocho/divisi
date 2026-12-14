@@ -4,6 +4,7 @@
 #include <divisi/audition.hpp>
 #include <divisi/midi.hpp>
 #include <divisi/pipewire.hpp>
+#include <divisi/live_audio_capture.hpp>
 #include <cstdint>
 #include <cstddef>
 #include <memory>
@@ -379,6 +380,7 @@ public:
     bool set_musical_loop(const MusicalTime& start, const MusicalTime& end,
                           LoopMode mode = LoopMode::restartFromPreRoll) noexcept;
     bool clear_loop() noexcept;
+    [[nodiscard]] LiveAudioCapture& audio_capture() noexcept;
 
     /// Start/stop the native device stream. Missing PipeWire is reported as false;
     /// standalone processing and offline-safe operation remain available.

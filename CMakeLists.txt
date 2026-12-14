@@ -91,9 +91,9 @@ divisi_library(authorized_jobs src/observation/authorized_jobs.cpp)
 target_link_libraries(divisi_authorized_jobs PUBLIC divisi::model PRIVATE
     divisi::commands divisi::delivery divisi::script)
 
-divisi_library(live src/live/live.cpp)
+divisi_library(live src/live/live.cpp src/live/audio_capture.cpp)
 target_link_libraries(divisi_live PUBLIC divisi::audition divisi::engine divisi::pipewire PRIVATE
-    divisi::catalog divisi::take Threads::Threads)
+    divisi::catalog divisi::recording divisi::take Threads::Threads)
 
 divisi_library(session
     src/session/session.cpp src/session/protocol.cpp src/session/assets.cpp
@@ -185,6 +185,7 @@ if(BUILD_TESTING)
         tests/r2_midiout.cpp
         tests/pipewire/midi.cpp
         tests/pipewire/audio_input.cpp
+        tests/pipewire/live_audio_capture.cpp
         tests/commands.cpp
         tests/commands_catalog.cpp
         tests/commands_p2.cpp
@@ -202,6 +203,7 @@ if(BUILD_TESTING)
         tests/p3_audio_storage.cpp
         tests/r2_mididata.cpp
         tests/live.cpp
+        tests/p3_capture.cpp
         tests/r2_midiperform.cpp
         tests/take.cpp
         tests/analysis.cpp

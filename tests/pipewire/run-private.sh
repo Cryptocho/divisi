@@ -122,6 +122,7 @@ awk '
         print "        args = {"
         print "            factory.name = support.null-audio-sink"
         print "            node.name = divisi-test-sink"
+        print "            node.group = \"divisi-test-clock\""
         print "            node.description = \"Divisi private silent sink\""
         print "            media.class = \"Audio/Sink\""
         print "            audio.position = \"FL,FR\""

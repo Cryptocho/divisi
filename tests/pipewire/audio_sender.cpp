@@ -276,6 +276,8 @@ struct AudioSender {
             PW_KEY_NODE_DESCRIPTION, "Divisi private deterministic stereo test source",
             PW_KEY_NODE_ALWAYS_PROCESS, "true",
             PW_KEY_NODE_VIRTUAL, "true",
+            PW_KEY_TARGET_OBJECT, "divisi-test-sink",
+            PW_KEY_NODE_GROUP, "divisi-test-clock",
             "audio.channels", "2",
             "audio.position", "FL,FR",
             nullptr);
@@ -318,7 +320,8 @@ struct AudioSender {
             return false;
         const spa_pod* params[] = {format};
         const int connect_result = pw_stream_connect(stream, PW_DIRECTION_OUTPUT, PW_ID_ANY,
-            static_cast<pw_stream_flags>(PW_STREAM_FLAG_MAP_BUFFERS |
+            static_cast<pw_stream_flags>(PW_STREAM_FLAG_AUTOCONNECT |
+                                        PW_STREAM_FLAG_MAP_BUFFERS |
                                         PW_STREAM_FLAG_RT_PROCESS |
                                         PW_STREAM_FLAG_DONT_RECONNECT |
                                         PW_STREAM_FLAG_NO_CONVERT),
@@ -459,8 +462,10 @@ int main(int argc, char** argv) {
 
     std::signal(SIGINT, on_signal);
     std::signal(SIGTERM, on_signal);
-    if (::setenv("PIPEWIRE_AUTOCONNECT", "0", 1) != 0) {
-        std::perror("could not disable PipeWire stream autoconnect");
+    // This executable refuses non-private graphs above; route its output only to
+    // the private silent sink so the synthetic source shares the playback clock.
+    if (::setenv("PIPEWIRE_AUTOCONNECT", "1", 1) != 0) {
+        std::perror("could not enable autoconnect to the private PipeWire sink");
         return 1;
     }
     pw_init(nullptr, nullptr);

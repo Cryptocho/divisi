@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cctype>
 #include <limits>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <unordered_set>
@@ -794,6 +795,175 @@ void addModulationSourceTargets(std::set<ParameterAddress>& targets, const Proje
     }
     return selections;
 }
+[[nodiscard]] std::optional<double> reverseGestureValue(
+    const Project& project, const ParameterAddress& target) {
+    if (const auto* stored = findParameter(project, target)) return *stored;
+    const auto* device = findDevice(project, target.deviceId);
+    if (!device) return std::nullopt;
+    if (device->kind == "synth") {
+        const auto parentKey = legacy_synth_parent_key(target.key);
+        if (!parentKey.empty()) {
+            const ParameterAddress parent{target.deviceId, std::string(parentKey)};
+            if (const auto* value = findParameter(project, parent)) return *value;
+        }
+    }
+    for (const auto& kind : deviceCatalog()) {
+        if (kind.value("kind", std::string{}) != device->kind) continue;
+        for (const auto& parameter : kind.value("parameters", Json::array())) {
+            if (parameter.value("key", std::string{}) == target.key) {
+                return parameter.value("default", 0.0);
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+template <class ImplType>
+[[nodiscard]] Json reverseHistoricalEdit(ImplType& session,
+                                         const ClientContext& client,
+                                         std::string_view branch,
+                                         std::string_view expectedHead,
+                                         std::string_view targetRevision,
+                                         std::string label) {
+    const auto branches = session.repository->branches();
+    if (std::none_of(branches.begin(), branches.end(), [&](const BranchInfo& item) {
+            return item.name == branch;
+        })) {
+        domainFault("NOT_FOUND", "reverse target branch does not exist",
+                    {{"branch", branch}});
+    }
+    if (!session.canWrite(client, branch)) {
+        domainFault("PERMISSION_DENIED", "client cannot write the reverse target branch",
+                    {{"branch", branch}});
+    }
+    const auto currentHead = session.repository->head(branch).headRevision;
+    if (expectedHead != currentHead) {
+        domainFault("STALE_REVISION", "branch head changed before reverse commit",
+                    {{"branch", branch}, {"expected_head", expectedHead},
+                     {"current_head", currentHead}, {"reverse_revision", targetRevision}});
+    }
+
+    RevisionInfo target;
+    try {
+        target = session.repository->revision(targetRevision);
+    } catch (const std::exception&) {
+        domainFault("NOT_FOUND", "reverse target revision does not exist",
+                    {{"branch", branch}, {"reverse_revision", targetRevision}});
+    }
+    const auto targetId = target.id;
+    if (!session.branchContainsRevision(branch, targetId)) {
+        domainFault("REVISION_NOT_REACHABLE",
+                    "reverse target is not reachable from the selected branch history",
+                    {{"branch", branch}, {"reverse_revision", targetId},
+                     {"current_head", currentHead}});
+    }
+    if (target.historyAction != "edit" || target.parents.empty()) {
+        domainFault("NOT_REVERSIBLE", "reverse target is not a reversible edit revision",
+                    {{"branch", branch}, {"reverse_revision", targetId},
+                     {"history_action", target.historyAction}});
+    }
+
+    auto firstParent = currentHead;
+    std::set<std::string, std::less<>> visited;
+    while (!firstParent.empty() && visited.insert(firstParent).second) {
+        const auto revision = session.repository->revision(firstParent);
+        if (revision.id == targetId) break;
+        if (revision.historyTarget == targetId &&
+            (revision.historyAction == "undo" || revision.historyAction == "redo")) {
+            if (revision.historyAction == "undo") {
+                domainFault("ALREADY_REVERSED",
+                            "reverse target was already reversed on this branch",
+                            {{"branch", branch}, {"reverse_revision", targetId},
+                             {"current_head", currentHead}});
+            }
+            break;
+        }
+        firstParent = revision.parents.empty() ? std::string{} : revision.parents.front();
+    }
+
+    const auto before = session.repository->loadRevision(target.parents.front());
+    const auto after = session.repository->loadRevision(targetId);
+    auto current = session.repository->loadRevision(currentHead);
+    auto reversed = history::reverse(current, before, after);
+    if (!reversed.ok()) {
+        auto data = mergeFailureData(reversed);
+        data["branch"] = branch;
+        data["expected_head"] = expectedHead;
+        data["reverse_revision"] = targetId;
+        data["current_head"] = currentHead;
+        domainFault("UNDO_CONFLICT", "reverse commit conflicts with later changes",
+                    std::move(data));
+    }
+    const auto netChanges = history::diff(current, reversed.project);
+    if (netChanges.empty()) {
+        domainFault("ALREADY_REVERSED", "reverse target has no remaining changes to revert",
+                    {{"branch", branch}, {"reverse_revision", targetId},
+                     {"current_head", currentHead}});
+    }
+
+    const auto changedTargets = session.semanticallyChangedTargets(current, reversed.project);
+    Json gestureTargets = Json::array();
+    for (const auto& [token, gesture] : session.gestures) {
+        (void)token;
+        if (gesture.branch != branch) continue;
+        const auto previousValue = reverseGestureValue(current, gesture.target);
+        const auto candidateValue = reverseGestureValue(reversed.project, gesture.target);
+        if (changedTargets.contains(gesture.target) || !previousValue ||
+            *previousValue != gesture.startValue || !candidateValue ||
+            *candidateValue != gesture.startValue) {
+            gestureTargets.push_back({{"target", gesture.formattedTarget},
+                                      {"generation", gesture.generation}});
+        }
+    }
+    if (!gestureTargets.empty()) {
+        domainFault("HUMAN_OVERRIDE", "reverse commit conflicts with an active human gesture",
+                    {{"branch", branch}, {"current_head", currentHead},
+                     {"reverse_revision", targetId},
+                     {"targets", std::move(gestureTargets)}});
+    }
+
+    if (label.empty()) label = "Reverse " + target.label;
+    const auto changes = changeArray(netChanges);
+    const auto affectedTracks = serializeAffected(current, reversed.project, netChanges);
+    auto commit = session.commitCandidate(client, branch, expectedHead,
+        std::move(reversed.project), current, std::move(label), {}, false, false, {},
+        "undo", targetId);
+    if (!commit.ok) {
+        Json data{{"branch", branch}, {"reverse_revision", targetId}};
+        if (!commit.revisionId.empty()) data["current_head"] = commit.revisionId;
+        if (!commit.target.empty()) data["target"] = commit.target;
+        if (!commit.gestureToken.empty()) data["gesture_token"] = commit.gestureToken;
+        if (commit.generation != 0) data["generation"] = commit.generation;
+        domainFault(commit.code.empty() ? "INVALID_EDIT" : commit.code,
+                    commit.message, std::move(data));
+    }
+
+    auto& undo = session.undoStacks[std::string(branch)];
+    auto& redo = session.redoStacks[std::string(branch)];
+    const auto undoTarget = std::find(undo.begin(), undo.end(), targetId);
+    if (undoTarget != undo.end()) {
+        undo.erase(undoTarget);
+        if (std::find(redo.begin(), redo.end(), targetId) == redo.end()) {
+            redo.emplace_back(targetId);
+        }
+    }
+    return {{"branch", branch}, {"revision", commit.revisionId},
+            {"reversed_revision", targetId}, {"reversed_author", target.author},
+            {"reversed_label", target.label}, {"changes", changes},
+            {"affected_tracks", affectedTracks}};
+}
+
+[[nodiscard]] std::string rewindTargetBranch(const Json& params) {
+    const auto targetBranch = stringParam(params, "target_branch", false, {});
+    const auto branchAlias = stringParam(params, "branch", false, {});
+    if (!targetBranch.empty() && !branchAlias.empty() && targetBranch != branchAlias) {
+        paramsFault("target_branch and branch must identify the same branch");
+    }
+    const auto branch = targetBranch.empty() ? branchAlias : targetBranch;
+    if (branch.empty()) paramsFault("reverse rewind requires target_branch");
+    return branch;
+}
+
 
 [[nodiscard]] std::string tapStateName(LiveTapCaptureState state) {
     switch (state) {
@@ -1664,21 +1834,37 @@ nlohmann::json Session::Impl::dispatch(const nlohmann::json& request,
                 {"applied", std::move(applied)}, {"affected_tracks", tracks},
             });
         } else if (method == "rewind") {
-            if (!permitted(client, Permission::createBranch) ||
-                !permitted(client, Permission::rewind)) {
-                domainFault("PERMISSION_DENIED", "client cannot create a rewind branch");
+            if (params.contains("reverse_revision")) {
+                if (!client.trustedUser) {
+                    domainFault("PERMISSION_DENIED",
+                                "reverse commit is available only to trusted Studio");
+                }
+                if (params.contains("revision") || params.contains("name")) {
+                    paramsFault("reverse rewind cannot also create a branch");
+                }
+                const auto branch = rewindTargetBranch(params);
+                const auto expectedHead = stringParam(params, "expected_head");
+                const auto targetRevision = stringParam(params, "reverse_revision");
+                const auto label = stringParam(params, "label", false, {});
+                response = successResponse(id, reverseHistoricalEdit(
+                    *this, client, branch, expectedHead, targetRevision, label));
+            } else {
+                if (!permitted(client, Permission::createBranch) ||
+                    !permitted(client, Permission::rewind)) {
+                    domainFault("PERMISSION_DENIED", "client cannot create a rewind branch");
+                }
+                const auto revision = stringParam(params, "revision");
+                if (!canReadRevision(client, revision)) domainFault("PERMISSION_DENIED", "client cannot read the rewind revision");
+                auto name = stringParam(params, "name", false, {});
+                if (name.empty()) name = newId("rewind");
+                const auto created = repository->createBranch(name, revision, author(client));
+                branchOwners[name] = client.clientId;
+                queueEvent({SessionEventKind::branchChanged, client.clientId, name,
+                            created.headRevision, {}, {}, 0, {}, {}});
+                response = successResponse(id, {
+                    {"branch", name}, {"revision", created.headRevision}, {"rewound_from", revision},
+                });
             }
-            const auto revision = stringParam(params, "revision");
-            if (!canReadRevision(client, revision)) domainFault("PERMISSION_DENIED", "client cannot read the rewind revision");
-            auto name = stringParam(params, "name", false, {});
-            if (name.empty()) name = newId("rewind");
-            const auto created = repository->createBranch(name, revision, author(client));
-            branchOwners[name] = client.clientId;
-            queueEvent({SessionEventKind::branchChanged, client.clientId, name,
-                        created.headRevision, {}, {}, 0, {}, {}});
-            response = successResponse(id, {
-                {"branch", name}, {"revision", created.headRevision}, {"rewound_from", revision},
-            });
         } else if (method == "history") {
             const auto branch = requestedBranch("branch");
             if (!canRead(client, branch)) domainFault("PERMISSION_DENIED", "client cannot read this branch history");

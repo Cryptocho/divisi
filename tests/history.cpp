@@ -313,6 +313,115 @@ TEST_CASE("automation merges disjoint intervals and reports overlapping interval
     CHECK(overlap.conflicts.front().selector.intervalEnd.has_value());
 }
 
+TEST_CASE("automation identical point keys conflict across excluded support endpoints") {
+    Project base = projectFixture();
+    auto& basePoints = findAutomation(base, "automation.cutoff")->points;
+    basePoints = {{MusicalTime{4}, 12000.0, {}}};
+
+    Project ours = base;
+    findAutomation(ours, "automation.cutoff")->points.front().value = 9600.0;
+    Project theirs = base;
+    auto& theirsPoints = findAutomation(theirs, "automation.cutoff")->points;
+    theirsPoints.insert(theirsPoints.begin(), {MusicalTime{0}, 2000.0, {}});
+    theirsPoints[1].value = 7100.0;
+
+    const auto beatFourConflict = [](const MergeResult& result) -> const MergeConflict* {
+        const auto found = std::find_if(result.conflicts.begin(), result.conflicts.end(),
+                                        [](const MergeConflict& conflict) {
+                                            return conflict.selector.entity == ChangeEntity::automation &&
+                                                   conflict.selector.id == "automation.cutoff" &&
+                                                   conflict.selector.field == "points" &&
+                                                   conflict.selector.key == "4/1";
+                                        });
+        return found == result.conflicts.end() ? nullptr : &*found;
+    };
+
+    const auto oursCurrent = merge(base, ours, theirs);
+    CHECK_FALSE(oursCurrent.ok());
+    const auto* forwardConflict = beatFourConflict(oursCurrent);
+    REQUIRE(forwardConflict != nullptr);
+    REQUIRE(forwardConflict->ancestor.has_value());
+    REQUIRE(forwardConflict->current.has_value());
+    REQUIRE(forwardConflict->candidate.has_value());
+    CHECK(forwardConflict->ancestor->at("value").get<double>() == doctest::Approx(12000.0));
+    CHECK(forwardConflict->current->at("value").get<double>() == doctest::Approx(9600.0));
+    CHECK(forwardConflict->candidate->at("value").get<double>() == doctest::Approx(7100.0));
+    const auto* partial = findAutomation(oursCurrent.project, "automation.cutoff");
+    REQUIRE(partial != nullptr);
+    REQUIRE(partial->points.size() == 2);
+    CHECK(partial->points[0].value == doctest::Approx(2000.0));
+    CHECK(partial->points[1].value == doctest::Approx(9600.0));
+
+    const auto theirsCurrent = merge(base, theirs, ours);
+    CHECK_FALSE(theirsCurrent.ok());
+    const auto* reverseConflict = beatFourConflict(theirsCurrent);
+    REQUIRE(reverseConflict != nullptr);
+    REQUIRE(reverseConflict->ancestor.has_value());
+    REQUIRE(reverseConflict->current.has_value());
+    REQUIRE(reverseConflict->candidate.has_value());
+    CHECK(reverseConflict->ancestor->at("value").get<double>() == doctest::Approx(12000.0));
+    CHECK(reverseConflict->current->at("value").get<double>() == doctest::Approx(7100.0));
+    CHECK(reverseConflict->candidate->at("value").get<double>() == doctest::Approx(9600.0));
+
+    const ChangeSelector beatFour{ChangeEntity::automation, "automation.cutoff", "points", "4/1", {},
+                                  MusicalTime{4}, MusicalTime{4}};
+    const auto selected = selectiveMerge(base, ours, theirs,
+                                         {{beatFour, SelectionDecision::takeCandidate}});
+    REQUIRE(selected.ok());
+    CHECK(findAutomation(selected.project, "automation.cutoff")->points.front().value ==
+          doctest::Approx(7100.0));
+    const auto undone = reverse(selected.project, ours, selected.project);
+    REQUIRE(undone.ok());
+    CHECK(findAutomation(undone.project, "automation.cutoff")->points.front().value ==
+          doctest::Approx(9600.0));
+
+    Project sameOutcome = base;
+    auto& samePoints = findAutomation(sameOutcome, "automation.cutoff")->points;
+    samePoints.insert(samePoints.begin(), {MusicalTime{0}, 2000.0, {}});
+    samePoints[1].value = 9600.0;
+    const auto identical = merge(base, ours, sameOutcome);
+    REQUIRE(identical.ok());
+    CHECK(findAutomation(identical.project, "automation.cutoff")->points[1].value ==
+          doctest::Approx(9600.0));
+
+    Project deletion = base;
+    findAutomation(deletion, "automation.cutoff")->points.clear();
+    const auto deletionConflict = merge(base, theirs, deletion);
+    CHECK_FALSE(deletionConflict.ok());
+    const auto* deletionBeatFour = beatFourConflict(deletionConflict);
+    REQUIRE(deletionBeatFour != nullptr);
+    REQUIRE(deletionBeatFour->ancestor.has_value());
+    REQUIRE(deletionBeatFour->current.has_value());
+    CHECK_FALSE(deletionBeatFour->candidate.has_value());
+    CHECK(deletionBeatFour->ancestor->at("value").get<double>() == doctest::Approx(12000.0));
+    CHECK(deletionBeatFour->current->at("value").get<double>() == doctest::Approx(7100.0));
+}
+
+TEST_CASE("multi-source automation edits conflict when equal keys only meet at a support endpoint") {
+    Project base = projectFixture();
+    findAutomation(base, "automation.cutoff")->points = {{MusicalTime{4}, 12000.0, {}}};
+    Project candidateA = base;
+    findAutomation(candidateA, "automation.cutoff")->points.front().value = 9600.0;
+    Project candidateB = base;
+    auto& pointsB = findAutomation(candidateB, "automation.cutoff")->points;
+    pointsB.insert(pointsB.begin(), {MusicalTime{0}, 2000.0, {}});
+    pointsB[1].value = 7100.0;
+
+    const ChangeSelector beatFour{ChangeEntity::automation, "automation.cutoff", "points", "4/1", {},
+                                  MusicalTime{4}, MusicalTime{4}};
+    const std::vector<MergeContribution> contributions{
+        {base, candidateA, {{beatFour, SelectionDecision::takeCandidate}}},
+        {base, candidateB, {{beatFour, SelectionDecision::takeCandidate}}},
+    };
+    const auto blocked = mergeContributions(base, contributions);
+    CHECK_FALSE(blocked.ok());
+    REQUIRE(!blocked.conflicts.empty());
+    CHECK(blocked.conflicts.front().reason == "multi_source_automation_conflict");
+    CHECK(findAutomation(blocked.project, "automation.cutoff")->points.front().value ==
+          doctest::Approx(12000.0));
+    CHECK(blocked.applied.empty());
+}
+
 TEST_CASE("automation point key selections outrank overlapping ranges and unselected overlaps remain conflicts") {
     const Project base = projectFixture();
     Project ours = base;

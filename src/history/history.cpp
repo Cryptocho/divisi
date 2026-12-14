@@ -402,6 +402,9 @@ bool selectorOverlap(const ChangeSelector& a, const ChangeSelector& b) {
     }
     if (a.field == "*" || b.field == "*") return true;
     if (a.entity == ChangeEntity::automation && a.field == "points" && b.field == "points") {
+        // The keyed point is the same logical edit even if its support is a
+        // zero-width point on one branch and an adjacent half-open range on the other.
+        if (!a.key.empty() && a.key == b.key) return true;
         return intervalOverlap(a, b);
     }
     if (a.field != b.field) return false;

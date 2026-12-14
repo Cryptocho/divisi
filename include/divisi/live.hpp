@@ -375,6 +375,9 @@ public:
     /// and publishes it at a safe block boundary.
     bool seek(std::uint64_t timelineFrame) noexcept;
     bool set_loop(LoopRegion loop) noexcept;
+    /// Keep musical endpoints when tempo or output sample rate changes.
+    bool set_musical_loop(const MusicalTime& start, const MusicalTime& end,
+                          LoopMode mode = LoopMode::restartFromPreRoll) noexcept;
     bool clear_loop() noexcept;
 
     /// Start/stop the native device stream. Missing PipeWire is reported as false;

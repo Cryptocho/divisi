@@ -1,5 +1,6 @@
 #include <divisi/live.hpp>
 #include <divisi/catalog.hpp>
+#include <divisi/timeline_clock.hpp>
 
 #include <algorithm>
 #include <bit>
@@ -583,17 +584,10 @@ struct WetTailMonitor {
     bool tapsComplete{true};
 };
 
-
-struct TempoFrameSegment {
-    long double startQuarter{};
-    std::uint64_t startFrame{};
-    long double framesPerQuarter{};
-};
-
-struct SignatureBeatSegment {
-    long double startQuarter{};
-    std::uint16_t numerator{4};
-    std::uint16_t denominator{4};
+struct MusicalLoopIntent {
+    MusicalTime start;
+    MusicalTime end;
+    LoopMode mode{LoopMode::restartFromPreRoll};
 };
 
 struct MetronomeTick {
@@ -602,11 +596,13 @@ struct MetronomeTick {
 };
 
 struct Graph {
+
     std::unique_ptr<Engine> engine;
     std::unique_ptr<Engine> monitorEngine;
     EnginePerformanceStateMetadata performanceStateMetadata;
     EnginePerformanceStateMetadata monitorPerformanceStateMetadata;
     std::shared_ptr<const LiveCommittedSnapshot> source;
+    std::unique_ptr<TimelineClock> clock;
     std::string branch;
     std::string revision;
     std::uint64_t branchId{};
@@ -620,8 +616,6 @@ struct Graph {
     std::uint64_t targetTimeline{};
     std::uint64_t targetLoopPass{};
     std::optional<LoopRegion> loop;
-    std::vector<TempoFrameSegment> tempoSegments;
-    std::vector<SignatureBeatSegment> signatureSegments;
     std::optional<LiveTransportSnapshot::State> stateAfterAdoption;
     bool anchorTransport{};
     bool clearsRestart{};
@@ -645,6 +639,7 @@ struct Graph {
     std::vector<float> scratchRight;
     std::vector<Stereo> auditionMix;
     std::vector<ProbeBinding> probes;
+    std::vector<MetronomeTick> metronomeTicks;
     std::vector<WetTailMonitor> liveWetTailMonitors;
 };
 
@@ -652,6 +647,7 @@ struct BuildRequest {
     std::uint64_t id{};
     std::shared_ptr<const LiveCommittedSnapshot> source;
     std::optional<LoopRegion> loop;
+    std::optional<MusicalLoopIntent> musicalLoop;
     std::optional<std::uint64_t> seekFrame;
     std::optional<LiveTransportSnapshot::State> stateAfterAdoption;
     bool forceCompile{};
@@ -827,6 +823,7 @@ struct LiveRuntime::Impl {
     std::vector<std::string> requestedProbeSources;
     std::shared_ptr<const LiveCommittedSnapshot> latestSnapshot;
     std::optional<LoopRegion> desiredLoop;
+    std::optional<MusicalLoopIntent> desiredMusicalLoop;
     std::uint64_t nextRequest{};
     std::atomic<std::uint64_t> desiredRequest{};
     std::atomic<std::uint64_t> activeRequest{};
@@ -856,6 +853,10 @@ struct LiveRuntime::Impl {
     std::atomic<std::uint64_t> publishedMonotonic{};
     std::atomic<std::uint64_t> publishedLoopPass{};
     std::atomic<std::uint64_t> transportAnchor{};
+    std::atomic<std::uint64_t> publishedLoopStart{};
+    std::atomic<std::uint64_t> publishedLoopEnd{};
+    std::atomic<std::uint8_t> publishedLoopMode{};
+    std::atomic<bool> publishedLoopEnabled{};
     std::atomic<bool> restartRequired{};
     std::atomic<std::uint64_t> restartEpoch{};
     std::atomic<std::uint64_t> transportCommandSequence{};
@@ -903,7 +904,9 @@ struct LiveRuntime::Impl {
         std::numeric_limits<std::uint32_t>::max()};
     std::atomic<std::uint64_t> keyboardGeneration{1};
     std::atomic<std::uint64_t> keyboardSourceSequence{1};
-    std::atomic<std::uint32_t> liveSampleRate{48'000};
+    std::atomic<std::uint32_t> liveSampleRate{};
+    std::atomic<std::uint32_t> requestedRuntimeSampleRate{};
+    std::atomic<std::uint32_t> pendingRuntimeSampleRate{};
     std::atomic<bool> takeStopRequested{};
 
     explicit Impl(LiveRuntime* instance) : owner(instance) {
@@ -1025,106 +1028,6 @@ struct LiveRuntime::Impl {
         }
     }
 
-    void buildMetronomeGrid(Graph& graph) {
-        const EngineScheduleView schedule = graph.engine->schedule();
-        const std::uint32_t sampleRate = graph.engine->sample_rate();
-        graph.tempoSegments.clear();
-        graph.signatureSegments.clear();
-        graph.tempoSegments.reserve(std::max<std::size_t>(schedule.tempoMap.size(), 1U));
-        if (schedule.tempoMap.empty()) {
-            graph.tempoSegments.push_back({0.0L, 0,
-                static_cast<long double>(sampleRate) * 0.5L});
-        } else {
-            long double elapsedFrames = 0.0L;
-            long double previousQuarter = schedule.tempoMap.front().at.quarterNotes();
-            double previousBpm = schedule.tempoMap.front().bpm;
-            for (std::size_t i = 0; i < schedule.tempoMap.size(); ++i) {
-                const TempoPoint& point = schedule.tempoMap[i];
-                const long double quarter = point.at.quarterNotes();
-                if (i != 0)
-                    elapsedFrames += (quarter - previousQuarter) * 60.0L *
-                        static_cast<long double>(sampleRate) /
-                        static_cast<long double>(previousBpm);
-                const long double bounded = std::clamp(
-                    elapsedFrames, 0.0L,
-                    static_cast<long double>(std::numeric_limits<std::uint64_t>::max()));
-                graph.tempoSegments.push_back({quarter,
-                    static_cast<std::uint64_t>(std::llround(bounded)),
-                    60.0L * static_cast<long double>(sampleRate) /
-                        static_cast<long double>(point.bpm)});
-                previousQuarter = quarter;
-                previousBpm = point.bpm;
-            }
-        }
-        graph.signatureSegments.reserve(std::max<std::size_t>(schedule.timeSignatures.size(), 1U));
-        if (schedule.timeSignatures.empty()) {
-            graph.signatureSegments.push_back({0.0L, 4, 4});
-        } else {
-            for (const TimeSignaturePoint& point : schedule.timeSignatures)
-                graph.signatureSegments.push_back({point.at.quarterNotes(),
-                                                    point.numerator, point.denominator});
-        }
-    }
-
-    [[nodiscard]] static long double quarterAtFrame(const Graph& graph,
-                                                     std::uint64_t frame) noexcept {
-        if (graph.tempoSegments.empty()) return static_cast<long double>(frame) / 24'000.0L;
-        const TempoFrameSegment* segment = &graph.tempoSegments.front();
-        for (const TempoFrameSegment& candidate : graph.tempoSegments) {
-            if (candidate.startFrame > frame) break;
-            segment = &candidate;
-        }
-        if (segment->framesPerQuarter <= 0.0L) return segment->startQuarter;
-        return segment->startQuarter +
-            (static_cast<long double>(frame) - segment->startFrame) /
-                segment->framesPerQuarter;
-    }
-
-    [[nodiscard]] static std::uint64_t frameAtQuarter(const Graph& graph,
-                                                       long double quarter) noexcept {
-        if (graph.tempoSegments.empty()) return 0;
-        const TempoFrameSegment* segment = &graph.tempoSegments.front();
-        for (const TempoFrameSegment& candidate : graph.tempoSegments) {
-            if (candidate.startQuarter > quarter) break;
-            segment = &candidate;
-        }
-        const long double exact = static_cast<long double>(segment->startFrame) +
-            (quarter - segment->startQuarter) * segment->framesPerQuarter;
-        if (exact <= 0.0L) return 0;
-        if (exact >= static_cast<long double>(std::numeric_limits<std::uint64_t>::max()))
-            return std::numeric_limits<std::uint64_t>::max();
-        return static_cast<std::uint64_t>(std::llround(exact));
-    }
-
-    [[nodiscard]] static std::uint64_t nextMetronomeBeat(const Graph& graph,
-                                                          std::uint64_t frame,
-                                                          bool& accent) noexcept {
-        const long double quarter = quarterAtFrame(graph, frame);
-        const SignatureBeatSegment* signature =
-            graph.signatureSegments.empty() ? nullptr : &graph.signatureSegments.front();
-        for (const SignatureBeatSegment& candidate : graph.signatureSegments) {
-            if (candidate.startQuarter > quarter) break;
-            signature = &candidate;
-        }
-        const std::uint16_t denominator = signature == nullptr || signature->denominator == 0
-            ? 4 : signature->denominator;
-        const std::uint16_t numerator = signature == nullptr || signature->numerator == 0
-            ? 4 : signature->numerator;
-        const long double signatureStart = signature == nullptr ? 0.0L : signature->startQuarter;
-        const long double beatQuarter = 4.0L / denominator;
-        long double beatIndex = std::floor(std::max(0.0L, (quarter - signatureStart) / beatQuarter) +
-                                           1.0e-15L);
-        long double beatAt = signatureStart + beatIndex * beatQuarter;
-        std::uint64_t beatFrame = frameAtQuarter(graph, beatAt);
-        if (beatFrame < frame) {
-            beatIndex += 1.0L;
-            beatAt = signatureStart + beatIndex * beatQuarter;
-            beatFrame = frameAtQuarter(graph, beatAt);
-        }
-        const std::uint64_t beatNumber = static_cast<std::uint64_t>(beatIndex);
-        accent = beatNumber % numerator == 0;
-        return beatFrame;
-    }
 
     [[nodiscard]] TapRecord* findTapRecord(std::string_view nodeId, std::uint32_t maxFrames,
                                            bool create) noexcept {
@@ -1162,6 +1065,14 @@ struct LiveRuntime::Impl {
             result.monotonicFrame = publishedMonotonic.load(std::memory_order_relaxed);
             result.loopPass = publishedLoopPass.load(std::memory_order_relaxed);
             result.sampleRate = activeGraphSampleRate.load(std::memory_order_relaxed);
+            if (publishedLoopEnabled.load(std::memory_order_relaxed)) {
+                result.loop = LoopRegion{
+                    publishedLoopStart.load(std::memory_order_relaxed),
+                    publishedLoopEnd.load(std::memory_order_relaxed),
+                    static_cast<LoopMode>(publishedLoopMode.load(std::memory_order_relaxed))};
+            } else {
+                result.loop.reset();
+            }
             result.transportGeneration = transportGeneration.load(std::memory_order_relaxed);
             result.seekPending = pendingSeekRequest.load(std::memory_order_relaxed) != 0;
             result.graphPending = compiling.load(std::memory_order_relaxed) ||
@@ -1169,10 +1080,6 @@ struct LiveRuntime::Impl {
                     activeRequest.load(std::memory_order_relaxed);
             const std::uint64_t after = transportSequence.load(std::memory_order_acquire);
             if (before == after) break;
-        }
-        {
-            std::lock_guard lock(workerMutex);
-            result.loop = desiredLoop;
         }
         return result;
     }
@@ -1195,8 +1102,9 @@ struct LiveRuntime::Impl {
         const std::uint64_t requestTransportSequence =
             transportCommandSequence.load(std::memory_order_acquire);
         const std::uint64_t requestRestartEpoch = restartEpoch.load(std::memory_order_acquire);
-        BuildRequest request{id, latestSnapshot, desiredLoop, seekFrame, afterState, forceCompile,
-                             requestTransportSequence, requestRestartEpoch, requestedProbeSources};
+        BuildRequest request{id, latestSnapshot, desiredLoop, desiredMusicalLoop, seekFrame,
+                             afterState, forceCompile, requestTransportSequence,
+                             requestRestartEpoch, requestedProbeSources};
         queuedBuild = std::move(request);
         if (TapCaptureState* capture = activeTapCapture.load(std::memory_order_acquire);
             capture != nullptr &&
@@ -1262,6 +1170,10 @@ struct LiveRuntime::Impl {
 
     [[nodiscard]] bool publish(LiveCommittedSnapshot snapshot) {
         if (!snapshot.project || snapshot.branch.empty() || snapshot.revision.empty()) return false;
+        const std::uint32_t outputRate = liveSampleRate.load(std::memory_order_acquire);
+        snapshot.compileOptions.engine.sampleRate =
+            outputRate != 0 ? static_cast<double>(outputRate)
+                            : static_cast<double>(snapshot.project->sampleRate);
         snapshot.compileOptions.engine.performanceEventCapacity = std::max(
             snapshot.compileOptions.engine.performanceEventCapacity,
             static_cast<std::uint32_t>(kMidiCriticalCapacity));
@@ -1569,6 +1481,27 @@ struct LiveRuntime::Impl {
 
 
 
+    void queuePendingRuntimeRateLocked() noexcept {
+        const std::uint32_t rate =
+            pendingRuntimeSampleRate.exchange(0, std::memory_order_acq_rel);
+        if (rate == 0 || !latestSnapshot) return;
+        if (latestSnapshot->compileOptions.engine.sampleRate == static_cast<double>(rate))
+            return;
+        try {
+            LiveCommittedSnapshot updated = *latestSnapshot;
+            updated.compileOptions.engine.sampleRate = static_cast<double>(rate);
+            latestSnapshot =
+                std::make_shared<const LiveCommittedSnapshot>(std::move(updated));
+            (void)queueBuildLocked(std::nullopt, std::nullopt, true);
+        } catch (...) {
+            try {
+                std::lock_guard statusLock(statusMutex);
+                lastError = "could not queue live output sample-rate graph";
+            } catch (...) {
+            }
+        }
+    }
+
     void workerLoop() noexcept {
         for (;;) {
             BuildRequest request;
@@ -1577,8 +1510,11 @@ struct LiveRuntime::Impl {
                 std::unique_lock lock(workerMutex);
                 workerWake.wait_for(lock, std::chrono::milliseconds(5), [this] {
                     return workerExit || queuedBuild.has_value() ||
+                        pendingRuntimeSampleRate.load(std::memory_order_acquire) != 0 ||
                         reprepareDeferredGraph.load(std::memory_order_acquire);
                 });
+                if (workerExit) break;
+                queuePendingRuntimeRateLocked();
                 if (workerExit) break;
                 const bool refreshRequested =
                     reprepareDeferredGraph.exchange(false, std::memory_order_acq_rel);
@@ -1928,9 +1864,20 @@ struct LiveRuntime::Impl {
         graph->scratchLeft.resize(maxFrames);
         graph->scratchRight.resize(maxFrames);
         graph->auditionMix.resize(maxFrames);
+        graph->metronomeTicks.resize(maxFrames);
         try {
+            graph->clock = std::make_unique<TimelineClock>(
+                *graph->source->project, graph->engine->sample_rate());
             graph->loop = request.loop;
-            buildMetronomeGrid(*graph);
+            if (request.musicalLoop) {
+                const std::uint64_t loopStart = graph->clock->frame_at(request.musicalLoop->start);
+                const std::uint64_t loopEnd = graph->clock->frame_at(request.musicalLoop->end);
+                if (loopEnd <= loopStart) {
+                    reportCompileFailure(request.id, "musical loop is empty at the compiled sample rate");
+                    return;
+                }
+                graph->loop = LoopRegion{loopStart, loopEnd, request.musicalLoop->mode};
+            }
             graph->probes.reserve(request.probeSources.size());
             for (const std::string& sourceId : request.probeSources) {
                 if (!graph->engine->probe_supported(sourceId) ||
@@ -2058,11 +2005,28 @@ struct LiveRuntime::Impl {
             return;
         }
 
-        if (request.loop && !graph->engine->set_loop(*request.loop)) {
+        if (graph->loop && !graph->engine->set_loop(*graph->loop)) {
             reportCompileFailure(request.id, "could not prepare loop pre-roll checkpoint");
             return;
         }
         const LiveTransportSnapshot origin = transportSnapshot();
+        const std::uint32_t outputRate = graph->engine->sample_rate();
+        const auto rebaseFrame = [sourceRate = origin.sampleRate, outputRate](
+                                     std::uint64_t frame) noexcept {
+            if (sourceRate == 0 || sourceRate == outputRate)
+                return std::optional<std::uint64_t>{frame};
+            return TimelineClock::scale_frame(frame, sourceRate, outputRate);
+        };
+        const auto rebasedOrigin = rebaseFrame(origin.timelineFrame);
+        const auto rebasedAnchor = rebaseFrame(
+            transportAnchor.load(std::memory_order_acquire));
+        const auto rebasedSeek = request.seekFrame
+            ? rebaseFrame(*request.seekFrame) : std::optional<std::uint64_t>{};
+        if (!rebasedOrigin || !rebasedAnchor ||
+            (request.seekFrame && !rebasedSeek)) {
+            reportCompileFailure(request.id, "live transport frame overflow during sample-rate change");
+            return;
+        }
         const bool playingAtOrigin = origin.state == LiveTransportSnapshot::State::playing;
         bool anchorTransport = request.seekFrame.has_value();
         bool clearsRestart = request.seekFrame.has_value();
@@ -2072,19 +2036,19 @@ struct LiveRuntime::Impl {
         const std::uint64_t minimumLead = std::max<std::uint64_t>(maxFrames, quantum);
         const std::uint64_t lead =
             (minimumLead / quantum + (minimumLead % quantum != 0 ? 1U : 0U)) * quantum;
-        std::uint64_t target = origin.timelineFrame;
+        std::uint64_t target = *rebasedOrigin;
         std::uint64_t targetLoopPass = origin.loopPass;
         if (request.seekFrame) {
-            target = *request.seekFrame;
+            target = *rebasedSeek;
             targetLoopPass = 0;
         } else if (restartFromStop) {
-            target = request.loop ? request.loop->startFrame : transportAnchor.load(std::memory_order_acquire);
+            target = graph->loop ? graph->loop->startFrame : *rebasedAnchor;
             targetLoopPass = 0;
             anchorTransport = true;
             clearsRestart = true;
         } else if (playingAtOrigin) {
-            target = advancedTimeline(origin.timelineFrame, lead, request.loop);
-            targetLoopPass += loopWrapCount(origin.timelineFrame, lead, request.loop);
+            target = advancedTimeline(*rebasedOrigin, lead, graph->loop);
+            targetLoopPass += loopWrapCount(*rebasedOrigin, lead, graph->loop);
         }
         std::uint64_t adoptAt = origin.monotonicFrame + (playingAtOrigin ? lead : 1U);
         if (!graph->engine->seek(target)) {
@@ -2099,11 +2063,16 @@ struct LiveRuntime::Impl {
                 if (request.id != desiredRequest.load(std::memory_order_acquire)) return;
                 const LiveTransportSnapshot now = transportSnapshot();
                 if (now.state != LiveTransportSnapshot::State::playing) {
+                    const auto rebasedNow = rebaseFrame(now.timelineFrame);
+                    if (!rebasedNow) {
+                        reportCompileFailure(request.id,
+                            "paused transport frame overflow during sample-rate change");
+                        return;
+                    }
                     const bool restartNow = restartRequired.load(std::memory_order_acquire);
                     const std::uint64_t pausedTarget = restartNow
-                        ? (request.loop ? request.loop->startFrame
-                                        : transportAnchor.load(std::memory_order_acquire))
-                        : now.timelineFrame;
+                        ? (graph->loop ? graph->loop->startFrame : *rebasedAnchor)
+                        : *rebasedNow;
                     if (!graph->engine->seek(pausedTarget)) {
                         reportCompileFailure(request.id, "live graph paused-state pre-roll failed");
                         return;
@@ -2124,7 +2093,7 @@ struct LiveRuntime::Impl {
                 if (representedGlobal >= desiredGlobal) {
                     target = graph->engine->frame_position();
                     targetLoopPass = origin.loopPass + loopWrapCount(
-                        origin.timelineFrame, representedGlobal - origin.monotonicFrame, request.loop);
+                        *rebasedOrigin, representedGlobal - origin.monotonicFrame, graph->loop);
                     adoptAt = representedGlobal;
                     prepared = true;
                     break;
@@ -2144,7 +2113,7 @@ struct LiveRuntime::Impl {
                 target = graph->engine->frame_position();
                 adoptAt = representedOrigin + graph->engine->monotonic_frame_position();
                 targetLoopPass = origin.loopPass + loopWrapCount(
-                    origin.timelineFrame, adoptAt - origin.monotonicFrame, request.loop);
+                    *rebasedOrigin, adoptAt - origin.monotonicFrame, graph->loop);
             }
             if (!prepared) {
                 const LiveTransportSnapshot now = transportSnapshot();
@@ -2153,7 +2122,7 @@ struct LiveRuntime::Impl {
                     target = graph->engine->frame_position();
                     adoptAt = representedOrigin + graph->engine->monotonic_frame_position();
                     targetLoopPass = origin.loopPass + loopWrapCount(
-                        origin.timelineFrame, adoptAt - origin.monotonicFrame, request.loop);
+                        *rebasedOrigin, adoptAt - origin.monotonicFrame, graph->loop);
                 } else {
                     reportCompileFailure(request.id, "live graph could not catch the active timeline");
                     return;
@@ -2938,12 +2907,31 @@ struct LiveRuntime::Impl {
         activeBranchId.store(activeGraph->branchId, std::memory_order_release);
         activeTopologyHash.store(activeGraph->topologyHash, std::memory_order_release);
         activeGraphSampleRate.store(activeGraph->engine->sample_rate(), std::memory_order_release);
+        if (activeGraph->loop) {
+            publishedLoopStart.store(activeGraph->loop->startFrame, std::memory_order_relaxed);
+            publishedLoopEnd.store(activeGraph->loop->endFrame, std::memory_order_relaxed);
+            publishedLoopMode.store(static_cast<std::uint8_t>(activeGraph->loop->mode),
+                                     std::memory_order_relaxed);
+            publishedLoopEnabled.store(true, std::memory_order_relaxed);
+        } else {
+            publishedLoopEnabled.store(false, std::memory_order_relaxed);
+            publishedLoopStart.store(0, std::memory_order_relaxed);
+            publishedLoopEnd.store(0, std::memory_order_relaxed);
+            publishedLoopMode.store(0, std::memory_order_relaxed);
+        }
         transportGeneration.fetch_add(1, std::memory_order_relaxed);
         publishedTimeline.store(activeGraph->engine->frame_position(), std::memory_order_relaxed);
         if (activeGraph->anchorTransport) {
             transportAnchor.store(activeGraph->targetTimeline, std::memory_order_release);
             loopPass = activeGraph->targetLoopPass;
             publishedLoopPass.store(loopPass, std::memory_order_relaxed);
+        } else if (previous != nullptr &&
+                   previous->engine->sample_rate() != activeGraph->engine->sample_rate()) {
+            const auto rebasedAnchor = TimelineClock::scale_frame(
+                transportAnchor.load(std::memory_order_acquire),
+                previous->engine->sample_rate(), activeGraph->engine->sample_rate());
+            if (rebasedAnchor)
+                transportAnchor.store(*rebasedAnchor, std::memory_order_release);
         }
         if (activeGraph->clearsRestart &&
             activeGraph->restartEpochAtBuild == restartEpoch.load(std::memory_order_acquire))
@@ -3047,26 +3035,40 @@ struct LiveRuntime::Impl {
 
     [[nodiscard]] std::size_t buildMetronomeTicks(
         const Graph& graph, std::uint64_t timelineStart, std::uint32_t frames,
-        std::optional<LoopRegion> loop, std::array<MetronomeTick, 128>& ticks) const noexcept {
-        bool accent = false;
-        std::uint64_t nextBeat = nextMetronomeBeat(graph, timelineStart, accent);
-        std::uint64_t previousTimeline = timelineStart;
+        std::optional<LoopRegion> loop, std::span<MetronomeTick> ticks) const noexcept {
+        if (graph.clock == nullptr) return 0;
         std::size_t count = 0;
-        for (std::uint32_t offset = 0; offset < frames; ++offset) {
-            const std::uint64_t timeline =
-                advancedTimeline(timelineStart, offset, loop);
-            if (offset != 0 && timeline < previousTimeline)
-                nextBeat = nextMetronomeBeat(graph, timeline, accent);
-            if (timeline == nextBeat && count < ticks.size()) {
-                ticks[count++] = {offset, accent};
-                if (timeline != std::numeric_limits<std::uint64_t>::max())
-                    nextBeat = nextMetronomeBeat(graph, timeline + 1U, accent);
+        std::uint32_t offset = 0;
+        while (offset < frames && count < ticks.size()) {
+            const std::uint64_t timeline = advancedTimeline(timelineStart, offset, loop);
+            std::uint32_t segmentFrames = frames - offset;
+            if (loop && loop->endFrame > loop->startFrame) {
+                const std::uint64_t segmentRemaining = timeline < loop->startFrame
+                    ? loop->startFrame - timeline
+                    : loop->endFrame - timeline;
+                segmentFrames = static_cast<std::uint32_t>(
+                    std::min<std::uint64_t>(segmentFrames, segmentRemaining));
             }
-            previousTimeline = timeline;
+            if (segmentFrames == 0) {
+                ++offset;
+                continue;
+            }
+            const std::uint64_t segmentEnd =
+                timeline > std::numeric_limits<std::uint64_t>::max() - segmentFrames
+                    ? std::numeric_limits<std::uint64_t>::max()
+                    : timeline + segmentFrames;
+            auto beat = graph.clock->next_beat(timeline);
+            while (beat && beat->frame < segmentEnd && count < ticks.size()) {
+                ticks[count++] = {
+                    static_cast<std::uint32_t>(offset + beat->frame - timeline),
+                    beat->accent};
+                if (beat->frame == std::numeric_limits<std::uint64_t>::max()) break;
+                beat = graph.clock->next_beat(beat->frame + 1U);
+            }
+            offset += segmentFrames;
         }
         return count;
     }
-
     void mixMetronome(float* left, float* right, std::uint32_t frames,
                       std::span<const MetronomeTick> ticks,
                       std::uint32_t sampleRate) noexcept {
@@ -3095,12 +3097,16 @@ struct LiveRuntime::Impl {
 
     [[nodiscard]] bool process(float* left, float* right, std::uint32_t frames,
                                std::uint32_t sampleRate) noexcept {
-        if (left == nullptr || right == nullptr) return false;
+        if (left == nullptr || right == nullptr || sampleRate == 0) return false;
         std::fill_n(left, frames, 0.0F);
         std::fill_n(right, frames, 0.0F);
+        liveSampleRate.store(sampleRate, std::memory_order_release);
+        if (requestedRuntimeSampleRate.exchange(sampleRate, std::memory_order_acq_rel) !=
+            sampleRate) {
+            pendingRuntimeSampleRate.store(sampleRate, std::memory_order_release);
+        }
         if (frames == 0) return true;
         const std::size_t currentMeterCount = meterCount.load(std::memory_order_acquire);
-        liveSampleRate.store(sampleRate, std::memory_order_release);
         const std::uint64_t blockStart = publishedMonotonic.load(std::memory_order_acquire);
         const std::uint64_t blockEnd = blockStart + frames;
         transportSequence.fetch_add(1, std::memory_order_acq_rel);
@@ -3211,7 +3217,6 @@ struct LiveRuntime::Impl {
         collectQueuedEvents(blockStart);
         bool rendered = true;
         bool blockHadAudioRender = false;
-        std::array<MetronomeTick, 128> metronomeTicks{};
         std::size_t metronomeTickCount = 0;
         std::size_t midiCursor = 0;
         if (validGraph) {
@@ -3331,9 +3336,10 @@ struct LiveRuntime::Impl {
             metronomeRemaining = 0;
         } else if (rendered && validGraph) {
             metronomeTickCount = buildMetronomeTicks(
-                *activeGraph, timelineStart, frames, loop, metronomeTicks);
+                *activeGraph, timelineStart, frames, loop, activeGraph->metronomeTicks);
             mixMetronome(left, right, frames,
-                std::span<const MetronomeTick>(metronomeTicks.data(), metronomeTickCount),
+                std::span<const MetronomeTick>(
+                    activeGraph->metronomeTicks.data(), metronomeTickCount),
                 sampleRate);
         }
         const bool auditionProcessed = rendered &&
@@ -3599,7 +3605,8 @@ struct LiveRuntime::Impl {
             event.sourceFrame = frame;
             event.sourceSequence = keyboardSourceSequence.fetch_add(1, std::memory_order_relaxed);
             event.frameOffset = 0;
-            event.sourceSampleRate = liveSampleRate.load(std::memory_order_acquire);
+            const std::uint32_t outputRate = liveSampleRate.load(std::memory_order_acquire);
+            event.sourceSampleRate = outputRate != 0 ? outputRate : snapshot->project->sampleRate;
             event.sourceClockId = std::numeric_limits<std::uint32_t>::max();
             event.sourceSlot = liveKeyboardSourceSlot;
             event.kind = pressed ? MidiInputKind::noteOn : MidiInputKind::noteOff;
@@ -6040,17 +6047,64 @@ bool LiveRuntime::seek(std::uint64_t timelineFrame) noexcept {
     return impl_->scheduleSeek(timelineFrame, std::nullopt);
 }
 bool LiveRuntime::set_loop(LoopRegion loop) noexcept {
-    if (loop.endFrame <= loop.startFrame ||
+    if (loop.endFrame <= loop.startFrame || loop.mode > LoopMode::carryEffectTails ||
         impl_->requestedTakeId.load(std::memory_order_acquire) != 0) return false;
     std::lock_guard lock(impl_->workerMutex);
+    if (!impl_->latestSnapshot) return false;
+    const auto oldLoop = impl_->desiredLoop;
+    const auto oldMusicalLoop = impl_->desiredMusicalLoop;
     impl_->desiredLoop = loop;
-    return impl_->queueBuildLocked(std::nullopt, std::nullopt, true);
+    impl_->desiredMusicalLoop.reset();
+    try {
+        if (impl_->queueBuildLocked(std::nullopt, std::nullopt, true)) return true;
+    } catch (...) {
+    }
+    impl_->desiredLoop = oldLoop;
+    impl_->desiredMusicalLoop = oldMusicalLoop;
+    return false;
+}
+bool LiveRuntime::set_musical_loop(const MusicalTime& start, const MusicalTime& end,
+                                   LoopMode mode) noexcept {
+    if (mode > LoopMode::carryEffectTails ||
+        impl_->requestedTakeId.load(std::memory_order_acquire) != 0) return false;
+    std::lock_guard lock(impl_->workerMutex);
+    if (!impl_->latestSnapshot) return false;
+    try {
+        std::uint32_t rate = impl_->liveSampleRate.load(std::memory_order_acquire);
+        if (rate == 0) rate = impl_->latestSnapshot->project->sampleRate;
+        TimelineClock clock(*impl_->latestSnapshot->project, rate);
+        const std::uint64_t loopStart = clock.frame_at(start);
+        const std::uint64_t loopEnd = clock.frame_at(end);
+        if (loopEnd <= loopStart) return false;
+        const auto oldLoop = impl_->desiredLoop;
+        const auto oldMusicalLoop = impl_->desiredMusicalLoop;
+        impl_->desiredLoop = LoopRegion{loopStart, loopEnd, mode};
+        impl_->desiredMusicalLoop = MusicalLoopIntent{start, end, mode};
+        try {
+            if (impl_->queueBuildLocked(std::nullopt, std::nullopt, true)) return true;
+        } catch (...) {
+        }
+        impl_->desiredLoop = oldLoop;
+        impl_->desiredMusicalLoop = oldMusicalLoop;
+    } catch (...) {
+    }
+    return false;
 }
 bool LiveRuntime::clear_loop() noexcept {
     if (impl_->requestedTakeId.load(std::memory_order_acquire) != 0) return false;
     std::lock_guard lock(impl_->workerMutex);
+    if (!impl_->latestSnapshot) return false;
+    const auto oldLoop = impl_->desiredLoop;
+    const auto oldMusicalLoop = impl_->desiredMusicalLoop;
     impl_->desiredLoop.reset();
-    return impl_->queueBuildLocked(std::nullopt, std::nullopt, true);
+    impl_->desiredMusicalLoop.reset();
+    try {
+        if (impl_->queueBuildLocked(std::nullopt, std::nullopt, true)) return true;
+    } catch (...) {
+    }
+    impl_->desiredLoop = oldLoop;
+    impl_->desiredMusicalLoop = oldMusicalLoop;
+    return false;
 }
 
 bool LiveRuntime::start_pipewire(PipeWireConfig config) {

@@ -14,7 +14,9 @@
 
 namespace divisi {
 
-enum class MidiTakeEventKind : std::uint8_t { noteOn, noteOff, sustain, allNotesOff };
+enum class MidiTakeEventKind : std::uint8_t {
+    noteOn, noteOff, sustain, allNotesOff, controlChange, pitchBend
+};
 
 /// A control-side copy of Live's POD event. `monotonicFrame` is the absolute
 /// output-frame clock (never the wrapping transport frame); timeline frame/pass
@@ -30,7 +32,22 @@ struct MidiTakeEvent {
     std::uint64_t monotonicFrame{};
     std::uint64_t timelineFrame{};
     std::uint64_t loopPass{};
+    std::uint8_t controller{}; // MIDI CC number; pitch bend uses zero
+    std::uint16_t value{};     // 7-bit CC value or unsigned 14-bit pitch bend
 };
+
+/// Typed channel control retained with its original source timing.
+struct TakeMidiControl {
+    std::string id;
+    MusicalTime at{};
+    MidiControlKind kind{MidiControlKind::controlChange};
+    std::uint8_t channel{};
+    std::uint8_t controller{};
+    std::uint16_t value{};
+    std::uint64_t sourceFrame{};
+    std::uint64_t loopPass{};
+};
+
 
 /// Exact stop boundary produced by Live. Ordinary capture events are drained
 /// with `monotonicFrame < boundary.monotonicFrame`; intervals end at the boundary.
@@ -93,6 +110,7 @@ struct TakePlan {
     std::uint64_t unmatchedNoteOffs{};
     std::uint64_t closedAtStop{};
     std::vector<TakeNote> notes;
+    std::vector<TakeMidiControl> midiControls;
     nlohmann::json operations;
 
     [[nodiscard]] bool commitEligible(bool acceptIncomplete = false) const noexcept;

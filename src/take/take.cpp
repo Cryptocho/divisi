@@ -99,6 +99,7 @@ private:
     for (const auto& pattern : project.patterns) {
         if (pattern.id == id) return true;
         for (const auto& note : pattern.notes) if (note.id == id) return true;
+        for (const auto& control : pattern.midiControls) if (control.id == id) return true;
     }
     for (const auto& item : project.clips) if (item.id == id) return true;
     for (const auto& item : project.automation) if (item.id == id) return true;
@@ -142,6 +143,8 @@ struct ClosedNote {
     case MidiTakeEventKind::noteOff:
     case MidiTakeEventKind::sustain:
     case MidiTakeEventKind::allNotesOff:
+    case MidiTakeEventKind::controlChange:
+    case MidiTakeEventKind::pitchBend:
         return true;
     }
     return false;
@@ -256,9 +259,23 @@ MidiTakeRecorder& MidiTakeRecorder::operator=(MidiTakeRecorder&&) noexcept = def
 
 bool MidiTakeRecorder::record(const MidiTakeEvent& event) {
     if (!impl_ || impl_->finalPlan) return false;
-    const bool valid = eventKindValid(event.kind) && event.channel <= 15 &&
-                       event.pitch <= 127 && event.velocity <= 127 &&
-                       event.monotonicFrame >= impl_->start.monotonicStartFrame;
+    const bool basicValid = eventKindValid(event.kind) && event.channel <= 15 &&
+                            event.monotonicFrame >= impl_->start.monotonicStartFrame;
+    const bool payloadValid = [&] {
+        switch (event.kind) {
+        case MidiTakeEventKind::controlChange:
+            return event.controller <= 127 && event.value <= 127;
+        case MidiTakeEventKind::pitchBend:
+            return event.controller == 0 && event.value <= 16383;
+        case MidiTakeEventKind::noteOn:
+        case MidiTakeEventKind::noteOff:
+        case MidiTakeEventKind::sustain:
+        case MidiTakeEventKind::allNotesOff:
+            return event.pitch <= 127 && event.velocity <= 127;
+        }
+        return false;
+    }();
+    const bool valid = basicValid && payloadValid;
     if (!valid) {
         impl_->rejectedEvents = saturatingAdd(impl_->rejectedEvents, 1);
         return false;
@@ -336,6 +353,8 @@ TakePlan MidiTakeRecorder::finish(MidiTakeBoundary stop) {
                 return left.event.sequence < right.event.sequence;
             return left.arrival < right.arrival;
         });
+        std::vector<MidiTakeEvent> controlEvents;
+        controlEvents.reserve(events.size());
 
         std::vector<OpenNote> open;
         std::vector<ClosedNote> closed;
@@ -416,6 +435,10 @@ TakePlan MidiTakeRecorder::finish(MidiTakeBoundary stop) {
                         closeOne(note, position, event.monotonicFrame);
                 }
                 sustain[event.channel] = false;
+                break;
+            case MidiTakeEventKind::controlChange:
+            case MidiTakeEventKind::pitchBend:
+                controlEvents.push_back(event);
                 break;
             }
         }
@@ -506,7 +529,43 @@ TakePlan MidiTakeRecorder::finish(MidiTakeBoundary stop) {
             }
         }
 
-        if (plan.notes.empty()) {
+        const long double loopStartBeat = state.start.loop
+            ? state.tempo.beatAtFrame(state.start.loop->startFrame) : 0.0L;
+        const std::uint64_t loopLength = state.start.loop
+            ? state.start.loop->endFrame - state.start.loop->startFrame : 0;
+        for (const MidiTakeEvent& event : controlEvents) {
+            const Position position = state.normalize({event.timelineFrame, event.loopPass});
+            long double beat{};
+            std::uint64_t pass = 0;
+            if (state.start.loop) {
+                const std::uint64_t coordinate = state.loopCoordinate(position);
+                if (coordinate < startCoordinate)
+                    return fail("loop control position precedes the frozen take start");
+                const std::uint64_t passDelta = coordinate / loopLength;
+                if (passDelta > std::numeric_limits<std::uint64_t>::max() -
+                                    state.start.loopPassStart)
+                    return fail("loop pass counter overflow while folding MIDI controls");
+                pass = state.start.loopPassStart + passDelta;
+                beat = state.tempo.beatAtFrame(position.timelineFrame) - loopStartBeat;
+            } else {
+                beat = state.tempo.beatAtFrame(position.timelineFrame) - clipStartBeat;
+            }
+            TakeMidiControl control;
+            control.at = rationalBeat(beat);
+            control.kind = event.kind == MidiTakeEventKind::controlChange
+                ? MidiControlKind::controlChange : MidiControlKind::pitchBend;
+            control.channel = event.channel;
+            control.controller = event.controller;
+            control.value = event.value;
+            control.sourceFrame = event.monotonicFrame;
+            control.loopPass = pass;
+            plan.midiControls.push_back(std::move(control));
+        }
+        std::stable_sort(plan.midiControls.begin(), plan.midiControls.end(),
+            [](const TakeMidiControl& left, const TakeMidiControl& right) {
+                return left.at < right.at;
+            });
+        if (plan.notes.empty() && plan.midiControls.empty()) {
             plan.state = plan.overflowed || plan.rejectedEvents != 0
                 ? TakePlanState::incomplete : TakePlanState::empty;
             plan.error = plan.state == TakePlanState::empty
@@ -531,10 +590,19 @@ TakePlan MidiTakeRecorder::finish(MidiTakeBoundary stop) {
                 }
             }
             if (!needSuffix) {
+                for (std::size_t i = 0; i < plan.midiControls.size(); ++i) {
+                    const std::string controlId = patternId + ".control." + std::to_string(i + 1);
+                    if (idExists(state.start.project, controlId)) { needSuffix = true; break; }
+                }
+            }
+            if (!needSuffix) {
                 plan.patternId = patternId;
                 plan.clipId = clipId;
                 for (std::size_t i = 0; i < plan.notes.size(); ++i)
                     plan.notes[i].id = patternId + ".note." + std::to_string(i + 1);
+                for (std::size_t i = 0; i < plan.midiControls.size(); ++i)
+                    plan.midiControls[i].id =
+                        patternId + ".control." + std::to_string(i + 1);
                 break;
             }
             if (suffix == std::numeric_limits<std::uint64_t>::max())
@@ -543,9 +611,20 @@ TakePlan MidiTakeRecorder::finish(MidiTakeBoundary stop) {
 
         const MusicalTime patternDuration = state.start.loop
             ? rationalBeat(clipLengthBeat) : clipLength;
-        plan.operations.push_back({{"op", "pattern.create"},
-            {"pattern", {{"id", plan.patternId}, {"name", "MIDI Take " + state.start.takeId},
-                          {"loop_duration", timeJson(patternDuration)}}}});
+        Json pattern{{"id", plan.patternId},
+                     {"name", "MIDI Take " + state.start.takeId},
+                     {"loop_duration", timeJson(patternDuration)}};
+        if (!plan.midiControls.empty()) {
+            Json controls = Json::array();
+            for (const auto& control : plan.midiControls) {
+                controls.push_back({{"id", control.id}, {"at", timeJson(control.at)},
+                    {"kind", control.kind == MidiControlKind::controlChange ? "cc" : "pitch_bend"},
+                    {"channel", control.channel}, {"controller", control.controller},
+                    {"value", control.value}});
+            }
+            pattern["midi_controls"] = std::move(controls);
+        }
+        plan.operations.push_back({{"op", "pattern.create"}, {"pattern", std::move(pattern)}});
         for (const auto& note : plan.notes) {
             plan.operations.push_back({{"op", "note.create"},
                 {"pattern_id", plan.patternId}, {"scope", "shared"},

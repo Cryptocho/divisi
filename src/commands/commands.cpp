@@ -174,7 +174,7 @@ void materializeAutomationParameter(Device& device, const ParamSpec& spec) {
     device.parameters.try_emplace(spec.key, initialValue);
 }
 
-bool hasId(const Project& p, std::string_view id) {
+bool hasId(const Project& p, std::string_view id, const Pattern* replacingControls = nullptr) {
     if (p.id == id) return true;
     for (const auto& x : p.outputs) if (x.id == id) return true;
     for (const auto& x : p.tracks) {
@@ -188,6 +188,7 @@ bool hasId(const Project& p, std::string_view id) {
     for (const auto& x : p.patterns) {
         if (x.id == id) return true;
         for (const auto& note : x.notes) if (note.id == id) return true;
+        if (&x != replacingControls) for (const auto& control : x.midiControls) if (control.id == id) return true;
     }
     for (const auto& x : p.clips) if (x.id == id) return true;
     for (const auto& x : p.automation) if (x.id == id) return true;
@@ -203,10 +204,11 @@ std::string newId(const Project& p, std::string base) {
     }
     fail("id", "id_exhausted", "could not allocate a stable ID");
 }
-void requireFreshId(const Project& p, const std::string& id, std::string_view path) {
+void requireFreshId(const Project& p, const std::string& id, std::string_view path,
+                    const Pattern* replacingControls = nullptr) {
     if (id.empty() || id.find('/') != std::string::npos)
         fail(std::string(path), "invalid_id", "IDs must be non-empty and slash-free");
-    if (hasId(p, id)) fail(std::string(path), "duplicate_id", "ID already exists: " + id);
+    if (hasId(p, id, replacingControls)) fail(std::string(path), "duplicate_id", "ID already exists: " + id);
 }
 Track& track(Project& p, const Json& op, std::string_view path = "track_id") {
     const auto id = text(op, {"track_id", "trackId", "id"}, path);
@@ -622,6 +624,65 @@ std::string copyScopeOf(const Json& op) {
     if (scope == "shared") return scope;
     fail("scope", "invalid_scope", "scope must be shared or independent/this_copy");
 }
+MidiControlPoint makeMidiControl(const Project& p, const Json& src, std::string_view path,
+                                 const Pattern* replacingControls = nullptr) {
+    if (!src.is_object()) fail(std::string(path), "invalid_type", "MIDI control must be an object");
+    MidiControlPoint point;
+    point.id = text(src, {"id"}, std::string(path) + ".id");
+    requireFreshId(p, point.id, std::string(path) + ".id", replacingControls);
+    point.at = requiredTime(src, {"at"}, std::string(path) + ".at");
+    const auto kind = text(src, {"kind"}, std::string(path) + ".kind");
+    if (kind == "cc") point.kind = MidiControlKind::controlChange;
+    else if (kind == "pitch_bend") point.kind = MidiControlKind::pitchBend;
+    else fail(std::string(path) + ".kind", "invalid_value", "kind must be cc or pitch_bend");
+    const auto channel = integer(src, {"channel"}, std::string(path) + ".channel");
+    if (channel < 0 || channel > 15) fail(std::string(path) + ".channel", "out_of_range", "MIDI channel must be in [0,15]");
+    point.channel = static_cast<std::uint8_t>(channel);
+    const auto controller = integer(src, {"controller"}, std::string(path) + ".controller");
+    if (controller < 0 || controller > 127) fail(std::string(path) + ".controller", "out_of_range", "MIDI controller must be in [0,127]");
+    point.controller = static_cast<std::uint8_t>(controller);
+    const auto value = integer(src, {"value"}, std::string(path) + ".value");
+    const auto maximum = point.kind == MidiControlKind::controlChange ? 127 : 16383;
+    if (value < 0 || value > maximum)
+        fail(std::string(path) + ".value", "out_of_range", point.kind == MidiControlKind::controlChange ?
+             "control-change value must be in [0,127]" : "pitch-bend value must be in [0,16383]");
+    point.value = static_cast<std::uint16_t>(value);
+    if (point.kind == MidiControlKind::pitchBend && point.controller != 0)
+        fail(std::string(path) + ".controller", "invalid_value", "pitch-bend controller must be zero");
+    const std::set<std::string, std::less<>> knownFields{
+        "id", "at", "kind", "channel", "controller", "value"};
+    for (auto field = src.begin(); field != src.end(); ++field)
+        if (!knownFields.contains(field.key())) point.extensions.rawValues[field.key()] = field.value().dump();
+    return point;
+}
+std::vector<MidiControlPoint> makeMidiControls(const Project& p, const Json& values,
+                                               std::string_view path,
+                                               const Pattern* replacingControls = nullptr) {
+    if (!values.is_array()) fail(std::string(path), "invalid_type", "midi_controls must be an array");
+    std::vector<MidiControlPoint> result;
+    result.reserve(values.size());
+    std::set<std::string, std::less<>> ids;
+    std::optional<MusicalTime> previous;
+    for (std::size_t i = 0; i < values.size(); ++i) {
+        const std::string itemPath = std::string(path) + "[" + std::to_string(i) + "]";
+        auto point = makeMidiControl(p, values[i], itemPath, replacingControls);
+        if (!ids.insert(point.id).second)
+            fail(itemPath + ".id", "duplicate_id", "Pattern contains duplicate MIDI control ID: " + point.id);
+        if (previous && point.at < *previous)
+            fail(itemPath + ".at", "unsorted_midi_controls", "MIDI controls must be ordered by time");
+        previous = point.at;
+        result.push_back(std::move(point));
+    }
+    return result;
+}
+void remapPatternControlIds(const Project& p, Pattern& clone) {
+    std::set<std::string, std::less<>> ids;
+    for (auto& point : clone.midiControls) {
+        point.id = clone.id + "." + point.id;
+        if (!ids.insert(point.id).second || hasId(p, point.id))
+            fail("id", "duplicate_id", "derived MIDI control ID already exists: " + point.id);
+    }
+}
 Pattern& scopedPattern(Project& p, const Json& op, const std::string& patternId,
                        std::string_view noteId, std::string& mappedNoteId) {
     auto& source = pattern(p, patternId);
@@ -637,6 +698,7 @@ Pattern& scopedPattern(Project& p, const Json& op, const std::string& patternId,
     requireFreshId(p, newPatternId, "new_pattern_id");
     Pattern clone = source;
     clone.id = newPatternId;
+    remapPatternControlIds(p, clone);
     for (auto& n : clone.notes) {
         const auto old = n.id;
         n.id = newPatternId + "." + old;
@@ -1024,6 +1086,7 @@ void applyOne(Project& p, const Json& op) {
                 if (source.patternId.empty()) fail("scope", "invalid_scope", "independent copy requires a pattern clip");
                 const auto newPatternId = text(op, {"new_pattern_id", "newPatternId"}, "new_pattern_id"); requireFreshId(p, newPatternId, "new_pattern_id");
                 Pattern cloned = pattern(p, source.patternId); cloned.id = newPatternId;
+                remapPatternControlIds(p, cloned);
                 for (auto& note : cloned.notes) {
                     note.id = newPatternId + "." + note.id;
                     if (hasId(p, note.id)) fail("new_pattern_id", "duplicate_id", "derived note ID already exists: " + note.id);
@@ -1050,6 +1113,7 @@ void applyOne(Project& p, const Json& op) {
                     if (source.patternId.empty()) fail("scope", "invalid_scope", "independent repetition requires a pattern clip");
                     const auto patternId = typed<std::string>((*patternIds)[i], "pattern_ids[" + std::to_string(i) + "]", "string"); requireFreshId(p, patternId, "pattern_ids[" + std::to_string(i) + "]");
                     Pattern cloned = pattern(p, source.patternId); cloned.id = patternId;
+                    remapPatternControlIds(p, cloned);
                     for (auto& note : cloned.notes) {
                         note.id = patternId + "." + note.id;
                         if (hasId(p, note.id)) fail("pattern_ids", "duplicate_id", "derived note ID already exists: " + note.id);
@@ -1065,24 +1129,31 @@ void applyOne(Project& p, const Json& op) {
         pat.id = text(body, {"id"}, "pattern.id"); requireFreshId(p, pat.id, "pattern.id");
         pat.name = optionalText(body, {"name"}, pat.id, "pattern.name");
         if (const auto* loop = lookup(body, {"loop_duration", "loopDuration"})) pat.loopDuration = timeValue(*loop, "pattern.loop_duration");
+        std::set<std::string, std::less<>> patternObjectIds{pat.id};
         if (const auto* notes = lookup(body, {"notes"})) {
             if (!notes->is_array()) fail("pattern.notes", "invalid_type", "notes must be an array");
-            std::set<std::string> noteIds;
             for (const auto& item : *notes) {
                 Note note = makeNote(p, item);
-                if (!noteIds.insert(note.id).second) fail("pattern.notes", "duplicate_id", "Pattern contains duplicate note ID: " + note.id);
+                if (!patternObjectIds.insert(note.id).second) fail("pattern.notes", "duplicate_id", "Pattern contains duplicate object ID: " + note.id);
                 pat.notes.push_back(std::move(note));
             }
+        }
+        if (const auto* controls = lookup(body, {"midi_controls", "midiControls"})) {
+            pat.midiControls = makeMidiControls(p, *controls, "pattern.midi_controls");
+            for (const auto& control : pat.midiControls)
+                if (!patternObjectIds.insert(control.id).second)
+                    fail("pattern.midi_controls", "duplicate_id", "Pattern contains duplicate object ID: " + control.id);
         }
         p.patterns.push_back(std::move(pat));
     } else if (kind == "pattern.update" || kind == "pattern.set") {
         const auto id = text(op, {"pattern_id", "patternId", "id"}, "pattern_id");
         auto& pat = pattern(p, id);
         if (scopeOf(op) != "shared") fail("scope", "invalid_scope", "pattern.update edits a shared Pattern; use scope=shared");
-        const auto& f = fieldsFor(op);
+        const Json f = canonicalFields(fieldsFor(op), {{"loopDuration", "loop_duration"}, {"midiControls", "midi_controls"}});
         if (f.contains("name")) pat.name = typed<std::string>(f.at("name"), "fields.name", "string");
         if (f.contains("loop_duration")) pat.loopDuration = timeValue(f.at("loop_duration"), "fields.loop_duration");
-        else if (f.contains("loopDuration")) pat.loopDuration = timeValue(f.at("loopDuration"), "fields.loopDuration");
+        if (f.contains("midi_controls"))
+            pat.midiControls = makeMidiControls(p, f.at("midi_controls"), "fields.midi_controls", &pat);
     } else if (kind == "pattern.remove" || kind == "pattern.delete") {
         const auto id = text(op, {"pattern_id", "patternId", "id"}, "pattern_id");
         if (std::any_of(p.clips.begin(), p.clips.end(), [&](const Clip& c) { return c.patternId == id; })) fail("pattern_id", "dependency_exists", "pattern is still referenced by one or more clips");
@@ -1093,6 +1164,7 @@ void applyOne(Project& p, const Json& op) {
         const auto src = text(op, {"pattern_id", "source_pattern_id"}, "pattern_id");
         Pattern copy = pattern(p, src);
         copy.id = text(op, {"id", "new_pattern_id"}, "id"); requireFreshId(p, copy.id, "id");
+        remapPatternControlIds(p, copy);
         if (copyScopeOf(op) != "independent") fail("scope", "invalid_scope", "pattern.copy always creates an independent Pattern");
         for (auto& n : copy.notes) {
             n.id = copy.id + "." + n.id;
@@ -1112,6 +1184,7 @@ void applyOne(Project& p, const Json& op) {
             if (target.patternId != patternId) fail("clip_id", "invalid_reference", "clip does not reference selected pattern");
             const auto newPatternId = text(op, {"new_pattern_id", "newPatternId"}, "new_pattern_id"); requireFreshId(p, newPatternId, "new_pattern_id");
             Pattern clone = pat; clone.id = newPatternId;
+            remapPatternControlIds(p, clone);
             for (auto& existing : clone.notes) {
                 existing.id = newPatternId + "." + existing.id;
                 if (hasId(p, existing.id)) fail("new_pattern_id", "duplicate_id", "derived note ID already exists: " + existing.id);

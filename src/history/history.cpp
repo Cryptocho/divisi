@@ -86,7 +86,7 @@ std::set<std::string, std::less<>> knownFields(ChangeEntity entity) {
                 "gain", "loop_start_frame", "loop_end_frame", "loop", "fade_in_frames",
                 "fade_out_frames", "attack_ms", "decay_ms", "sustain", "release_ms",
                 "pitch_env_semitones", "pitch_env_decay_ms", "choke_group", "output_track_id"};
-    case ChangeEntity::pattern: return {"id", "name", "loop_duration", "notes"};
+    case ChangeEntity::pattern: return {"id", "name", "loop_duration", "notes", "midi_controls"};
     case ChangeEntity::note:
         return {"id", "start", "length", "pitch", "channel", "cents", "velocity", "pitch_expression",
                 "pressure_expression", "timbre_expression"};
@@ -108,9 +108,16 @@ ChangeSelector selector(ChangeEntity entity, std::string id, std::string field,
     return {entity, std::move(id), std::move(field), std::move(key), std::move(parent), std::nullopt, std::nullopt};
 }
 
+bool sameExactJson(const Json& left, const Json& right) {
+    return left.dump(-1, ' ', false, Json::error_handler_t::strict) ==
+           right.dump(-1, ' ', false, Json::error_handler_t::strict);
+}
+
 void addChange(std::vector<Change>& changes, ChangeSelector address,
-               const Json* before, const Json* after) {
-    const bool same = before && after ? *before == *after : before == after;
+               const Json* before, const Json* after, bool exactJson = false) {
+    const bool same = before && after
+        ? (exactJson ? sameExactJson(*before, *after) : *before == *after)
+        : before == after;
     if (same) return;
     Change change;
     change.selector = std::move(address);
@@ -255,7 +262,8 @@ void diffObject(std::vector<Change>& changes, ChangeEntity entity, const std::st
                 addChange(changes, selector(entity, id, std::string("target.") + targetField, {}, parent), targetLeft, targetRight);
             }
         } else {
-            addChange(changes, selector(entity, id, field, {}, parent), left, right);
+            addChange(changes, selector(entity, id, field, {}, parent), left, right,
+                      entity == ChangeEntity::pattern && field == "midi_controls");
         }
     }
 
@@ -611,9 +619,13 @@ void applyChange(Json& root, const Change& change) {
 }
 
 bool sameOutcome(const Change& a, const Change& b) {
-    return a.selector.entity == b.selector.entity && a.selector.id == b.selector.id &&
-           a.selector.parentId == b.selector.parentId && a.selector.field == b.selector.field &&
-           a.selector.key == b.selector.key && a.after == b.after;
+    if (a.selector.entity != b.selector.entity || a.selector.id != b.selector.id ||
+        a.selector.parentId != b.selector.parentId || a.selector.field != b.selector.field ||
+        a.selector.key != b.selector.key || a.after.has_value() != b.after.has_value()) return false;
+    if (!a.after) return true;
+    const bool exactControls = a.selector.entity == ChangeEntity::pattern &&
+                               a.selector.field == "midi_controls";
+    return exactControls ? sameExactJson(*a.after, *b.after) : *a.after == *b.after;
 }
 
 bool isDeletion(const Change& change) {
@@ -628,8 +640,16 @@ bool patternContentEqual(const Project& left, const Project& right, const std::s
     const auto rightPatterns = byId(divisi::toJson(right).at("patterns"));
     const auto leftPattern = leftPatterns.find(id);
     const auto rightPattern = rightPatterns.find(id);
-    return leftPattern != leftPatterns.end() && rightPattern != rightPatterns.end() &&
-           leftPattern->second == rightPattern->second;
+    if (leftPattern == leftPatterns.end() || rightPattern == rightPatterns.end()) return false;
+    const Json* leftControls = memberOrNull(leftPattern->second, "midi_controls");
+    const Json* rightControls = memberOrNull(rightPattern->second, "midi_controls");
+    if ((leftControls == nullptr) != (rightControls == nullptr)) return false;
+    if (leftControls && !sameExactJson(*leftControls, *rightControls)) return false;
+    Json leftWithoutControls = leftPattern->second;
+    Json rightWithoutControls = rightPattern->second;
+    leftWithoutControls.erase("midi_controls");
+    rightWithoutControls.erase("midi_controls");
+    return leftWithoutControls == rightWithoutControls;
 }
 const Asset* findAssetById(const Project& project, const std::string& id) {
     const auto found = std::find_if(project.assets.begin(), project.assets.end(),

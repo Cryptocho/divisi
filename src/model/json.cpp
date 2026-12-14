@@ -95,10 +95,41 @@ void rejectExtensionCollision(const JsonExtensions& extensions, std::string_view
 Json musicalTimeJson(const MusicalTime& time) {
     return Json{{"denominator", time.denominator}, {"numerator", time.numerator}};
 }
-MusicalTime readMusicalTime(const Json& value, std::string_view path) {
+std::int64_t exactSignedInteger(const Json& value, std::string_view path) {
+    if (value.is_number_unsigned()) {
+        const auto number = value.get<std::uint64_t>();
+        if (number > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
+            throw ModelError("invalid project JSON at " + std::string(path) + ": integer is outside int64 range");
+        return static_cast<std::int64_t>(number);
+    }
+    if (!value.is_number_integer())
+        typeError(path, "integer");
+    return value.get<std::int64_t>();
+}
+std::uint64_t exactUnsignedInteger(const Json& value, std::uint64_t maximum, std::string_view path) {
+    std::uint64_t number = 0;
+    if (value.is_number_unsigned()) number = value.get<std::uint64_t>();
+    else if (value.is_number_integer()) {
+        const auto signedNumber = value.get<std::int64_t>();
+        if (signedNumber < 0) throw ModelError("invalid project JSON at " + std::string(path) + ": integer cannot be negative");
+        number = static_cast<std::uint64_t>(signedNumber);
+    } else {
+        typeError(path, "integer");
+    }
+    if (number > maximum)
+        throw ModelError("invalid project JSON at " + std::string(path) + ": integer is outside the supported range");
+    return number;
+}
+MusicalTime readMusicalTime(const Json& value, std::string_view path, bool strictIntegers = false) {
     requireObject(value, path);
-    const auto numerator = required<std::int64_t>(value, "numerator", path);
-    const auto denominator = required<std::int64_t>(value, "denominator", path);
+    if (!value.contains("numerator")) typeError(std::string(path) + ".numerator", "numerator");
+    if (!value.contains("denominator")) typeError(std::string(path) + ".denominator", "denominator");
+    const auto numerator = strictIntegers
+        ? exactSignedInteger(value.at("numerator"), std::string(path) + ".numerator")
+        : required<std::int64_t>(value, "numerator", path);
+    const auto denominator = strictIntegers
+        ? exactSignedInteger(value.at("denominator"), std::string(path) + ".denominator")
+        : required<std::int64_t>(value, "denominator", path);
     try {
         return {numerator, denominator};
     } catch (const std::exception& error) {
@@ -344,6 +375,51 @@ Json toJson(const Note& value) {
     mergeExtensions(out, value.extensions);
     return out;
 }
+std::string midiControlKindName(MidiControlKind kind) {
+    switch (kind) {
+    case MidiControlKind::controlChange: return "cc";
+    case MidiControlKind::pitchBend: return "pitch_bend";
+    }
+    throw ModelError("invalid MidiControlKind value");
+}
+MidiControlKind readMidiControlKind(const Json& value, std::string_view path) {
+    if (!value.is_string()) typeError(path, "cc or pitch_bend");
+    const auto name = value.get<std::string>();
+    if (name == "cc") return MidiControlKind::controlChange;
+    if (name == "pitch_bend") return MidiControlKind::pitchBend;
+    throw ModelError("invalid project JSON at " + std::string(path) + ": unknown MIDI control kind '" + name + "'");
+}
+Json toJson(const MidiControlPoint& value) {
+    Json out{{"at", musicalTimeJson(value.at)}, {"channel", static_cast<unsigned int>(value.channel)},
+             {"controller", static_cast<unsigned int>(value.controller)}, {"id", value.id},
+             {"kind", midiControlKindName(value.kind)}, {"value", static_cast<unsigned int>(value.value)}};
+    mergeExtensions(out, value.extensions);
+    return out;
+}
+MidiControlPoint readMidiControlPoint(const Json& value, std::string_view path) {
+    requireObject(value, path);
+    MidiControlPoint result;
+    result.id = required<Id>(value, "id", path);
+    result.at = readMusicalTime(required<Json>(value, "at", path), std::string(path) + ".at", true);
+    result.kind = readMidiControlKind(required<Json>(value, "kind", path), std::string(path) + ".kind");
+    result.channel = static_cast<std::uint8_t>(exactUnsignedInteger(required<Json>(value, "channel", path), 15, std::string(path) + ".channel"));
+    result.controller = static_cast<std::uint8_t>(exactUnsignedInteger(required<Json>(value, "controller", path), 127, std::string(path) + ".controller"));
+    const auto valueMaximum = result.kind == MidiControlKind::controlChange ? 127U : 16383U;
+    result.value = static_cast<std::uint16_t>(exactUnsignedInteger(required<Json>(value, "value", path), valueMaximum, std::string(path) + ".value"));
+    if (result.kind == MidiControlKind::pitchBend && result.controller != 0)
+        throw ModelError("invalid project JSON at " + std::string(path) + ".controller: pitch bend controller must be zero");
+    result.extensions = readExtensions(value, {"id", "at", "kind", "channel", "controller", "value"}, path);
+    return result;
+}
+std::vector<MidiControlPoint> readMidiControlArray(const Json& object, const char* key, std::string_view path) {
+    std::vector<MidiControlPoint> result;
+    if (!object.contains(key)) return result;
+    requireArray(object.at(key), std::string(path) + "." + key);
+    result.reserve(object.at(key).size());
+    for (std::size_t i = 0; i < object.at(key).size(); ++i)
+        result.push_back(readMidiControlPoint(object.at(key)[i], std::string(path) + "." + key + "[" + std::to_string(i) + "]"));
+    return result;
+}
 std::vector<ExpressionPoint> readExpressionArray(const Json& object, const char* key, std::string_view path) {
     std::vector<ExpressionPoint> result;
     if (!object.contains(key)) return result;
@@ -376,6 +452,12 @@ Json toJson(const Pattern& value) {
     Json notes = idOrderedArray(value.notes, [](const Note& note) { return toJson(note); });
     Json out{{"id", value.id}, {"loop_duration", musicalTimeJson(value.loopDuration)},
              {"name", value.name}, {"notes", std::move(notes)}};
+    rejectExtensionCollision(value.extensions, "midi_controls");
+    if (!value.midiControls.empty()) {
+        Json controls = Json::array();
+        for (const auto& point : value.midiControls) controls.push_back(toJson(point));
+        out["midi_controls"] = std::move(controls); // time order and equal-time vector order are meaningful
+    }
     mergeExtensions(out, value.extensions);
     return out;
 }
@@ -389,7 +471,8 @@ Pattern readPattern(const Json& value, std::string_view path) {
         requireArray(value.at("notes"), std::string(path) + ".notes");
         for (std::size_t i = 0; i < value.at("notes").size(); ++i) result.notes.push_back(readNote(value.at("notes")[i], std::string(path) + ".notes[" + std::to_string(i) + "]"));
     }
-    result.extensions = readExtensions(value, {"id", "name", "notes", "loop_duration"}, path);
+    result.midiControls = readMidiControlArray(value, "midi_controls", path);
+    result.extensions = readExtensions(value, {"id", "name", "notes", "loop_duration", "midi_controls"}, path);
     return result;
 }
 

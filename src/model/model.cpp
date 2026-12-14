@@ -64,6 +64,9 @@ bool validTrackKind(TrackKind kind) noexcept {
 bool validClipTimebase(ClipTimebase timebase) noexcept {
     return timebase == ClipTimebase::musical || timebase == ClipTimebase::absolute;
 }
+bool validMidiControlKind(MidiControlKind kind) noexcept {
+    return kind == MidiControlKind::controlChange || kind == MidiControlKind::pitchBend;
+}
 
 bool finite(double value) noexcept { return std::isfinite(value); }
 
@@ -403,6 +406,29 @@ ValidationResult validate(const Project& project) {
             checkExpression(note.pressureExpression, "pressureExpression");
             checkExpression(note.timbreExpression, "timbreExpression");
             checkExtensions(result, note.extensions, notePath + ".$extensions");
+        }
+        std::optional<MusicalTime> previousControlTime;
+        for (std::size_t j = 0; j < pattern.midiControls.size(); ++j) {
+            const auto& control = pattern.midiControls[j];
+            const std::string controlPath = path + ".midiControls[" + std::to_string(j) + "]";
+            checkId(result, ids, control.id, controlPath + ".id");
+            checkTime(result, control.at, controlPath + ".at");
+            if (previousControlTime && validTime(*previousControlTime) && validTime(control.at) &&
+                control.at < *previousControlTime) {
+                issue(result, controlPath + ".at", "unsorted_midi_controls", "MIDI controls must be ordered by time; equal-time order is preserved");
+            }
+            previousControlTime = control.at;
+            if (control.channel > 15) issue(result, controlPath + ".channel", "invalid_midi_channel", "MIDI channel must be in [0,15]");
+            if (!validMidiControlKind(control.kind)) {
+                issue(result, controlPath + ".kind", "invalid_midi_control_kind", "MIDI control kind must be controlChange or pitchBend");
+            } else if (control.kind == MidiControlKind::controlChange) {
+                if (control.controller > 127) issue(result, controlPath + ".controller", "invalid_midi_controller", "MIDI controller must be in [0,127]");
+                if (control.value > 127) issue(result, controlPath + ".value", "invalid_midi_control_value", "control-change value must be in [0,127]");
+            } else {
+                if (control.controller != 0) issue(result, controlPath + ".controller", "invalid_midi_controller", "pitch-bend controller must be zero");
+                if (control.value > 16383) issue(result, controlPath + ".value", "invalid_midi_control_value", "pitch-bend value must be in [0,16383]");
+            }
+            checkExtensions(result, control.extensions, controlPath + ".$extensions");
         }
         checkExtensions(result, pattern.extensions, path + ".$extensions");
     }

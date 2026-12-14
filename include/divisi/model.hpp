@@ -148,6 +148,24 @@ struct Note {
     JsonExtensions extensions;
     std::uint8_t channel{0}; // MIDI channel 0..15, kept at the tail for aggregate compatibility
 };
+enum class MidiControlKind : std::uint8_t { controlChange, pitchBend };
+
+/// Durable, channel-specific MIDI control event. CC values are 7-bit; pitch
+/// bend values are unsigned 14-bit MIDI values centered at 8192.
+struct MidiControlPoint {
+    Id id;
+    MusicalTime at{};
+    MidiControlKind kind{MidiControlKind::controlChange};
+    std::uint8_t channel{};
+    std::uint8_t controller{};
+    std::uint16_t value{};
+    JsonExtensions extensions{};
+    bool operator==(const MidiControlPoint& other) const {
+        return id == other.id && at == other.at && kind == other.kind &&
+               channel == other.channel && controller == other.controller &&
+               value == other.value && extensions.rawValues == other.extensions.rawValues;
+    }
+};
 
 struct Pattern {
     Id id;
@@ -155,6 +173,7 @@ struct Pattern {
     std::vector<Note> notes;
     JsonExtensions extensions;
     MusicalTime loopDuration{}; // zero means infer from contained clips/notes
+    std::vector<MidiControlPoint> midiControls;
 };
 
 enum class ClipTimebase { musical, absolute };

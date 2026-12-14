@@ -183,6 +183,7 @@ if(BUILD_TESTING)
         tests/journal.cpp
         tests/pack.cpp
         tests/history.cpp
+        tests/r2_mididata.cpp
         tests/live.cpp
         tests/take.cpp
         tests/analysis.cpp

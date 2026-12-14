@@ -469,7 +469,7 @@ def _upper_hook_operations(context: DropContext) -> list[dict[str, Any]]:
                  (Fraction(3, 1), 2, Fraction(3, 4), 0.46))):
             notes.append((bar * 4 + offset, length,
                           hook[bar][pitch_index], velocity))
-    return [_pattern_op(pattern_id, "上层主题 · 熔光回句", 8, notes)]
+    return [_pattern_op(pattern_id, "上层主题 · 回句", 8, notes)]
 
 
 def _pluck_operations(context: DropContext) -> list[dict[str, Any]]:
@@ -492,7 +492,7 @@ def _pluck_operations(context: DropContext) -> list[dict[str, Any]]:
         (Fraction(27, 4), Fraction(3, 4), 78, 0.44),
     ]
     return [
-        _pattern_op(context.ids["pluck_pattern"], "Pluck · 熔光应答（可静音）", 8, answer),
+        _pattern_op(context.ids["pluck_pattern"], "Pluck · 应答（可静音）", 8, answer),
         _pattern_op(context.ids["pluck_turnaround_pattern"], "Pluck · Drop 收尾转句", 8, turnaround),
     ]
 
@@ -518,7 +518,7 @@ def build_base_operations(project: Mapping[str, Any], revision: str,
         raise DropExampleError("Master 推子值无效；未创建候选。")
     master_fader_db = min(float(current_master_fader), -3.0)
     ops: list[dict[str, Any]] = [
-        {"op": "project.update", "fields": {"name": "雾港 · 熔光 Drop"}},
+        {"op": "project.update", "fields": {"name": "Hold Still"}},
         {"op": "tempo.set", "bpm": TEMPO_BPM, "at": _time(0)},
         {"op": "track.update", "track_id": context.master_track_id,
          "fields": {"fader_db": master_fader_db}},
@@ -791,7 +791,7 @@ def run(*, socket_path: str | None, with_ab: bool, prefix: str | None = None,
         base_head = _create_private_branch(client, base_name, context.base_revision)
         print(f"已创建私有基线分支：{base_name}（from {base_head}）；不会修改 main。")
         base_revision = _edit_and_commit(
-            client, base_name, base_head, base_ops, "制作 32 小节熔光 Drop 基线")
+            client, base_name, base_head, base_ops, "制作 32 小节 Hold Still 基线")
         print(f"基线候选已提交：{base_name} · revision {base_revision}")
         if with_ab:
             candidates = (

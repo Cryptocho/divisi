@@ -25,6 +25,10 @@ class DropPlanningTests(unittest.TestCase):
         self.project = starter_project()
         self.context, self.ops = drop.build_base_operations(self.project, "revision-fresh", "unit")
 
+    def test_generated_project_name_is_hold_still(self) -> None:
+        project_update = next(op for op in self.ops if op["op"] == "project.update")
+        self.assertEqual(project_update["fields"]["name"], "Hold Still")
+
     def test_inspect_ids_drive_kick_bus_and_only_empty_fresh_project_is_accepted(self) -> None:
         self.assertEqual(self.context.base_revision, "revision-fresh")
         self.assertEqual(self.context.kit_device_id, "studio-drumrack-actual")

@@ -1899,7 +1899,7 @@ struct IndependentObservationProvider::Impl {
         const Json& params, std::uint64_t frameCount, bool requireFullSpectrum,
         std::stop_token stopToken) const {
         analysis::AnalysisOptions result;
-        result.stopToken = stopToken;
+        result.stopToken = std::move(stopToken);
         if (params.contains("analysis")) {
             const Json& supplied = params.at("analysis");
             if (const auto value = unsignedInteger(supplied, "fft_size")) {
@@ -2127,6 +2127,7 @@ struct IndependentObservationProvider::Impl {
         Json viewsResult = Json::array();
         const std::uint32_t width = static_cast<std::uint32_t>(unsignedInteger(params, "width").value_or(1280));
         const std::uint32_t height = static_cast<std::uint32_t>(unsignedInteger(params, "height").value_or(720));
+        const std::string channel = stringValue(params, "channel", "stereo");
         for (const auto& viewValue : params.at("views")) {
             if (!cooperate(job)) throw std::runtime_error("cancelled");
             const std::string viewName = viewValue.get<std::string>();
@@ -2138,7 +2139,7 @@ struct IndependentObservationProvider::Impl {
             request.startFrame = rendered.startFrame;
             request.endFrame = rendered.endFrame;
             request.signal = signal;
-            request.channel = stringValue(params, "channel", "stereo");
+            request.channel = channel;
             request.pcm = rendered.pcm;
             request.analysis = &analysisResult;
             request.engine = rendered.engine.get();

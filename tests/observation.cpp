@@ -543,8 +543,9 @@ TEST_CASE("analyze returns same-window PCM metrics and inspectable pathless WAV/
         {"start_frame", 0}, {"end_frame", 24'000},
         {"signal", {{"kind", "master"}}},
         {"sample_rate", 48'000}, {"gain_db", -3.0}, {"format", "float32"},
+        {"channel", "mid"},
         {"outputs", Json::array({"audio", "metrics", "routing", "envelope", "midi", "automation"})},
-        {"views", Json::array({"waveform"})}, {"width", 640}, {"height", 360},
+        {"views", Json::array({"waveform", "spectrum"})}, {"width", 640}, {"height", 360},
         {"taps", Json::array({"demo.mid_saw.synth/voice/0/out", "demo.chord_bus.envelope/out"})},
         {"tap_preview_points", 2},
     };
@@ -566,6 +567,7 @@ TEST_CASE("analyze returns same-window PCM metrics and inspectable pathless WAV/
     CHECK(result.at("frame_start") == 0);
     CHECK(result.at("frame_end") == 24'000);
     CHECK(result.at("metrics").at("sample_rate") == 48'000);
+    CHECK(result.at("channel") == "mid");
     CHECK(result.at("metrics").at("frame_count") == 24'000);
     CHECK(result.at("metrics").at("peak").get<double>() > 0.0);
     CHECK(result.at("outputs").at("routing").contains("nodes"));
@@ -576,8 +578,14 @@ TEST_CASE("analyze returns same-window PCM metrics and inspectable pathless WAV/
     CHECK(result.at("taps").at(0).at("sample_preview").size() == 2);
     CHECK(result.at("taps").at(0).at("sample_preview").at(0).contains("voice_token"));
     CHECK(result.at("taps").at(0).at("gain_applied") == false);
-    REQUIRE(result.at("views").size() == 1);
-    REQUIRE(result.at("artifacts").size() == 2);
+    REQUIRE(result.at("views").size() == 2);
+    REQUIRE(result.at("artifacts").size() == 3);
+    for (const auto& view : result.at("views")) {
+        const auto& axes = view.at("coordinate_transform");
+        CHECK(axes.at("channel") == "mid");
+        CHECK(axes.at("signal") == "master");
+        CHECK(axes.at("view") == view.at("view"));
+    }
     for (const auto& artifact : result.at("artifacts")) {
         CHECK_FALSE(artifact.contains("path"));
     }

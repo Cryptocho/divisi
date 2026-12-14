@@ -76,9 +76,12 @@ Item {
         } else if (!S.byId(pads, selectedId)) selectedId = pads[0]?.id || ''
         page = Math.max(0, Math.floor(selectedIndex / bank.capacity))
     }
+    function resetLocalState() {
+        selectedId = ''; pendingId = ''; importing = false; page = 0
+        selectedParameter = ''; tab = 0; problem = ''
+    }
     onOwnerChanged: {
-        selectedId = ''; pendingId = ''; importing = false
-        selectedParameter = ''; tab = 0
+        resetLocalState()
         Qt.callLater(syncSelection)
     }
     onPadsChanged: Qt.callLater(syncSelection)
@@ -106,6 +109,11 @@ Item {
     }
     Connections {
         target: root.studio
+        function onProjectEpochChanged() {
+            root.resetLocalState()
+            root.studio.releaseKeyboardMidiNotes()
+            Qt.callLater(root.syncSelection)
+        }
         function onServiceResult(method, result) {
             if (method !== 'importSamplerPad' || !root.importing || result.device_id !== root.owner
                     || result.branch !== root.studio.branchName || result.pad_ids?.length !== 1) return
@@ -320,7 +328,7 @@ Item {
                     Ink {
                         visible: tile.height >= 68; x: 6; width: tile.width - 12; y: tile.height - 23; height: 18
                         text: tile.dataPad?.output_track_id ? '→ ' + (S.byId(root.buses, tile.dataPad.output_track_id)?.name || '')
-                            : tile.dataPad?.choke_group ? '互斥 ' + tile.dataPad.choke_group : tile.dataPad?.loop ? '循环' : '单次'
+                            : tile.dataPad?.choke_group ? '互斥 ' + tile.dataPad.choke_group : tile.dataPad?.loop ? '循环' : root.drums ? '单次' : '门控'
                         font.pixelSize: 11; color: tile.held >= 0 ? S.edge : S.sub
                     }
                     MouseArea {
@@ -331,7 +339,13 @@ Item {
                         onCanceled: tile.release()
                         ToolTip.visible: containsMouse && !pressed
                         ToolTip.delay: 500
-                        ToolTip.text: root.nameOf(tile.dataPad) + '   ·   ' + tile.note + '   ·   按住试听'
+                        ToolTip.text: root.drums
+                            ? root.nameOf(tile.dataPad) + '   ·   ' + tile.note + (tile.dataPad?.loop
+                                ? '   ·   循环鼓垫：松键进入释放段'
+                                : '   ·   按住试听；单次播放至末端，忽略松键')
+                            : root.nameOf(tile.dataPad) + '   ·   触发键 ' + root.midi(tile.dataPad?.key || 0)
+                                + '   ·   根音 ' + root.midi(tile.dataPad?.root_key || 0)
+                                + '   ·   按住发声，松键进入释放段；按根音差值半音移调'
                     }
                 }
             }
@@ -386,8 +400,11 @@ Item {
             Pad {
                 id: loopSwitch
                 objectName: 'sample.loop'; height: root.bar; icon: 'loop'; pixels: 12
-                checked: !!root.pad?.loop; label: checked ? '循环' : '单次'; accent: S.mint
-                hint: '单次播放至末端；循环时松键进入释放段'
+                checked: !!root.pad?.loop; label: checked ? '循环' : root.drums ? '单次' : '门控'; accent: S.mint
+                hint: root.drums
+                    ? '鼓垫单次播放至采样末端，忽略松键；循环时松键进入释放段'
+                    : checked ? '采样循环播放；松键进入释放段，根音映射继续按半音移调'
+                    : '门控采样：按住发声，松键进入释放段；触发键相对根音按半音移调'
                 onClicked: root.edit('loop', !checked)
             }
             Pad {
@@ -428,7 +445,8 @@ Item {
             elide: Text.ElideLeft
             text: root.tab === 0 ? (width > 340 && root.asset ? root.asset.id + '   ·   ' : '')
                     + (root.asset?.sample_rate || '—') + ' Hz   ·   源帧 [起, 止)'
-                : root.tab === 1 ? root.pad?.loop ? '松键进入释放段' : '单次播放不响应松键'
+                : root.tab === 1 ? root.pad?.loop ? '松键进入释放段'
+                    : root.drums ? '鼓垫单次播放至末端，忽略松键' : '单次门控：松键进入释放段'
                 : '同组异键互斥 · 点 × 关闭'
         }
         Item {
@@ -482,7 +500,11 @@ Item {
                             contextKey: root.contextKey; fieldKey: modelData
                             caption: fieldKey === 'key' ? '触发键' : '根音'; unit: 'MIDI'
                             value: root.pad?.[fieldKey] ?? 0; minimum: 0; maximum: 127
-                            help: caption + '  ' + root.midi(value)
+                            help: root.drums
+                                ? (fieldKey === 'key' ? '鼓垫 MIDI 触发键：' : '鼓垫根音（音高固定）：') + root.midi(value)
+                                : fieldKey === 'key'
+                                    ? '键盘触发键：' + root.midi(value) + '；与根音的半音差用于移调'
+                                    : '根音：' + root.midi(value) + '；采样原始音高的键位中心'
                             onEdited: v => root.edit(fieldKey, v)
                             onInvalid: message => root.warn(message)
                         }

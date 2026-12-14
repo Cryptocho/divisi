@@ -1700,6 +1700,7 @@ class Harness:
                     self.gap("A02 shared Pattern double-click edit", exc)
 
             # A velocity lane is shared by notes at the same start; assert the actual Qt selection.
+            clip_offset = qn(source_clip.get("start")) - qn(source_clip.get("source_offset"))
             groups: dict[float, list[dict[str, Any]]] = {}
             for note in shared_pattern.get("notes", []):
                 groups.setdefault(qn(note.get("start")), []).append(note)
@@ -1707,25 +1708,46 @@ class Harness:
             for onset, notes in groups.items():
                 if len(notes) < 2:
                     continue
-                onset_x = keyboard_width + (onset - piano_start) * ppq
+                onset_x = keyboard_width + (clip_offset + onset - piano_start) * ppq
+                min_visible_pitch = max(
+                    0, math.ceil(top_pitch -
+                                 (canvas_height - velocity_height - ruler_height) / max(1.0, note_height)))
                 visible_group = [
                     note for note in notes
-                    if (ruler_height <
-                        ruler_height + (top_pitch - int(note.get("pitch", -1)) + 0.5) * note_height <
-                        canvas_height - velocity_height)
+                    if min_visible_pitch <= int(note.get("pitch", -1)) <= top_pitch
                 ]
                 if keyboard_width <= onset_x < canvas_width and visible_group:
                     group_options.append((onset, notes, visible_group))
             if group_options:
                 onset, velocity_group, visible_group = max(group_options, key=lambda item: item[0])
-                velocity_target_note = min(visible_group, key=lambda item: int(item.get("pitch", 0)))
+                velocity_target_note = sorted(
+                    visible_group,
+                    key=lambda item: (int(item.get("pitch", 0)), str(item.get("id", ""))))[0]
+                ordered_visible = sorted(
+                    visible_group,
+                    key=lambda item: (int(item.get("pitch", 0)), str(item.get("id", ""))))
+                target_slot = ordered_visible.index(velocity_target_note)
+                target_note_id = str(velocity_target_note.get("id"))
                 original_velocity = float(velocity_target_note.get("velocity", 0.0))
                 velocity_group_ids = [str(item.get("id")) for item in velocity_group]
+                velocity_before = {
+                    str(item.get("id")): float(item.get("velocity", 0.0)) for item in velocity_group
+                }
                 requested_velocity = next(
                     value for value in (0.65, 0.35, 0.85, 0.15)
                     if all(abs(float(item.get("velocity", 0.0)) - value) > 1e-9
                            for item in velocity_group))
-                raw_velocity_x = keyboard_width + (onset - piano_start) * ppq
+                base_velocity_x = keyboard_width + (clip_offset + onset - piano_start) * ppq
+                first_velocity_center = base_velocity_x - (len(ordered_visible) - 1) * 6.0
+                right_velocity_center = first_velocity_center + (len(ordered_visible) - 1) * 12.0
+                velocity_shift = 0.0
+                if keyboard_width <= base_velocity_x < canvas_width:
+                    if first_velocity_center < keyboard_width + 4.5:
+                        velocity_shift = keyboard_width + 4.5 - first_velocity_center
+                    if right_velocity_center + velocity_shift > canvas_width - 4.5:
+                        velocity_shift += canvas_width - 4.5 - (right_velocity_center + velocity_shift)
+                raw_velocity_x = (base_velocity_x + (target_slot - (len(ordered_visible) - 1) / 2.0) * 12.0
+                                  + velocity_shift)
                 raw_velocity_y = canvas_height - requested_velocity * velocity_height
                 canvas_origin_x = float(piano_bounds.get("x", 0.0))
                 canvas_origin_y = float(piano_bounds.get("y", 0.0))
@@ -1762,19 +1784,20 @@ class Harness:
                 if not isinstance(selected_ids, list):
                     selected_ids = []
                 selected_note_id = str(selected_ids[0]) if len(selected_ids) == 1 else None
-                selection_ok = selected_note_id in velocity_group_ids
+                selection_ok = selected_note_id == target_note_id
                 self.record("a02_velocity_post_release_diagnostics", {
                     "branch_head": velocity_summary.get("revision"),
                     "controller_project": velocity_stats.get("controller", {}).get("project", {}),
                     "engine": velocity_stats.get("engine", {}),
                     "selected_ids": selected_ids,
-                    "selected_note_is_in_simultaneous_start_group": selection_ok,
+                    "selected_note_is_requested_velocity_target": selection_ok,
+                    "requested_target_note_id": target_note_id,
                     "status_message_text": read_status_after_release(),
                     "status_capture": velocity_capture.get("file"),
                 })
                 if not selection_ok:
                     self.gap("A02 selected note on simultaneous velocity bar",
-                             f"Qt selected {selected_ids!r}; simultaneous note IDs are {velocity_group_ids!r}")
+                             f"Qt selected {selected_ids!r}; clicked stem belongs to {target_note_id!r}")
                 edited_pattern: dict[str, Any] = {}
 
                 def velocity_committed() -> bool:
@@ -1782,7 +1805,7 @@ class Harness:
                     edited_pattern = client.inspect(
                         branch=self.a02_branch, object="pattern", id=pattern_id).get("data", {})
                     return any(
-                        str(item.get("id")) in velocity_group_ids and
+                        str(item.get("id")) == target_note_id and
                         abs(float(item.get("velocity", -1.0)) - actual_velocity) < 1e-9
                         for item in edited_pattern.get("notes", []))
 
@@ -1791,12 +1814,21 @@ class Harness:
                                   velocity_committed, timeout=20)
                     updated = next(
                         item for item in edited_pattern.get("notes", [])
-                        if str(item.get("id")) == selected_note_id and
+                        if str(item.get("id")) == target_note_id and
                         abs(float(item.get("velocity", -1.0)) - actual_velocity) < 1e-9)
-                    velocity_project = self.sdk_project(client, branch=self.a02_branch)
                     selected_before_note = next(
-                        item for item in velocity_group
-                        if str(item.get("id")) == selected_note_id)
+                        item for item in velocity_group if str(item.get("id")) == target_note_id)
+                    after_by_id = {
+                        str(item.get("id")): float(item.get("velocity", -1.0))
+                        for item in edited_pattern.get("notes", [])
+                    }
+                    changed_velocity_ids = [
+                        note_id for note_id, before in velocity_before.items()
+                        if abs(after_by_id.get(note_id, -1.0) - before) > 1e-9
+                    ]
+                    require(changed_velocity_ids == [target_note_id],
+                            f"velocity edit changed {changed_velocity_ids!r}; only {target_note_id!r} should change")
+                    velocity_project = self.sdk_project(client, branch=self.a02_branch)
                     velocity_refs = [item for item in velocity_project.get("clips", [])
                                      if item.get("pattern_id") == pattern_id]
                     if len(velocity_refs) != 4:
@@ -1810,10 +1842,13 @@ class Harness:
                         "same_pattern_reference_count": len(velocity_refs),
                         "clip_ids": [item.get("id") for item in velocity_refs],
                         "simultaneous_velocity_bar_note_ids": velocity_group_ids,
-                        "selected_note_id": selected_note_id,
+                        "selected_note_id": target_note_id,
                         "qtest_integer_window_point": {"x": qtest_window_x, "y": qtest_window_y},
                         "effective_canvas_local_point": {"x": event_local_x, "y": event_local_y},
                         "branch_head_after_velocity_edit": velocity_head,
+                        "velocity_changed_note_ids": changed_velocity_ids,
+                        "untouched_simultaneous_note_ids": [
+                            note_id for note_id in velocity_group_ids if note_id != target_note_id],
                         "expected_normalized_value": actual_velocity,
                     })
                 except Exception as exc:
@@ -2028,6 +2063,287 @@ class Harness:
         self.evidence["log"] = str(self.log_path)
         self.flush()
 
+    def responsive_panel_state(self) -> None:
+        require(self.client is not None, "responsive panel check needs the private SDK client")
+        client = self.client
+        screen_width, screen_height, _ = map(int, self.xvfb_screen.split("x"))
+        require(screen_height >= 640, f"Xvfb screen is too short for desktop layout testing: {self.xvfb_screen}")
+        surface = self.dbg("bounds", objectName="surface").get("bounds", {})
+        surface_width = float(surface.get("width", 0))
+        require(surface_width >= 1024, f"desktop surface is narrower than its minimum: {surface!r}")
+        if screen_width < 1600:
+            require(surface_width < 1600, f"narrow Xvfb did not produce a narrow desktop: {surface!r}")
+        else:
+            require(surface_width >= 2000, f"QHD Xvfb did not produce a QHD desktop: {surface!r}")
+
+        project = self.sdk_project(client, branch="main")
+        initial_project_state = self.stats().get("project", {})
+        initial_project_name = initial_project_state.get("projectName")
+        initial_revision_id = initial_project_state.get("revisionId")
+        initial_device_ids = {str(device.get("id")) for device in project.get("devices", [])}
+        synth_devices = [device for device in project.get("devices", [])
+                         if device.get("kind") == "synth"]
+        require(len(synth_devices) >= 2, "demo fixture needs two synths to test device-context reset")
+        synth_device = synth_devices[0]
+        synth_track = next(
+            track for track in project.get("tracks", [])
+            if synth_device.get("id") in track.get("device_ids", []))
+        second_synth = next(device for device in synth_devices if device.get("id") != synth_device.get("id"))
+        second_synth_track = next(
+            track for track in project.get("tracks", [])
+            if second_synth.get("id") in track.get("device_ids", []))
+        require(second_synth_track.get("id") != synth_track.get("id"),
+                "demo fixture needs distinct synth tracks for context-reset checks")
+        self.record("responsive_private_xvfb_surface", {
+            "screen": self.xvfb_screen, "surface_bounds": surface,
+            "private_home": str(self.private), "existing_project_touched": False,
+        })
+
+        # Install the bundled kit through the standard project-menu UI so its
+        # service-result path selects and reveals the new drum track.
+        self.dbg("click", objectName="project.menu")
+        self.dbg("click", objectName="project.kit")
+        self.dbg("click", objectName="source.submit")
+
+        def bundled_kit() -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]] | None:
+            current = self.sdk_project(client, branch="main")
+            for device in current.get("devices", []):
+                if (device.get("id") in initial_device_ids or device.get("kind") not in {"sampler", "drums"}
+                        or not device.get("pads")):
+                    continue
+                owner = next((track for track in current.get("tracks", [])
+                              if device.get("id") in track.get("device_ids", [])), None)
+                if owner:
+                    return current, device, owner
+            return None
+
+        kit = self.wait_for("bundled drum kit with mapped pads", bundled_kit, timeout=30)
+        kit_project, kit_device, kit_track = kit
+        kit_pads = kit_device.get("pads", [])
+        require(len(kit_pads) >= 2, f"bundled kit needs at least two pads to test selection: {kit_device!r}")
+        track_rows = sorted(
+            kit_project.get("tracks", []),
+            key=lambda track: (int(track.get("order", 0)), str(track.get("id", ""))),
+        )
+        track_row_index = {track.get("id"): index for index, track in enumerate(track_rows)}
+
+        def focus_track(current_id: str, target_id: str) -> None:
+            current_index = track_row_index[current_id]
+            target_index = track_row_index[target_id]
+            step = 1 if target_index > current_index else -1
+            key = "Down" if step > 0 else "Up"
+            while current_index != target_index:
+                current_id = str(track_rows[current_index].get("id"))
+                self.dbg("key", objectName="track:" + current_id, key=key)
+                current_index += step
+            self.dbg("click", objectName="track:" + target_id)
+
+        def sample_owner_ready() -> bool:
+            values = self.dbg(
+                "read", objectName="sample.panel", properties=["owner", "selectedId", "page", "tab"]
+            ).get("values", {})
+            return (values.get("owner") == kit_device.get("id") and
+                    values.get("selectedId") == kit_pads[0].get("id"))
+
+        self.wait_for("sampler panel on the bundled kit track", sample_owner_ready)
+        selected_pad_id = str(kit_pads[1].get("id"))
+        self.dbg("click", objectName="sample.pad:" + selected_pad_id)
+        self.dbg("click", objectName="sample.tab.2")
+
+        def sampler_selection_ready() -> dict[str, Any] | None:
+            values = self.dbg(
+                "read", objectName="sample.panel", properties=["selectedId", "page", "tab"]
+            ).get("values", {})
+            return values if values.get("selectedId") == selected_pad_id and values.get("tab") == 2 else None
+
+        sampler_before_hide = self.wait_for("sampler pad and mapping-tab selection", sampler_selection_ready)
+        self.dbg("click", objectName="dock.delivery")
+
+        def sample_hidden() -> bool:
+            return self.dbg("bounds", objectName="sample.panel").get("visible") is False
+
+        self.wait_for("sampler panel hidden by dock switch", sample_hidden)
+        sampler_hidden_enabled = self.dbg(
+            "read", objectName="sample.panel", properties=["enabled"]
+        ).get("values", {}).get("enabled")
+        require(sampler_hidden_enabled is False,
+                f"hidden sampler shortcuts remained enabled: {sampler_hidden_enabled!r}")
+        self.dbg("click", objectName="workspace.rack")
+
+        def sampler_restored() -> dict[str, Any] | None:
+            if self.dbg("bounds", objectName="sample.panel").get("visible") is not True:
+                return None
+            values = self.dbg(
+                "read", objectName="sample.panel", properties=["selectedId", "page", "tab"]
+            ).get("values", {})
+            return values if values.get("selectedId") == selected_pad_id and values.get("tab") == 2 else None
+
+        sampler_after_hide = self.wait_for("sampler state restored after workspace change", sampler_restored)
+
+        # The selected pad/tab are local UI state, but another device must not
+        # inherit them when the Loader replaces the SamplerPanel.
+        focus_track(str(kit_track.get("id")), str(synth_track.get("id")))
+        synth_chain_object = "chain.device:" + str(synth_device.get("id"))
+        self.wait_for("synth chain item visible", lambda: (
+            self.dbg("bounds", objectName=synth_chain_object).get("visible") is True))
+        self.dbg("click", objectName=synth_chain_object)
+        self.wait_for("synth panel visible", lambda: (
+            self.dbg("bounds", objectName="synth.panel").get("visible") is True))
+        self.dbg("click", objectName="synth.tab.matrix")
+
+        def synth_matrix_ready() -> dict[str, Any] | None:
+            values = self.dbg("read", objectName="synth.panel", properties=["page", "source", "destination"])
+            result = values.get("values", {})
+            return result if result.get("page") == 4 else None
+
+        synth_before_hide = self.wait_for("synth matrix page selected", synth_matrix_ready)
+        self.dbg("click", objectName="dock.delivery")
+        self.wait_for("synth panel hidden by dock switch", lambda: (
+            self.dbg("bounds", objectName="synth.panel").get("visible") is False))
+        synth_hidden_enabled = self.dbg(
+            "read", objectName="synth.panel", properties=["enabled"]
+        ).get("values", {}).get("enabled")
+        require(synth_hidden_enabled is False,
+                f"hidden synth shortcuts remained enabled: {synth_hidden_enabled!r}")
+        synth_hidden_state = self.dbg(
+            "read", objectName="synth.panel", properties=["page", "source", "destination"]
+        ).get("values", {})
+        self.dbg("click", objectName="workspace.rack")
+        synth_after_hide = self.wait_for(
+            "synth matrix state restored after workspace change", synth_matrix_ready)
+        require(synth_hidden_state.get("page") == 4,
+                f"hidden synth page changed while disabled: {synth_hidden_state!r}")
+        second_synth_chain_object = "chain.device:" + str(second_synth.get("id"))
+        focus_track(str(synth_track.get("id")), str(second_synth_track.get("id")))
+        self.wait_for("second synth chain item visible", lambda: (
+            self.dbg("bounds", objectName=second_synth_chain_object).get("visible") is True))
+        self.dbg("click", objectName=second_synth_chain_object)
+
+        def synth_default_page() -> dict[str, Any] | None:
+            values = self.dbg("read", objectName="synth.panel", properties=["page"]).get("values", {})
+            return values if values.get("page") == 0 else None
+
+        synth_after_device_change = self.wait_for("new synth device reset to its first page", synth_default_page)
+        focus_track(str(second_synth_track.get("id")), str(kit_track.get("id")))
+
+        def sampler_default_selection() -> dict[str, Any] | None:
+            values = self.dbg(
+                "read", objectName="sample.panel", properties=["selectedId", "page", "tab"]
+            ).get("values", {})
+            return values if values.get("selectedId") == kit_pads[0].get("id") and values.get("tab") == 0 else None
+
+        sampler_after_device_change = self.wait_for(
+            "new sampler device reset to its default pad and tab", sampler_default_selection)
+        focus_track(str(kit_track.get("id")), str(synth_track.get("id")))
+        self.dbg("click", objectName=synth_chain_object)
+
+        self.dbg("click", objectName="dock.automation")
+        self.wait_for("automation editor visible", lambda: (
+            self.dbg("bounds", objectName="automationPanel").get("visible") is True))
+        self.dbg("click", objectName="automation.create")
+
+        def automation_created() -> dict[str, Any] | None:
+            values = self.dbg(
+                "read", objectName="automationPanel",
+                properties=["selectedAutomationId", "selectedPointAt", "canEdit"]
+            ).get("values", {})
+            return values if values.get("selectedAutomationId") and values.get("canEdit") is True else None
+
+        automation_before_hide = self.wait_for("new automation curve selected", automation_created, timeout=20)
+        self.dbg("click", objectName="automation.addPoint")
+
+        def automation_point_selected() -> dict[str, Any] | None:
+            values = self.dbg(
+                "read", objectName="automationPanel",
+                properties=["selectedAutomationId", "selectedPointAt"]
+            ).get("values", {})
+            point = values.get("selectedPointAt", -1)
+            return values if values.get("selectedAutomationId") and isinstance(point, (int, float)) and point >= 0 else None
+
+        automation_before_hide = self.wait_for("automation point selected", automation_point_selected)
+        self.dbg("click", objectName="dock.delivery")
+        automation_hidden_enabled = self.dbg(
+            "read", objectName="automationPanel", properties=["enabled"]
+        ).get("values", {}).get("enabled")
+        require(automation_hidden_enabled is False,
+                f"hidden automation shortcuts remained enabled: {automation_hidden_enabled!r}")
+        self.dbg("click", objectName="workspace.rack")
+        self.dbg("click", objectName="dock.automation")
+        automation_after_hide = self.wait_for(
+            "automation curve and point restored after workspace change", automation_point_selected)
+        require(automation_after_hide["selectedAutomationId"] ==
+                automation_before_hide["selectedAutomationId"] and
+                float(automation_after_hide["selectedPointAt"]) ==
+                float(automation_before_hide["selectedPointAt"]),
+                "automation state changed while the editor was hidden")
+
+        # A different track/device and a new project are hard context boundaries.
+        self.dbg("click", objectName="workspace.arrange")
+        focus_track(str(synth_track.get("id")), str(second_synth_track.get("id")))
+
+        def automation_context_cleared() -> bool:
+            values = self.dbg(
+                "read", objectName="automationPanel",
+                properties=["selectedAutomationId", "selectedPointAt"]
+            ).get("values", {})
+            return not values.get("selectedAutomationId") and float(values.get("selectedPointAt", -1)) < 0
+
+        self.wait_for("automation selection cleared on track/device change", automation_context_cleared)
+        focus_track(str(second_synth_track.get("id")), str(synth_track.get("id")))
+        self.dbg("click", objectName="workspace.rack")
+        self.dbg("click", objectName=synth_chain_object)
+        self.dbg("click", objectName="dock.automation")
+        project_curve = self.wait_for(
+            "existing project-bound curve restored after context change",
+            automation_created, timeout=20)
+        require(project_curve["selectedAutomationId"] ==
+                automation_before_hide["selectedAutomationId"],
+                "returning to the original track did not restore its existing automation curve")
+        self.dbg("click", objectName="project.menu")
+        self.dbg("click", objectName="project.new")
+        self.dbg("click", objectName="confirm.continue")
+
+        def project_context_snapshot() -> tuple[dict[str, Any], dict[str, Any]]:
+            state = self.stats().get("project", {})
+            values = self.dbg(
+                "read", objectName="automationPanel",
+                properties=["selectedAutomationId", "selectedPointAt", "trackId", "deviceId"]
+            ).get("values", {})
+            return state, values
+
+        def new_project_cleared() -> bool:
+            state, values = project_context_snapshot()
+            project_changed = (state.get("projectName") != initial_project_name or
+                               state.get("revisionId") != initial_revision_id)
+            return (project_changed and not values.get("selectedAutomationId") and
+                    values.get("trackId") != synth_track.get("id") and
+                    not values.get("deviceId") and
+                    float(values.get("selectedPointAt", -1)) < 0)
+
+        try:
+            self.wait_for("new project replaced stale automation state", new_project_cleared, timeout=25)
+        except TimeoutError:
+            state, values = project_context_snapshot()
+            self.record("project_reset_failure_snapshot", {
+                "project": state, "automation_panel": values,
+            })
+            raise
+        self.record("responsive_local_panel_state_and_context_reset", {
+            "screen": self.xvfb_screen, "surface_width": surface_width,
+            "synth_after_device_change": synth_after_device_change,
+            "sampler_after_device_change": sampler_after_device_change,
+            "sampler_before_hide": sampler_before_hide, "sampler_after_hide": sampler_after_hide,
+            "synth_before_hide": synth_before_hide, "synth_after_hide": synth_after_hide,
+            "automation_before_hide": automation_before_hide,
+            "automation_after_hide": automation_after_hide,
+            "automation_before_project_reset": project_curve,
+            "device_and_project_changes_clear_old_context": True,
+            "hidden_sampler_enabled": sampler_hidden_enabled,
+            "hidden_synth_enabled": synth_hidden_enabled,
+            "hidden_automation_enabled": automation_hidden_enabled,
+            "isolation": "Harness private HOME/XDG, xvfb-run, private PipeWire null sink",
+        })
+
     def qhd_display_controls(self) -> None:
         def surface_values() -> dict[str, float]:
             values = self.dbg(
@@ -2154,27 +2470,32 @@ class Harness:
 
     def run(self) -> int:
         outcome = 0
+        responsive_only = os.environ.get("DIVISI_WORKFLOW_RESPONSIVE_ONLY") == "1"
         try:
             self.start_desktop()
-            self.qhd_display_controls()
-            self.core_workflow()
-            a02_gaps_before = len(self.evidence["evidence_gaps"])
-            try:
-                self.a02_shared_pattern()
-                self.evidence["a02_status"] = (
-                    "passed" if len(self.evidence["evidence_gaps"]) == a02_gaps_before
-                    else "failed_with_evidence_gap")
-            except Exception as error:
-                self.gap("A02 shared Pattern through GUI + SDK", f"{error}\n{traceback.format_exc()}")
-                self.restore_main_if_needed()
-                outcome = 1
-            if self.evidence.get("evidence_gaps"):
-                outcome = 1
-            self.evidence["status"] = "passed" if outcome == 0 else "failed_with_evidence_gap"
+            if responsive_only:
+                self.responsive_panel_state()
+                self.evidence["status"] = "passed"
+            else:
+                self.qhd_display_controls()
+                self.core_workflow()
+                a02_gaps_before = len(self.evidence["evidence_gaps"])
+                try:
+                    self.a02_shared_pattern()
+                    self.evidence["a02_status"] = (
+                        "passed" if len(self.evidence["evidence_gaps"]) == a02_gaps_before
+                        else "failed_with_evidence_gap")
+                except Exception as error:
+                    self.gap("A02 shared Pattern through GUI + SDK", f"{error}\n{traceback.format_exc()}")
+                    self.restore_main_if_needed()
+                    outcome = 1
+                if self.evidence.get("evidence_gaps"):
+                    outcome = 1
+                self.evidence["status"] = "passed" if outcome == 0 else "failed_with_evidence_gap"
         except Exception as error:
             self.evidence["status"] = "failed"
             self.evidence["failure"] = {"message": str(error), "traceback": traceback.format_exc()}
-            if self.evidence.get("a02_status") is None:
+            if not responsive_only and self.evidence.get("a02_status") is None:
                 self.evidence["evidence_gaps"].append({
                     "item": "A02 shared Pattern through GUI + SDK", "status": "NOT_RUN",
                     "reason": "core workflow failed before the A02 phase",

@@ -72,10 +72,18 @@ Rectangle {
     }
     onDeviceChanged: if (device?.id !== oldDevice) {
         oldDevice = device?.id || ''
-        selectedParam = 0
+        selectedParam = 0; showInspector = false
         if (dials) dials.contentX = 0
     }
     property string oldDevice: ''
+    Connections {
+        target: root.studio
+        function onProjectEpochChanged() {
+            root.selectedId = ''
+            root.selectedParam = 0; root.showInspector = false
+            if (dials) dials.contentX = 0
+        }
+    }
     DeviceChain {
         id: chain
         width: root.chainWidth; height: parent.height; heading: root.heading
@@ -157,7 +165,8 @@ Rectangle {
             ScrollBar.vertical: ScrollBar { width: 8 }
             Loader {
                 width: panelViewport.contentWidth; height: panelViewport.contentHeight
-                active: panelViewport.visible
+                active: root.dedicated
+                enabled: root.visible && root.dedicated
                 sourceComponent: !root.dedicated ? null : root.device?.kind === 'synth' ? synthPanel : root.device?.kind === 'lfo' ? lfoPanel : samplerPanel
             }
             Component {

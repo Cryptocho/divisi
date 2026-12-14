@@ -27,7 +27,15 @@ Item {
     property string inspectedKey: ''
     property string source: 'env1'
     property string destination: 'filter_cutoff_octaves'
-    onDeviceIdChanged: inspectedKey = ''
+    function resetLocalState() {
+        page = 0; bankIndex = 0; envelope = 0; lfo = 1
+        inspectedKey = ''; source = 'env1'; destination = 'filter_cutoff_octaves'
+    }
+    onDeviceIdChanged: resetLocalState()
+    Connections {
+        target: root.studio
+        function onProjectEpochChanged() { root.resetLocalState() }
+    }
     function base(key) { return S.parameterBase(device?.parameters,specs[key]) ?? device?.parameters?.[key] ?? 0 }
     function focusKey(key) { inspectedKey = key; inspect(key) }
     function set(key, value) {

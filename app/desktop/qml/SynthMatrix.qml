@@ -53,6 +53,14 @@ Item {
     function address(src, dest) { return 'mod_' + src + '_' + dest }
     function value(k) { return device?.parameters?.[k] ?? specs[k]?.defaultValue ?? 0 }
     function choose(src, dst) { select(src, dst); inspect(address(src, dst)) }
+    function polarityHint(sourceId, destinationId) {
+        if (!['pitch_semitones','filter_cutoff_octaves','stereo_width'].includes(destinationId)) return ''
+        const modernUnipolar = ['env1','env2','velocity','pressure','timbre'].includes(sourceId)
+        const legacyV1 = Number(device?.algorithm_version || 2) === 1
+        const unipolar = legacyV1 ? false : modernUnipolar
+        return (unipolar ? '单极 0…1' : '双极 −1…1') +
+            (legacyV1 && modernUnipolar ? ' · 旧版 v1' : '')
+    }
     function reveal(i) {
         if (i < 0 || !viewport) return
         const top = i * rowHeight
@@ -181,7 +189,10 @@ Item {
                                     anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
                                     onClicked: cell.activate()
                                     ToolTip.visible: containsMouse; ToolTip.delay: 350
-                                    ToolTip.text: cell.Accessible.name + '  ·  ' + sourceRow.modelData[3] + '调制  ·  选择以调整深度'
+                                    ToolTip.text: cell.Accessible.name + '  ·  ' + sourceRow.modelData[3] + '调制'
+                                        + (root.polarityHint(sourceRow.src, dest)
+                                           ? '  ·  ' + root.polarityHint(sourceRow.src, dest) : '')
+                                        + '  ·  选择以调整深度'
                                 }
                             }
                         }

@@ -2,7 +2,7 @@ pragma ComponentBehavior: Bound
 import QtQuick
 import "Style.js" as S
 
-Loader {
+Item {
     id: root
     required property var studio
     required property var track
@@ -16,22 +16,37 @@ Loader {
     required property real startQN
     required property real pxPerQN
     required property real snap
-    readonly property bool keyboardActive: active && editor === 'performance' && !!(item as PerformancePanel)?.keyboardActive
-    objectName: active ? 'panel.' + editor : ''
+    readonly property bool keyboardActive: panel.active && editor === 'performance'
+        && !!(panel.item as PerformancePanel)?.keyboardActive
+    objectName: visible ? 'panel.' + editor : ''
     signal navigate(string trackId, string deviceId)
     signal viewportRequested(real start, real scale)
     signal importRequested(string kind)
 
     clip: true
-    active: visible
-    sourceComponent: {
-        switch (editor) {
-        case 'routing': return routing
-        case 'automation': return automation
-        case 'performance': return performance
-        case 'delivery': return delivery
-        case 'audio': return instance?.asset_id ? audio : importAudio
-        default: return null
+    enabled: visible
+    AutomationPanel {
+        visible: root.visible && root.editor === 'automation'
+        enabled: visible
+        anchors.fill: parent
+        studio: root.studio; track: root.track; device: root.device; parameterKey: root.parameterKey
+        accent: root.accent; densityScale: root.densityScale
+        timeOrigin: root.timeOrigin; visibleStartQuarterNotes: root.startQN
+        pixelsPerQuarter: root.pxPerQN; snapQuarterNotes: root.snap
+        onViewportRequested: (start, scale) => root.viewportRequested(start, scale)
+    }
+    Loader {
+        id: panel
+        anchors.fill: parent
+        active: root.visible && root.editor !== 'automation'
+        sourceComponent: {
+            switch (root.editor) {
+            case 'routing': return routing
+            case 'performance': return performance
+            case 'delivery': return delivery
+            case 'audio': return root.instance?.asset_id ? audio : importAudio
+            default: return null
+            }
         }
     }
     Component {
@@ -40,16 +55,6 @@ Loader {
             studio: root.studio; track: root.track; device: root.device
             accent: root.accent; densityScale: root.densityScale
             onNavigate: (trackId, deviceId) => root.navigate(trackId, deviceId)
-        }
-    }
-    Component {
-        id: automation
-        AutomationPanel {
-            studio: root.studio; track: root.track; device: root.device; parameterKey: root.parameterKey
-            accent: root.accent; densityScale: root.densityScale
-            timeOrigin: root.timeOrigin; visibleStartQuarterNotes: root.startQN
-            pixelsPerQuarter: root.pxPerQN; snapQuarterNotes: root.snap
-            onViewportRequested: (start, scale) => root.viewportRequested(start, scale)
         }
     }
     Component {

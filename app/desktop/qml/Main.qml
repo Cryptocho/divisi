@@ -13,8 +13,11 @@ Window {
     readonly property string algorithmProblem: {
         const raw = blind ? '' : studio.errorText || ''
         if (!raw.startsWith('unsupported_device_algorithm_version:')) return ''
-        const match = /^unsupported_device_algorithm_version: device '([\s\S]*?)' \(kind '[^']*'\) requested=(\d+) supported=(\d+)/.exec(raw)
-        const device = match ? match[1].replace(/\s+/g,' ') + ' 需要 v' + match[2] + '，当前支持 v' + match[3] : '版本不兼容'
+        const match = /^unsupported_device_algorithm_version: device '([\s\S]*?)' \(kind '[^']*'\) requested=(\d+) supported=([\d]+(?: or \d+)?)/.exec(raw)
+        const device = match
+            ? match[1].replace(/\s+/g,' ') + ' 需要 v' + match[2] + '，当前支持 ' +
+                match[3].split(' or ').map(version => 'v' + version).join(' / ')
+            : '版本不兼容'
         return '缺少设备算法：' + device + '。请升级软件或替换设备。'
     }
     title: blind ? '盲听 — Divisi' : (studio.projectName || 'Divisi') + (studio.dirty ? ' *' : '') + ' — Divisi'
@@ -580,6 +583,7 @@ Window {
                     id: rack
                     width: lower.rackWidth; height: parent.height
                     visible: win.editor === 'rack' || lower.paired
+                    enabled: visible && !win.collapsed && !win.blind
                     densityScale: win.densityScale
                     studio: win.studio; track: win.track; trackColor: win.accent
                     onNavigate: (trackId,deviceId) => win.chooseDevice(trackId,deviceId)
@@ -590,7 +594,8 @@ Window {
                 }
                 ProductionDock {
                     id: production
-                    visible: win.extendedDock && !win.reviewEditor; anchors.fill: parent
+                    visible: win.extendedDock && !win.reviewEditor; enabled: visible && !win.collapsed && !win.blind
+                    anchors.fill: parent
                     studio: win.studio; track: win.track; device: rack.device; instance: win.clip
                     accent: win.accent; densityScale: win.densityScale; editor: win.editor; parameterKey: rack.spec?.key || ''
                     timeOrigin: timeline.x; startQN: arrange.visibleStartQuarterNotes
@@ -755,6 +760,7 @@ Window {
     }
     DockPopup {
         id: confirm
+        objectName: 'project.confirm'
         property var callback
         function ask(question, next) { prompt.text = question; callback = next; open() }
         anchors.centerIn: parent; width: 364; height: 145; padding: 16; modal: true; focus: true
@@ -762,8 +768,8 @@ Window {
         Ink { id: prompt; width: parent.width; height: 60; font.pixelSize: 15; wrapMode: Text.Wrap }
         Row {
             anchors.right: parent.right; anchors.bottom: parent.bottom; spacing: 8
-            Pad { label: '取消'; onClicked: confirm.close() }
-            Pad { label: '继续'; checked: true; solid: true; onClicked: { confirm.close(); confirm.callback() } }
+            Pad { objectName: 'confirm.cancel'; label: '取消'; onClicked: confirm.close() }
+            Pad { objectName: 'confirm.continue'; label: '继续'; checked: true; solid: true; onClicked: { confirm.close(); confirm.callback() } }
         }
     }
     component Separator: Rectangle {

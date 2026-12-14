@@ -26,6 +26,8 @@ Rectangle {
     readonly property var devices: project.devices || []
     readonly property var lanes: project.automation || []
     readonly property var parameterCatalog: studio.deviceCatalog || ({})
+    readonly property string trackId: track?.id || ""
+    readonly property string deviceId: device?.id || ""
     property string selectedAutomationId: ""
     property string newTargetAddress: ""
     property real selectedPointAt: -1
@@ -137,6 +139,12 @@ Rectangle {
         const preferredTarget = allTargets().find(item => item.value === address)
         if (!newTargetAddress) newTargetAddress = preferredTarget?.value || allTargets()[0]?.value || ""
     }
+    function resetContext() {
+        cancelPointDrags()
+        selectedAutomationId = ""; selectedPointAt = -1
+        newTargetAddress = ""; pendingCreateId = ""; feedback = ""
+        if (visible) Qt.callLater(setDefaultSelection)
+    }
     function addLane() {
         const target = allTargets().find(item => item.value === newTargetAddress) || allTargets()[0]
         if (!target) { feedback = "没有可自动化的设备参数；目标必须属于公开、可写目录"; return }
@@ -230,17 +238,18 @@ Rectangle {
     function cancelPointDrags() {
         for (let i = 0; i < pointHandles.count; ++i) pointHandles.itemAt(i)?.cancelDrag()
     }
-    Component.onCompleted: Qt.callLater(setDefaultSelection)
-    onTrackChanged: {
-        cancelPointDrags()
-        if (!selectedAutomationId) Qt.callLater(setDefaultSelection)
+    Component.onCompleted: if (visible) Qt.callLater(setDefaultSelection)
+    onTrackIdChanged: resetContext()
+    onDeviceIdChanged: resetContext()
+    onParameterKeyChanged: resetContext()
+    onVisibleChanged: {
+        if (!visible) cancelPointDrags()
+        else if (!selectedAutomationId) Qt.callLater(setDefaultSelection)
     }
-    onDeviceChanged: if (!selectedAutomationId) Qt.callLater(setDefaultSelection)
-    onParameterKeyChanged: if (!selectedAutomationId) Qt.callLater(setDefaultSelection)
-    onVisibleChanged: if (!visible) cancelPointDrags()
 
     Connections {
         target: root.studio
+        function onProjectEpochChanged() { root.resetContext() }
         function onOperationFinished(ok, error) {
             root.feedback = ok ? "曲线操作已通过工程验证并提交" : (error || "曲线操作失败")
             if (!ok && root.pendingCreateId) {
@@ -384,6 +393,7 @@ Rectangle {
                     }
                 }
                 Pad {
+                    objectName: "automation.create"
                     width: controls.width; height: 29
                     label: "创建曲线"; icon: "plus"
                     enabled: root.allTargets().length > 0
@@ -418,6 +428,7 @@ Rectangle {
                     }
                 }
                 Pad {
+                    objectName: "automation.addPoint"
                     width: controls.width; height: 28
                     label: "游标处加点"; icon: "plus"
                     enabled: root.canEdit

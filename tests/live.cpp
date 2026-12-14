@@ -290,6 +290,259 @@ TEST_CASE("parameter-only committed snapshots update changed base without rebuil
     CHECK(cutoff->generation == 1);
 }
 
+TEST_CASE("logical no-op and value commits retain a physical graph source for later structural adoption") {
+    const auto makeProject = [] {
+        Project project = makeLiveProject(1.0);
+        project.clips.clear();
+        project.patterns.clear();
+        project.modulations.clear();
+        return project;
+    };
+    const auto privateSnapshot = [](Project project, std::string revision) {
+        LiveCommittedSnapshot result = snapshot(std::move(project), std::move(revision));
+        result.branch = "private";
+        return result;
+    };
+    LiveRuntime live;
+    REQUIRE(live.publish_committed_snapshot(
+        privateSnapshot(makeProject(), "logical-r1")));
+    const std::uint64_t initialRequest = live.graph_status().request;
+    REQUIRE(waitForActive(live, initialRequest, "logical-r1"));
+    const auto initialParameters = live.parameter_snapshots();
+    const auto initialCutoff = std::find_if(
+        initialParameters.begin(), initialParameters.end(), [](const auto& item) {
+            return item.target.branch == "private" &&
+                   item.target.address.deviceId == "live.filter" &&
+                   item.target.address.key == "cutoff";
+        });
+    REQUIRE(initialCutoff != initialParameters.end());
+    CHECK(initialCutoff->baseValue == doctest::Approx(12'000.0).epsilon(1e-5));
+    CHECK(initialCutoff->baseValue != doctest::Approx(9'600.0).epsilon(1e-5));
+    const std::uint64_t initialAdoptions = live.stats().graphAdoptions;
+    REQUIRE(live.play());
+    for (int block = 0; block < 8 &&
+         live.transport().state != LiveTransportSnapshot::State::playing; ++block) {
+        std::array<float, kBlock> left{};
+        std::array<float, kBlock> right{};
+        REQUIRE(processBlock(live, left, right));
+    }
+    REQUIRE(live.transport().state == LiveTransportSnapshot::State::playing);
+    REQUIRE(live.pause());
+    for (int block = 0; block < 8 &&
+         live.transport().state != LiveTransportSnapshot::State::paused; ++block) {
+        std::array<float, kBlock> left{};
+        std::array<float, kBlock> right{};
+        REQUIRE(processBlock(live, left, right));
+    }
+    REQUIRE(live.transport().state == LiveTransportSnapshot::State::paused);
+    const std::uint64_t pausedTimeline = live.transport().timelineFrame;
+    REQUIRE(pausedTimeline > 0);
+
+    REQUIRE(live.publish_committed_snapshot(
+        privateSnapshot(makeProject(), "logical-r2-noop")));
+    const std::uint64_t noOpRequest = live.graph_status().request;
+    REQUIRE(noOpRequest > initialRequest);
+    REQUIRE(waitForActive(live, noOpRequest, "logical-r2-noop"));
+    CHECK(live.stats().graphAdoptions == initialAdoptions);
+    CHECK(live.transport().state == LiveTransportSnapshot::State::paused);
+    CHECK(live.transport().timelineFrame == pausedTimeline);
+
+    Project valueUpdate = makeProject();
+    Device* filter = findDevice(valueUpdate, "live.filter");
+    REQUIRE(filter != nullptr);
+    filter->parameters["cutoff"] = 9'600.0;
+    REQUIRE(live.publish_committed_snapshot(
+        privateSnapshot(valueUpdate, "logical-r3-value")));
+    const std::uint64_t valueRequest = live.graph_status().request;
+    REQUIRE(valueRequest > noOpRequest);
+    REQUIRE(waitForActive(live, valueRequest, "logical-r3-value"));
+    CHECK(live.stats().graphAdoptions == initialAdoptions);
+    CHECK(live.transport().state == LiveTransportSnapshot::State::paused);
+    CHECK(live.transport().timelineFrame == pausedTimeline);
+    const auto valueParameters = live.parameter_snapshots();
+    const auto valueCutoff = std::find_if(
+        valueParameters.begin(), valueParameters.end(), [](const auto& item) {
+            return item.target.branch == "private" &&
+                   item.target.address.deviceId == "live.filter" &&
+                   item.target.address.key == "cutoff";
+        });
+    REQUIRE(valueCutoff != valueParameters.end());
+    CHECK(valueCutoff->baseValue == doctest::Approx(9'600.0).epsilon(1e-5));
+
+    Project structuralUpdate = valueUpdate;
+    Device* originalSynth = findDevice(structuralUpdate, "live.synth");
+    REQUIRE(originalSynth != nullptr);
+    Device otherSynth = *originalSynth;
+    otherSynth.id = "logical.unrelated.synth";
+    Track otherTrack;
+    otherTrack.id = "logical.unrelated.track";
+    otherTrack.name = "Unrelated";
+    otherTrack.kind = TrackKind::instrument;
+    otherTrack.order = 1;
+    otherTrack.outputId = "live.master";
+    otherTrack.deviceIds = {otherSynth.id};
+    structuralUpdate.tracks.push_back(std::move(otherTrack));
+    structuralUpdate.devices.push_back(std::move(otherSynth));
+    REQUIRE(live.publish_committed_snapshot(
+        privateSnapshot(std::move(structuralUpdate), "logical-r4-structural")));
+    const std::uint64_t structuralRequest = live.graph_status().request;
+    REQUIRE(structuralRequest > valueRequest);
+    CHECK(waitForCompile(live));
+
+    bool adopted = false;
+    bool requestStable = true;
+    bool pausedStable = true;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (!adopted && std::chrono::steady_clock::now() < deadline) {
+        std::array<float, kBlock> left{};
+        std::array<float, kBlock> right{};
+        REQUIRE(processBlock(live, left, right));
+        const LiveTransportSnapshot transport = live.transport();
+        const LiveGraphStatus status = live.graph_status();
+        requestStable = requestStable && status.request == structuralRequest;
+        pausedStable = pausedStable &&
+            transport.state == LiveTransportSnapshot::State::paused &&
+            transport.timelineFrame == pausedTimeline;
+        adopted = status.activeRequest == structuralRequest &&
+            status.activeRevision == "logical-r4-structural";
+        if (!adopted) std::this_thread::sleep_for(std::chrono::microseconds(100));
+    }
+    CHECK(adopted);
+    CHECK(requestStable);
+    CHECK(pausedStable);
+    CHECK(live.stats().graphAdoptions == initialAdoptions + 1U);
+    const LiveGraphStatus finalStatus = live.graph_status();
+    CHECK(finalStatus.activeBranch == "private");
+    CHECK(finalStatus.activeRevision == "logical-r4-structural");
+    const auto finalParameters = live.parameter_snapshots();
+    const auto finalCutoff = std::find_if(
+        finalParameters.begin(), finalParameters.end(), [](const auto& item) {
+            return item.target.branch == "private" &&
+                   item.target.address.deviceId == "live.filter" &&
+                   item.target.address.key == "cutoff";
+        });
+    REQUIRE(finalCutoff != finalParameters.end());
+    CHECK(finalCutoff->baseValue == doctest::Approx(9'600.0).epsilon(1e-5));
+}
+
+TEST_CASE("playing transport adopts structural graph after logical parameter update without rewind") {
+    const auto makeProject = [] {
+        Project project = makeLiveProject(1.0);
+        project.clips.clear();
+        project.patterns.clear();
+        project.modulations.clear();
+        return project;
+    };
+    const auto privateSnapshot = [](Project project, std::string revision) {
+        LiveCommittedSnapshot result = snapshot(std::move(project), std::move(revision));
+        result.branch = "private";
+        return result;
+    };
+    LiveRuntime live;
+    REQUIRE(live.publish_committed_snapshot(
+        privateSnapshot(makeProject(), "playing-r1")));
+    const std::uint64_t initialRequest = live.graph_status().request;
+    REQUIRE(waitForActive(live, initialRequest, "playing-r1"));
+    const std::uint64_t initialAdoptions = live.stats().graphAdoptions;
+    std::array<float, kBlock> left{};
+    std::array<float, kBlock> right{};
+    REQUIRE(live.play());
+    for (int block = 0; block < 8 &&
+         live.transport().state != LiveTransportSnapshot::State::playing; ++block)
+        REQUIRE(processBlock(live, left, right));
+    REQUIRE(live.transport().state == LiveTransportSnapshot::State::playing);
+    std::uint64_t previousFrame = live.transport().timelineFrame;
+    REQUIRE(previousFrame > 0);
+
+    Project valueUpdate = makeProject();
+    Device* filter = findDevice(valueUpdate, "live.filter");
+    REQUIRE(filter != nullptr);
+    filter->parameters["cutoff"] = 9'600.0;
+    REQUIRE(live.publish_committed_snapshot(
+        privateSnapshot(valueUpdate, "playing-r2-value")));
+    const std::uint64_t valueRequest = live.graph_status().request;
+    bool valueCommitted = false;
+    bool valueFrameStable = true;
+    const auto valueDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!valueCommitted && std::chrono::steady_clock::now() < valueDeadline) {
+        REQUIRE(processBlock(live, left, right));
+        const std::uint64_t frame = live.transport().timelineFrame;
+        valueFrameStable = valueFrameStable && frame == previousFrame + kBlock;
+        previousFrame = frame;
+        const LiveGraphStatus status = live.graph_status();
+        valueCommitted = status.activeRequest == valueRequest &&
+            status.activeRevision == "playing-r2-value";
+        if (!valueCommitted) std::this_thread::sleep_for(std::chrono::microseconds(100));
+    }
+    CHECK(valueCommitted);
+    CHECK(valueFrameStable);
+    CHECK(live.stats().graphAdoptions == initialAdoptions);
+    CHECK(live.transport().state == LiveTransportSnapshot::State::playing);
+    const auto valueParameters = live.parameter_snapshots();
+    const auto valueCutoff = std::find_if(
+        valueParameters.begin(), valueParameters.end(), [](const auto& item) {
+            return item.target.branch == "private" &&
+                   item.target.address.deviceId == "live.filter" &&
+                   item.target.address.key == "cutoff";
+        });
+    REQUIRE(valueCutoff != valueParameters.end());
+    CHECK(valueCutoff->baseValue == doctest::Approx(9'600.0).epsilon(1e-5));
+
+    Project structuralUpdate = valueUpdate;
+    Device* originalSynth = findDevice(structuralUpdate, "live.synth");
+    REQUIRE(originalSynth != nullptr);
+    Device otherSynth = *originalSynth;
+    otherSynth.id = "playing.unrelated.synth";
+    Track otherTrack;
+    otherTrack.id = "playing.unrelated.track";
+    otherTrack.name = "Unrelated";
+    otherTrack.kind = TrackKind::instrument;
+    otherTrack.order = 1;
+    otherTrack.outputId = "live.master";
+    otherTrack.deviceIds = {otherSynth.id};
+    structuralUpdate.tracks.push_back(std::move(otherTrack));
+    structuralUpdate.devices.push_back(std::move(otherSynth));
+    REQUIRE(live.publish_committed_snapshot(
+        privateSnapshot(std::move(structuralUpdate), "playing-r3-structural")));
+    const std::uint64_t structuralRequest = live.graph_status().request;
+    REQUIRE(structuralRequest > valueRequest);
+    REQUIRE(waitForCompile(live));
+
+    bool adopted = false;
+    bool requestStable = true;
+    bool playingFrameStable = true;
+    const auto structuralDeadline = std::chrono::steady_clock::now() +
+        std::chrono::seconds(5);
+    while (!adopted && std::chrono::steady_clock::now() < structuralDeadline) {
+        REQUIRE(processBlock(live, left, right));
+        const std::uint64_t frame = live.transport().timelineFrame;
+        playingFrameStable = playingFrameStable && frame == previousFrame + kBlock;
+        previousFrame = frame;
+        const LiveGraphStatus status = live.graph_status();
+        requestStable = requestStable && status.request == structuralRequest;
+        adopted = status.activeRequest == structuralRequest &&
+            status.activeRevision == "playing-r3-structural";
+        if (!adopted) std::this_thread::sleep_for(std::chrono::microseconds(100));
+    }
+    CHECK(adopted);
+    CHECK(requestStable);
+    CHECK(playingFrameStable);
+    CHECK(live.stats().graphAdoptions == initialAdoptions + 1U);
+    CHECK(live.transport().state == LiveTransportSnapshot::State::playing);
+    const LiveGraphStatus finalStatus = live.graph_status();
+    CHECK(finalStatus.activeBranch == "private");
+    CHECK(finalStatus.activeRevision == "playing-r3-structural");
+    const auto finalParameters = live.parameter_snapshots();
+    const auto finalCutoff = std::find_if(
+        finalParameters.begin(), finalParameters.end(), [](const auto& item) {
+            return item.target.branch == "private" &&
+                   item.target.address.deviceId == "live.filter" &&
+                   item.target.address.key == "cutoff";
+        });
+    REQUIRE(finalCutoff != finalParameters.end());
+    CHECK(finalCutoff->baseValue == doctest::Approx(9'600.0).epsilon(1e-5));
+}
+
 TEST_CASE("late structural edit catches up off-thread without rewinding live timeline") {
     LiveRuntime live;
     REQUIRE(live.publish_committed_snapshot(snapshot(makeLiveProject(1.0), "r1")));

@@ -1598,9 +1598,11 @@ struct LiveRuntime::Impl {
             reportCompileFailure(request.id, "live performance metadata allocation failed");
             return;
         }
+        // activeRequest is a logical head and may advance without replacing the physical Graph.
+        // The worker retains any retired source until this compile pass returns; adoption
+        // revalidates transferSourceRequest against the actual activeGraph->request.
         Graph* transferSource = activeGraphForCompile.load(std::memory_order_acquire);
         if (transferSource != nullptr && !request.seekFrame &&
-            transferSource->request == activeRequest.load(std::memory_order_acquire) &&
             transferSource->source->project->id == graph->source->project->id &&
             transferSource->branch == graph->branch &&
             transferSource->engine->sample_rate() == graph->engine->sample_rate()) {

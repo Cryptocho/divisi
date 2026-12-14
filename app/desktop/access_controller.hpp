@@ -49,6 +49,7 @@ class AccessController final : public QObject {
     Q_PROPERTY(QString statusText READ statusText NOTIFY changed)
     Q_PROPERTY(QString errorText READ errorText NOTIFY changed)
     Q_PROPERTY(quint64 epoch READ epoch NOTIFY changed)
+    Q_PROPERTY(quint64 authorityEpoch READ authorityEpoch NOTIFY authorityEpochChanged)
 
 public:
     explicit AccessController(QObject* parent = nullptr);
@@ -67,6 +68,7 @@ public:
     [[nodiscard]] QString statusText() const { return statusText_; }
     [[nodiscard]] QString errorText() const { return errorText_; }
     [[nodiscard]] quint64 epoch() const noexcept { return epoch_; }
+    [[nodiscard]] quint64 authorityEpoch() const noexcept { return authorityEpoch_; }
 
     /// The dispatcher is installed by Studio and captures the epoch at gateway
     /// ingress. It must reject stale epochs again on the Session owner thread.
@@ -97,6 +99,7 @@ public:
 
 signals:
     void changed();
+    void authorityEpochChanged();
     void grantIssued(const QString& id);
     void draftDiscarded();
     /// Terminal grant/epoch/service cleanup only; ordinary transport disconnects
@@ -111,6 +114,7 @@ private:
     void startRuntime();
     void shutdownRuntime(bool clearActivity);
     [[nodiscard]] QStringList takePendingReleaseClientIds();
+    void advanceAuthorityEpoch() noexcept;
     void refreshGrantProjection();
     void setError(QString error);
     void setStatus(QString status);
@@ -158,6 +162,7 @@ private:
     QString errorText_;
     divisi::GatewayCapabilities hostCapabilities_{false, false, true, false};
     quint64 epoch_{};
+    quint64 authorityEpoch_{};
     bool observationsAvailable_{};
     bool mediaChunkAvailable_{};
     bool tapAvailable_{};

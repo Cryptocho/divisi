@@ -182,9 +182,15 @@ Flickable {
         }
     }
     Loader {
+        id: accessLoader
         width: root.contentWidth; height: root.contentHeight
-        visible: !root.blind && root.editor === 'access'
-        active: visible
-        sourceComponent: AccessPanel { studio: root.studio; densityScale: root.densityScale }
+        visible: root.visible && !root.blind && root.editor === 'access'
+        active: false
+        onVisibleChanged: if (visible) active = true
+        Component.onCompleted: if (visible) active = true
+        sourceComponent: AccessPanel {
+            studio: root.studio; densityScale: root.densityScale
+            panelActive: root.visible && !root.blind && root.editor === 'access'
+        }
     }
 }

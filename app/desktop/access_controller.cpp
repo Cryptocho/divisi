@@ -233,6 +233,50 @@ std::string permissionName(divisi::Permission permission) {
     return "unknown";
 }
 
+divisi::MusicalTime parseMusicalTime(const QJsonValue& value, const QString& field) {
+    if (!value.isObject())
+        throw std::invalid_argument((field + QStringLiteral(" 必须是精确 QN 分数")).toStdString());
+    const QJsonObject object = value.toObject();
+    if (object.size() != 2 || !object.contains(QStringLiteral("numerator")) ||
+        !object.contains(QStringLiteral("denominator")))
+        throw std::invalid_argument((field + QStringLiteral(" 字段不完整或含有未知字段")).toStdString());
+    const auto numeratorValue = object.value(QStringLiteral("numerator"));
+    const auto denominatorValue = object.value(QStringLiteral("denominator"));
+    if (!numeratorValue.isDouble() || !denominatorValue.isDouble())
+        throw std::invalid_argument((field + QStringLiteral(" 分子/分母必须是整数")).toStdString());
+    const double numerator = numeratorValue.toDouble();
+    const double denominator = denominatorValue.toDouble();
+    constexpr double maxExactInteger = 9007199254740991.0;
+    if (!std::isfinite(numerator) || !std::isfinite(denominator) ||
+        std::trunc(numerator) != numerator || std::trunc(denominator) != denominator ||
+        std::abs(numerator) > maxExactInteger || denominator <= 0.0 ||
+        denominator > maxExactInteger) {
+        throw std::invalid_argument((field + QStringLiteral(" 分数超出安全整数范围")).toStdString());
+    }
+    return divisi::MusicalTime(static_cast<std::int64_t>(numerator),
+                               static_cast<std::int64_t>(denominator));
+}
+
+QJsonObject projectMusicalTime(const divisi::MusicalTime& time) {
+    return {{QStringLiteral("numerator"), static_cast<double>(time.numerator)},
+            {QStringLiteral("denominator"), static_cast<double>(time.denominator)}};
+}
+
+QString liveOperationProjection(divisi::LiveEditOperation operation) {
+    switch (operation) {
+    case divisi::LiveEditOperation::parameterSet: return QStringLiteral("parameter.set");
+    case divisi::LiveEditOperation::automationPoints: return QStringLiteral("automation.points");
+    case divisi::LiveEditOperation::trackNotes: return QStringLiteral("track.notes");
+    }
+    return QStringLiteral("unknown");
+}
+
+QJsonArray projectLiveOperations(const std::set<divisi::LiveEditOperation>& operations) {
+    QJsonArray projected;
+    for (const auto operation : operations) projected.append(liveOperationProjection(operation));
+    return projected;
+}
+
 Json staleEpochResponse(const Json& request) {
     Json id = nullptr;
     if (request.is_object() && request.contains("id")) id = request["id"];
@@ -950,6 +994,7 @@ void AccessController::startRuntime() {
 }
 
 void AccessController::shutdownRuntime(bool clearActivity) {
+    advanceAuthorityEpoch();
     shared_->runtimeGeneration.fetch_add(1, std::memory_order_acq_rel);
     shared_->focusGeneration.fetch_add(1, std::memory_order_acq_rel);
     monitorSnapshotChangeTimer_.stop();
@@ -980,6 +1025,12 @@ void AccessController::shutdownRuntime(bool clearActivity) {
     running_ = false;
     busy_ = false;
     capabilities_ = makeCapabilitiesProjection();
+}
+
+void AccessController::advanceAuthorityEpoch() noexcept {
+    if (authorityEpoch_ >= std::numeric_limits<quint64>::max()) return;
+    ++authorityEpoch_;
+    emit authorityEpochChanged();
 }
 void AccessController::clearStudioSnapshot() {
     monitorSnapshotChangeTimer_.stop();
@@ -1588,13 +1639,15 @@ void AccessController::issue(const QJsonObject& input, const QString& absoluteFi
     std::string token;
     QString pendingGrantId;
     std::shared_ptr<divisi::JobRevocation> pendingJobRevocation;
+    std::optional<divisi::LiveEditScope> pendingLiveEditScope;
     try {
         static const QSet<QString> allowedKeys{
             QStringLiteral("clientIdentity"), QStringLiteral("readableBranches"),
             QStringLiteral("writableBranches"), QStringLiteral("mergeTargets"),
             QStringLiteral("createBranch"), QStringLiteral("rewind"),
             QStringLiteral("observe"), QStringLiteral("sharedMonitor"), QStringLiteral("media"),
-            QStringLiteral("exportDirectory"), QStringLiteral("execute")};
+            QStringLiteral("exportDirectory"), QStringLiteral("execute"),
+            QStringLiteral("liveEditScope")};
         for (const auto& key : objectKeys(input)) {
             if (!allowedKeys.contains(key))
                 throw std::invalid_argument((QStringLiteral("不支持或未启用的授权字段：") + key).toStdString());
@@ -1645,6 +1698,174 @@ void AccessController::issue(const QJsonObject& input, const QString& absoluteFi
         const bool rewind = boolField(input, QStringLiteral("rewind"));
         const bool observe = boolField(input, QStringLiteral("observe"));
         const bool sharedMonitor = boolField(input, QStringLiteral("sharedMonitor"));
+        if (input.contains(QStringLiteral("liveEditScope"))) {
+            const auto value = input.value(QStringLiteral("liveEditScope"));
+            if (!value.isObject())
+                throw std::invalid_argument("liveEditScope 必须是由宿主 UI 选择生成的对象");
+            const QJsonObject object = value.toObject();
+            static const QSet<QString> liveKeys{
+                QStringLiteral("branch"), QStringLiteral("trackId"),
+                QStringLiteral("deviceId"), QStringLiteral("parameterId"),
+                QStringLiteral("startQn"), QStringLiteral("endQn"),
+                QStringLiteral("operations"), QStringLiteral("mainWriteOptIn"),
+                QStringLiteral("confirmedMainWrite")};
+            for (const auto& key : objectKeys(object)) {
+                if (!liveKeys.contains(key))
+                    throw std::invalid_argument("liveEditScope 含有未知字段");
+            }
+            const auto requiredId = [](const QJsonObject& source, const QString& key) {
+                const auto field = source.value(key);
+                if (!field.isString())
+                    throw std::invalid_argument((key + QStringLiteral(" 必须是已选对象 ID")).toStdString());
+                const QString text = field.toString();
+                const std::string bytes = utf8(text);
+                if (text.isEmpty() || text != text.trimmed() || bytes.size() > 128)
+                    throw std::invalid_argument((key + QStringLiteral(" 未通过 ID 校验")).toStdString());
+                for (const QChar character : text) {
+                    const ushort code = character.unicode();
+                    if (code <= 0x1f || (code >= 0x7f && code <= 0x9f) ||
+                        (code >= 0x2028 && code <= 0x202e) ||
+                        (code >= 0x2066 && code <= 0x2069))
+                        throw std::invalid_argument((key + QStringLiteral(" 含有控制字符")).toStdString());
+                }
+                return text;
+            };
+            divisi::LiveEditScope liveScope;
+            const QString liveBranch = requiredId(object, QStringLiteral("branch"));
+            const QString trackId = requiredId(object, QStringLiteral("trackId"));
+            if (!branches_.contains(liveBranch) || !readable.contains(liveBranch))
+                throw std::invalid_argument("现场编辑分支必须是当前工程中明确可读的分支");
+            QObject* studio = parent();
+            if (!studio || studio->property("branchName").toString() != liveBranch ||
+                studio->property("selectedTrackId").toString() != trackId)
+                throw std::invalid_argument("现场范围必须绑定当前 Studio 分支和实际选中轨道");
+            const QJsonObject project = studio->property("project").toJsonObject();
+            const QJsonArray tracks = project.value(QStringLiteral("tracks")).toArray();
+            const auto selectedTrack = std::find_if(tracks.cbegin(), tracks.cend(),
+                [&trackId](const QJsonValue& item) {
+                    return item.isObject() &&
+                        item.toObject().value(QStringLiteral("id")).toString() == trackId;
+                });
+            if (selectedTrack == tracks.cend())
+                throw std::invalid_argument("选中轨道已不在当前工程中");
+
+            liveScope.branch = utf8(liveBranch);
+            liveScope.trackId = utf8(trackId);
+            const bool hasDevice = object.contains(QStringLiteral("deviceId"));
+            const bool hasParameter = object.contains(QStringLiteral("parameterId"));
+            if (hasDevice != hasParameter)
+                throw std::invalid_argument("设备 ID 和参数 ID 必须同时限定");
+            if (hasDevice) {
+                const QString deviceId = requiredId(object, QStringLiteral("deviceId"));
+                const QString parameterId = requiredId(object, QStringLiteral("parameterId"));
+                const QJsonObject track = selectedTrack->toObject();
+                bool deviceOnTrack = false;
+                for (const auto& item : track.value(QStringLiteral("device_ids")).toArray()) {
+                    if (item.isString() && item.toString() == deviceId) deviceOnTrack = true;
+                }
+                const QJsonArray devices = project.value(QStringLiteral("devices")).toArray();
+                const auto device = std::find_if(devices.cbegin(), devices.cend(),
+                    [&deviceId](const QJsonValue& item) {
+                        return item.isObject() &&
+                            item.toObject().value(QStringLiteral("id")).toString() == deviceId;
+                    });
+                if (!deviceOnTrack || device == devices.cend())
+                    throw std::invalid_argument("所选设备不属于现场授权轨道");
+                const QString kind = device->toObject().value(QStringLiteral("kind")).toString();
+                const QJsonArray specs = studio->property("deviceCatalog").toJsonObject()
+                    .value(kind).toArray();
+                const bool knownParameter = std::any_of(specs.cbegin(), specs.cend(),
+                    [&parameterId](const QJsonValue& item) {
+                        if (!item.isObject()) return false;
+                        const QJsonObject spec = item.toObject();
+                        return spec.value(QStringLiteral("key")).toString() == parameterId &&
+                            !spec.value(QStringLiteral("read_only")).toBool() &&
+                            !spec.value(QStringLiteral("readOnly")).toBool();
+                    });
+                if (!knownParameter)
+                    throw std::invalid_argument("所选参数不是该设备可写的真实参数");
+                liveScope.deviceId = utf8(deviceId);
+                liveScope.parameterId = utf8(parameterId);
+            }
+
+            const bool hasStart = object.contains(QStringLiteral("startQn"));
+            const bool hasEnd = object.contains(QStringLiteral("endQn"));
+            if (hasStart != hasEnd)
+                throw std::invalid_argument("QN 范围必须同时包含起点和终点");
+            if (hasStart) {
+                const auto start = parseMusicalTime(object.value(QStringLiteral("startQn")),
+                                                    QStringLiteral("startQn"));
+                const auto end = parseMusicalTime(object.value(QStringLiteral("endQn")),
+                                                  QStringLiteral("endQn"));
+                if (start.numerator < 0 || end <= start)
+                    throw std::invalid_argument("QN 范围必须是非负且非空的半开区间");
+                liveScope.startQn = start;
+                liveScope.endQn = end;
+                bool matchesSelection = false;
+                if (studio->property("loopEnabled").toBool()) {
+                    const double loopStart = studio->property("loopStartQuarterNotes").toDouble();
+                    const double loopEnd = studio->property("loopEndQuarterNotes").toDouble();
+                    matchesSelection = std::isfinite(loopStart) && std::isfinite(loopEnd) &&
+                        std::abs(start.quarterNotes() - loopStart) <= 5.0e-10 &&
+                        std::abs(end.quarterNotes() - loopEnd) <= 5.0e-10;
+                }
+                if (!matchesSelection) {
+                    const QString clipId = studio->property("selectedClipId").toString();
+                    const QJsonArray clips = project.value(QStringLiteral("clips")).toArray();
+                    const auto clip = std::find_if(clips.cbegin(), clips.cend(),
+                        [&clipId, &trackId](const QJsonValue& item) {
+                            return item.isObject() && item.toObject().value(QStringLiteral("id")).toString() == clipId &&
+                                item.toObject().value(QStringLiteral("track_id")).toString() == trackId;
+                        });
+                    if (clip != clips.cend()) {
+                        const QJsonObject clipObject = clip->toObject();
+                        const auto clipStart = parseMusicalTime(clipObject.value(QStringLiteral("start")),
+                                                                QStringLiteral("clip.start"));
+                        const auto clipLength = parseMusicalTime(clipObject.value(QStringLiteral("length")),
+                                                                 QStringLiteral("clip.length"));
+                        matchesSelection = clipLength.numerator > 0 && start == clipStart &&
+                            end == clipStart + clipLength;
+                    }
+                }
+                if (!matchesSelection)
+                    throw std::invalid_argument("QN 范围必须来自当前活动循环或当前所选片段");
+            }
+
+            const auto operations = object.value(QStringLiteral("operations"));
+            if (!operations.isArray() || operations.toArray().isEmpty())
+                throw std::invalid_argument("现场编辑至少需要一项明确操作");
+            for (const auto& item : operations.toArray()) {
+                if (!item.isString())
+                    throw std::invalid_argument("现场操作名称必须是字符串");
+                const QString operation = item.toString();
+                if (operation == QStringLiteral("parameter.set"))
+                    liveScope.operations.insert(divisi::LiveEditOperation::parameterSet);
+                else if (operation == QStringLiteral("automation.points"))
+                    liveScope.operations.insert(divisi::LiveEditOperation::automationPoints);
+                else if (operation == QStringLiteral("track.notes"))
+                    liveScope.operations.insert(divisi::LiveEditOperation::trackNotes);
+                else
+                    throw std::invalid_argument("现场编辑操作不受支持");
+            }
+            if (liveScope.operations.size() != static_cast<std::size_t>(operations.toArray().size()))
+                throw std::invalid_argument("现场编辑操作不能重复");
+            if (hasStart && liveScope.operations.contains(divisi::LiveEditOperation::parameterSet))
+                throw std::invalid_argument("限时授权不能允许无时间边界的基础参数写入");
+            if (hasDevice && liveScope.operations.contains(divisi::LiveEditOperation::trackNotes))
+                throw std::invalid_argument("音符编辑不能与单一设备参数范围混用");
+            if (!object.contains(QStringLiteral("mainWriteOptIn")) ||
+                !object.contains(QStringLiteral("confirmedMainWrite")))
+                throw std::invalid_argument("现场范围必须明确记录主线授权选项");
+            liveScope.mainWriteOptIn = boolField(object, QStringLiteral("mainWriteOptIn"));
+            liveScope.confirmedMainWrite = boolField(object, QStringLiteral("confirmedMainWrite"));
+            if (liveBranch == QStringLiteral("main")) {
+                if (!liveScope.mainWriteOptIn || !liveScope.confirmedMainWrite)
+                    throw std::invalid_argument("main 现场写入需要单独高风险选择和核对页确认");
+            } else if (liveScope.mainWriteOptIn || liveScope.confirmedMainWrite) {
+                throw std::invalid_argument("非 main 分支不能申请主线写入授权");
+            }
+            pendingLiveEditScope = std::move(liveScope);
+        }
         bool execute = false;
         if (input.contains(QStringLiteral("execute"))) {
             const auto executeValue = input.value(QStringLiteral("execute"));
@@ -1665,6 +1886,11 @@ void AccessController::issue(const QJsonObject& input, const QString& absoluteFi
             exportDirectory = canonicalTrustedExportDirectory(
                 fsPath(directoryText), fsPath(projectRoot_), fsPath(absoluteFile),
                 selectedRuntimeDirectory());
+        }
+        if (pendingLiveEditScope &&
+            (!writable.isEmpty() || !mergeTargets.isEmpty() || createBranch || rewind ||
+             execute || exportDirectory)) {
+            throw std::invalid_argument("现场授权不能与通用写入、候选、合并、导出或脚本能力混用");
         }
         if (execute && !scriptAvailable_)
             throw std::invalid_argument("可信脚本隔离环境预检不可用");
@@ -1724,8 +1950,16 @@ void AccessController::issue(const QJsonObject& input, const QString& absoluteFi
         for (const auto& branch : writable) scope.writableBranches.insert(utf8(branch));
         for (const auto& branch : mergeTargets) scope.mergeTargets.insert(utf8(branch));
         if (!readable.isEmpty()) scope.permissions.insert(divisi::Permission::readProject);
-        if (!writable.isEmpty() || createBranch)
+        if (pendingLiveEditScope) {
+            if (pendingLiveEditScope->branch == "main")
+                scope.permissions.insert(divisi::Permission::writeMain);
+            else
+                scope.permissions.insert(divisi::Permission::writeBranch);
+            scope.liveEditScope =
+                std::make_shared<const divisi::LiveEditScope>(std::move(*pendingLiveEditScope));
+        } else if (!writable.isEmpty() || createBranch) {
             scope.permissions.insert(divisi::Permission::writeBranch);
+        }
         if (createBranch) scope.permissions.insert(divisi::Permission::createBranch);
         if (rewind) scope.permissions.insert(divisi::Permission::rewind);
         if (!mergeTargets.isEmpty()) scope.permissions.insert(divisi::Permission::merge);
@@ -1774,6 +2008,7 @@ void AccessController::issue(const QJsonObject& input, const QString& absoluteFi
         busy_ = false;
         errorText_.clear();
         statusText_ = QStringLiteral("授权凭据已安全写入用户选择的 0600 新文件");
+        advanceAuthorityEpoch();
         emit changed();
         configureMonitorSnapshotPublishing();
         publishCurrentMonitorSnapshot(true);
@@ -1877,6 +2112,7 @@ void AccessController::revoke(const QString& id) {
     refreshGrantProjection();
     configureMonitorSnapshotPublishing();
     errorText_.clear();
+    advanceAuthorityEpoch();
     statusText_ = QStringLiteral("授权已撤销；活动连接和进行中的请求已关闭");
     emit changed();
 }
@@ -1902,7 +2138,7 @@ void AccessController::refreshGrantProjection() {
             {QStringLiteral("structuredData"), grant.scope.media.structuredData},
             {QStringLiteral("localFileRefs"), grant.scope.media.localFileRefs},
             {QStringLiteral("inlineMedia"), hasInlineMedia(grant.scope)}};
-        grants_.append(QJsonObject{
+        QJsonObject projection{
             {QStringLiteral("id"), grant.id},
             {QStringLiteral("clientIdentity"), grant.clientIdentity},
             {QStringLiteral("readableBranches"), readable},
@@ -1912,7 +2148,24 @@ void AccessController::refreshGrantProjection() {
             {QStringLiteral("media"), media},
             {QStringLiteral("sharedMonitor"), grant.scope.sharedMonitor},
             {QStringLiteral("epoch"), static_cast<qint64>(grant.epoch)},
-        });
+        };
+        if (grant.scope.liveEditScope) {
+            const auto& live = *grant.scope.liveEditScope;
+            QJsonObject liveProjection{
+                {QStringLiteral("branch"), fromUtf8(live.branch)},
+                {QStringLiteral("trackId"), fromUtf8(live.trackId)},
+                {QStringLiteral("operations"), projectLiveOperations(live.operations)},
+                {QStringLiteral("mainWriteOptIn"), live.mainWriteOptIn},
+                {QStringLiteral("confirmedMainWrite"), live.confirmedMainWrite},
+            };
+            if (live.deviceId) liveProjection.insert(QStringLiteral("deviceId"), fromUtf8(*live.deviceId));
+            if (live.parameterId) liveProjection.insert(QStringLiteral("parameterId"), fromUtf8(*live.parameterId));
+            if (live.startQn) liveProjection.insert(QStringLiteral("startQn"), projectMusicalTime(*live.startQn));
+            if (live.endQn) liveProjection.insert(QStringLiteral("endQn"), projectMusicalTime(*live.endQn));
+            projection.insert(QStringLiteral("liveEditScope"), liveProjection);
+        }
+        grants_.append(projection);
+
     }
 }
 
@@ -1953,6 +2206,8 @@ void AccessController::handleGatewayActivity(const divisi::GatewayActivityEvent&
                                             quint64 focusGeneration) {
     if (event.projectEpoch != static_cast<std::uint64_t>(epoch_) ||
         shared_->runtimeGeneration.load(std::memory_order_acquire) != runtimeGeneration) return;
+    if (event.kind == divisi::GatewayActivityKind::disconnected && event.hostGrant)
+        advanceAuthorityEpoch();
     appendActivity(event);
     if (event.kind == divisi::GatewayActivityKind::connected &&
         event.hostGrant && event.sharedMonitor)
@@ -2052,6 +2307,68 @@ void AccessController::appendActivity(const divisi::GatewayActivityEvent& event)
         {QStringLiteral("epoch"), static_cast<qint64>(event.projectEpoch)},
         {QStringLiteral("sequence"), static_cast<double>(event.sequence)},
     };
+    if (event.hostGrant && event.success &&
+        event.kind == divisi::GatewayActivityKind::rpcResponse &&
+        event.method == "commit" && event.liveEditChange &&
+        event.branch == event.liveEditChange->branch) {
+        QObject* review = parent() ? parent()->property("review").value<QObject*>() : nullptr;
+        const bool blind = !review || review->property("blind").toBool();
+        const bool authorizedWrite = event.liveEditChange->branch == "main"
+            ? event.permissions.contains(divisi::Permission::writeMain)
+            : event.permissions.contains(divisi::Permission::writeBranch);
+        const auto safeLabel = [](const std::string& raw) -> QString {
+            if (raw.empty() || raw.size() > 128) return {};
+            const QString text = fromUtf8(raw);
+            if (utf8(text) != raw) return {};
+            for (const QChar character : text) {
+                const ushort code = character.unicode();
+                if (code <= 0x1f || (code >= 0x7f && code <= 0x9f) ||
+                    (code >= 0x2028 && code <= 0x202e) ||
+                    (code >= 0x2066 && code <= 0x2069)) return {};
+            }
+            return text;
+        };
+        const auto& change = *event.liveEditChange;
+        const QString branch = safeLabel(change.branch);
+        const QString trackId = safeLabel(change.trackId);
+        const QString revision = safeLabel(event.revision);
+        const bool validOperations = !change.operations.empty() &&
+            std::all_of(change.operations.cbegin(), change.operations.cend(),
+                [](divisi::LiveEditOperation operation) {
+                    return operation == divisi::LiveEditOperation::parameterSet ||
+                        operation == divisi::LiveEditOperation::automationPoints ||
+                        operation == divisi::LiveEditOperation::trackNotes;
+                });
+        const bool pairedParameter = change.deviceId.has_value() == change.parameterId.has_value();
+        const bool pairedRange = change.startQn.has_value() == change.endQn.has_value();
+        if (!blind && authorizedWrite && !branch.isEmpty() && !trackId.isEmpty() &&
+            !revision.isEmpty() && validOperations && pairedParameter && pairedRange) {
+            QJsonObject projected{
+                {QStringLiteral("branch"), branch},
+                {QStringLiteral("revision"), revision},
+                {QStringLiteral("trackId"), trackId},
+                {QStringLiteral("operations"), projectLiveOperations(change.operations)},
+            };
+            if (change.deviceId) {
+                const QString deviceId = safeLabel(*change.deviceId);
+                const QString parameterId = safeLabel(*change.parameterId);
+                if (!deviceId.isEmpty() && !parameterId.isEmpty()) {
+                    projected.insert(QStringLiteral("deviceId"), deviceId);
+                    projected.insert(QStringLiteral("parameterId"), parameterId);
+                } else {
+                    projected = {};
+                }
+            }
+            if (change.startQn && change.endQn && *change.endQn > *change.startQn) {
+                projected.insert(QStringLiteral("startQn"), projectMusicalTime(*change.startQn));
+                projected.insert(QStringLiteral("endQn"), projectMusicalTime(*change.endQn));
+            } else if (change.startQn) {
+                projected = {};
+            }
+            if (!projected.isEmpty())
+                activity.insert(QStringLiteral("liveEditChange"), projected);
+        }
+    }
     if (event.sourceMethod)
         activity.insert(QStringLiteral("sourceMethod"), safeMethodName(*event.sourceMethod));
     if (event.kind == divisi::GatewayActivityKind::rpcResponse)

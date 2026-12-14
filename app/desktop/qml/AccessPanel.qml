@@ -8,11 +8,16 @@ Rectangle {
     id: root
     objectName: "access.panel"
     required property var studio
+    required property bool panelActive
     property real densityScale: 1
     readonly property var host: studio?.access
     readonly property bool running: !!host?.running
     readonly property bool compact: width < 1030
     readonly property int gap: Math.round(10 * densityScale)
+    readonly property string contextKey: JSON.stringify([
+        String(studio?.project?.id || ""), Number(studio?.projectEpoch || 0),
+        Number(host?.authorityEpoch || 0)
+    ])
     readonly property string policy: host?.anonymousPolicy || ''
     readonly property bool anonymous: ['readOnlyMain', 'privateCandidates', 'legacyCandidates'].includes(policy)
     readonly property string policyText: {
@@ -40,6 +45,7 @@ Rectangle {
     }
     property bool showLog: false
     property bool help: false
+    onContextKeyChanged: { help = false; showLog = false }
     color: S.panel
     clip: true
     Connections {
@@ -138,8 +144,9 @@ Rectangle {
             AccessScope {
                 visible: !root.compact || !root.showLog
                 Layout.fillWidth: true; Layout.fillHeight: true
-                host: root.host; branches: root.studio?.branches || []
+                host: root.host; branches: root.studio?.branches || []; studio: root.studio
                 densityScale: root.densityScale
+                panelActive: root.panelActive && !root.help && (!root.compact || !root.showLog)
             }
             Rectangle { visible: !root.compact; Layout.fillHeight: true; implicitWidth: 1; color: S.line }
             AccessActivity {
@@ -147,7 +154,7 @@ Rectangle {
                 visible: !root.compact || root.showLog
                 Layout.fillHeight: true
                 Layout.preferredWidth: root.compact ? root.width : Math.max(348, Math.round(root.width / 3))
-                host: root.host; densityScale: root.densityScale
+                host: root.host; studio: root.studio; densityScale: root.densityScale
             }
         }
         Flickable {

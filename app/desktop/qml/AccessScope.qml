@@ -9,7 +9,9 @@ Flickable {
     id: root
     objectName: 'access.scope'
     required property var host
+    required property var studio
     required property var branches
+    required property bool panelActive
     required property real densityScale
     readonly property int gap: Math.round(12 * densityScale)
     readonly property bool split: width >= 810
@@ -26,6 +28,68 @@ Flickable {
     readonly property var available: host?.capabilities || {}
     readonly property bool transport: !!available.localFileRefs || !!available.inlineMedia
     readonly property bool mediaSelected: audio.checked || image.checked
+    readonly property var liveTrack: studio?.project?.tracks?.find(t => t.id === studio.selectedTrackId) || null
+    readonly property string liveBranch: studio?.branchName || ''
+    readonly property var liveDevices: liveTrack
+        ? (liveTrack.device_ids || []).map(id => studio.project.devices.find(d => d.id === id)).filter(Boolean) : []
+    readonly property var liveParameters: {
+        const parameters = []
+        const devices = liveDevices || []
+        for (let deviceIndex = 0; deviceIndex < devices.length; ++deviceIndex) {
+            const device = devices[deviceIndex]
+            const catalog = studio.deviceCatalog ? studio.deviceCatalog[device.kind] : null
+            if (!catalog) continue
+            for (let specIndex = 0; specIndex < catalog.length; ++specIndex) {
+                const spec = catalog[specIndex]
+                if (spec.read_only || spec.readOnly) continue
+                parameters.push({ address: device.id + '/' + spec.key, deviceId: device.id,
+                                  parameterId: spec.key, deviceName: device.name || device.id,
+                                  parameterName: spec.name || spec.key })
+            }
+        }
+        return parameters
+    }
+    readonly property var liveParameterChoices: {
+        const choices = [{ address: '', label: '不限定单一设备参数' }]
+        for (let index = 0; index < liveParameters.length; ++index) {
+            const parameter = liveParameters[index]
+            choices.push({ address: parameter.address,
+                           label: parameter.deviceName + ' · ' + parameter.parameterName })
+        }
+        return choices
+    }
+    property string liveParameterAddress: ''
+    property bool useLiveTimeRange: false
+    property var liveOperations: []
+    readonly property var liveTimeRange: {
+        if (studio?.loopEnabled) {
+            const start = musicalTime(studio.loopStartQuarterNotes)
+            const end = musicalTime(studio.loopEndQuarterNotes)
+            return start && end && start.numerator >= 0 && qnValue(end) > qnValue(start)
+                ? { startQn: start, endQn: end, source: '活动循环' } : null
+        }
+        const clip = studio?.project?.clips?.find(c =>
+            c.id === studio.selectedClipId && c.track_id === liveTrack?.id)
+        if (!clip) return null
+        const start = musicalTime(clip.start)
+        const length = musicalTime(clip.length)
+        if (!start || !length || start.numerator < 0 || qnValue(length) <= 0) return null
+        const end = addMusicalTime(start, length)
+        return end ? { startQn: start, endQn: end, source: '当前片段' } : null
+    }
+    readonly property bool liveSelectionStale: {
+        const selected = confirmation?.liveEditScope
+        if (!selected) return false
+        const parameter = liveParameters.find(p => p.address === liveParameterAddress)
+        const range = useLiveTimeRange ? liveTimeRange : null
+        return selected.branch !== liveBranch || selected.trackId !== liveTrack?.id ||
+            selected.deviceId !== (parameter?.deviceId || undefined) ||
+            selected.parameterId !== (parameter?.parameterId || undefined) ||
+            selected.startQn?.numerator !== (range?.startQn?.numerator) ||
+            selected.startQn?.denominator !== (range?.startQn?.denominator) ||
+            selected.endQn?.numerator !== (range?.endQn?.numerator) ||
+            selected.endQn?.denominator !== (range?.endQn?.denominator)
+    }
     readonly property string problem: {
         if (!host?.running) return '请先开启本机服务'
         if (!identity.text.trim()) return '请填写客户端标识'
@@ -42,6 +106,24 @@ Flickable {
         if (mediaSelected && !refs.checked && !chunks.checked) return '请指定媒体交付方式'
         if (render.checked && (!canRender || !validPath(directory.text))) return '请指定已存在的绝对导出目录'
         if (execute.checked && (!canScript || !canWrite)) return '执行脚本需要可写分支和隔离环境'
+        if (liveEdit.checked) {
+            if (!liveBranch || !names.includes(liveBranch)) return '当前工程分支已变更，请重新选择'
+            if (!reads.includes(liveBranch)) return '现场编辑分支必须同时加入可读范围'
+            if (!liveTrack?.id) return '请先在工程中选择一条有效轨道'
+            if (!liveOperations.length) return '至少勾选一种明确允许的现场操作'
+            if (writes.length || create.checked || rewind.checked || merges.length || render.checked || execute.checked)
+                return '现场范围不能与通用写入、候选创建/回退、合并、导出或脚本权限混用'
+            if (liveBranch === 'main' && !liveMainWrite.checked) return '对 main 的现场写入需另行勾选高风险选项'
+            if (liveBranch !== 'main' && liveMainWrite.checked) return '仅 main 可使用高风险主线写入选项'
+            if (liveParameterAddress && !hasLiveParameter(liveParameterAddress))
+                return '所选设备参数已不属于当前轨道'
+            if (liveOperations.includes('track.notes') && liveParameterAddress)
+                return '轨道音符编辑不能与单一设备参数范围混用'
+            if (useLiveTimeRange && liveOperations.includes('parameter.set'))
+                return '限时授权不能包含无时间边界的基础参数设置'
+            if (useLiveTimeRange && !liveTimeRange) return '当前没有有效的活动循环或片段范围'
+        }
+        if (confirmation?.liveEditScope && liveSelectionStale) return '工程分支/选择在核对后已变化，请返回重新核对'
         if (!validPath(destination.text) || destination.text.endsWith('/')) return '请指定新授权文件的绝对路径'
         return ''
     }
@@ -54,6 +136,84 @@ Flickable {
     Keys.onDownPressed: contentY = Math.max(0, Math.min(contentHeight - height, contentY + 42))
     Keys.onUpPressed: contentY = Math.max(0, contentY - 42)
 
+    function qnValue(time) { return Number(time.numerator) / Number(time.denominator) }
+    function musicalTime(value) {
+        if (value && typeof value === 'object') {
+            const numerator = Number(value.numerator)
+            const denominator = Number(value.denominator)
+            if (Number.isSafeInteger(numerator) && Number.isSafeInteger(denominator) && denominator > 0)
+                return { numerator: numerator, denominator: denominator }
+            return null
+        }
+        if (typeof value !== 'number' || !Number.isFinite(value)) return null
+        const text = String(value)
+        const match = /^(-?)(\d+)(?:\.(\d+))?$/.exec(text)
+        if (!match || (match[3] || '').length > 9) return null
+        const denominator = Math.pow(10, (match[3] || '').length)
+        const numerator = Number((match[1] || '') + match[2] + (match[3] || ''))
+        if (!Number.isSafeInteger(numerator) || !Number.isSafeInteger(denominator)) return null
+        return reduceMusicalTime({ numerator: numerator, denominator: denominator })
+    }
+    function reduceMusicalTime(value) {
+        let numerator = Number(value.numerator)
+        let denominator = Number(value.denominator)
+        if (!Number.isSafeInteger(numerator) || !Number.isSafeInteger(denominator) || denominator <= 0)
+            return null
+        let a = Math.abs(numerator), b = denominator
+        while (b) { const remainder = a % b; a = b; b = remainder }
+        const divisor = a || 1
+        numerator /= divisor; denominator /= divisor
+        return { numerator: numerator, denominator: denominator }
+    }
+    function addMusicalTime(left, right) {
+        return reduceMusicalTime({ numerator: left.numerator * right.denominator +
+                                   right.numerator * left.denominator,
+                                   denominator: left.denominator * right.denominator })
+    }
+    function formatMusicalTime(value) {
+        if (!value) return ''
+        return (qnValue(value).toFixed(6).replace(/\.?0+$/, '') || '0')
+    }
+    function liveScopeLabel(scope) {
+        if (!scope) return ''
+        const operations = (scope.operations || []).map(name => ({
+            'parameter.set': '设置设备参数（parameter.set）',
+            'automation.points': '编辑自动化点（automation.points）',
+            'track.notes': '编辑本轨音符（track.notes）'
+        }[name] || '未识别操作'))
+        let label = scope.branch + ' · 轨道 ' + scope.trackId
+        if (scope.deviceId && scope.parameterId)
+            label += ' · 参数 ' + scope.deviceId + '/' + scope.parameterId
+        if (scope.startQn && scope.endQn)
+            label += ' · QN [' + formatMusicalTime(scope.startQn) + ', ' +
+                formatMusicalTime(scope.endQn) + ')'
+        label += ' · ' + operations.join('、')
+        if (scope.mainWriteOptIn) label += ' · 明确授权 main 现场写入'
+        return label
+    }
+    function dismissSensitiveConfirmation() {
+        closeDialogs()
+        confirmation = null
+        if (mainConfirm) mainConfirm.checked = false
+        destination.text = ''
+        directory.text = ''
+    }
+    function resetAuthority() {
+        clearDraft()
+    }
+    function invalidateReview() {
+        if (confirmation) dismissSensitiveConfirmation()
+    }
+    function issueScope() {
+        if (!confirmation) return null
+        const result = Object.assign({}, confirmation)
+        if (result.liveEditScope) {
+            result.liveEditScope = Object.assign({}, result.liveEditScope, {
+                confirmedMainWrite: result.liveEditScope.mainWriteOptIn && mainConfirm.checked === true
+            })
+        }
+        return result
+    }
     function unsafe(value) { return /[\u0000-\u001f\u007f-\u009f\u2028-\u202e\u2066-\u2069]/.test(value) }
     function validPath(value) {
         return value.startsWith('/') && !unsafe(value) && !value.split('/').some(part => part === '.' || part === '..')
@@ -70,6 +230,24 @@ Flickable {
             contentY = Math.max(0, Math.min(contentHeight - height, y + item.height + gap - height))
     }
     function toggle(list, name) { return list.includes(name) ? list.filter(n => n !== name) : list.concat(name) }
+    function setLiveOperation(name, selected) {
+        const alreadySelected = liveOperations.includes(name)
+        if (selected === alreadySelected) return
+        liveOperations = selected ? liveOperations.concat(name) :
+            liveOperations.filter(operation => operation !== name)
+    }
+    function hasLiveParameter(address) {
+        for (let index = 0; index < liveParameters.length; ++index) {
+            if (liveParameters[index].address === address) return true
+        }
+        return false
+    }
+    function liveParameterChoiceIndex() {
+        for (let index = 0; index < liveParameterChoices.length; ++index) {
+            if (liveParameterChoices[index].address === liveParameterAddress) return index
+        }
+        return 0
+    }
     function selectRead(name) {
         reads = toggle(reads, name)
         if (!reads.includes(name)) {
@@ -77,25 +255,52 @@ Flickable {
             merges = merges.filter(n => n !== name)
         }
     }
-    function back() { confirmation = null; contentY = 0 }
+    function back() {
+        confirmation = null
+        mainConfirm.checked = false
+        contentY = 0
+    }
     function clearDraft() {
         closeDialogs()
         back()
         reads = []; writes = []; merges = []; page = 0
         identity.text = destination.text = directory.text = ''
+        liveEdit.checked = liveMainWrite.checked = false
+        liveParameterSet.checked = liveAutomationPoints.checked = liveTrackNotes.checked = false
+        useRange.checked = false
+        liveParameterAddress = ''; useLiveTimeRange = false; liveOperations = []
         render.checked = execute.checked = false
         create.checked = rewind.checked = observe.checked = monitor.checked = false
         audio.checked = image.checked = refs.checked = chunks.checked = false
     }
     function reviewDraft() {
-        if (problem || host.busy) return
+        if (problem || host.busy || !panelActive) return
         const scope = { clientIdentity: identity.text,
-                         readableBranches: reads, writableBranches: writes, mergeTargets: merges,
+                         readableBranches: reads.slice(),
+                         writableBranches: liveEdit.checked ? [] : writes.slice(),
+                         mergeTargets: liveEdit.checked ? [] : merges.slice(),
                          createBranch: create.checked, rewind: rewind.checked, observe: observe.checked,
                          sharedMonitor: monitor.checked, media: { audio: audio.checked, image: image.checked,
                              structuredData: true, localFileRefs: refs.checked, inlineMedia: chunks.checked } }
+        if (liveEdit.checked) {
+            const selectedParameter = liveParameters.find(p => p.address === liveParameterAddress)
+            const range = useLiveTimeRange ? liveTimeRange : null
+            scope.liveEditScope = {
+                branch: liveBranch, trackId: liveTrack.id, operations: liveOperations.slice(),
+                mainWriteOptIn: liveMainWrite.checked, confirmedMainWrite: false
+            }
+            if (selectedParameter) {
+                scope.liveEditScope.deviceId = selectedParameter.deviceId
+                scope.liveEditScope.parameterId = selectedParameter.parameterId
+            }
+            if (range) {
+                scope.liveEditScope.startQn = range.startQn
+                scope.liveEditScope.endQn = range.endQn
+            }
+        }
         if (canRender && render.checked) scope.exportDirectory = directory.text
         if (canScript && execute.checked) scope.execute = true
+        mainConfirm.checked = false
         confirmation = scope
         contentY = 0
         forceActiveFocus()
@@ -104,6 +309,7 @@ Flickable {
         const c = confirmation
         if (!c) return ''
         const list = ['结构化数据']
+        if (c.liveEditScope) list.push('现场限定：' + liveScopeLabel(c.liveEditScope))
         if (c.createBranch) list.push('新建并写入私有候选')
         if (c.rewind) list.push('从旧版创建候选')
         if (c.observe) list.push('观测分析')
@@ -121,12 +327,22 @@ Flickable {
     onCanScriptChanged: if (!canScript && execute.checked) { back(); execute.checked = false }
     onNamesChanged: if (page * 6 >= names.length) page = 0
     function closeDialogs() { saveDialog.close(); exportDialog.close() }
-    onVisibleChanged: if (!visible) closeDialogs()
+    onVisibleChanged: if (!visible) dismissSensitiveConfirmation()
+    onPanelActiveChanged: if (!panelActive) dismissSensitiveConfirmation()
     Component.onDestruction: closeDialogs()
     Connections {
         target: root.host ?? null
-        function onGrantIssued(id) { root.clearDraft() }
-        function onDraftDiscarded() { root.clearDraft() }
+        function onAuthorityEpochChanged() { root.resetAuthority() }
+        function onGrantIssued(id) { root.resetAuthority() }
+        function onDraftDiscarded() { root.resetAuthority() }
+    }
+    Connections {
+        target: root.studio ?? null
+        function onProjectEpochChanged() { root.resetAuthority() }
+        function onProjectChanged() { root.invalidateReview() }
+        function onSelectionChanged() { root.invalidateReview() }
+        function onRevisionChanged() { root.invalidateReview() }
+        function onLoopChanged() { root.invalidateReview() }
     }
     FileDialog {
         id: saveDialog
@@ -134,13 +350,15 @@ Flickable {
         title: '在工程外的私有目录中新建授权文件'
         fileMode: FileDialog.SaveFile
         options: FileDialog.DontConfirmOverwrite
-        onAccepted: if (root.visible && !root.confirmation) destination.text = root.localPath(selectedFile)
+        onAccepted: if (root.panelActive && root.visible && !root.confirmation)
+            destination.text = root.localPath(selectedFile)
     }
     FolderDialog {
         id: exportDialog
         objectName: 'access.exportDialog'
         title: '仅允许客户端在此目录导出'
-        onAccepted: if (root.visible && !root.confirmation && render.checked) directory.text = root.localPath(selectedFolder)
+        onAccepted: if (root.panelActive && root.visible && !root.confirmation && render.checked)
+            directory.text = root.localPath(selectedFolder)
     }
 
     component Action: Pad {
@@ -353,6 +571,125 @@ Flickable {
                 }
             }
         }
+        ColumnLayout {
+            Layout.fillWidth: true
+            Layout.columnSpan: root.split ? 2 : 1
+            spacing: root.gap * 0.55
+            Rectangle {
+                Layout.fillWidth: true
+                implicitHeight: liveDetails.implicitHeight + 2 * root.gap
+                color: '#24212a'
+                radius: 4
+                border.color: liveEdit.checked ? S.amber : S.line
+                ColumnLayout {
+                    id: liveDetails
+                    x: root.gap; y: root.gap
+                    width: parent.width - 2 * root.gap
+                    spacing: root.gap * 0.55
+                    RowLayout {
+                        Option {
+                            id: liveEdit
+                            objectName: 'access.liveEdit'
+                            label: '只授予受限现场编辑'
+                            risky: true
+                        }
+                        Note {
+                            text: '默认关闭。只允许所列操作命中这一条轨道；不授予整分支通用写入。'
+                            color: liveEdit.checked ? S.amber : S.sub
+                        }
+                    }
+                    RowLayout {
+                        visible: liveEdit.checked
+                        Ink { text: '目标'; color: S.sub }
+                        Note {
+                            objectName: 'access.live.target'
+                            text: '分支 ' + (root.liveBranch || '未选择') + '　·　轨道 ' +
+                                  (root.liveTrack ? (root.liveTrack.name || root.liveTrack.id) + ' [' + root.liveTrack.id + ']' : '请在工程中选择轨道')
+                            color: root.liveTrack ? S.ink : S.red
+                        }
+                    }
+                    RowLayout {
+                        visible: liveEdit.checked
+                        spacing: root.gap
+                        Note { text: '明确允许'; color: S.sub }
+                        Option {
+                            id: liveParameterSet
+                            objectName: 'access.live.op.parameterSet'
+                            label: '设置参数'; hint: '仅允许 parameter.set'; checked: false
+                            onCheckedChanged: root.setLiveOperation('parameter.set', checked)
+                        }
+                        Option {
+                            id: liveAutomationPoints
+                            objectName: 'access.live.op.automationPoints'
+                            label: '编辑自动化点'; hint: '仅允许 automation.points'; checked: false
+                            onCheckedChanged: root.setLiveOperation('automation.points', checked)
+                        }
+                        Option {
+                            id: liveTrackNotes
+                            objectName: 'access.live.op.trackNotes'
+                            label: '编辑本轨音符'; hint: '仅允许 track.notes'; checked: false
+                            onCheckedChanged: root.setLiveOperation('track.notes', checked)
+                        }
+                    }
+                    RowLayout {
+                        visible: liveEdit.checked
+                        Note { text: '设备参数（可选）'; color: S.sub }
+                        ComboBox {
+                            objectName: 'access.live.parameter'
+                            Layout.fillWidth: true
+                            Layout.minimumWidth: 150
+                            model: root.liveParameterChoices
+                            textRole: 'label'
+                            currentIndex: root.liveParameterChoiceIndex()
+                            enabled: liveEdit.checked && root.liveParameters.length > 0
+                            onActivated: index => {
+                                const choice = root.liveParameterChoices[index]
+                                root.liveParameterAddress = choice ? choice.address : ''
+                            }
+                        }
+                    }
+                    RowLayout {
+                        visible: liveEdit.checked
+                        Option {
+                            id: useRange
+                            objectName: 'access.live.range'
+                            label: '限定 QN 时间范围'
+                            checked: false
+                            enabled: !!root.liveTimeRange
+                            onCheckedChanged: root.useLiveTimeRange = checked
+                        }
+                        Note {
+                            objectName: 'access.live.rangeSelection'
+                            text: root.liveTimeRange
+                                ? root.liveTimeRange.source + '　[' + root.formatMusicalTime(root.liveTimeRange.startQn) +
+                                  ', ' + root.formatMusicalTime(root.liveTimeRange.endQn) + ') QN'
+                                : '在工程中启用循环，或选择此轨道上的片段'
+                            color: root.useLiveTimeRange ? S.amber : S.sub
+                        }
+                    }
+                    RowLayout {
+                        visible: liveEdit.checked && root.liveBranch === 'main'
+                        Option {
+                            id: liveMainWrite
+                            objectName: 'access.live.mainWrite'
+                            label: '允许现场写入 main'
+                            risky: true
+                            checked: false
+                            enabled: liveEdit.checked
+                        }
+                        Note {
+                            text: '高风险：仅限上方轨道/操作/范围。签发前还必须在核对页再次单独确认。'
+                            color: S.amber
+                        }
+                    }
+                    Note {
+                        visible: liveEdit.checked
+                        text: '现场授权绑定当前工程分支和已选轨道。范围限制可写的音乐内容及明确控制连线；既有发送、侧链和混响尾音仍会正常响。未选参数或时间范围时，仅在该轨道上按所选操作开放；此模式不提供合并、候选回退、导出、脚本或其他通用写权限。'
+                        color: S.sub
+                    }
+                }
+            }
+        }
     }
     ColumnLayout {
         id: review
@@ -363,6 +700,34 @@ Flickable {
         Note { text: '客户端　' + identity.text; color: S.ink; font.pixelSize: 14 }
         Note { text: '读取　' + root.reads.join('、') + '\n写入　' + (root.writes.join('、') || '无') + '\n合入　' + (root.merges.join('、') || '无'); color: S.ink; font.pixelSize: 13 }
         Note { text: '能力　' + root.capabilities(); color: S.lilac; font.pixelSize: 13 }
+        Rectangle {
+            visible: !!root.confirmation?.liveEditScope?.mainWriteOptIn
+            Layout.fillWidth: true
+            implicitHeight: mainConfirmRow.implicitHeight + root.gap
+            color: '#392c21'
+            radius: 3
+            RowLayout {
+                id: mainConfirmRow
+                x: root.gap / 2; y: root.gap / 2
+                width: parent.width - root.gap
+                Option {
+                    id: mainConfirm
+                    objectName: 'access.live.mainConfirm'
+                    label: '我确认：仅按上述受限范围直接写入 main'
+                    risky: true
+                    enabled: !!root.confirmation?.liveEditScope?.mainWriteOptIn
+                }
+                Note {
+                    text: '这不会开放其他轨道、参数、时间或通用主线写操作。'
+                    color: S.amber
+                }
+            }
+        }
+        Note {
+            visible: !!root.confirmation?.liveEditScope
+            text: '授权内容已锁定到核对时的当前分支与轨道。工程选择或版本变化会取消本次核对。'
+            color: S.amber
+        }
         Note { visible: !!root.confirmation?.exportDirectory; text: '允许导出到　' + directory.text; color: S.amber }
         Note { visible: !!root.confirmation?.execute; text: '允许在隔离环境中执行客户端提供的脚本。'; color: S.amber }
         Note { text: '新建私有文件　' + destination.text }
@@ -373,9 +738,11 @@ Flickable {
             Action {
                 objectName: 'access.issue'
                 label: '签发并保存'; icon: 'save'; checked: true; solid: true
-                enabled: !!root.confirmation && !root.problem
-                onClicked: if (enabled && root.visible) root.host.issue(root.confirmation, destination.text)
-            }
+                enabled: root.panelActive && !!root.confirmation && !root.problem &&
+                         (!root.confirmation.liveEditScope?.mainWriteOptIn || mainConfirm.checked)
+                onClicked: if (enabled && root.panelActive && root.visible)
+                    root.host.issue(root.issueScope(), destination.text)
         }
     }
+}
 }

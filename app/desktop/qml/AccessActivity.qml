@@ -8,10 +8,31 @@ Flickable {
     id: root
     objectName: 'access.log'
     required property var host
+    required property var studio
     required property real densityScale
     readonly property int gap: Math.round(12 * densityScale)
-    readonly property var grants: host?.grants || []
-    readonly property var events: (host?.activity || []).filter(event => event.epoch === host.epoch)
+    readonly property bool blind: !!studio?.review?.blind
+    readonly property var grants: {
+        const current = host?.grants || []
+        if (!blind) return current
+        return current.map(grant => {
+            if (!grant.liveEditScope) return grant
+            const redacted = Object.assign({}, grant)
+            delete redacted.liveEditScope
+            redacted.permissions = (grant.permissions || []).filter(permission => permission !== 'writeMain')
+            return redacted
+        })
+    }
+    readonly property var events: {
+        const current = (host?.activity || []).filter(event => event.epoch === host.epoch)
+        if (!blind) return current
+        return current.map(event => {
+            if (!event.liveEditChange) return event
+            const redacted = Object.assign({}, event)
+            delete redacted.liveEditChange
+            return redacted
+        })
+    }
     contentWidth: width; contentHeight: ledger.height + 2 * gap
     boundsBehavior: Flickable.StopAtBounds
     clip: true
@@ -63,6 +84,40 @@ Flickable {
             labels.push('未确认听取')
         return labels.join('   ·   ')
     }
+    function qnLabel(value) {
+        if (!value || !Number.isFinite(Number(value.numerator)) ||
+                !Number.isFinite(Number(value.denominator)) || Number(value.denominator) <= 0) return ''
+        return (Number(value.numerator) / Number(value.denominator)).toFixed(6).replace(/\.?0+$/, '')
+    }
+    function operationLabels(operations) {
+        return (operations || []).map(name => ({
+            'parameter.set': '设置设备参数（parameter.set）',
+            'automation.points': '编辑自动化点（automation.points）',
+            'track.notes': '编辑本轨音符（track.notes）'
+        }[name] || '未知操作')).join('、')
+    }
+    function liveScopeText(scope) {
+        if (!scope || root.blind) return ''
+        let text = scope.branch + ' · 轨道 ' + scope.trackId
+        if (scope.deviceId && scope.parameterId)
+            text += ' · 参数 ' + scope.deviceId + '/' + scope.parameterId
+        if (scope.startQn && scope.endQn)
+            text += ' · QN [' + qnLabel(scope.startQn) + ', ' + qnLabel(scope.endQn) + ')'
+        text += ' · 允许：' + operationLabels(scope.operations)
+        if (scope.mainWriteOptIn && scope.confirmedMainWrite) text += ' · 双重确认 main'
+        return text
+    }
+    function liveChangeText(change) {
+        if (!change || root.blind) return ''
+        let text = change.branch + ' · 轨道 ' + change.trackId
+        if (change.deviceId && change.parameterId)
+            text += ' · ' + change.deviceId + '/' + change.parameterId
+        if (change.startQn && change.endQn)
+            text += ' · QN [' + qnLabel(change.startQn) + ', ' + qnLabel(change.endQn) + ')'
+        if (change.revision) text += ' · 修订 ' + change.revision
+        text += ' · ' + operationLabels(change.operations)
+        return text
+    }
     function capabilities(grant) {
         const permissions = grant.permissions || []
         const labels = []
@@ -76,6 +131,8 @@ Flickable {
         if (grant.sharedMonitor) labels.push('共享监听事件与关注位置')
         if (permissions.includes('render')) labels.push('指定目录导出')
         if (permissions.includes('execute')) labels.push('执行脚本')
+        if (!root.blind && permissions.includes('writeMain') && grant.liveEditScope)
+            labels.push('受限现场写入 main')
         return labels.join('、')
     }
     component Detail: Ink {
@@ -132,6 +189,12 @@ Flickable {
                     Detail { text: '可读　' + grant.modelData.readableBranches.join('、') }
                     Detail { visible: !!grant.modelData.writableBranches.length; text: '可写　' + grant.modelData.writableBranches.join('、'); color: S.amber }
                     Detail { visible: !!grant.modelData.mergeTargets.length; text: '可合入　' + grant.modelData.mergeTargets.join('、'); color: S.amber }
+                    Detail {
+                        objectName: 'access.grant.liveScope:' + grant.modelData.id
+                        visible: !!grant.modelData.liveEditScope && !root.blind
+                        text: '现场限定　' + root.liveScopeText(grant.modelData.liveEditScope)
+                        color: S.amber
+                    }
                     Detail { text: root.capabilities(grant.modelData); visible: !!text; color: S.lilac }
                 }
             }
@@ -173,6 +236,7 @@ Flickable {
                 readonly property string imageDelivery: root.events[index]?.delivery?.image ?? ''
                 readonly property bool metricsDelivered: (root.events[index]?.modalities ?? []).includes('metrics')
                 readonly property string timestamp: root.events[index]?.time ?? ''
+                readonly property var liveEditChange: root.events[index]?.liveEditChange ?? null
                 objectName: 'access.event:' + index
                 visible: epoch === root.host?.epoch
                 Layout.fillWidth: true; spacing: 3
@@ -188,6 +252,20 @@ Flickable {
                     objectName: 'access.operation:' + event.index
                     text: root.operation(event)
                     color: event.failed ? S.red : S.ink
+                }
+                Rectangle {
+                    objectName: 'access.liveChange:' + event.index
+                    visible: !!event.liveEditChange
+                    Layout.fillWidth: true
+                    implicitHeight: liveChangeDetail.implicitHeight + 8
+                    color: '#342b20'; radius: 3; border.color: S.amber
+                    Detail {
+                        id: liveChangeDetail
+                        objectName: 'access.liveChange.detail:' + event.index
+                        anchors.fill: parent; anchors.margins: 4
+                        text: '现场变更已发布　' + root.liveChangeText(event.liveEditChange)
+                        color: S.amber; font.weight: Font.DemiBold
+                    }
                 }
                 Detail {
                     objectName: 'access.negotiated:' + event.index

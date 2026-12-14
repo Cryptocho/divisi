@@ -425,14 +425,18 @@ class AccessHarness(Harness):
     def access_events(self) -> list[dict[str, Any]]:
         properties = (
             "clientIdentity", "method", "sourceMethod", "stage", "outcome",
-            "audioDelivery", "imageDelivery", "heard", "hasAudio", "observe",
-            "sharedMonitor", "metricsDelivered", "epoch",
+            "audioDelivery", "imageDelivery", "heard", "hasAudio", "hasImage",
+            "localFileRefs", "inlineMedia", "observe", "sharedMonitor",
+            "metricsDelivered", "epoch",
         )
         string_properties = {
             "clientIdentity", "method", "sourceMethod", "stage", "outcome",
             "audioDelivery", "imageDelivery",
         }
-        boolean_properties = {"heard", "hasAudio", "observe", "sharedMonitor", "metricsDelivered"}
+        boolean_properties = {
+            "heard", "hasAudio", "hasImage", "localFileRefs", "inlineMedia",
+            "observe", "sharedMonitor", "metricsDelivered",
+        }
         result: list[dict[str, Any]] = []
         for index in self.access_event_indexes():
             values = self.read(f"access.event:{index}", *properties)
@@ -507,6 +511,9 @@ class AccessHarness(Harness):
         require(event.get("heard") is False, f"{method} activity must explicitly keep heard=false")
         capabilities = {
             "audio": event.get("hasAudio"),
+            "image": event.get("hasImage"),
+            "localFileRefs": event.get("localFileRefs"),
+            "inlineMedia": event.get("inlineMedia"),
             "observe": event.get("observe"),
             "sharedMonitor": event.get("sharedMonitor"),
         }
@@ -711,13 +718,22 @@ class AccessHarness(Harness):
     def issue_grant(self, identity: str, *, reads: list[str], writes: list[str] | None = None,
                     create_branch: bool = False, rewind: bool = False, observe: bool = False,
                     monitor: bool = False, render: bool = False, execute: bool = False,
-                    audio: bool = False, inline_media: bool = False,
+                    audio: bool = False, image: bool = False,
+                    local_file_refs: bool = False, inline_media: bool = False,
                     preflight_render_without_write: bool = False,
                     label: str) -> tuple[str, Path, dict[str, bool]]:
         self.open_access_scope_form()
         if not self.safe_bounds("access.clear") or self.safe_bounds("access.clear").get("visible") is not True:
             raise AssertionError("trusted grant form is unavailable")
         self.click_ui("access.clear", scroll="access.scope")
+        cleared_options = (
+            "access.create", "access.rewind", "access.observe", "access.monitor",
+            "access.audio", "access.image", "access.refs", "access.inline",
+            "access.render", "access.execute",
+        )
+        self.wait_for("all grant-scope options cleared", lambda: all(
+            self.read(name, "checked").get("checked") is False for name in cleared_options),
+            timeout=5)
         self.set_text("access.identity", identity, scroll="access.scope")
         for branch in reads:
             self.click_branch_option("access.read:" + branch)
@@ -753,7 +769,8 @@ class AccessHarness(Harness):
                 require(execute_state is False,
                         "script checkbox remained selected without create/write scope")
         caps = {"observe": observe, "rewind": rewind, "sharedMonitor": False,
-                "render": False, "execute": False, "audio": False, "inlineMedia": False}
+                "render": False, "execute": False, "audio": False, "image": False,
+                "localFileRefs": False, "inlineMedia": False}
         if monitor:
             caps["sharedMonitor"] = self.click_ui("access.monitor", scroll="access.scope", optional=True)
         if render:
@@ -780,18 +797,74 @@ class AccessHarness(Harness):
                         "execute permission must be an explicitly checked boolean UI control")
         if audio:
             caps["audio"] = self.click_ui("access.audio", scroll="access.scope", optional=True)
-            if caps["audio"] and inline_media:
-                caps["inlineMedia"] = self.click_ui("access.inline", scroll="access.scope", optional=True)
-                if not caps["inlineMedia"]:
-                    self.click_ui("access.audio", scroll="access.scope")
-                    caps["audio"] = False
+        if image:
+            caps["image"] = self.click_ui("access.image", scroll="access.scope", optional=True)
+        if local_file_refs and (caps["audio"] or caps["image"]):
+            # The delivery row becomes visible only after a modality is selected;
+            # wait for its relayout before sending the named press.
+            self.dbg("waitFrame", timeoutMs=1000)
+            self.wait_for("local-reference option after media selection", lambda: (
+                item if (item := self.safe_bounds("access.refs")) and
+                item.get("visible") is True and item.get("enabled") is True else None))
+            caps["localFileRefs"] = self.click_ui("access.refs", scroll="access.scope")
+        if inline_media and (caps["audio"] or caps["image"]):
+            caps["inlineMedia"] = self.click_ui("access.inline", scroll="access.scope", optional=True)
+        if (caps["audio"] or caps["image"]) and not (
+                caps["localFileRefs"] or caps["inlineMedia"]):
+            if caps["audio"]:
+                self.click_ui("access.audio", scroll="access.scope")
+                caps["audio"] = False
+            if caps["image"]:
+                self.click_ui("access.image", scroll="access.scope")
+                caps["image"] = False
+        for key, object_name in (
+                ("audio", "access.audio"), ("image", "access.image"),
+                ("localFileRefs", "access.refs"), ("inlineMedia", "access.inline")):
+            expected = caps[key]
+            checked = lambda name=object_name, state=expected: (
+                self.read(name, "checked").get("checked") is state)
+            try:
+                self.wait_for(f"{object_name} checked state", checked, timeout=1.5)
+            except TimeoutError:
+                if not expected:
+                    self.record("trusted_media_checkbox_state_mismatch", {
+                        "control": object_name, "expected_checked": False,
+                        "checked": self.read(object_name, "checked").get("checked"),
+                    })
+                    raise
+                # Retry only through another named UI click, after confirming
+                # the first press left the real checkbox unchecked.
+                self.click_ui(object_name, scroll="access.scope")
+                try:
+                    self.wait_for(f"{object_name} checked state", checked, timeout=5)
+                except TimeoutError:
+                    self.record("trusted_media_checkbox_state_mismatch", {
+                        "control": object_name, "expected_checked": True,
+                        "checked": self.read(object_name, "checked").get("checked"),
+                    })
+                    raise
         grant_file = self.private / "grant-files" / (label + ".grant")
         require(not grant_file.exists(), "grant file path must be new")
         self.grant_files.append(grant_file)
         self.set_text("access.file", str(grant_file), scroll="access.scope")
         review_bounds = self.safe_bounds("access.review")
-        require(review_bounds is not None and review_bounds.get("enabled") is True,
-                "trusted UI rejected a valid least-privilege scope")
+        if not review_bounds or review_bounds.get("enabled") is not True:
+            problem = str(self.read("access.problem", "text").get("text", ""))[:128]
+            self.record("trusted_ui_grant_scope_rejected", {
+                "problem": problem, "observe": caps["observe"], "audio": caps["audio"],
+                "localFileRefs": caps["localFileRefs"], "inlineMedia": caps["inlineMedia"],
+                "audio_selected": self.read("access.audio", "checked").get("checked"),
+                "image_selected": self.read("access.image", "checked").get("checked"),
+                "refs_selected": self.read("access.refs", "checked").get("checked"),
+                "inline_selected": self.read("access.inline", "checked").get("checked"),
+                "render_selected": self.read("access.render", "checked").get("checked"),
+                "execute_selected": self.read("access.execute", "checked").get("checked"),
+            })
+            raise AssertionError(
+                "trusted UI rejected grant scope "
+                f"(problem={problem!r}, observe={caps['observe']}, audio={caps['audio']}, "
+                f"image={caps['image']}, localFileRefs={caps['localFileRefs']}, "
+                f"inlineMedia={caps['inlineMedia']})")
         self.click_ui("access.review", scroll="access.scope")
         before_ids = self.current_grant_ids()
         self.click_ui("access.issue", scroll="access.scope")
@@ -827,6 +900,8 @@ class AccessHarness(Harness):
             "render_available_and_granted": caps["render"],
             "script_available_and_granted": caps["execute"],
             "audio_available_and_granted": caps["audio"],
+            "image_available_and_granted": caps["image"],
+            "local_reference_available_and_granted": caps["localFileRefs"],
             "inline_media_available_and_granted": caps["inlineMedia"],
             "grant_file_owner_only_0600": True,
         })
@@ -979,13 +1054,14 @@ class AccessHarness(Harness):
         })
 
     def connect_grant(self, identity: str, grant_file: Path, *, audio: bool = False,
-                      inline_media: bool = False, image: bool = False) -> DivisiClient:
+                      inline_media: bool = False, image: bool = False,
+                      local_file_refs: bool = False) -> DivisiClient:
         # SDK's trusted helper reads the opaque file into process memory only.
         client = DivisiClient(
             str(self.gateway_socket), client_identity=identity,
             grant=read_grant_file(grant_file),
             capabilities={"audio": audio, "image": image, "structured_data": True,
-                          "local_file_refs": False, "inline_media": inline_media},
+                          "local_file_refs": local_file_refs, "inline_media": inline_media},
             timeout=45,
         )
         client.connect()
@@ -1002,7 +1078,18 @@ class AccessHarness(Harness):
             name = str(state.get("state", ""))
             if name == "completed":
                 response = client.observation_get(job_id)
-                return response.get("result", response) if isinstance(response, dict) else {}
+                if not isinstance(response, dict):
+                    return {}
+                result = response.get("result", response)
+                if not isinstance(result, dict):
+                    return {}
+                result = dict(result)
+                # Gateway attestation is attached to the outer response wrapper;
+                # keep it when projecting the provider's nested result payload.
+                for key in ("modality_activity", "heard", "listening_confirmed"):
+                    if key in response:
+                        result[key] = response[key]
+                return result
             if name in {"failed", "cancelled"}:
                 raise AssertionError(f"{label}: bounded provider job did not complete")
             time.sleep(0.15)
@@ -1830,7 +1917,7 @@ class AccessHarness(Harness):
             if client.supports("observe") is True:
                 try:
                     submission = client.observe(branch="main", revision=main_revision,
-                                                view="arrangement", width=320, height=180,
+                                                view="arrangement", width=320, height=240,
                                                 start_beat=0, duration_beats=4)
                 except DivisiError as error:
                     code, rpc_code = auth_error(error)
@@ -2148,6 +2235,86 @@ class AccessHarness(Harness):
             "each_chunk_bounded": True, "heard": False,
         })
         return job_id, str(audio["artifact_id"])
+
+    def verify_local_image_reference(self, client: DivisiClient, identity: str,
+                                     main_revision: str) -> None:
+        submission = client.observe(branch="main", revision=main_revision,
+                                    view="arrangement", width=320, height=240,
+                                    start_beat=0, duration_beats=4)
+        result = self.poll_job(client, submission, label="image-only local reference")
+        job_id = str(submission.get("observation_id") or submission.get("job_id") or "")
+        require(bool(job_id), "image observation omitted its canonical job identity")
+
+        def descriptors(value: Any) -> list[dict[str, Any]]:
+            found: list[dict[str, Any]] = []
+            if isinstance(value, dict):
+                mime = value.get("mime_type", value.get("mime", ""))
+                if isinstance(mime, str) and mime.startswith(("audio/", "image/")):
+                    found.append(value)
+                for child in value.values():
+                    found.extend(descriptors(child))
+            elif isinstance(value, list):
+                for child in value:
+                    found.extend(descriptors(child))
+            return found
+
+        image = next((item for item in descriptors(result)
+                      if item.get("mime_type", item.get("mime", "")) == "image/png" and
+                      isinstance(item.get("artifact_id"), str)), None)
+        require(isinstance(image, dict) and isinstance(image.get("path"), str),
+                "image-only local-reference job did not return its authorized PNG path")
+        image_path = Path(image["path"])
+        require(image_path.is_absolute(), "authorized PNG reference was not an absolute local path")
+        try:
+            image_status = image_path.lstat()
+            with image_path.open("rb") as image_stream:
+                png_signature = image_stream.read(8)
+        except OSError as error:
+            raise AssertionError("authorized PNG reference does not exist or cannot be read") from error
+        require(stat.S_ISREG(image_status.st_mode) and image_status.st_size >= 8 and
+                png_signature == b"\x89PNG\r\n\x1a\n",
+                "authorized image reference is not an existing PNG file")
+        require(not any(str(item.get("mime_type", item.get("mime", ""))).startswith("audio/") and
+                        isinstance(item.get("path"), str)
+                        for item in descriptors(result)),
+                "image-only grant received an audio local reference")
+        modality = result.get("modality_activity", {})
+        require(isinstance(modality, dict) and
+                modality.get("image") == "local_reference_provided" and
+                modality.get("audio") not in {"local_reference_provided", "chunks_delivered"},
+                "image-only job did not report MIME-specific local-reference delivery")
+        require(modality.get("heard") is False,
+                "image observation must not claim that a human heard audio")
+
+        status = client.observation_status(job_id)
+        require(isinstance(status, dict) and status.get("state") == "completed",
+                "image-only result status did not report completion")
+        status_result = status.get("result", {})
+        require(not any(str(item.get("mime_type", item.get("mime", ""))).startswith("audio/") and
+                        isinstance(item.get("path"), str)
+                        for item in descriptors(status_result)),
+                "image-only status response exposed an audio reference")
+        activity = self.verify_activity_capability(
+            identity, "observation.get", expected_audio=False,
+            expected_delivery="local_reference_provided", source_method="observe",
+            expected_stage="resultDelivered")
+        capabilities = activity.get("capabilities", {})
+        delivery = activity.get("delivery", {})
+        require(isinstance(capabilities, dict) and capabilities.get("image") is True and
+                capabilities.get("localFileRefs") is True and
+                capabilities.get("inlineMedia") is False,
+                "image reference activity did not report image-only local-reference negotiation")
+        require(isinstance(delivery, dict) and
+                delivery.get("image") == "local_reference_provided" and
+                delivery.get("audio") not in {"local_reference_provided", "chunks_delivered"},
+                "trusted activity did not specifically attribute image reference delivery")
+        require(activity.get("heard") is False and modality.get("heard") is False,
+                "image result or activity claimed human audio perception")
+        self.record("image_only_local_reference_delivery", {
+            "actual_observation_job_completed": True,
+            "image_path_authorized": True, "image_png_signature_verified": True,
+            "audio_path_absent": True, "heard": False,
+        })
 
     def user_state(self, client: DivisiClient) -> dict[str, Any]:
         project = self.sdk_project(client, branch="main")
@@ -2850,6 +3017,26 @@ class AccessHarness(Harness):
             else:
                 self.evidence["optional_modes"].append({"mode": "inline_audio_chunks",
                                                          "status": "host_or_transport_unavailable"})
+
+            image_identity = self.media_identity + "-image-reference"
+            image_id, image_file, image_caps = self.issue_grant(
+                image_identity, reads=["main"], observe=True, image=True,
+                local_file_refs=True, label="image-reference")
+            image_client: DivisiClient | None = None
+            if image_caps.get("image") and image_caps.get("localFileRefs") and image_file:
+                image_client = self.connect_grant(image_identity, image_file, image=True,
+                                                  local_file_refs=True)
+                self.verify_local_image_reference(image_client, image_identity, main_revision)
+            else:
+                self.evidence["optional_modes"].append({
+                    "mode": "image_local_file_references",
+                    "status": "host_or_transport_unavailable",
+                })
+            self.revoke_grant(str(image_id))
+            if image_file and image_client is not None:
+                self.verify_live_revoke(str(image_id), image_file, image_client, image_identity)
+            elif image_file:
+                image_file.unlink(missing_ok=True)
             self.revoke_grant(reader_id)
             self.verify_live_revoke(reader_id, reader_file, reader, self.reader_identity)
 

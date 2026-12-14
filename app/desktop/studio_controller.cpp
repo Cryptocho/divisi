@@ -358,9 +358,11 @@ std::uint64_t qnToFrame(double qn, const QJsonObject& project) {
     return static_cast<std::uint64_t>(std::llround(frameCount));
 }
 
-double frameToQn(std::uint64_t frames, const QJsonObject& project) {
-    const double sampleRate = project.value(QStringLiteral("sample_rate")).toDouble(48000.0);
-    if (sampleRate <= 0.0) return 0.0;
+double frameToQn(std::uint64_t frames, const QJsonObject& project,
+                 double actualSampleRate = 0.0) {
+    const double sampleRate = actualSampleRate > 0.0
+        ? actualSampleRate
+        : project.value(QStringLiteral("sample_rate")).toDouble(48'000.0);
     double remaining = static_cast<double>(frames);
     double qn = 0.0;
     const auto segments = tempoSegments(project);
@@ -839,6 +841,16 @@ struct StudioController::Worker {
     QString parameterGestureDisplayName;
     QString parameterGestureUnit;
     double parameterGestureValue{};
+    bool parameterGestureAutomationWriting{};
+    QString parameterGestureAutomationLaneId;
+    QByteArray parameterGestureTimeMap;
+    std::uint32_t parameterGestureSampleRate{};
+    QString parameterGestureBranch;
+    std::uint64_t parameterGestureProjectEpoch{};
+    std::uint64_t parameterGestureLoopPass{};
+    std::uint64_t parameterGestureTransportGeneration{};
+    bool automationWriteArmed{};
+    QString automationWriteTarget;
     bool demoTransportRequestSent{};
     bool demoSeekReissued{};
     bool demoSelectionPending{};
@@ -3227,13 +3239,15 @@ struct StudioController::Worker {
             if (audioStreaming) {
             const auto transport = live->transport();
             state.playing = transport.state == divisi::LiveTransportSnapshot::State::playing;
-            state.playheadQuarterNotes = frameToQn(transport.timelineFrame, state.project);
+            const double playbackSampleRate = static_cast<double>(transport.sampleRate);
+            state.playheadQuarterNotes = frameToQn(
+                transport.timelineFrame, state.project, playbackSampleRate);
             state.loopEnabled = transport.loop.has_value();
             if (transport.loop) {
-                loopSelectionStartQuarterNotes =
-                    frameToQn(transport.loop->startFrame, state.project);
-                loopSelectionEndQuarterNotes =
-                    frameToQn(transport.loop->endFrame, state.project);
+                loopSelectionStartQuarterNotes = frameToQn(
+                    transport.loop->startFrame, state.project, playbackSampleRate);
+                loopSelectionEndQuarterNotes = frameToQn(
+                    transport.loop->endFrame, state.project, playbackSampleRate);
             }
             state.loopStartQuarterNotes = loopSelectionStartQuarterNotes;
             state.loopEndQuarterNotes = loopSelectionEndQuarterNotes;
@@ -4084,7 +4098,15 @@ struct StudioController::Worker {
         cachedCanRedo = false;
         lastError.clear();
         parameterGestureActive = false;
+        parameterGestureAutomationWriting = false;
         parameterGestureToken.clear();
+        parameterGestureAutomationLaneId.clear();
+        parameterGestureBranch.clear();
+        parameterGestureProjectEpoch = 0;
+        parameterGestureLoopPass = 0;
+        parameterGestureTransportGeneration = 0;
+        parameterGestureTimeMap.clear();
+        parameterGestureSampleRate = 0;
         gestureKind.clear();
         const QString activationError = activateDeferredSessionLive();
         if (!activationError.isEmpty()) {
@@ -4130,6 +4152,9 @@ struct StudioController::Worker {
     void openPath(const QString& path, bool resetSelection = true, bool demoStartup = false) {
         if (rejectProjectSwitchDuringTake(QStringLiteral("打开"))) return;
         if (path.trimmed().isEmpty()) { fail(QStringLiteral("工程路径为空")); return; }
+        if (parameterGestureActive && parameterGestureAutomationWriting)
+            finishParameterGesture(false);
+        clearAutomationWriteArm();
         std::shared_ptr<divisi::IndependentObservationProvider> candidateObservations;
         try {
             if (demoStartup) demoSelectionPending = true;
@@ -5306,6 +5331,9 @@ struct StudioController::Worker {
     void selectBranchNamed(const QString& name) {
         if (!session) { fail(QStringLiteral("没有打开的工程")); return; }
         cancelEditGesture();
+        if (parameterGestureActive && parameterGestureAutomationWriting)
+            finishParameterGesture(false);
+        clearAutomationWriteArm();
         const auto result = session->selectBranch(name.toStdString(), client);
         if (!result.ok) { fail(errorMessage(result)); return; }
         publishState(true, true);
@@ -5345,6 +5373,9 @@ struct StudioController::Worker {
             fail(QStringLiteral("已有传输操作等待 MIDI Take 结束"));
             return;
         }
+        if (label != QStringLiteral("播放") &&
+            parameterGestureActive && parameterGestureAutomationWriting)
+            finishParameterGesture(false);
         if (closeTakeFirst && activeTake) {
             if (activeTake->awaitingTransportStart) {
                 activeTake.reset();
@@ -5366,6 +5397,8 @@ struct StudioController::Worker {
     void seek(double qn) {
         if (!audioAvailable || !live || !session) { fail(QStringLiteral("音频设备不可用")); return; }
         if (!std::isfinite(qn) || qn < 0.0) { fail(QStringLiteral("播放位置无效")); return; }
+        if (parameterGestureActive && parameterGestureAutomationWriting)
+            finishParameterGesture(false);
         const auto project = currentProject();
         const bool ok = live->seek(qnToFrame(qn, project));
         if (!ok) { fail(QStringLiteral("实时引擎未接受定位请求")); return; }
@@ -5380,6 +5413,8 @@ struct StudioController::Worker {
             fail(QStringLiteral("循环范围无效"));
             return;
         }
+        if (parameterGestureActive && parameterGestureAutomationWriting)
+            finishParameterGesture(false);
         if (validRange) {
             loopSelectionStartQuarterNotes = startQn;
             loopSelectionEndQuarterNotes = endQn;
@@ -6418,20 +6453,140 @@ struct StudioController::Worker {
         }
     }
 
+    void setAutomationWriteArmed(bool armed, const QString& target) {
+        const QString nextTarget = armed ? target : QString{};
+        if (automationWriteArmed == armed && automationWriteTarget == nextTarget) return;
+        automationWriteArmed = armed;
+        automationWriteTarget = nextTarget;
+        const QString activeTarget = QString::fromStdString(parameterGestureAddress.deviceId) +
+            QLatin1Char('/') + QString::fromStdString(parameterGestureAddress.key);
+        if (parameterGestureActive && parameterGestureAutomationWriting &&
+            (!armed || automationWriteTarget != activeTarget)) {
+            finishParameterGesture(false);
+        }
+    }
+    void clearAutomationWriteArm() {
+        if (!automationWriteArmed && automationWriteTarget.isEmpty()) return;
+        automationWriteArmed = false;
+        automationWriteTarget.clear();
+        if (!owner) return;
+        const QPointer<StudioController> guard(owner);
+        QMetaObject::invokeMethod(owner, [guard] {
+            if (guard) guard->setAutomationWriteArmed(false, {});
+        }, Qt::QueuedConnection);
+    }
+
+    std::optional<double> parameterGestureCapturePosition(
+        std::uint64_t* loopPass = nullptr,
+        std::uint64_t* transportGeneration = nullptr,
+        std::uint32_t* sampleRate = nullptr) const {
+        if (!live) return std::nullopt;
+        const auto transport = live->transport();
+        if (transport.state != divisi::LiveTransportSnapshot::State::playing ||
+            transport.seekPending || transport.graphPending || transport.sampleRate == 0 ||
+            (parameterGestureAutomationWriting &&
+             (transport.loopPass != parameterGestureLoopPass ||
+              transport.transportGeneration != parameterGestureTransportGeneration ||
+              transport.sampleRate != parameterGestureSampleRate))) return std::nullopt;
+        if (!session) return std::nullopt;
+        const auto service = session->state(client);
+        const auto graph = live->graph_status();
+        const auto project = currentProject();
+        if (graph.activeProjectId != service.projectId ||
+            graph.activeBranch != service.activeBranch ||
+            graph.activeRevision != service.headRevision ||
+            project.value(QStringLiteral("id")).toString().toStdString() != service.projectId ||
+            project.value(QStringLiteral("revision_id")).toString().toStdString() !=
+                service.headRevision) return std::nullopt;
+        const QByteArray timeMap = QJsonDocument(
+            project.value(QStringLiteral("tempo_map")).toArray()).toJson(QJsonDocument::Compact);
+        if (parameterGestureAutomationWriting && parameterGestureTimeMap != timeMap)
+            return std::nullopt;
+        if (loopPass) *loopPass = transport.loopPass;
+        if (transportGeneration) *transportGeneration = transport.transportGeneration;
+        if (sampleRate) *sampleRate = transport.sampleRate;
+        return frameToQn(transport.timelineFrame, project,
+                        static_cast<double>(transport.sampleRate));
+    }
+
     void beginParameterGesture(const QString& deviceId, const QString& key, double value) {
         if (!session) { fail(QStringLiteral("没有打开的工程")); return; }
         if (!std::isfinite(value)) { fail(QStringLiteral("参数值无效")); return; }
         try {
             const auto service = session->state(client);
             const divisi::ParameterAddress target{deviceId.toStdString(), key.toStdString()};
-            auto [token, result] = session->beginGesture(client, service.activeBranch, target, value);
-            if (!result.ok) { fail(errorMessage(result)); return; }
+            const QString targetAddress = deviceId + QLatin1Char('/') + key;
+            const bool writeTarget = automationWriteArmed && automationWriteTarget == targetAddress;
+            QString laneId;
+            std::optional<double> captureAt;
+            QJsonObject captureProject;
+            std::uint64_t captureLoopPass{};
+            std::uint64_t captureTransportGeneration{};
+            std::uint32_t captureSampleRate{};
+            if (writeTarget) {
+                captureProject = currentProject();
+                if (captureProject.value(QStringLiteral("tempo_map")).toArray().size() > 1) {
+                    fail(QStringLiteral("多段速度曲线暂不支持安全自动化写入"));
+                    return;
+                }
+                captureAt = parameterGestureCapturePosition(
+                    &captureLoopPass, &captureTransportGeneration, &captureSampleRate);
+                if (!captureAt) {
+                    fail(QStringLiteral("写入自动化需要在稳定播放期间开始手势；请先等待定位/工程切换完成"));
+                    return;
+                }
+                int matchingLanes = 0;
+                for (const auto& item : captureProject.value(QStringLiteral("automation")).toArray()) {
+                    const auto lane = item.toObject();
+                    const auto laneTarget = lane.value(QStringLiteral("target")).toObject();
+                    if (laneTarget.value(QStringLiteral("device_id")).toString() != deviceId ||
+                        laneTarget.value(QStringLiteral("key")).toString() != key) continue;
+                    laneId = lane.value(QStringLiteral("id")).toString();
+                    ++matchingLanes;
+                    if (lane.value(QStringLiteral("interpolation")).toString() == QStringLiteral("cubic")) {
+                        fail(QStringLiteral("此参数曲线为平滑立方；为保护曲线形状，当前不能写入"));
+                        return;
+                    }
+                }
+                if (matchingLanes != 1 || laneId.isEmpty()) {
+                    fail(matchingLanes == 0
+                        ? QStringLiteral("写入自动化只支持已有曲线；请先为该参数创建曲线")
+                        : QStringLiteral("该参数有多条自动化曲线，无法确定写入目标"));
+                    return;
+                }
+            }
+            auto [token, result] = session->beginGesture(client, service.activeBranch, target, value,
+                laneId.toStdString(), captureAt, captureSampleRate);
+            if (!result.ok) {
+                fail(writeTarget && result.code.starts_with("AUTOMATION_CAPTURE")
+                    ? QString::fromStdString(result.message) : errorMessage(result));
+                return;
+            }
             parameterGestureToken = token.value;
             parameterGestureAddress = target;
             parameterGestureValue = value;
             setParameterGesturePresentation(deviceId, key);
+            parameterGestureTimeMap = writeTarget
+                ? QJsonDocument(captureProject.value(QStringLiteral("tempo_map")).toArray())
+                      .toJson(QJsonDocument::Compact)
+                : QByteArray{};
+            parameterGestureSampleRate = writeTarget ? captureSampleRate : 0;
+            parameterGestureAutomationWriting = writeTarget;
+            parameterGestureLoopPass = captureLoopPass;
+            parameterGestureTransportGeneration = captureTransportGeneration;
+            parameterGestureAutomationLaneId = laneId;
+            parameterGestureBranch = QString::fromStdString(service.activeBranch);
+            parameterGestureProjectEpoch = projectEpoch;
+            if (writeTarget && !parameterGestureCapturePosition()) {
+                (void)session->cancelGesture(client, parameterGestureToken);
+                clearParameterGesture();
+                fail(QStringLiteral("开始期间播放定位或工程已变化；自动化写入已取消"));
+                return;
+            }
             parameterGestureActive = true;
-            succeed(QStringLiteral("已接管参数：%1/%2").arg(deviceId, key));
+            succeed(parameterGestureAutomationWriting
+                ? QStringLiteral("已接管参数：写入自动化已开始")
+                : QStringLiteral("已接管参数：%1/%2").arg(deviceId, key));
         } catch (const std::exception& error) {
             fail(QStringLiteral("无法开始参数手势：%1").arg(QString::fromUtf8(error.what())));
         }
@@ -6439,27 +6594,79 @@ struct StudioController::Worker {
 
     void previewParameterGesture(double value) {
         if (!session || !parameterGestureActive) { fail(QStringLiteral("当前没有活动的参数手势")); return; }
-        const auto result = session->changeGesture(client, parameterGestureToken, value);
+        const auto captureAt = parameterGestureAutomationWriting
+            ? parameterGestureCapturePosition() : std::optional<double>{};
+        const auto result = session->changeGesture(client, parameterGestureToken, value, captureAt);
         if (!result.ok) { fail(errorMessage(result)); return; }
         parameterGestureValue = value;
         publishState(false);
     }
 
-    void finishParameterGesture(bool commit) {
-        if (!session || !parameterGestureActive) return;
-        const QString label = parameterGestureHistoryLabel();
-        const auto result = commit
-            ? session->endGesture(client, parameterGestureToken, label.toStdString())
-            : session->cancelGesture(client, parameterGestureToken);
-        if (!result.ok) { fail(errorMessage(result)); return; }
+    void clearParameterGesture() {
         parameterGestureActive = false;
+        parameterGestureAutomationWriting = false;
         parameterGestureToken.clear();
+        parameterGestureAutomationLaneId.clear();
+        parameterGestureBranch.clear();
+        parameterGestureProjectEpoch = 0;
+        parameterGestureLoopPass = 0;
+        parameterGestureTransportGeneration = 0;
+        parameterGestureTimeMap.clear();
+        parameterGestureSampleRate = 0;
         parameterGestureTrackName.clear();
         parameterGestureDisplayName.clear();
         parameterGestureUnit.clear();
         parameterGestureValue = 0.0;
+    }
+
+    void finishParameterGesture(bool commit) {
+        if (!session || !parameterGestureActive) return;
+        const bool writingAutomation = parameterGestureAutomationWriting;
+        QString label = parameterGestureHistoryLabel();
+        if (writingAutomation) {
+            label = QStringLiteral("写入自动化 · %1 · %2")
+                .arg(parameterGestureTrackName, parameterGestureDisplayName);
+        }
+        if (commit && writingAutomation) {
+            const auto service = session->state(client);
+            if (projectEpoch != parameterGestureProjectEpoch ||
+                QString::fromStdString(service.activeBranch) != parameterGestureBranch) {
+                (void)session->cancelGesture(client, parameterGestureToken);
+                clearParameterGesture();
+                publishState(false);
+                fail(QStringLiteral("工程或分支在录制期间已更换；已取消写入并恢复读态"));
+                return;
+            }
+        }
+        const auto captureAt = commit && writingAutomation
+            ? parameterGestureCapturePosition() : std::optional<double>{};
+        const auto result = commit
+            ? session->endGesture(client, parameterGestureToken, label.toStdString(), captureAt)
+            : session->cancelGesture(client, parameterGestureToken);
+        if (!result.ok) {
+            if (writingAutomation) {
+                if (!result.code.starts_with("AUTOMATION_CAPTURE"))
+                    (void)session->cancelGesture(client, parameterGestureToken);
+                clearParameterGesture();
+                publishState(false);
+                fail(result.code.starts_with("AUTOMATION_CAPTURE")
+                    ? QString::fromStdString(result.message) : errorMessage(result));
+            } else {
+                fail(errorMessage(result));
+            }
+            return;
+        }
+        clearParameterGesture();
         publishState(false, commit);
-        succeed(commit ? QStringLiteral("参数更改已提交") : QStringLiteral("已取消参数更改"));
+        if (!commit) {
+            succeed(QStringLiteral("已取消参数更改"));
+        } else if (writingAutomation) {
+            succeed(result.transactionId.empty()
+                ? QStringLiteral("手势已结束；曲线无变化，未创建事务")
+                : QStringLiteral("自动化已录制并提交，可撤销"));
+        } else {
+            succeed(QStringLiteral("参数更改已提交"));
+        }
     }
     QString captureLossReasonText(divisi::MidiCaptureLossReason reason) const {
         switch (reason) {
@@ -7537,6 +7744,16 @@ void StudioController::previewParameterGesture(double value) {
 }
 void StudioController::endParameterGesture() { invokeWorker([](Worker& worker) { worker.finishParameterGesture(true); }); }
 void StudioController::cancelParameterGesture() { invokeWorker([](Worker& worker) { worker.finishParameterGesture(false); }); }
+void StudioController::setAutomationWriteArmed(bool armed, const QString& target) {
+    const QString nextTarget = armed ? target : QString{};
+    if (automationWriteArmed_ == armed && automationWriteTarget_ == nextTarget) return;
+    automationWriteArmed_ = armed;
+    automationWriteTarget_ = nextTarget;
+    emit automationWriteChanged();
+    invokeWorker([armed, nextTarget](Worker& worker) {
+        worker.setAutomationWriteArmed(armed, nextTarget);
+    });
+}
 void StudioController::deleteSelection() {
     const QString clip = selectedClipId_;
     if (clip.isEmpty()) return;
@@ -7588,6 +7805,8 @@ DIVISI_GETTER(project, project_, QJsonObject)
 DIVISI_GETTER(selectedTrackId, selectedTrackId_, QString)
 DIVISI_GETTER(selectedClipId, selectedClipId_, QString)
 DIVISI_GETTER(playing, playing_, bool)
+DIVISI_GETTER(automationWriteArmed, automationWriteArmed_, bool)
+DIVISI_GETTER(automationWriteTarget, automationWriteTarget_, QString)
 DIVISI_GETTER(playheadQuarterNotes, playheadQuarterNotes_, double)
 DIVISI_GETTER(loopEnabled, loopEnabled_, bool)
 DIVISI_GETTER(loopStartQuarterNotes, loopStartQuarterNotes_, double)
@@ -7679,6 +7898,7 @@ void StudioController::applyState(State state) {
     loading_ = state.loading;
     dirty_ = state.dirty;
     playing_ = state.playing;
+    if (automationWriteArmed_ && !playing_) setAutomationWriteArmed(false, {});
     playheadQuarterNotes_ = state.playheadQuarterNotes;
     loopEnabled_ = state.loopEnabled;
     loopStartQuarterNotes_ = state.loopStartQuarterNotes;

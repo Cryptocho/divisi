@@ -11,13 +11,17 @@ Item {
     property bool selected: false
     readonly property string address: device?.id && spec?.key ? device.id + '/' + spec.key : ''
     readonly property bool writable: !!address && !!studio && !spec?.read_only && !spec?.readOnly
+    readonly property bool automationWrite: studio?.automationWriteArmed &&
+        studio.automationWriteTarget === address
     readonly property real baseValue: S.parameterBase(device?.parameters,spec) ?? 0
     readonly property bool pitched: spec?.key === 'cutoff'
     readonly property bool logarithmic: spec?.min > 0 && (pitched || spec.mapping === 'logarithmic')
     readonly property bool stepped: ['discrete','toggle'].includes(spec?.value_type || spec?.valueType)
                                     || ['enum','voices','bool'].includes(spec?.unit)
     opacity: address ? 1 : 0
-    readonly property real value: dragging || pending ? preview : baseValue
+    readonly property var automatedValue: studio.parameterReadouts[address]?.automation
+    readonly property real value: dragging || pending ? preview :
+        automationWrite && Number.isFinite(automatedValue) ? Number(automatedValue) : baseValue
     readonly property real fraction: fractionOf(value)
     readonly property string caption: (spec?.name || spec?.key || '').replace(/^Envelope /, 'Env ').replace(/^Oscillator /, 'Osc ')
                                       .replace(/ waveform$/, ' 波形').replace('Pitch envelope', 'Pitch Env').replace('Sub octave offset', 'Sub Octave')
@@ -57,10 +61,12 @@ Item {
     }
     function finish(cancelled) {
         if (!dragging) return
-        pending = !cancelled && preview !== baseValue
+        const automationWrite = !!studio && studio.automationWriteArmed &&
+            studio.automationWriteTarget === address
+        pending = !cancelled && !automationWrite && preview !== baseValue
         dragging = false
         if (!studio) return
-        if (cancelled || !pending) studio.cancelParameterGesture()
+        if (cancelled || (!pending && !automationWrite)) studio.cancelParameterGesture()
         else studio.endParameterGesture()
         if (pending) settle.restart()
     }
@@ -166,8 +172,8 @@ Item {
             startY = event.y
             previousY = startY
             fineMode = !!(event.modifiers & Qt.ShiftModifier)
-            initial = root.value
             root.begin()
+            initial = root.value
         }
         onPositionChanged: event => {
             if (!root.dragging) return
@@ -209,7 +215,7 @@ Item {
         tint: root.selected || root.dragging ? root.accent : S.ink
         base: root.selected || root.activeFocus ? S.recess : 'transparent'
         enabled: root.writable
-        hint: '输入基础值，回车提交'
+        hint: root.automationWrite ? '输入此播放位置的自动化值，回车录制' : '输入基础值，回车提交'
         onCommit: text => root.setValue(Number(text) / factor)
     }
 }

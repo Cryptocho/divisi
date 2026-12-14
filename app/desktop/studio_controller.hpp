@@ -58,6 +58,8 @@ class StudioController final : public QObject {
     Q_PROPERTY(double masterPeakRight READ masterPeakRight NOTIFY metersChanged)
     Q_PROPERTY(QJsonObject trackPeaks READ trackPeaks NOTIFY metersChanged)
     Q_PROPERTY(QJsonObject parameterReadouts READ parameterReadouts NOTIFY parameterReadoutsChanged)
+    Q_PROPERTY(bool automationWriteArmed READ automationWriteArmed NOTIFY automationWriteChanged)
+    Q_PROPERTY(QString automationWriteTarget READ automationWriteTarget NOTIFY automationWriteChanged)
     Q_PROPERTY(QJsonObject deviceCatalog READ deviceCatalog CONSTANT)
     Q_PROPERTY(QJsonObject modulationSourceCatalog READ modulationSourceCatalog CONSTANT)
     Q_PROPERTY(QJsonArray synthModulationSourceCatalog READ synthModulationSourceCatalog CONSTANT)
@@ -116,6 +118,9 @@ public:
     [[nodiscard]] QJsonObject deviceCatalog() const;
     [[nodiscard]] QJsonObject modulationSourceCatalog() const;
     [[nodiscard]] QJsonArray synthModulationSourceCatalog() const;
+    [[nodiscard]] bool automationWriteArmed() const;
+    [[nodiscard]] QString automationWriteTarget() const;
+
     [[nodiscard]] QObject* delivery() const;
     [[nodiscard]] bool canUndo() const;
     [[nodiscard]] bool canRedo() const;
@@ -291,6 +296,8 @@ public:
                                             double initialValue);
     Q_INVOKABLE void previewParameterGesture(double physicalValue);
     Q_INVOKABLE void endParameterGesture();
+    Q_INVOKABLE void setAutomationWriteArmed(bool armed, const QString& target);
+
     Q_INVOKABLE void cancelParameterGesture();
     Q_INVOKABLE void deleteSelection();
     Q_INVOKABLE void duplicateSelection();
@@ -325,6 +332,8 @@ signals:
     void loopChanged();
     void metersChanged();
     void parameterReadoutsChanged();
+    void automationWriteChanged();
+
     void historyChanged();
     void capabilitiesChanged();
     void viewportChanged();
@@ -398,6 +407,8 @@ private:
     double loopEndQuarterNotes_{0.0};
     double masterPeakLeft_{0.0};
     double masterPeakRight_{0.0};
+    bool automationWriteArmed_{false};
+    QString automationWriteTarget_;
     QJsonObject trackPeaks_;
     QJsonObject parameterReadouts_;
     QJsonObject deviceCatalog_;

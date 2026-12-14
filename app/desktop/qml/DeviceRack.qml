@@ -20,11 +20,62 @@ Rectangle {
     readonly property var specs: (studio.deviceCatalog[device?.kind] || []).filter(p => !p.read_only && !p.readOnly)
     readonly property var spec: specs[selectedParam] || specs[0]
     readonly property string address: spec && device ? device.id + '/' + spec.key : ''
+    readonly property var activeDial: knobs.count
+        ? knobs.itemAt(Math.min(selectedParam,knobs.count - 1)) : null
+    readonly property string automationWriteTargetLabel: {
+        const address = String(studio.automationWriteTarget || '')
+        const separator = address.indexOf('/')
+        if (separator <= 0) return address
+        const deviceId = address.slice(0, separator)
+        const key = address.slice(separator + 1)
+        const targetDevice = S.byId(studio.project.devices, deviceId)
+        const host = (studio.project.tracks || []).find(item =>
+            (item.device_ids || []).includes(deviceId))
+        const targetParameter = (studio.deviceCatalog[targetDevice?.kind] || [])
+            .find(item => item.key === key)
+        return [host?.name ? S.title(host.name) : '', targetDevice ? S.deviceName(targetDevice.kind) : '',
+                targetParameter?.name || key].filter(Boolean).join(' · ')
+    }
     readonly property var readout: studio.parameterReadouts[address] || {}
     readonly property var links: (studio.project.modulations || []).filter(m => m.target.device_id + '/' + m.target.key === address)
     readonly property bool automated: (studio.project.automation || []).some(a => a.target.device_id + '/' + a.target.key === address)
-    readonly property var activeDial: knobs.count ? knobs.itemAt(Math.min(selectedParam, knobs.count - 1)) : null
-    readonly property var baseValue: activeDial?.value ?? readout.base ?? S.parameterBase(device?.parameters,spec)
+    readonly property var automationLanes: (studio.project.automation || [])
+        .filter(a => a.target.device_id + '/' + a.target.key === address)
+    readonly property bool automationWriteInterpolationSupported:
+        automationLanes.length === 1 && ['linear', 'step'].includes(automationLanes[0].interpolation)
+    readonly property var automationSpanStart: automationLanes.length === 1 &&
+        automationLanes[0].points?.length ? S.time(automationLanes[0].points[0].at) : NaN
+    readonly property var automationSpanEnd: automationLanes.length === 1 &&
+        automationLanes[0].points?.length ? S.time(automationLanes[0].points[automationLanes[0].points.length - 1].at) : NaN
+    readonly property bool automationPlayheadInSpan: Number.isFinite(automationSpanStart) &&
+        Number.isFinite(automationSpanEnd) && studio.playheadQuarterNotes >= automationSpanStart &&
+        studio.playheadQuarterNotes < automationSpanEnd
+    readonly property bool targetWriteArmed: studio.automationWriteArmed &&
+        studio.automationWriteTarget === address
+    readonly property bool automationWriteTempoSupported:
+        (studio.project.tempo_map || []).length <= 1
+    readonly property bool automationReadHeadAvailable: Number.isFinite(readout.automation)
+    readonly property bool canArmAutomation: !!spec?.automatable &&
+        automationWriteInterpolationSupported && automationWriteTempoSupported &&
+        automationReadHeadAvailable && automationPlayheadInSpan && !!studio.playing
+    readonly property string automationWriteHint:
+        studio.automationWriteArmed && !targetWriteArmed
+            ? '写入目标：' + automationWriteTargetLabel
+            : !spec?.automatable ? '此参数不支持自动化'
+        : automationLanes.length === 0 ? '读取模式：先为此参数创建自动化曲线'
+        : automationLanes.length > 1 ? '存在多条同目标曲线，无法安全写入'
+        : automationLanes[0].interpolation === 'cubic' ? '平滑立方曲线暂不支持保形写入'
+        : !automationWriteTempoSupported ? '多段速度曲线暂不支持安全写入'
+        : targetWriteArmed && !studio.playing ? '写入已锁定；播放期间才会录制'
+        : !studio.playing ? '读取模式：播放后可武装写入'
+        : !automationPlayheadInSpan ? '游标在曲线区间外；不会填补曲线空白'
+        : !automationReadHeadAvailable ? '自动化实时值暂不可用；不会写入基础值'
+        : targetWriteArmed ? '写入已锁定到此参数；手势松开后恢复曲线读取'
+        : studio.automationWriteArmed ? '写入目标：' + automationWriteTargetLabel
+        : '读取模式：手调后回到自动化曲线'
+    readonly property var baseValue: targetWriteArmed
+        ? activeDial?.baseValue ?? readout.base ?? S.parameterBase(device?.parameters,spec)
+        : activeDial?.value ?? readout.base ?? S.parameterBase(device?.parameters,spec)
     readonly property bool tight: height < 180
     readonly property int chainWidth: width < 1100 ? 156 : Math.min(280, Math.round(width * 0.15))
     readonly property int modWidth: width < 1200 ? 235 : Math.min(418, Math.round(width * 0.22))
@@ -82,6 +133,8 @@ Rectangle {
             root.selectedId = ''
             root.selectedParam = 0; root.showInspector = false
             if (dials) dials.contentX = 0
+            if (root.studio.automationWriteArmed)
+                root.studio.setAutomationWriteArmed(false, '')
         }
     }
     DeviceChain {
@@ -262,10 +315,30 @@ Rectangle {
         width: root.modWidth; height: parent.height
         color: '#1d2127'
         Row {
-            x: 12; height: root.heading; spacing: 8
+            x: 12; height: root.heading; spacing: 5
             Glyph { icon: 'scope'; tint: S.mint; anchors.verticalCenter: parent.verticalCenter }
-            Ink { height: parent.height; text: '参数监视'; font.pixelSize: 12 }
-            Ink { height: parent.height; width: modulation.width - 148; text: root.spec?.name || ''; color: S.amber; font.pixelSize: 12 }
+            Ink {
+                height: parent.height; width: 52
+                text: '参数监视'; color: S.sub; font.pixelSize: 12
+            }
+            Ink {
+                height: parent.height; width: Math.max(32, modulation.width - 228)
+                text: root.spec?.name || ''; color: S.amber; font.pixelSize: 12
+                elide: Text.ElideRight
+            }
+            Pad {
+                objectName: 'device.automationWrite'
+                width: 72; height: 24; glyphSize: 14; pixels: 11
+                anchors.verticalCenter: parent.verticalCenter
+                flat: true; icon: 'pen'
+                checked: root.targetWriteArmed
+                label: root.targetWriteArmed ? '已武装'
+                    : root.studio.automationWriteArmed ? '切换' : '写入'
+                hint: root.automationWriteHint
+                enabled: root.targetWriteArmed || root.canArmAutomation
+                onClicked: root.studio.setAutomationWriteArmed(
+                    !root.targetWriteArmed, root.targetWriteArmed ? '' : root.address)
+            }
             Pad {
                 objectName: 'device.automation'
                 width: 24; height: 23; glyphSize: 15; anchors.verticalCenter: parent.verticalCenter
@@ -303,6 +376,14 @@ Rectangle {
                         text: reading.index === 1 && !root.automated ? '—' : S.fmt(reading.value, root.spec?.unit)
                     }
                 }
+            }
+            Ink {
+                width: parent.width; height: root.tight ? 17 : 19; font.pixelSize: 10
+                color: root.targetWriteArmed ? S.amber : S.sub
+                text: root.automationWriteHint
+                elide: Text.ElideRight
+                visible: (!!root.spec?.automatable || root.studio.automationWriteArmed) &&
+                    root.height >= 120
             }
             Ink {
                 width: parent.width; height: 23; font.pixelSize: 11

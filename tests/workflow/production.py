@@ -1306,11 +1306,8 @@ class ProductionHarness(Harness):
     def automation_add_button(self) -> dict[str, Any]:
         values = self.read("automationPanel", "width", "height", "densityScale",
                            "timeOrigin", "selectorWidth", "newTargetAddress")
-        scale = float(values.get("densityScale", 1.0))
-        route_height = round(29 * scale)
-        x = 8 + (float(values["selectorWidth"]) - 16) / 2
-        y = 42 + 8 + route_height + 5 + route_height + 5 + 14.5
-        return {"values": values, "x": x, "y": y}
+        button = self.dbg("bounds", objectName="automation.create")
+        return {"values": values, "button": button, "button_bounds": button.get("bounds")}
 
     def automation(self) -> None:
         # Selecting the existing synth makes the panel's first valid target an
@@ -1336,12 +1333,13 @@ class ProductionHarness(Harness):
         self.click("dock.automation")
         panel = self.wait_for("AutomationPanel visible", lambda: (
             item if (item := self.dbg("bounds", objectName="automationPanel")).get("visible") is True else None))
-        control = self.wait_for("AutomationPanel has a real editable parameter target", lambda: (
-            item if (item := self.automation_add_button())["values"].get("newTargetAddress") else None))
+        control = self.wait_for("AutomationPanel has a real editable parameter target and active Create button", lambda: (
+            item if (item := self.automation_add_button())["values"].get("newTargetAddress")
+            and item["button"].get("visible") is True and item["button"].get("enabled") is True else None))
         require(control["values"].get("newTargetAddress"),
                 f"AutomationPanel 没有默认可自动化目标：{control!r}")
         self.record("automation_create_button_measurement", {"control": control, "panel_bounds": panel})
-        click_result = self.click("automationPanel", x=control["x"], y=control["y"])
+        click_result = self.click("automation.create")
 
         def created() -> bool:
             current = self.read_project()
@@ -1373,12 +1371,13 @@ class ProductionHarness(Harness):
         visible_start = float(panel_values["visibleStartQuarterNotes"])
         ppq = float(panel_values["pixelsPerQuarter"])
         graph_height = float(panel_values["graphHeight"])
+        graph_bottom = float(panel_values["graphBottom"])
         width = float(panel_values["width"])
-        require(ppq > 0 and graph_height > 0 and visible_start <= 2.0 and
-                time_origin + (2.0 - visible_start) * ppq < width,
+        require(ppq > 0 and graph_height > 0 and graph_bottom > graph_height and
+                visible_start <= 2.0 and time_origin + (2.0 - visible_start) * ppq < width,
                 f"自动化曲线中点不在可见绘图区：{panel_values!r}")
         point_x = time_origin + (2.0 - visible_start) * ppq
-        point_y = 66 + graph_height * 0.65
+        point_y = graph_bottom - graph_height * 0.35
         self.click("automationPanel", x=point_x, y=point_y)
 
         def point_added() -> bool:

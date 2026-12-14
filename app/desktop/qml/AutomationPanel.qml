@@ -37,6 +37,7 @@ Rectangle {
     readonly property var lane: lanes.find(item => item.id === selectedAutomationId) || null
     readonly property string targetAddress: (lane?.target?.device_id || "") + "/" + (lane?.target?.key || "")
     readonly property var targetSpec: parameterSpec(lane ? targetAddress : newTargetAddress)
+    readonly property string previewTargetAddress: lane ? targetAddress : newTargetAddress
     readonly property real baseValue: {
         const address = lane ? targetAddress : newTargetAddress
         const separator = address.indexOf("/")
@@ -49,6 +50,43 @@ Rectangle {
     readonly property real selectorWidth: Math.max(175, Math.min(width, timeOrigin))
     readonly property real graphBottom: Math.max(74, height - 9)
     readonly property real graphHeight: Math.max(1, graphBottom - 66)
+    readonly property var writeTargetLanes: lanes.filter(item =>
+        (item.target?.device_id || "") + "/" + (item.target?.key || "") === previewTargetAddress)
+    readonly property bool writeTargetArmed: !!studio.automationWriteArmed &&
+        studio.automationWriteTarget === previewTargetAddress
+    readonly property bool writeInterpolationSupported: !!lane &&
+        ["linear", "step"].includes(lane.interpolation)
+    readonly property bool writeTempoSupported: (project.tempo_map || []).length <= 1
+    readonly property bool writeReadHeadAvailable:
+        Number.isFinite(studio.parameterReadouts[previewTargetAddress]?.automation)
+    readonly property real writeSpanStart: lane?.points?.length ? qn(lane.points[0].at) : NaN
+    readonly property real writeSpanEnd: lane?.points?.length
+        ? qn(lane.points[lane.points.length - 1].at) : NaN
+    readonly property bool writePlayheadInSpan: Number.isFinite(writeSpanStart) &&
+        Number.isFinite(writeSpanEnd) && studio.playheadQuarterNotes >= writeSpanStart &&
+        studio.playheadQuarterNotes < writeSpanEnd
+    readonly property bool canArmAutomationWrite: !!lane && !!targetSpec &&
+        writeTargetLanes.length === 1 && writeInterpolationSupported &&
+        writeTempoSupported && writeReadHeadAvailable && writePlayheadInSpan && !!studio.playing
+    readonly property string pinnedWriteTargetLabel: {
+        const option = allTargets().find(item => item.value === studio.automationWriteTarget)
+        return option?.label || studio.automationWriteTarget
+    }
+    readonly property string automationWriteStatus:
+        studio.automationWriteArmed && !writeTargetArmed
+            ? "写入已锁定到：" + pinnedWriteTargetLabel
+            : !lane ? "读取模式：选择已有曲线后可武装写入"
+        : !targetSpec ? "当前曲线目标不支持写入"
+        : writeTargetLanes.length > 1 ? "同一参数有多条曲线，无法安全写入"
+        : !writeInterpolationSupported ? "仅支持线性或阶梯曲线写入"
+        : !writeTempoSupported ? "多段速度曲线暂不支持安全写入"
+        : writeTargetArmed && !studio.playing ? "写入已锁定；播放期间才会录制"
+        : !studio.playing ? "读取模式：播放后可武装写入"
+        : !writePlayheadInSpan ? "游标在曲线区间外；不会填补曲线空白"
+        : !writeReadHeadAvailable ? "自动化实时值暂不可用；不会写入基础值"
+        : writeTargetArmed ? "写入已锁定到当前曲线；松手后恢复曲线读取"
+        : studio.automationWriteArmed ? "写入已锁定到：" + pinnedWriteTargetLabel
+        : "读取模式：手调后回到自动化曲线"
 
     function qn(at) { return typeof at === "number" ? at : S.time(at) }
     function rational(at) {
@@ -178,7 +216,7 @@ Rectangle {
         selectedPointAt = position
     }
     function removePoint() {
-        if (!lane || selectedPointAt < 0) return
+        if (!canEdit || selectedPointAt < 0) return
         const point = (lane.points || []).find(item => Math.abs(qn(item.at) - selectedPointAt) < 1e-8)
         if (!point) { selectedPointAt = -1; feedback = "所选点已被其他编辑移除"; return }
         studio.dispatchOperation("automation.point.remove", {automation_id: lane.id, at: rational(qn(point.at))})
@@ -192,7 +230,7 @@ Rectangle {
     }
     function editPoint(oldAt, newAt, value, expectedHead, branch, cancelled) {
         if (cancelled) { feedback = "拖动已取消，曲线未更改"; return }
-        if (!lane || !targetSpec) { feedback = "目标已变化，曲线点未提交"; return }
+        if (!canEdit) { feedback = "目标已变化，曲线点未提交"; return }
         if (expectedHead !== studio.revisionId || branch !== studio.branchName) {
             feedback = "工程版本或分支在拖动期间已变化；已取消此点编辑，请重新拖动"
             return
@@ -250,14 +288,12 @@ Rectangle {
     Connections {
         target: root.studio
         function onProjectEpochChanged() { root.resetContext() }
-        function onOperationFinished(ok, error) {
-            root.feedback = ok ? "曲线操作已通过工程验证并提交" : (error || "曲线操作失败")
-            if (!ok && root.pendingCreateId) {
-                root.selectedAutomationId = ""
+        function onOperationFinished() {
+            // This controller-wide signal is not correlated to a curve request.
+            // Never infer that a curve edit succeeded from an unrelated operation.
+            root.feedback = ""
+            if (root.pendingCreateId && root.lanes.some(item => item.id === root.pendingCreateId))
                 root.pendingCreateId = ""
-            } else if (ok && root.pendingCreateId && root.lanes.some(item => item.id === root.pendingCreateId)) {
-                root.pendingCreateId = ""
-            }
         }
         function onProjectChanged() {
             if (root.pendingCreateId && root.lanes.some(item => item.id === root.pendingCreateId))
@@ -314,9 +350,12 @@ Rectangle {
             required property var modelData
             required property int index
             studio: root.studio; densityScale: root.densityScale
+            visible: root.canEdit
+            enabled: root.canEdit
             pointAt: root.qn(modelData.at); value: Number(modelData.value)
-            minValue: Number(root.targetSpec.min); maxValue: Number(root.targetSpec.max)
-            unit: root.targetSpec.unit
+            minValue: Number(root.targetSpec?.min ?? 0)
+            maxValue: Number(root.targetSpec?.max ?? 1)
+            unit: root.targetSpec?.unit ?? ""
             stepped: root.isStepped(root.targetSpec)
             logarithmic: root.logarithmic
             timeOrigin: root.timeOrigin
@@ -390,6 +429,31 @@ Rectangle {
                                 automation_id: root.lane.id, fields: fields
                             })
                         } else root.newTargetAddress = value
+                    }
+                }
+                Row {
+                    width: controls.width; height: 27; spacing: 4
+                    Pad {
+                        id: automationWritePad
+                        objectName: "automation.writeToggle"
+                        width: Math.min(102, Math.floor((parent.width - 4) * 0.48))
+                        height: parent.height
+                        label: root.writeTargetArmed ? "已武装"
+                            : root.studio.automationWriteArmed ? "切换目标" : "写入"
+                        icon: "pen"; checked: root.writeTargetArmed
+                        enabled: root.writeTargetArmed || root.canArmAutomationWrite
+                        accent: S.amber; pixels: 10
+                        hint: root.automationWriteStatus
+                        onClicked: root.studio.setAutomationWriteArmed(
+                            !root.writeTargetArmed,
+                            root.writeTargetArmed ? "" : root.previewTargetAddress)
+                    }
+                    Ink {
+                        width: parent.width - automationWritePad.width - parent.spacing
+                        height: parent.height; font.pixelSize: 9
+                        color: root.writeTargetArmed ? S.amber : S.sub
+                        text: root.automationWriteStatus
+                        elide: Text.ElideRight
                     }
                 }
                 Pad {

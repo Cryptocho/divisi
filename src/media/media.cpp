@@ -867,6 +867,29 @@ MediaResult<OfflineRenderResult> render_offline(
         result.cancelled = true;
         return result;
     }
+    std::uint64_t faultDropsSeen = engine.dropped_faults();
+    const auto drainFaults = [&]() -> std::optional<MediaError> {
+        bool hasFault = false;
+        std::uint8_t code = 0;
+        EngineFault fault;
+        while (engine.consume_fault(fault)) {
+            if (!hasFault) {
+                hasFault = true;
+                code = fault.code;
+            }
+        }
+        const std::uint64_t dropped = engine.dropped_faults();
+        const bool queueOverflow = dropped > faultDropsSeen;
+        faultDropsSeen = dropped;
+        if (!hasFault && !queueOverflow) return {};
+        std::string message = "offline Engine reported a DSP fault";
+        if (hasFault && code != 0)
+            message += " (code " + std::to_string(static_cast<unsigned>(code)) + ")";
+        if (queueOverflow) message += " (fault queue overflow)";
+        return make_error(MediaError::Code::graph_error, std::move(message));
+    };
+    if (auto fault = drainFaults()) return std::unexpected(std::move(*fault));
+
 
     engine.clear_loop();
     if (!engine.reset()) {
@@ -912,10 +935,13 @@ MediaResult<OfflineRenderResult> render_offline(
     enum class BlockKind { preRoll, selected, tail };
     const auto renderBlock = [&](std::uint32_t count, BlockKind kind)
         -> MediaResult<std::uint32_t> {
-        if (!engine.render(left.data(), right.data(), count)) {
+        const bool rendered = engine.render(left.data(), right.data(), count);
+        auto fault = drainFaults();
+        if (!rendered) {
             return std::unexpected(make_error(MediaError::Code::graph_error,
                                               "Engine rejected an offline render block"));
         }
+        if (fault) return std::unexpected(std::move(*fault));
         if (kind == BlockKind::preRoll) {
             for (std::uint32_t frame = 0; frame < count; ++frame) {
                 if (!std::isfinite(left[frame]) || !std::isfinite(right[frame])) {

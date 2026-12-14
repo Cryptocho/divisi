@@ -16,6 +16,7 @@
 #include <memory>
 #include <string>
 #include <stdexcept>
+#include <limits>
 #include <vector>
 
 namespace {
@@ -910,4 +911,82 @@ TEST_CASE("SMF exports scheduled looped, transposed, trimmed notes with tempo an
     const nlohmann::json manifest = nlohmann::json::parse(manifestFile);
     CHECK(manifest.at("midi_ppqn") == 960);
     CHECK(manifest.at("reference_tracks_included") == false);
+}
+TEST_CASE("delivery export rejects a later DSP fault without publishing its partial group") {
+    TemporaryDirectory directory;
+    const std::vector<Stereo> samples(
+        2'048, Stereo{std::numeric_limits<float>::max(),
+                      std::numeric_limits<float>::max()});
+    Project project;
+    project.id = "delivery.fault.project";
+    project.name = "Delivery DSP fault";
+    project.sampleRate = 48'000;
+    project.tempoMap = {{MusicalTime{0, 1}, 120.0, {}}};
+    const Asset asset = make_managed_asset(
+        directory.root(), "fault-source.wav", "delivery.fault.asset", samples, 48'000);
+    project.assets.push_back(asset);
+    Track master;
+    master.id = "delivery.fault.master";
+    master.kind = TrackKind::master;
+    master.order = 100;
+    Track voice;
+    voice.id = "delivery.fault.voice";
+    voice.kind = TrackKind::instrument;
+    voice.order = 0;
+    voice.outputId = master.id;
+    voice.deviceIds = {"delivery.fault.rack"};
+    project.tracks = {master, voice};
+    Device rack;
+    rack.id = "delivery.fault.rack";
+    rack.kind = "drums";
+    rack.assetIds = {asset.id};
+    SamplePad pad;
+    pad.id = "delivery.fault.pad";
+    pad.key = 60;
+    pad.assetId = asset.id;
+    pad.endFrame = samples.size();
+    pad.rootKey = 60;
+    pad.gain = 4.0;
+    rack.pads.push_back(pad);
+    project.devices.push_back(rack);
+    Pattern pattern;
+    pattern.id = "delivery.fault.pattern";
+    pattern.loopDuration = MusicalTime{8, 1};
+    Note note;
+    note.id = "delivery.fault.note";
+    note.start = MusicalTime{1, 1};
+    note.length = MusicalTime{8, 1};
+    note.pitch = 60;
+    note.velocity = 1.0;
+    pattern.notes.push_back(note);
+    project.patterns.push_back(pattern);
+    Clip clip;
+    clip.id = "delivery.fault.clip";
+    clip.trackId = voice.id;
+    clip.length = MusicalTime{8, 1};
+    clip.patternId = pattern.id;
+    project.clips.push_back(clip);
+
+    ExportPlan plan;
+    plan.destination = directory.root() / "faulted-export";
+    plan.endFrame = 24'512;
+    plan.blockFrames = 512;
+    std::uint64_t renderedBeforeFault{};
+    const auto rejected = export_snapshot(
+        project, directory.root(), plan, {},
+        [&](const ExportProgress& progress) {
+            if (progress.phase == ExportProgress::Phase::rendering)
+                renderedBeforeFault = std::max(renderedBeforeFault, progress.completedFrames);
+        });
+    REQUIRE_FALSE(rejected);
+    CHECK(rejected.error().code == DeliveryError::Code::mediaError);
+    CHECK(rejected.error().message.find("DSP fault") != std::string::npos);
+    CHECK(renderedBeforeFault > 0);
+    CHECK_FALSE(std::filesystem::exists(plan.destination));
+    std::size_t rootChildren = 0;
+    for (const auto& entry : std::filesystem::directory_iterator(directory.root())) {
+        ++rootChildren;
+        CHECK(entry.path().filename() == "assets");
+    }
+    CHECK(rootChildren == 1);
 }

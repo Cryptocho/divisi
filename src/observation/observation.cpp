@@ -50,6 +50,33 @@ using Clock = std::chrono::steady_clock;
 
 constexpr std::uint32_t kRenderBlockFrames = 512;
 constexpr std::uint64_t kMaximumStartSeconds = 600;
+struct OfflineFaultCheck {
+    bool faulted{};
+    bool queueOverflow{};
+    std::uint8_t code{};
+};
+
+[[nodiscard]] OfflineFaultCheck drainOfflineFaults(
+    Engine& engine, std::uint64_t& dropsSeen) noexcept {
+    OfflineFaultCheck result;
+    EngineFault fault;
+    while (engine.consume_fault(fault)) {
+        if (!result.faulted) result.code = fault.code;
+        result.faulted = true;
+    }
+    const std::uint64_t dropped = engine.dropped_faults();
+    result.queueOverflow = dropped > dropsSeen;
+    dropsSeen = dropped;
+    return result;
+}
+
+[[nodiscard]] std::string offlineFaultMessage(const OfflineFaultCheck& fault) {
+    std::string message = "offline DSP fault detected";
+    if (fault.code != 0)
+        message += " (code " + std::to_string(static_cast<unsigned>(fault.code)) + ")";
+    if (fault.queueOverflow) message += " (fault queue overflow)";
+    return message;
+}
 
 [[nodiscard]] Json failure(std::string code, std::string message) {
     return Json{{"error", {{"code", std::move(code)}, {"message", std::move(message)}}}};
@@ -1888,14 +1915,17 @@ struct IndependentObservationProvider::Impl {
         if (!rendered.engine->reset()) throw std::runtime_error("offline engine reset failed");
         std::vector<float> left(kRenderBlockFrames);
         std::vector<float> right(kRenderBlockFrames);
+        std::uint64_t faultDropsSeen{};
         std::uint64_t remaining = startFrame;
         std::uint64_t prerollRendered = 0;
         while (remaining > 0) {
             if (!cooperate(job)) throw std::runtime_error("cancelled");
             const auto frames = static_cast<std::uint32_t>(std::min<std::uint64_t>(remaining, kRenderBlockFrames));
-            if (!rendered.engine->render(left.data(), right.data(), frames)) {
-                throw std::runtime_error("offline preroll render failed");
-            }
+            const bool renderedBlock = rendered.engine->render(left.data(), right.data(), frames);
+            const OfflineFaultCheck fault = drainOfflineFaults(*rendered.engine, faultDropsSeen);
+            if (!renderedBlock) throw std::runtime_error("offline preroll render failed");
+            if (fault.faulted || fault.queueOverflow)
+                throw std::runtime_error(offlineFaultMessage(fault));
             // Pre-roll is outside the requested window; consume each probe block
             // so Engine does not count it as dropped when the next block arrives.
             for (const auto& capture : rendered.probes) {
@@ -1917,9 +1947,11 @@ struct IndependentObservationProvider::Impl {
             if (!cooperate(job)) throw std::runtime_error("cancelled");
             const auto frames = static_cast<std::uint32_t>(std::min<std::uint64_t>(
                 frameCount - renderedFrames, kRenderBlockFrames));
-            if (!rendered.engine->render(left.data(), right.data(), frames)) {
-                throw std::runtime_error("offline engine render failed");
-            }
+            const bool renderedBlock = rendered.engine->render(left.data(), right.data(), frames);
+            const OfflineFaultCheck fault = drainOfflineFaults(*rendered.engine, faultDropsSeen);
+            if (!renderedBlock) throw std::runtime_error("offline engine render failed");
+            if (fault.faulted || fault.queueOverflow)
+                throw std::runtime_error(offlineFaultMessage(fault));
             std::vector<ProbeBlockView> probeBlocks;
             probeBlocks.reserve(rendered.probes.size());
             for (auto& capture : rendered.probes) {
@@ -3161,12 +3193,17 @@ struct IndependentObservationProvider::Impl {
         if (!engine->reset()) throw std::runtime_error("offline engine reset failed");
         std::vector<float> left(kRenderBlockFrames);
         std::vector<float> right(kRenderBlockFrames);
+        std::uint64_t faultDropsSeen{};
         std::uint64_t remaining = startFrame;
         std::uint64_t processed = 0;
         while (remaining > 0) {
             if (job->stopSource.stop_requested()) throw std::runtime_error("cancelled");
             const auto frames = static_cast<std::uint32_t>(std::min<std::uint64_t>(remaining, kRenderBlockFrames));
-            if (!engine->render(left.data(), right.data(), frames)) throw std::runtime_error("offline preroll render failed");
+            const bool renderedBlock = engine->render(left.data(), right.data(), frames);
+            const OfflineFaultCheck fault = drainOfflineFaults(*engine, faultDropsSeen);
+            if (!renderedBlock) throw std::runtime_error("offline preroll render failed");
+            if (fault.faulted || fault.queueOverflow)
+                throw std::runtime_error(offlineFaultMessage(fault));
             remaining -= frames;
             processed += frames;
             updateProgress(job, 0.1 + 0.2 * static_cast<double>(processed) / std::max<std::uint64_t>(1, startFrame));
@@ -3178,7 +3215,11 @@ struct IndependentObservationProvider::Impl {
             if (job->stopSource.stop_requested()) throw std::runtime_error("cancelled");
             const auto frames = static_cast<std::uint32_t>(std::min<std::uint64_t>(frameCount - rendered,
                                                                                     kRenderBlockFrames));
-            if (!engine->render(left.data(), right.data(), frames)) throw std::runtime_error("offline render failed");
+            const bool renderedBlock = engine->render(left.data(), right.data(), frames);
+            const OfflineFaultCheck fault = drainOfflineFaults(*engine, faultDropsSeen);
+            if (!renderedBlock) throw std::runtime_error("offline render failed");
+            if (fault.faulted || fault.queueOverflow)
+                throw std::runtime_error(offlineFaultMessage(fault));
             const auto tapFrames = engine->tap_buffer(tap);
             if (tapFrames.size() != frames) throw std::runtime_error("engine tap did not provide the requested block");
             std::array<Stereo, kRenderBlockFrames> output{};

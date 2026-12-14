@@ -650,3 +650,127 @@ TEST_CASE("offline cancellation returns a safe partial result without rendering"
     CHECK(result->stats.frames == 0);
     CHECK(result->preRollFrames == 0);
 }
+TEST_CASE("offline renderer drains prior DSP faults, permits clean retries, and removes partial WAVs") {
+    const std::vector<Stereo> samples(
+        2'048, Stereo{std::numeric_limits<float>::max(),
+                      std::numeric_limits<float>::max()});
+    Project project;
+    project.id = "offline.fault.project";
+    project.name = "Offline DSP fault";
+    project.sampleRate = 48'000;
+    project.tempoMap = {{MusicalTime{0, 1}, 120.0, {}}};
+    Track master;
+    master.id = "offline.fault.master";
+    master.kind = TrackKind::master;
+    master.order = 100;
+    Track voice;
+    voice.id = "offline.fault.voice";
+    voice.kind = TrackKind::instrument;
+    voice.order = 0;
+    voice.outputId = master.id;
+    voice.deviceIds = {"offline.fault.rack.a", "offline.fault.rack.b"};
+    project.tracks = {master, voice};
+
+    std::array<Asset, 2> assets{};
+    std::array<AudioAssetView, 2> assetViews{};
+    for (std::size_t index = 0; index < assets.size(); ++index) {
+        Asset& asset = assets[index];
+        asset.id = index == 0 ? "offline.fault.asset.a" : "offline.fault.asset.b";
+        asset.contentHash = "finite-extreme-fixture";
+        asset.mediaType = "audio/wav";
+        asset.uri = "memory:fault";
+        asset.sampleRate = 48'000;
+        asset.channels = 2;
+        asset.frames = samples.size();
+        project.assets.push_back(asset);
+
+        Device rack;
+        rack.id = index == 0 ? "offline.fault.rack.a" : "offline.fault.rack.b";
+        rack.kind = "drums";
+        rack.assetIds = {asset.id};
+        SamplePad pad;
+        pad.id = index == 0 ? "offline.fault.pad.a" : "offline.fault.pad.b";
+        pad.key = 60;
+        pad.assetId = asset.id;
+        pad.endFrame = samples.size();
+        pad.rootKey = 60;
+        pad.gain = 4.0;
+        rack.pads.push_back(pad);
+        project.devices.push_back(rack);
+        assetViews[index] = AudioAssetView{
+            asset.id, samples.data(), samples.size(), 48'000};
+    }
+
+    Pattern pattern;
+    pattern.id = "offline.fault.pattern";
+    pattern.loopDuration = MusicalTime{8, 1};
+    Note note;
+    note.id = "offline.fault.note";
+    note.start = MusicalTime{1, 1};
+    note.length = MusicalTime{8, 1};
+    note.pitch = 60;
+    note.velocity = 1.0;
+    pattern.notes.push_back(note);
+    project.patterns.push_back(pattern);
+    Clip clip;
+    clip.id = "offline.fault.clip";
+    clip.trackId = voice.id;
+    clip.length = MusicalTime{8, 1};
+    clip.patternId = pattern.id;
+    project.clips.push_back(clip);
+
+    EngineConfig config;
+    config.sampleRate = 48'000.0;
+    config.maxFrames = 128;
+    config.faultEventCapacity = 1;
+    EngineCompileOptions compileOptions;
+    compileOptions.assets = std::span<const AudioAssetView>(assetViews);
+    std::string compileError;
+    auto processedEngine = Engine::compile(project, config, compileOptions, &compileError);
+    REQUIRE_MESSAGE(processedEngine != nullptr, compileError);
+    std::array<float, 128> processedLeft{};
+    std::array<float, 128> processedRight{};
+    for (std::uint64_t frame = 0; frame < 24'512; frame += 128)
+        REQUIRE(processedEngine->render(processedLeft.data(), processedRight.data(), 128));
+    CHECK(processedEngine->dropped_faults() > 0);
+
+    OfflineRenderOptions cleanOptions;
+    cleanOptions.endFrame = 256;
+    cleanOptions.blockFrames = 128;
+    const auto priorFault = render_offline(*processedEngine, cleanOptions);
+    REQUIRE_FALSE(priorFault);
+    CHECK(priorFault.error().code == MediaError::Code::graph_error);
+    CHECK(priorFault.error().message.find("DSP fault") != std::string::npos);
+    EngineFault remainingFault;
+    CHECK_FALSE(processedEngine->consume_fault(remainingFault));
+
+    const auto retry = render_offline(*processedEngine, cleanOptions);
+    REQUIRE(retry);
+    CHECK(retry->stats.frames == cleanOptions.endFrame);
+    CHECK(processedEngine->dropped_faults() > 0);
+
+    auto wavEngine = Engine::compile(project, config, compileOptions, &compileError);
+    REQUIRE_MESSAGE(wavEngine != nullptr, compileError);
+    OfflineRenderOptions partialOptions;
+    partialOptions.endFrame = 24'512;
+    partialOptions.blockFrames = 128;
+    struct Progress {
+        std::uint64_t completedFrames{};
+    } progress;
+    const OfflineRenderCallbacks callbacks{
+        &progress, nullptr, [](void* opaque, const OfflineProgress& value) {
+            auto& state = *static_cast<Progress*>(opaque);
+            state.completedFrames = std::max(state.completedFrames, value.renderedFrames);
+        }};
+    TemporaryDirectory directory;
+    const auto wavPath = directory.path() / "faulted.wav";
+    const auto rejectedWav = render_to_wav(
+        *wavEngine, partialOptions, wavPath, WavEncoding::float32, callbacks);
+    REQUIRE_FALSE(rejectedWav);
+    CHECK(rejectedWav.error().code == MediaError::Code::graph_error);
+    CHECK(rejectedWav.error().message.find("DSP fault") != std::string::npos);
+    CHECK(progress.completedFrames > 0);
+    CHECK(wavEngine->dropped_faults() > 0);
+    CHECK_FALSE(std::filesystem::exists(wavPath));
+    CHECK(std::filesystem::is_empty(directory.path()));
+}

@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <cstring>
 #include <iomanip>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -1254,4 +1255,130 @@ TEST_CASE("realtime pressure bounds active observations and saturated queue reco
     REQUIRE(recovery.value("accepted", false));
     const Json recovered = waitFor(provider, recovery, project, repository.path(), client);
     CHECK(recovered.at("frame_count") == 480);
+}
+TEST_CASE("offline observation listen and analysis reject later DSP faults without exposing device IDs") {
+    TemporaryRepository repository;
+    IndependentObservationProvider provider;
+    const std::vector<Stereo> sourceSamples(
+        2'048, Stereo{std::numeric_limits<float>::max(),
+                      std::numeric_limits<float>::max()});
+    const auto stagingPath = repository.path() / "fault-source.wav";
+    auto sourceWriter = WavWriter::open(
+        stagingPath, WavOptions{48'000, WavEncoding::float32, sourceSamples.size(), false});
+    REQUIRE(sourceWriter);
+    REQUIRE(sourceWriter->write(sourceSamples));
+    REQUIRE(sourceWriter->close());
+    const std::string contentHash = sha256Hex(readBytes(stagingPath));
+    const auto assetsDirectory = repository.path() / "assets";
+    std::filesystem::create_directories(assetsDirectory);
+    const auto sourcePath = assetsDirectory / contentHash;
+    std::filesystem::rename(stagingPath, sourcePath);
+
+    Project project;
+    project.id = "observation.fault.project";
+    project.name = "Observation DSP fault";
+    project.revisionId = "observation.fault.revision";
+    project.sampleRate = 48'000;
+    project.tempoMap = {{MusicalTime{0, 1}, 120.0, {}}};
+    Asset asset;
+    asset.id = "observation.fault.asset";
+    asset.contentHash = contentHash;
+    asset.mediaType = "audio/wav";
+    asset.uri = (std::filesystem::path("assets") / contentHash).generic_string();
+    asset.sampleRate = 48'000;
+    asset.channels = 2;
+    asset.frames = sourceSamples.size();
+    project.assets.push_back(asset);
+    Track master;
+    master.id = "observation.fault.master";
+    master.kind = TrackKind::master;
+    master.order = 100;
+    Track voice;
+    voice.id = "observation.fault.voice";
+    voice.kind = TrackKind::instrument;
+    voice.order = 0;
+    voice.outputId = master.id;
+    voice.deviceIds = {"observation.fault.rack.a", "observation.fault.rack.b"};
+    project.tracks = {master, voice};
+    for (const std::string_view suffix : {"a", "b"}) {
+        Device rack;
+        rack.id = "observation.fault.rack." + std::string(suffix);
+        rack.kind = "drums";
+        rack.assetIds = {asset.id};
+        SamplePad pad;
+        pad.id = "observation.fault.pad." + std::string(suffix);
+        pad.key = 60;
+        pad.assetId = asset.id;
+        pad.endFrame = sourceSamples.size();
+        pad.rootKey = 60;
+        pad.gain = 4.0;
+        rack.pads.push_back(pad);
+        project.devices.push_back(rack);
+    }
+    Pattern pattern;
+    pattern.id = "observation.fault.pattern";
+    pattern.loopDuration = MusicalTime{8, 1};
+    Note note;
+    note.id = "observation.fault.note";
+    note.start = MusicalTime{1, 1};
+    note.length = MusicalTime{8, 1};
+    note.pitch = 60;
+    note.velocity = 1.0;
+    pattern.notes.push_back(note);
+    project.patterns.push_back(pattern);
+    Clip clip;
+    clip.id = "observation.fault.clip";
+    clip.trackId = voice.id;
+    clip.length = MusicalTime{8, 1};
+    clip.patternId = pattern.id;
+    project.clips.push_back(clip);
+    const ClientContext client = observer("observation-fault-client");
+
+    const auto waitForFailure = [&](const Json& accepted) {
+        const std::string id = accepted.at("observation_id").get<std::string>();
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        for (;;) {
+            const Json status = provider.submit(
+                "observation.status", {{"observation_id", id}},
+                project, repository.path(), client);
+            const std::string state = status.value("state", "failed");
+            if (state == "failed" || state == "completed" || state == "cancelled")
+                return status;
+            if (std::chrono::steady_clock::now() >= deadline)
+                throw std::runtime_error("faulted observation did not reach a terminal state");
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+    };
+    const auto checkFailure = [](const Json& status) {
+        CHECK(status.at("state") == "failed");
+        CHECK(status.at("error").at("code") == "OBSERVATION_FAILED");
+        const std::string errorMessage =
+            status.at("error").at("message").get<std::string>();
+        INFO("observation failure message: " << errorMessage);
+        CHECK(errorMessage.find("DSP fault") != std::string::npos);
+        CHECK(errorMessage.find("observation.fault.rack") == std::string::npos);
+    };
+
+    const Json listen = provider.submit("listen",
+        {{"signal", "master"}, {"duration_seconds", 0.52}, {"sample_rate", 48'000}},
+        project, repository.path(), client);
+    REQUIRE(listen.value("accepted", false));
+    const Json listenStatus = waitForFailure(listen);
+    checkFailure(listenStatus);
+    CHECK(listenStatus.value("progress", 0.0) > 0.3);
+
+    const Json analysis = provider.submit("analyze",
+        {{"idempotency_key", "observation-fault-analysis"},
+         {"branch", "main"}, {"revision", project.revisionId},
+         {"start_frame", 0}, {"end_frame", 24'512}, {"sample_rate", 48'000},
+         {"signal", {{"kind", "master"}}}, {"outputs", Json::array({"audio"})}},
+        project, repository.path(), client);
+    REQUIRE(analysis.value("accepted", false));
+    const Json analysisStatus = waitForFailure(analysis);
+    checkFailure(analysisStatus);
+    CHECK(analysisStatus.value("progress", 0.0) > 0.2);
+
+    const auto artifactRoot = repository.path() / ".observation-cache";
+    if (std::filesystem::exists(artifactRoot))
+        CHECK(std::filesystem::is_empty(artifactRoot));
 }

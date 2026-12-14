@@ -394,6 +394,10 @@ struct ChannelControlState {
     std::array<std::array<std::uint16_t, 129>, 16> values{};
     std::array<std::array<bool, 129>, 16> active{};
 };
+struct LoopControlChannel {
+    std::size_t track{};
+    std::uint8_t channel{};
+};
 [[nodiscard]] bool hasActiveChannelControls(const ChannelControlState& state) noexcept {
     for (const auto& channel : state.active)
         if (std::any_of(channel.begin(), channel.end(), [](bool active) { return active; })) return true;
@@ -699,6 +703,7 @@ struct Engine::Impl {
     LoopRegion loop{};
     std::unique_ptr<Impl> loopCheckpoint;
     std::vector<ChannelControlState> loopArrangementControls;
+    std::vector<LoopControlChannel> loopArrangementChangedChannels;
     std::uint64_t baseRevision{};
     std::uint64_t loopCheckpointBaseRevision{};
     bool preparingCheckpoint{};
@@ -747,6 +752,9 @@ struct Engine::Impl {
     void resetChannelControlBank(std::size_t track, bool performanceSource) noexcept;
     void restoreChannelControlBank(std::size_t track, bool performanceSource,
                                    const ChannelControlState& state) noexcept;
+    void restoreLoopArrangementControlChannel(std::size_t track,
+                                              std::uint8_t channel,
+                                              const ChannelControlState& state) noexcept;
     void releasePerformanceVoice(std::size_t index) noexcept;
     void releasePerformanceToken(std::size_t track, std::uint64_t token,
                                 std::uint8_t channel) noexcept;
@@ -3465,6 +3473,21 @@ void Engine::Impl::restoreChannelControlBank(std::size_t trackIndex, bool perfor
 }
 
 
+void Engine::Impl::restoreLoopArrangementControlChannel(
+    std::size_t trackIndex, std::uint8_t channel,
+    const ChannelControlState& state) noexcept {
+    if (trackIndex >= tracks.size() || channel >= 16U) return;
+    applyChannelControl(trackIndex, channel, MidiControlKind::controlChange, 121U, 0U, false);
+    for (std::size_t controlIndex = 0; controlIndex < state.active[channel].size(); ++controlIndex) {
+        if (!state.active[channel][controlIndex]) continue;
+        const bool bend = controlIndex == ChannelControlState::kPitchBendIndex;
+        applyChannelControl(trackIndex, channel,
+            bend ? MidiControlKind::pitchBend : MidiControlKind::controlChange,
+            bend ? 0U : static_cast<std::uint8_t>(controlIndex),
+            state.values[channel][controlIndex], false);
+    }
+}
+
 void Engine::Impl::drainControlQueue() noexcept {
     const std::uint64_t write = controlWrite.load(std::memory_order_acquire);
     std::uint64_t read = controlRead.load(std::memory_order_relaxed);
@@ -4108,13 +4131,10 @@ void Engine::Impl::processRange(float* left, float* right, std::uint32_t frames,
                 timelineFrame = loop.startFrame;
                 eventCursor = static_cast<std::size_t>(std::lower_bound(events.begin(), events.end(), timelineFrame,
                     [](const ScheduledEvent& event, std::uint64_t frame) { return event.frame < frame; }) - events.begin());
-                const std::size_t trackCount = std::min(tracks.size(), loopArrangementControls.size());
-                for (std::size_t trackIndex = 0; trackIndex < tracks.size(); ++trackIndex) {
-                    if (trackIndex < trackCount)
-                        restoreChannelControlBank(trackIndex, false, loopArrangementControls[trackIndex]);
-                    else
-                        resetChannelControlBank(trackIndex, false);
-                    restoreChannelControlBank(trackIndex, true, tracks[trackIndex].performanceControls);
+                for (const LoopControlChannel changed : loopArrangementChangedChannels) {
+                    if (changed.track < loopArrangementControls.size())
+                        restoreLoopArrangementControlChannel(changed.track, changed.channel,
+                                                             loopArrangementControls[changed.track]);
                 }
                 replayLivePerformanceVoices();
                 publishedTimeline.store(timelineFrame, std::memory_order_release);
@@ -4214,13 +4234,17 @@ void Engine::Impl::stop(bool preserveEffectTails) noexcept {
     for (RuntimeTrack& track : tracks) track.performanceSustain.fill(false);
     for (RuntimeDevice& device : devices) {
         if (device.kind == RuntimeKind::synth) {
-            if (auto* synth = std::get_if<Synthesizer>(&device.state))
+            if (auto* synth = std::get_if<Synthesizer>(&device.state)) {
+                if (preserveEffectTails) synth->latch_tail_controls();
                 synth->allNotesOff(!preserveEffectTails);
+            }
             continue;
         }
         if (device.kind == RuntimeKind::sampler || device.kind == RuntimeKind::drums) {
-            if (auto* rack = std::get_if<DrumRack>(&device.state))
+            if (auto* rack = std::get_if<DrumRack>(&device.state)) {
+                if (preserveEffectTails) rack->latch_tail_controls();
                 rack->allNotesOff(!preserveEffectTails);
+            }
             continue;
         }
         if (preserveEffectTails) continue;
@@ -4272,12 +4296,18 @@ bool Engine::Impl::replayFromLoopCheckpointTo(std::uint64_t target) noexcept {
 bool Engine::Impl::prepareLoopControlState(LoopRegion requested) noexcept {
     try {
         std::vector<ChannelControlState> state(tracks.size());
+        std::vector<std::array<bool, 16>> changed(tracks.size());
+        for (auto& channels : changed) channels.fill(false);
         for (const ScheduledMidiControl& control : scheduledMidiControls) {
-            if (control.frame >= requested.startFrame) break;
             const auto track = std::find_if(tracks.begin(), tracks.end(),
                 [&](const RuntimeTrack& candidate) { return candidate.model.id == control.trackId; });
             if (track == tracks.end() || control.channel >= 16U) continue;
-            ChannelControlState& target = state[static_cast<std::size_t>(track - tracks.begin())];
+            const std::size_t trackIndex = static_cast<std::size_t>(track - tracks.begin());
+            if (control.frame >= requested.startFrame) {
+                changed[trackIndex][control.channel] = true;
+                continue;
+            }
+            ChannelControlState& target = state[trackIndex];
             if (control.kind == MidiControlKind::controlChange && control.controller == 121U) {
                 target.values[control.channel].fill(0);
                 target.active[control.channel].fill(false);
@@ -4289,7 +4319,13 @@ bool Engine::Impl::prepareLoopControlState(LoopRegion requested) noexcept {
             target.values[control.channel][controlIndex] = control.value;
             target.active[control.channel][controlIndex] = true;
         }
+        std::vector<LoopControlChannel> changedChannels;
+        for (std::size_t trackIndex = 0; trackIndex < changed.size(); ++trackIndex) {
+            for (std::uint8_t channel = 0; channel < 16U; ++channel)
+                if (changed[trackIndex][channel]) changedChannels.push_back({trackIndex, channel});
+        }
         loopArrangementControls = std::move(state);
+        loopArrangementChangedChannels = std::move(changedChannels);
         return true;
     } catch (...) {
         return false;
@@ -4330,6 +4366,7 @@ bool Engine::Impl::prepareCheckpoint(LoopRegion requested) noexcept {
         loopCheckpointBaseRevision = baseRevision;
         loop = requested;
         loopArrangementControls.clear();
+        loopArrangementChangedChannels.clear();
         loopActive = true;
         return true;
     } catch (...) {
@@ -4535,6 +4572,7 @@ void Engine::clear_loop() noexcept {
     impl_->loopCheckpoint.reset();
     impl_->loopCheckpointBaseRevision = 0;
     impl_->loopArrangementControls.clear();
+    impl_->loopArrangementChangedChannels.clear();
 }
 
 std::uint64_t Engine::frame_position() const noexcept {

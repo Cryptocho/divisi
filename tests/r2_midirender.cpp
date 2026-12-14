@@ -107,9 +107,10 @@ constexpr std::array<std::string_view, 4> kFrequencyProbeIds{
 
 [[nodiscard]] std::unique_ptr<Engine> compileProject(const Project& project,
                                                      std::string& error,
-                                                     bool includeFrequencyProbes = true) {
+                                                     bool includeFrequencyProbes = true,
+                                                     std::uint32_t maxFrames = 512) {
     EngineConfig config;
-    config.maxFrames = 512;
+    config.maxFrames = maxFrames;
     EngineCompileOptions options;
     if (includeFrequencyProbes) options.probeSources = kFrequencyProbeIds;
     return Engine::compile(project, config, options, &error);
@@ -128,12 +129,14 @@ subscribeFrequencyProbes(Engine& engine) {
 [[nodiscard]] std::optional<ProbeSample> lastVoice(const Engine& engine,
                                                    const std::array<ProbeHandle, kFrequencyProbeIds.size()>& handles,
                                                    std::uint8_t channel,
-                                                   bool performanceSource) {
+                                                   bool performanceSource,
+                                                   std::optional<std::uint8_t> pitch = std::nullopt) {
     for (const ProbeHandle handle : handles) {
         const ProbeBlockView block = engine.probe_buffer(handle);
         if (block.samples.empty()) continue;
         const ProbeSample sample = block.samples.back();
-        if (!sample.active || sample.channel != channel) continue;
+        if (!sample.active || sample.channel != channel ||
+            (pitch && sample.pitch != *pitch)) continue;
         if (((sample.voiceToken & kLiveTokenBit) != 0) != performanceSource) continue;
         return sample;
     }
@@ -152,6 +155,18 @@ template <std::size_t N>
         sum += static_cast<double>(left[index]) * left[index] +
                static_cast<double>(right[index]) * right[index];
     return std::sqrt(sum / static_cast<double>(left.size() * 2U));
+}
+
+template <std::size_t N>
+[[nodiscard]] double rmsRange(const std::array<float, N>& left,
+                              const std::array<float, N>& right,
+                              std::size_t begin, std::size_t end) {
+    if (begin >= end || end > N) return 0.0;
+    double sum = 0.0;
+    for (std::size_t index = begin; index < end; ++index)
+        sum += static_cast<double>(left[index]) * left[index] +
+               static_cast<double>(right[index]) * right[index];
+    return std::sqrt(sum / static_cast<double>((end - begin) * 2U));
 }
 
 template <std::size_t N>
@@ -445,6 +460,161 @@ TEST_CASE("controller-only state follows unchanged instrument routing but not re
     REQUIRE(replacement->render(left.data(), right.data(), 256,
                                 std::span<const PerformanceEvent>(&replacementNote, 1)));
     CHECK(rms(left, right) > 1.0e-5); // Replaced instruments start with neutral performance controls.
+}
+
+TEST_CASE("stop(true) preserves muted release tails and leaves new notes neutral") {
+    Project project = makeProject({});
+    project.devices.front().parameters["release_ms"] = 5000.0;
+    std::string error;
+    auto engine = compileProject(project, error, false, 4096);
+    REQUIRE_MESSAGE(engine != nullptr, error);
+    const TrackHandle track = engine->find_track("r2.voice");
+    REQUIRE(track);
+
+    std::array<float, 4096> left{}, right{};
+    const std::array<PerformanceEvent, 2> start{{
+        {0, track, 0, 0, PerformanceEventKind::controlChange, 3, 0,
+         0.0F, 0.0F, 7, 0},
+        {0, track, 10, 1, PerformanceEventKind::noteOn, 3, 69,
+         1.0F, 0.0F, 0, 0},
+    }};
+    REQUIRE(engine->render(left.data(), right.data(), 4096, start));
+    const PerformanceEvent noteOff{
+        0, track, 10, 2, PerformanceEventKind::noteOff, 3, 69,
+        0.0F, 0.0F, 0, 0};
+    REQUIRE(engine->render(left.data(), right.data(), 4096,
+                           std::span<const PerformanceEvent>(&noteOff, 1)));
+    CHECK(rms(left, right) < 1.0e-12);
+
+    engine->stop(true);
+    REQUIRE(engine->render(left.data(), right.data(), 4096));
+    CHECK(rms(left, right) < 1.0e-12);
+
+    const PerformanceEvent newNote{
+        0, track, 11, 3, PerformanceEventKind::noteOn, 3, 69,
+        1.0F, 0.0F, 0, 0};
+    REQUIRE(engine->render(left.data(), right.data(), 4096,
+                           std::span<const PerformanceEvent>(&newNote, 1)));
+    CHECK(rms(left, right) > 1.0e-5);
+}
+
+TEST_CASE("stop(true) preserves pitch bend on a real release tail") {
+    Project project = makeProject({});
+    project.devices.front().parameters["waveform"] = 0.0;
+    project.devices.front().parameters["release_ms"] = 5000.0;
+    std::string error;
+    auto engine = compileProject(project, error, true, 4096);
+    REQUIRE_MESSAGE(engine != nullptr, error);
+    const auto probes = subscribeFrequencyProbes(*engine);
+    for (const ProbeHandle probe : probes) REQUIRE(probe);
+    const TrackHandle track = engine->find_track("r2.voice");
+    REQUIRE(track);
+
+    std::array<float, 4096> left{}, right{};
+    const std::array<PerformanceEvent, 2> start{{
+        {0, track, 0, 0, PerformanceEventKind::pitchBend, 2, 0,
+         0.0F, 0.0F, 0, 16383},
+        {0, track, 20, 1, PerformanceEventKind::noteOn, 2, 69,
+         1.0F, 0.0F, 0, 0},
+    }};
+    REQUIRE(engine->render(left.data(), right.data(), 4096, start));
+    const PerformanceEvent noteOff{
+        0, track, 20, 2, PerformanceEventKind::noteOff, 2, 69,
+        0.0F, 0.0F, 0, 0};
+    REQUIRE(engine->render(left.data(), right.data(), 4096,
+                           std::span<const PerformanceEvent>(&noteOff, 1)));
+    const double beforeStopHz = estimateFrequency(left, 48'000.0);
+    CHECK(rms(left, right) > 1.0e-5);
+    CHECK(beforeStopHz == doctest::Approx(expectedHz(69, 2.0)).epsilon(0.05));
+
+    engine->stop(true);
+    REQUIRE(engine->render(left.data(), right.data(), 4096));
+    const double afterStopHz = estimateFrequency(left, 48'000.0);
+    CHECK(rms(left, right) > 1.0e-5);
+    CHECK(afterStopHz == doctest::Approx(expectedHz(69, 2.0)).epsilon(0.05));
+    CHECK(afterStopHz == doctest::Approx(beforeStopHz).epsilon(0.02));
+
+    const PerformanceEvent newNote{
+        0, track, 21, 3, PerformanceEventKind::noteOn, 2, 60,
+        1.0F, 0.0F, 0, 0};
+    REQUIRE(engine->render(left.data(), right.data(), 4096,
+                           std::span<const PerformanceEvent>(&newNote, 1)));
+    CHECK(rms(left, right) > 1.0e-5);
+    const auto neutralVoice = lastVoice(*engine, probes, 2, true, 60);
+    REQUIRE(neutralVoice);
+    CHECK(neutralVoice->value == doctest::Approx(expectedHz(60)).epsilon(0.01));
+}
+
+TEST_CASE("one-frame empty-control carry loops keep live performance audible") {
+    Project project = makeProject({});
+    project.devices.front().parameters["release_ms"] = 1000.0;
+    std::string error;
+    auto engine = compileProject(project, error, false);
+    REQUIRE_MESSAGE(engine != nullptr, error);
+    REQUIRE(engine->set_loop({0, 1, LoopMode::carryEffectTails}));
+    const TrackHandle track = engine->find_track("r2.voice");
+    REQUIRE(track);
+
+    std::array<float, 512> left{}, right{};
+    const std::array<PerformanceEvent, 2> start{{
+        {0, track, 0, 0, PerformanceEventKind::controlChange, 4, 0,
+         0.0F, 0.0F, 7, 127},
+        {0, track, 30, 1, PerformanceEventKind::noteOn, 4, 69,
+         1.0F, 0.0F, 0, 0},
+    }};
+    REQUIRE(engine->render(left.data(), right.data(), 512, start));
+    CHECK(engine->frame_position() == 0);
+    CHECK(engine->monotonic_frame_position() == 512);
+    CHECK(rms(left, right) > 1.0e-5);
+}
+
+TEST_CASE("carry loops restore only changed arrangement channels across CC7 and CC121") {
+    Project project = makeProject({makeNote("r2.loop.arranged", 69)}, {
+        makeControl("r2.loop.mute", MusicalTime{1, 4000},
+                    MidiControlKind::controlChange, 0, 7, 0),
+        makeControl("r2.loop.reset", MusicalTime{1, 2000},
+                    MidiControlKind::controlChange, 0, 121, 0),
+    });
+    std::string error;
+    auto engine = compileProject(project, error, false);
+    REQUIRE_MESSAGE(engine != nullptr, error);
+    REQUIRE(engine->set_loop({0, 24, LoopMode::carryEffectTails}));
+    const auto& controls = engine->schedule().midiControls;
+    REQUIRE(controls.size() == 2);
+    CHECK(controls[0].frame == 6);
+    CHECK(controls[1].frame == 12);
+
+    std::array<float, 96> left{}, right{};
+    REQUIRE(engine->render(left.data(), right.data(), 96));
+    CHECK(rmsRange(left, right, 1, 6) > 1.0e-5);
+    CHECK(rmsRange(left, right, 6, 12) < 1.0e-12);
+    CHECK(rmsRange(left, right, 13, 24) > 1.0e-5);
+    CHECK(rmsRange(left, right, 25, 30) > 1.0e-5);
+    CHECK(rmsRange(left, right, 30, 36) < 1.0e-12);
+    CHECK(rmsRange(left, right, 37, 48) > 1.0e-5);
+}
+
+TEST_CASE("carry loops restore controls skipped by a seek or late loop setup") {
+    const auto renderAfterSeekPastEnd = [](bool installLoopBeforeSeek) {
+        Project project = makeProject({makeNote("r2.seek.loop.note", 69)}, {
+            makeControl("r2.seek.loop.mute", MusicalTime{1, 500},
+                        MidiControlKind::controlChange, 0, 7, 0),
+        });
+        std::string error;
+        auto engine = compileProject(project, error, false);
+        REQUIRE_MESSAGE(engine != nullptr, error);
+        if (installLoopBeforeSeek)
+            REQUIRE(engine->set_loop({0, 24, LoopMode::carryEffectTails}));
+        REQUIRE(engine->seek(49));
+        if (!installLoopBeforeSeek)
+            REQUIRE(engine->set_loop({0, 24, LoopMode::carryEffectTails}));
+
+        std::array<float, 32> left{}, right{};
+        REQUIRE(engine->render(left.data(), right.data(), 32));
+        return rmsRange(left, right, 1, 24);
+    };
+    CHECK(renderAfterSeekPastEnd(true) > 1.0e-5);
+    CHECK(renderAfterSeekPastEnd(false) > 1.0e-5);
 }
 
 TEST_CASE("chromatic sampler receives channel bend and CC controls for live voices") {

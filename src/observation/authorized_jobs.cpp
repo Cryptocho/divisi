@@ -130,30 +130,34 @@ struct RenderRequest {
 }
 [[nodiscard]] bool jsonWithinBound(const Json& value, std::size_t maximum,
                                    std::size_t& measured, std::size_t& nodes,
-                                   std::size_t depth = 0) noexcept {
-    if (++nodes > 10'000U || depth > 32U || measured > maximum) return false;
-    const auto add = [&](std::size_t amount) {
-        if (amount > maximum - measured) return false;
-        measured += amount;
-        return true;
-    };
-    if (value.is_string()) return add(value.get_ref<const std::string&>().size());
-    if (value.is_array()) {
-        if (!add(2U)) return false;
-        for (const Json& item : value) {
-            if (!add(1U) || !jsonWithinBound(item, maximum, measured, nodes, depth + 1U)) return false;
+                                   std::size_t depth = 0) {
+    try {
+        if (++nodes > 10'000U || depth > 32U || measured > maximum) return false;
+        const auto add = [&](std::size_t amount) {
+            if (amount > maximum - measured) return false;
+            measured += amount;
+            return true;
+        };
+        if (value.is_string()) return add(value.get_ref<const std::string&>().size());
+        if (value.is_array()) {
+            if (!add(2U)) return false;
+            for (const Json& item : value) {
+                if (!add(1U) || !jsonWithinBound(item, maximum, measured, nodes, depth + 1U)) return false;
+            }
+            return true;
         }
-        return true;
-    }
-    if (value.is_object()) {
-        if (!add(2U)) return false;
-        for (auto it = value.begin(); it != value.end(); ++it) {
-            if (!add(it.key().size() + 4U) ||
-                !jsonWithinBound(it.value(), maximum, measured, nodes, depth + 1U)) return false;
+        if (value.is_object()) {
+            if (!add(2U)) return false;
+            for (auto it = value.begin(); it != value.end(); ++it) {
+                if (!add(it.key().size() + 4U) ||
+                    !jsonWithinBound(it.value(), maximum, measured, nodes, depth + 1U)) return false;
+            }
+            return true;
         }
-        return true;
+        return add(16U);
+    } catch (...) {
+        return false; // Malformed/exceptional JSON never bypasses the size/depth gate.
     }
-    return add(16U);
 }
 
 [[nodiscard]] bool projectWithinProposalQuota(const Project& project) {
@@ -613,8 +617,8 @@ AuthorizedJobResult runAuthorizedScriptProposalJob(
     const Project& immutableSnapshot,
     const std::shared_ptr<const JobAuthority>& authority,
     bool sessionExecutePermission, bool sessionBranchWritePermission,
-    const Json& params, std::stop_token stopToken,
-    AuthorizedJobProgressCallback progress) {
+    const Json& params, const std::stop_token& stopToken,
+    const AuthorizedJobProgressCallback& progress) {
     if (!sessionExecutePermission || !sessionBranchWritePermission) {
         return failure("PERMISSION_DENIED", "Session execute permission and branch write scope are required");
     }

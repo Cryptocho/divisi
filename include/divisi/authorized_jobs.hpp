@@ -109,7 +109,7 @@ struct AuthorizedJobResult {
     bool sessionExecutePermission,
     bool sessionBranchWritePermission,
     const nlohmann::json& params,
-    std::stop_token stopToken = {},
-    AuthorizedJobProgressCallback progress = {});
+    const std::stop_token& stopToken = {},
+    const AuthorizedJobProgressCallback& progress = {});
 
 } // namespace divisi

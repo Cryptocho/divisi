@@ -829,6 +829,9 @@ struct StudioController::Worker {
     QJsonObject gestureTarget;
     QJsonObject gestureInitial;
     QJsonObject gestureValues;
+    std::string timelineGestureLeaseToken;
+    QString timelineGestureLeaseBranch;
+    std::uint64_t timelineGestureProjectEpoch{};
     std::string parameterGestureToken;
     divisi::ParameterAddress parameterGestureAddress;
     bool parameterGestureActive{};
@@ -4058,6 +4061,7 @@ struct StudioController::Worker {
             }
             observations = std::move(candidateObservations);
         }
+        cancelEditGesture();
         if (session && subscription) session->unsubscribe(subscription);
         subscription = 0;
         session = std::move(candidate);
@@ -4828,6 +4832,7 @@ struct StudioController::Worker {
             return;
         }
         const QStringList& releaseClients = *prepared;
+        cancelEditGesture();
         projectEpoch = nextEpoch;
         discardStagedMergeQuietly();
         clearStagedMerge();
@@ -5300,6 +5305,7 @@ struct StudioController::Worker {
 
     void selectBranchNamed(const QString& name) {
         if (!session) { fail(QStringLiteral("没有打开的工程")); return; }
+        cancelEditGesture();
         const auto result = session->selectBranch(name.toStdString(), client);
         if (!result.ok) { fail(errorMessage(result)); return; }
         publishState(true, true);
@@ -6126,7 +6132,67 @@ struct StudioController::Worker {
     }
 
     void beginEditGesture(const QString& kind, const QJsonObject& target, const QJsonObject& initial) {
-        if (gestureKind.size()) { gestureKind.clear(); gestureTarget = {}; gestureInitial = {}; gestureValues = {}; }
+        if (!gestureKind.isEmpty() || !timelineGestureLeaseToken.empty()) cancelEditGesture();
+        if (!session) { fail(QStringLiteral("没有打开的工程")); return; }
+
+        std::vector<std::string> clipIds;
+        std::vector<std::string> noteIds;
+        const auto idsFrom = [](const QJsonObject& object, const QString& arrayKey,
+                                const QString& singleKey, const QString& fallbackKey) {
+            QStringList ids;
+            QSet<QString> seen;
+            for (const auto& value : object.value(arrayKey).toArray()) {
+                if (!value.isString()) continue;
+                const QString id = value.toString();
+                if (!id.isEmpty() && !seen.contains(id)) {
+                    seen.insert(id);
+                    ids.push_back(id);
+                }
+            }
+            if (ids.isEmpty()) {
+                const QString id = object.value(singleKey).toString(object.value(fallbackKey).toString());
+                if (!id.isEmpty()) ids.push_back(id);
+            }
+            std::vector<std::string> result;
+            result.reserve(static_cast<std::size_t>(ids.size()));
+            for (const auto& id : ids) result.push_back(id.toStdString());
+            return result;
+        };
+        const bool clipGesture = kind == QStringLiteral("clip.move") ||
+            kind == QStringLiteral("clip-move") || kind == QStringLiteral("clip.resize") ||
+            kind == QStringLiteral("clip-resize");
+        const bool noteGesture = kind == QStringLiteral("note.move") ||
+            kind == QStringLiteral("note.resize") || kind == QStringLiteral("note.velocity") ||
+            kind == QStringLiteral("note-resize");
+        if (clipGesture) clipIds = idsFrom(target, QStringLiteral("clip_ids"),
+                                           QStringLiteral("clip_id"), QStringLiteral("id"));
+        if (noteGesture) noteIds = idsFrom(target, QStringLiteral("note_ids"),
+                                           QStringLiteral("note_id"), QStringLiteral("id"));
+        if (clipGesture || noteGesture) {
+            if (cachedProject.isEmpty() || cachedBranch.isEmpty() || cachedRevision.isEmpty()) {
+                fail(QStringLiteral("时间线工程尚未同步，无法开始拖动"));
+                return;
+            }
+            const auto service = session->state(client);
+            if (cachedBranch != qString(service.activeBranch) ||
+                cachedRevision != qString(service.headRevision)) {
+                fail(QStringLiteral("时间线目标已更新，请重新开始拖动"));
+                return;
+            }
+            const std::string branch = cachedBranch.toStdString();
+            const std::string expectedHead = cachedRevision.toStdString();
+            const QString noteClipId = noteGesture
+                ? target.value(QStringLiteral("clip_id")).toString() : QString{};
+            const QString patternId = noteGesture
+                ? target.value(QStringLiteral("pattern_id")).toString() : QString{};
+            auto [lease, result] = session->beginTimelineObjectLease(
+                client, branch, expectedHead, clipIds, noteClipId.toStdString(),
+                patternId.toStdString(), noteIds);
+            if (!result.ok) { fail(errorMessage(result)); return; }
+            timelineGestureLeaseToken = std::move(lease);
+            timelineGestureLeaseBranch = qString(result.branch);
+            timelineGestureProjectEpoch = projectEpoch;
+        }
         gestureKind = kind;
         gestureTarget = target;
         gestureInitial = initial;
@@ -6293,10 +6359,34 @@ struct StudioController::Worker {
         const QString kind = gestureKind;
         QJsonObject args = gestureTarget;
         for (auto it = gestureValues.begin(); it != gestureValues.end(); ++it) args.insert(it.key(), it.value());
+        const std::string leaseToken = timelineGestureLeaseToken;
+        const QString leaseBranch = timelineGestureLeaseBranch;
+        const std::uint64_t leaseEpoch = timelineGestureProjectEpoch;
         gestureKind.clear();
         gestureTarget = {};
         gestureInitial = {};
         gestureValues = {};
+        timelineGestureLeaseToken.clear();
+        timelineGestureLeaseBranch.clear();
+        timelineGestureProjectEpoch = 0;
+        if (!leaseToken.empty()) {
+            if (!session) { fail(QStringLiteral("时间线手势失去工程会话，未提交")); return; }
+            try {
+                const auto service = session->state(client);
+                if (leaseEpoch != projectEpoch || leaseBranch != qString(service.activeBranch)) {
+                    (void)session->endTimelineObjectLease(client, leaseToken);
+                    fail(QStringLiteral("分支或工程已切换，时间线手势已取消"));
+                    return;
+                }
+                const auto released = session->endTimelineObjectLease(client, leaseToken);
+                if (!released.ok) { fail(errorMessage(released)); return; }
+            } catch (const std::exception& error) {
+                try { (void)session->endTimelineObjectLease(client, leaseToken); } catch (...) {}
+                fail(QStringLiteral("释放时间线手势编辑权失败：%1")
+                         .arg(QString::fromUtf8(error.what())));
+                return;
+            }
+        }
         if (kind == QStringLiteral("clip.move") || kind == QStringLiteral("clip-move")) {
             moveClipGesture(args);
         } else if (kind == QStringLiteral("clip.resize") || kind == QStringLiteral("clip-resize")) {
@@ -6314,7 +6404,18 @@ struct StudioController::Worker {
     }
 
     void cancelEditGesture() {
-        gestureKind.clear(); gestureTarget = {}; gestureInitial = {}; gestureValues = {};
+        const std::string leaseToken = timelineGestureLeaseToken;
+        timelineGestureLeaseToken.clear();
+        timelineGestureLeaseBranch.clear();
+        timelineGestureProjectEpoch = 0;
+        gestureKind.clear();
+        gestureTarget = {};
+        gestureInitial = {};
+        gestureValues = {};
+        if (!leaseToken.empty() && session) {
+            try { (void)session->endTimelineObjectLease(client, leaseToken); }
+            catch (...) { /* Session/client teardown also releases owned leases. */ }
+        }
     }
 
     void beginParameterGesture(const QString& deviceId, const QString& key, double value) {

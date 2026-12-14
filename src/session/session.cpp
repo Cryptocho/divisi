@@ -118,6 +118,9 @@ ObservationProvider::auditionGroup(std::string_view jobId, const ClientContext& 
     return std::unexpected(ObservationAccessError{
         "CAPABILITY_MISSING", "audition groups are not supported by this provider"});
 }
+void ObservationProvider::revokeClient(std::string_view clientId) {
+    (void)clientId;
+}
 
 Session::Impl::Impl(Repository repo, SessionOptions sessionOptions)
     : repository(std::make_unique<Repository>(std::move(repo))),
@@ -188,10 +191,12 @@ void Session::Impl::requireOwnerThread() const {
 }
 
 bool Session::Impl::permitted(const ClientContext& client, Permission permission) const {
-    return client.trustedUser || client.permissions.contains(permission);
+    return !revokedClients.contains(client.clientId) &&
+           (client.trustedUser || client.permissions.contains(permission));
 }
 
 bool Session::Impl::canRead(const ClientContext& client, std::string_view branch) const {
+    if (revokedClients.contains(client.clientId)) return false;
     if (client.trustedUser) return true;
     if (!client.permissions.contains(Permission::readProject) &&
         !client.permissions.contains(Permission::writeBranch) &&
@@ -204,6 +209,7 @@ bool Session::Impl::canRead(const ClientContext& client, std::string_view branch
 
 bool Session::Impl::canReadRevision(const ClientContext& client,
                                     std::string_view targetRevision) const {
+    if (revokedClients.contains(client.clientId)) return false;
     if (client.trustedUser) return true;
     for (const auto& branch : repository->branches()) {
         if (!canRead(client, branch.name)) continue;
@@ -247,6 +253,7 @@ bool Session::Impl::branchContainsRevision(std::string_view branch,
 bool Session::Impl::canReadRevisionFromBranch(const ClientContext& client,
                                               std::string_view branch,
                                               std::string_view targetRevision) const {
+    if (revokedClients.contains(client.clientId)) return false;
     if (!client.trustedUser) {
         return canRead(client, branch) && branchContainsRevision(branch, targetRevision);
     }
@@ -274,6 +281,7 @@ bool Session::Impl::canReadRevisionFromBranch(const ClientContext& client,
 }
 
 bool Session::Impl::canWrite(const ClientContext& client, std::string_view branch) const {
+    if (revokedClients.contains(client.clientId)) return false;
     if (client.trustedUser) return true;
     if (branch == "main") {
         return client.permissions.contains(Permission::writeMain) &&
@@ -288,6 +296,7 @@ bool Session::Impl::canWrite(const ClientContext& client, std::string_view branc
 }
 
 bool Session::Impl::canMerge(const ClientContext& client, std::string_view branch) const {
+    if (revokedClients.contains(client.clientId)) return false;
     if (client.trustedUser) return true;
     return client.permissions.contains(Permission::merge) &&
            client.mergeTargets.contains(branch);
@@ -720,8 +729,8 @@ std::filesystem::path Session::assetRoot() const {
 
 SessionResult Session::activateDeferredLivePublication(const ClientContext& client) {
     impl_->requireOwnerThread();
-    if (!client.trustedUser) {
-        return failure("PERMISSION_DENIED", "only trusted Studio may activate the Live graph");
+    if (!client.trustedUser || impl_->revokedClients.contains(client.clientId)) {
+        return failure("PERMISSION_DENIED", "only an active trusted Studio client may activate the Live graph");
     }
     if (!impl_->options.live) {
         return failure("CAPABILITY_MISSING", "no Live sink is installed");
@@ -808,9 +817,9 @@ bool Session::hasLiveTapInspector() const noexcept {
 std::expected<std::shared_ptr<const AuditionGroup>, ObservationAccessError>
 Session::auditionGroup(std::string_view jobId, const ClientContext& client) const {
     impl_->requireOwnerThread();
-    if (!client.trustedUser) {
+    if (!client.trustedUser || impl_->revokedClients.contains(client.clientId)) {
         return std::unexpected(ObservationAccessError{
-            "FORBIDDEN", "trusted in-process access is required"});
+            "FORBIDDEN", "trusted active in-process access is required"});
     }
     if (!impl_->options.observations) {
         return std::unexpected(ObservationAccessError{
@@ -886,7 +895,9 @@ SessionResult Session::selectBranch(std::string_view branch, const ClientContext
     impl_->requireOwnerThread();
     SessionResult result;
     try {
-        if (!client.trustedUser) return failure("PERMISSION_DENIED", "only trusted Studio may change the active view branch");
+        if (!client.trustedUser || impl_->revokedClients.contains(client.clientId)) {
+            return failure("PERMISSION_DENIED", "only an active trusted Studio client may change the active view branch");
+        }
         const auto head = impl_->repository->head(branch);
         impl_->activeBranch = std::string(branch);
         const auto project = impl_->repository->loadRevision(head.headRevision);
@@ -987,6 +998,21 @@ SessionResult Session::releaseClient(std::string_view clientId) {
     }
     impl_->forgetIdempotencyForClient(clientId);
     impl_->notifyPending();
+    return result;
+}
+
+SessionResult Session::revokeClient(std::string_view clientId) {
+    impl_->requireOwnerThread();
+    impl_->revokedClients.emplace(std::string(clientId));
+    for (auto it = impl_->transactions.begin(); it != impl_->transactions.end();) {
+        if (it->second.clientId != clientId) {
+            ++it;
+            continue;
+        }
+        it = impl_->transactions.erase(it);
+    }
+    auto result = releaseClient(clientId);
+    if (impl_->options.observations) impl_->options.observations->revokeClient(clientId);
     return result;
 }
 

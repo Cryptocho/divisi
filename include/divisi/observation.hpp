@@ -83,6 +83,7 @@ public:
     [[nodiscard]] std::expected<std::shared_ptr<const AuditionGroup>, ObservationAccessError>
     auditionGroup(std::string_view jobId, const ClientContext& client,
                   const std::filesystem::path& projectRoot) const override;
+    void revokeClient(std::string_view clientId) override;
 
     /// Request cancellation of all jobs and join workers. Idempotent; after
     /// shutdown() new submissions return an unavailable error. Destructor calls it.

@@ -241,6 +241,8 @@ public:
     [[nodiscard]] virtual std::expected<std::shared_ptr<const AuditionGroup>, ObservationAccessError>
     auditionGroup(std::string_view jobId, const ClientContext& client,
                   const std::filesystem::path& projectRoot) const;
+    /// Terminal host lifecycle hook; ordinary disconnects must not revoke jobs.
+    virtual void revokeClient(std::string_view clientId);
 };
 
 struct SessionOptions {
@@ -358,6 +360,8 @@ public:
     /// Connection release clears that client's replay window and temporary gestures;
     /// staged edits remain resumable.
     [[nodiscard]] SessionResult releaseClient(std::string_view clientId);
+    /// Terminal host lifecycle; removes client-owned transient state and revokes provider jobs.
+    [[nodiscard]] SessionResult revokeClient(std::string_view clientId);
 
 private:
     struct Impl;

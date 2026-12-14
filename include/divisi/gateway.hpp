@@ -109,7 +109,8 @@ using GatewayActivityHandler = std::function<void(GatewayActivityEvent)>;
 
 /// Called synchronously on revoke/project replacement/service stop, including
 /// offline grants. `reason` is GRANT_REVOKED, PROJECT_REPLACED, or SERVICE_STOPPED.
-/// Must promptly enqueue cleanup; it must not call Session inline.
+/// Must promptly enqueue terminal cleanup; it must not call Session inline.
+/// Ordinary transport disconnect does not release the reconnectable client scope.
 using GatewayClientReleaseHandler = std::function<void(
     std::string clientId, std::string reason, std::uint64_t projectEpoch)>;
 
@@ -167,8 +168,9 @@ using GatewayCompletion = std::function<void(nlohmann::json response)>;
 /// directly on the gateway thread and must return promptly after enqueuing work.
 /// The per-request stopToken is requested on an explicit JSON-RPC cancellation,
 /// peer disconnect, or gateway shutdown; queued host work should check it before
-/// dispatching. Request and client context are passed by value so they can safely
-/// be retained by the host queue.
+/// dispatching. A peer disconnect is not a terminal client-scope release.
+/// Request and client context are passed by value so they can safely be retained
+/// by the host queue.
 using GatewayDispatchHandler = std::function<void(
     nlohmann::json request, ClientContext client,
     std::stop_token stopToken, GatewayCompletion completion)>;

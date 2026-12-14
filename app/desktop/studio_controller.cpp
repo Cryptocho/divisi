@@ -3965,7 +3965,7 @@ struct StudioController::Worker {
                     (void)stopAuditionForProjectReplacement();
                     for (const QString& id : releaseClients) {
                         const QByteArray utf8 = id.toUtf8();
-                        (void)session->releaseClient(std::string_view(
+                        (void)session->revokeClient(std::string_view(
                             utf8.constData(), static_cast<std::size_t>(utf8.size())));
                     }
                     candidateObservations->shutdown();
@@ -3975,7 +3975,7 @@ struct StudioController::Worker {
                 if (!stopAuditionForProjectReplacement()) {
                     for (const QString& id : releaseClients) {
                         const QByteArray utf8 = id.toUtf8();
-                        (void)session->releaseClient(std::string_view(
+                        (void)session->revokeClient(std::string_view(
                             utf8.constData(), static_cast<std::size_t>(utf8.size())));
                     }
                     candidateObservations->shutdown();
@@ -3984,7 +3984,7 @@ struct StudioController::Worker {
                 }
                 for (const QString& id : releaseClients) {
                     const QByteArray utf8 = id.toUtf8();
-                    (void)session->releaseClient(std::string_view(
+                    (void)session->revokeClient(std::string_view(
                         utf8.constData(), static_cast<std::size_t>(utf8.size())));
                 }
                 if (observations && observations != candidateObservations)
@@ -4770,7 +4770,7 @@ struct StudioController::Worker {
             (void)stopAuditionForProjectReplacement();
             for (const QString& id : releaseClients) {
                 const QByteArray utf8 = id.toUtf8();
-                (void)session->releaseClient(std::string_view(
+                (void)session->revokeClient(std::string_view(
                     utf8.constData(), static_cast<std::size_t>(utf8.size())));
             }
             fail(QStringLiteral("另存为已取消：%1").arg(tapDrainError));
@@ -4780,7 +4780,7 @@ struct StudioController::Worker {
         if (!stopAuditionForProjectReplacement()) {
             for (const QString& id : releaseClients) {
                 const QByteArray utf8 = id.toUtf8();
-                (void)session->releaseClient(std::string_view(
+                (void)session->revokeClient(std::string_view(
                     utf8.constData(), static_cast<std::size_t>(utf8.size())));
             }
             const QString message = QStringLiteral("试听仍在淡出；已取消另存为以避免旧音频继续播放");
@@ -4790,7 +4790,7 @@ struct StudioController::Worker {
         }
         for (const QString& id : releaseClients) {
             const QByteArray utf8 = id.toUtf8();
-            (void)session->releaseClient(std::string_view(
+            (void)session->revokeClient(std::string_view(
                 utf8.constData(), static_cast<std::size_t>(utf8.size())));
         }
 
@@ -6643,7 +6643,7 @@ struct StudioController::Worker {
         if (session) {
             for (const QString& id : releaseClients) {
                 const QByteArray utf8 = id.toUtf8();
-                (void)session->releaseClient(std::string_view(
+                (void)session->revokeClient(std::string_view(
                     utf8.constData(), static_cast<std::size_t>(utf8.size())));
             }
             const QByteArray trustedId = QByteArray::fromStdString(client.clientId);
@@ -6794,11 +6794,14 @@ StudioController::StudioController(LaunchOptions options, QObject* parent)
                                    std::move(stopToken), std::move(completion));
         });
     QObject::connect(access_, &AccessController::releaseClientRequested, this,
-        [this](const QString& clientId, const QString&, quint64 epoch) {
+        [this](const QString& clientId, const QString& reason, quint64 epoch) {
+            if (reason != QStringLiteral("GRANT_REVOKED") &&
+                reason != QStringLiteral("PROJECT_REPLACED") &&
+                reason != QStringLiteral("SERVICE_STOPPED")) return;
             invokeWorker([clientId, epoch](Worker& worker) {
                 if (!worker.session || worker.projectEpoch != epoch) return;
                 const QByteArray utf8 = clientId.toUtf8();
-                (void)worker.session->releaseClient(std::string_view(
+                (void)worker.session->revokeClient(std::string_view(
                     utf8.constData(), static_cast<std::size_t>(utf8.size())));
             });
         }, Qt::QueuedConnection);

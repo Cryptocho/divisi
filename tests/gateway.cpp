@@ -842,6 +842,72 @@ TEST_CASE("project replacement releases active anonymous and offline grant clien
     CHECK(offlineGrant.token.size() == 64);
     server->stop();
 }
+TEST_CASE("closing one grant connection leaves another live client resumable") {
+    RuntimeDirectory runtime;
+    OwnerQueue owner;
+    struct Release { std::string clientId; std::string reason; std::uint64_t epoch; };
+    std::mutex releaseMutex;
+    std::vector<Release> releases;
+    auto gatewayOptions = optionsFor(runtime);
+    gatewayOptions.requireGrant = true;
+    gatewayOptions.runtimeEpoch = 9;
+    gatewayOptions.releaseClientHandler = [&](std::string clientId, std::string reason,
+                                               std::uint64_t epoch) {
+        std::lock_guard lock(releaseMutex);
+        releases.push_back({std::move(clientId), std::move(reason), epoch});
+    };
+    auto server = LocalGateway::start(std::move(gatewayOptions), owner.handler());
+    GatewayScope scope;
+    scope.permissions = {Permission::readProject};
+    scope.readableBranches = {"main"};
+    const auto grant = server->issueGrant("resume-client", scope);
+
+    SocketClient first(server->socketPath());
+    first.send(handshake(grant.clientIdentity, grant.token));
+    const auto firstHello = first.receive();
+    REQUIRE(firstHello.contains("result"));
+    CHECK(firstHello["result"]["client_id"] == grant.clientId);
+    {
+        std::lock_guard lock(releaseMutex);
+        CHECK(releases.empty());
+    }
+
+    SocketClient resumed(server->socketPath());
+    resumed.send(handshake(grant.clientIdentity, grant.token));
+    const auto resumedHello = resumed.receive();
+    REQUIRE(resumedHello.contains("result"));
+    CHECK(resumedHello["result"]["client_id"] == grant.clientId);
+    first.close(); // A CLI-like duplicate session must not release this live grant client.
+    resumed.send({{"jsonrpc", "2.0"}, {"id", 97}, {"method", "inspect"},
+                  {"params", {{"branch", "main"}}}});
+    REQUIRE(resumed.receive().contains("result"));
+    REQUIRE(owner.waitFor(97));
+    {
+        std::lock_guard lock(releaseMutex);
+        CHECK(releases.empty());
+    }
+
+    CHECK(server->revokeGrant(grant.token));
+    CHECK(resumed.waitForEof());
+    {
+        std::lock_guard lock(releaseMutex);
+        REQUIRE(releases.size() == 1);
+        CHECK(releases[0].clientId == grant.clientId);
+        CHECK(releases[0].reason == "GRANT_REVOKED");
+        CHECK(releases[0].epoch == 9);
+    }
+    const auto offlineGrant = server->issueGrant("offline-revoked", scope);
+    CHECK(server->revokeGrant(offlineGrant.token));
+    {
+        std::lock_guard lock(releaseMutex);
+        REQUIRE(releases.size() == 2);
+        CHECK(releases[1].clientId == offlineGrant.clientId);
+        CHECK(releases[1].reason == "GRANT_REVOKED");
+        CHECK(releases[1].epoch == 9);
+    }
+    server->stop();
+}
+
 
 TEST_CASE("host-selected anonymous default scope is clamped and cannot mutate main or receive monitoring") {
     RuntimeDirectory runtime;
@@ -1494,6 +1560,10 @@ TEST_CASE("request-ID cancellation and stop do not wait for an enqueued host req
         releases.push_back({std::move(clientId), std::move(reason), epoch});
     };
     auto stopServer = LocalGateway::start(std::move(stopOptions), stopOwner.handler());
+    GatewayScope offlineScope;
+    offlineScope.permissions = {Permission::readProject};
+    offlineScope.readableBranches = {"main"};
+    const auto offlineGrant = stopServer->issueGrant("offline-stop", offlineScope);
     SocketClient inFlight(stopServer->socketPath());
     inFlight.send(handshake("stop-test"));
     const auto stopHello = inFlight.receive();
@@ -1506,10 +1576,15 @@ TEST_CASE("request-ID cancellation and stop do not wait for an enqueued host req
     const auto elapsed = std::chrono::steady_clock::now() - start;
     CHECK(elapsed < 1s);
     CHECK(inFlight.waitForEof());
-    REQUIRE(releases.size() == 1);
-    CHECK(releases[0].clientId == stoppedClientId);
-    CHECK(releases[0].reason == "SERVICE_STOPPED");
-    CHECK(releases[0].epoch == 9);
+    REQUIRE(releases.size() == 2);
+    CHECK(std::any_of(releases.begin(), releases.end(), [&](const Release& release) {
+        return release.clientId == stoppedClientId &&
+               release.reason == "SERVICE_STOPPED" && release.epoch == 9;
+    }));
+    CHECK(std::any_of(releases.begin(), releases.end(), [&](const Release& release) {
+        return release.clientId == offlineGrant.clientId &&
+               release.reason == "SERVICE_STOPPED" && release.epoch == 9;
+    }));
     stopOwner.finishDeferred();
 }
 

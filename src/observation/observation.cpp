@@ -348,9 +348,11 @@ struct IndependentObservationProvider::Impl {
         bool pressureWaitCounted{};
         bool pressureParked{};
         bool published{};
+        bool workerActive{};
         Json result;
         std::string errorCode;
         std::string errorMessage;
+        bool revoked{};
         std::stop_source stopSource;
     };
     struct ProbeCapture {
@@ -569,7 +571,7 @@ struct IndependentObservationProvider::Impl {
             const auto& job = it->second;
             const bool terminal = job->state == State::completed || job->state == State::failed ||
                                   job->state == State::cancelled;
-            if (terminal && job->activeReaders == 0 &&
+            if (terminal && !job->workerActive && job->activeReaders == 0 &&
                 now - job->updated >= options.artifactLifetime) {
                 collectArtifactPaths(*job, removed);
                 eraseIdempotencyLocked(*job);
@@ -642,8 +644,17 @@ struct IndependentObservationProvider::Impl {
     }
 
     void releaseArtifactReader(const std::shared_ptr<Job>& job) noexcept {
-        std::lock_guard lock(mutex);
-        if (job->activeReaders > 0) --job->activeReaders;
+        std::vector<std::filesystem::path> removed;
+        try {
+            std::lock_guard lock(mutex);
+            if (job->activeReaders > 0) --job->activeReaders;
+            if (job->activeReaders == 0 && (job->revoked || job->state == State::cancelled)) {
+                removed = takeArtifactPaths(*job);
+            }
+        } catch (...) {
+            return;
+        }
+        for (const auto& path : removed) removeArtifact(path);
     }
 
     [[nodiscard]] Json mediaChunk(const Json& params, const ClientContext& client,
@@ -665,7 +676,7 @@ struct IndependentObservationProvider::Impl {
         Artifact artifact;
         {
             std::lock_guard lock(mutex);
-            if (job->state != State::completed || !authorizedJobAccess(*job, client)) {
+            if (job->revoked || job->state != State::completed || !authorizedJobAccess(*job, client)) {
                 return failure("NOT_FOUND", "observation artifact is unavailable");
             }
             const auto found = std::find_if(job->artifacts.begin(), job->artifacts.end(),
@@ -713,7 +724,13 @@ struct IndependentObservationProvider::Impl {
         if (::fstat(descriptor, &after) != 0 || before.st_dev != after.st_dev ||
             before.st_ino != after.st_ino || before.st_size != after.st_size) stable = false;
         ::close(descriptor);
-        if (!stable || readBytes != count || !authorizedJobAccess(*job, client)) {
+        bool available = false;
+        {
+            std::lock_guard lock(mutex);
+            available = job->state == State::completed && !job->revoked &&
+                        authorizedJobAccess(*job, client);
+        }
+        if (!stable || readBytes != count || !available) {
             return failure("ARTIFACT_UNAVAILABLE", "observation artifact is unavailable or changed");
         }
         const std::uint64_t nextOffset = *offset + count;
@@ -951,7 +968,7 @@ struct IndependentObservationProvider::Impl {
                     auto victim = jobs.end();
                     for (auto it = jobs.begin(); it != jobs.end(); ++it) {
                         const auto state = it->second->state;
-                        if (it->second->activeReaders == 0 &&
+                        if (!it->second->workerActive && it->second->activeReaders == 0 &&
                             (state == State::completed || state == State::failed || state == State::cancelled)) {
                             if (victim == jobs.end() || it->second->updated < victim->second->updated) victim = it;
                         }
@@ -2625,8 +2642,10 @@ struct IndependentObservationProvider::Impl {
     }
 
     void releaseActive(const std::shared_ptr<Job>& job) noexcept {
+        std::vector<std::filesystem::path> removed;
         {
             std::lock_guard lock(mutex);
+            job->workerActive = false;
             if (job->pressureParked) {
                 job->pressureParked = false;
                 if (pressureWaiters > 0) --pressureWaiters;
@@ -2637,7 +2656,15 @@ struct IndependentObservationProvider::Impl {
                 const auto active = item.lock();
                 return !active || active == job;
             });
+            if (job->revoked && job->activeReaders == 0) {
+                try {
+                    removed = takeArtifactPaths(*job);
+                } catch (...) {
+                    // Keep the terminal job inaccessible; expiry can retry cleanup.
+                }
+            }
         }
+        for (const auto& path : removed) removeArtifact(path);
         condition.notify_all();
     }
 
@@ -2676,6 +2703,51 @@ struct IndependentObservationProvider::Impl {
         job.audition.reset();
         return paths;
     }
+    void revokeClient(std::string_view clientId) {
+        if (clientId.empty()) return;
+        const std::string owner = "scoped:" + std::string(clientId);
+        const std::string trustedOwner = "trusted:" + std::string(clientId);
+        std::vector<std::filesystem::path> removed;
+        std::vector<Project> releasedSnapshots;
+        {
+            std::lock_guard lock(mutex);
+            for (auto& [id, job] : jobs) {
+                (void)id;
+                if ((job->owner != owner && job->owner != trustedOwner) || job->revoked ||
+                    (job->method != "listen" && job->method != "observe" &&
+                     job->method != "analyze" && job->method != "compare")) {
+                    continue;
+                }
+                const bool workerOwnsArtifacts = job->workerActive;
+                job->revoked = true;
+                job->stopSource.request_stop();
+                if (job->state == State::queued) {
+                    const auto queued = std::find(queue.begin(), queue.end(), job);
+                    if (queued != queue.end()) queue.erase(queued);
+                    releasedSnapshots.push_back(std::move(job->snapshot));
+                    for (auto& member : job->memberSnapshots) releasedSnapshots.push_back(std::move(member));
+                    job->memberSnapshots.clear();
+                }
+                job->state = State::cancelled;
+                job->result = Json::object();
+                job->errorCode.clear();
+                job->errorMessage.clear();
+                job->updated = Clock::now();
+                eraseIdempotencyLocked(*job);
+                // A live worker owns its artifact vector and audition until it observes
+                // cancellation and performs its normal completion cleanup.
+                if (!workerOwnsArtifacts) {
+                    job->audition.reset();
+                    if (job->activeReaders == 0) {
+                        auto paths = takeArtifactPaths(*job);
+                        removed.insert(removed.end(), paths.begin(), paths.end());
+                    }
+                }
+            }
+        }
+        for (const auto& path : removed) removeArtifact(path);
+        condition.notify_all();
+    }
     void workerLoop() {
         for (;;) {
             std::shared_ptr<Job> job;
@@ -2710,6 +2782,7 @@ struct IndependentObservationProvider::Impl {
                 }
                 if (realtimePressure && pressureOwner.empty()) pressureOwner = job->id;
                 job->state = State::running;
+                job->workerActive = true;
                 job->progress = 0.01;
                 job->updated = Clock::now();
                 ++activeJobCount;
@@ -3236,6 +3309,10 @@ IndependentObservationProvider::~IndependentObservationProvider() = default;
 
 void IndependentObservationProvider::shutdown() noexcept {
     if (impl_) impl_->shutdown();
+}
+
+void IndependentObservationProvider::revokeClient(std::string_view clientId) {
+    if (impl_) impl_->revokeClient(clientId);
 }
 
 nlohmann::json IndependentObservationProvider::submit(

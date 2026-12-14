@@ -899,6 +899,10 @@ nlohmann::json Session::Impl::dispatch(const nlohmann::json& request,
     } catch (const std::exception& error) {
         return errorResponse(id, RpcFault(-32600, error.what()));
     }
+    if (revokedClients.contains(client.clientId)) {
+        return errorResponse(id, RpcFault(-32000,
+            "client identity has been terminally revoked", "CLIENT_REVOKED"));
+    }
 
     const bool mutation = hasMutationKey(method);
     std::string key;

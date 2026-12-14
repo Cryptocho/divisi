@@ -205,6 +205,11 @@ struct RecordingObservationProvider final : divisi::ObservationProvider {
         return {{"accepted", true}, {"group_id", "recorded-group"},
                 {"job_id", "recorded-group-job"}};
     }
+    std::vector<std::string> revokedClients;
+
+    void revokeClient(std::string_view clientId) override {
+        revokedClients.emplace_back(clientId);
+    }
     std::shared_ptr<const divisi::AuditionGroup> audition;
 
     std::expected<std::shared_ptr<const divisi::AuditionGroup>, divisi::ObservationAccessError>
@@ -2559,6 +2564,56 @@ TEST_CASE("Session resolves missing legacy synth B controls from explicit A valu
     REQUIRE(undoneSynth != undone.devices.end());
     CHECK(undoneSynth->parameters.at("unison") == doctest::Approx(1.0));
     CHECK_FALSE(undoneSynth->parameters.contains("osc2_unison"));
+}
+
+TEST_CASE("Session disconnect preserves staged edits while terminal revocation removes them and provider jobs") {
+    ScratchRepository scratch("session-client-lifecycle");
+    auto provider = std::make_shared<RecordingObservationProvider>();
+    auto options = testOptions();
+    options.observations = provider;
+    auto session = divisi::Session::createDemo(scratch.root, options);
+    auto client = divisi::ClientContext::trustedStudio();
+    client.clientId = "lifecycle-client";
+
+    const auto firstBase = session->state(client).headRevision;
+    const Json firstEdit = {
+        {"branch", "main"}, {"base_revision", firstBase},
+        {"idempotency_key", "lifecycle-disconnect-edit"},
+        {"ops", Json::array({{{"op", "parameter.set"},
+            {"target", "demo.chord_bus.filter/cutoff"}, {"value", 9'000.0}, {"unit", "Hz"}}})},
+    };
+    const auto firstStage = rpc(*session, "edit", firstEdit, client, "lifecycle-disconnect-stage");
+    REQUIRE(firstStage.contains("result"));
+    const auto firstTransaction = firstStage.at("result").at("transaction_id").get<std::string>();
+    REQUIRE(session->releaseClient(client.clientId).ok);
+    const auto reconnectedCommit = rpc(*session, "commit", {
+        {"branch", "main"}, {"transaction_id", firstTransaction}, {"expected_head", firstBase},
+        {"idempotency_key", "lifecycle-disconnect-commit"},
+    }, client, "lifecycle-disconnect-commit");
+    REQUIRE(reconnectedCommit.contains("result"));
+    const auto durableHead = session->state(client).headRevision;
+    CHECK(durableHead != firstBase);
+
+    const Json secondEdit = {
+        {"branch", "main"}, {"base_revision", durableHead},
+        {"idempotency_key", "lifecycle-revoke-edit"},
+        {"ops", Json::array({{{"op", "parameter.set"},
+            {"target", "demo.chord_bus.filter/cutoff"}, {"value", 10'000.0}, {"unit", "Hz"}}})},
+    };
+    const auto secondStage = rpc(*session, "edit", secondEdit, client, "lifecycle-revoke-stage");
+    REQUIRE(secondStage.contains("result"));
+    const auto secondTransaction = secondStage.at("result").at("transaction_id").get<std::string>();
+    REQUIRE(session->revokeClient(client.clientId).ok);
+    CHECK(provider->revokedClients == std::vector<std::string>{client.clientId});
+    auto recovery = divisi::ClientContext::trustedStudio();
+    recovery.clientId = "lifecycle-recovery";
+    CHECK(errorCode(rpc(*session, "commit", {
+        {"branch", "main"}, {"transaction_id", secondTransaction}, {"expected_head", durableHead},
+        {"idempotency_key", "lifecycle-revoke-commit"},
+    }, recovery, "lifecycle-revoke-commit")) == "NOT_FOUND");
+    CHECK(errorCode(rpc(*session, "edit", secondEdit, client, "lifecycle-revoked-retry")) ==
+          "CLIENT_REVOKED");
+    CHECK(session->state(recovery).headRevision == durableHead);
 }
 
 TEST_CASE("Session idempotency bounds replay memory and rejects expired keys without reapplying") {

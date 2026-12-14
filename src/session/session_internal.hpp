@@ -100,6 +100,7 @@ struct Session::Impl {
     std::map<std::pair<std::string, std::string>, IdempotencyEntry> idempotency;
     std::map<std::pair<std::string, std::string>,
              std::pair<std::uint64_t, std::uint64_t>> idempotencyRetired;
+    std::set<std::string, std::less<>> revokedClients;
     std::map<std::string, std::size_t, std::less<>> idempotencyClientKeyCounts;
     std::size_t idempotencyKeyCount{};
     std::size_t idempotencyBytes{};

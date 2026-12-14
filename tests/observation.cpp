@@ -315,6 +315,75 @@ TEST_CASE("listen validates signal taps and safe render controls") {
           std::string::npos);
 }
 
+TEST_CASE("terminal client revocation cancels owned work and retires artifacts without harming peers") {
+    TemporaryRepository repository;
+    ObservationProviderOptions options;
+    options.workerCount = 1;
+    IndependentObservationProvider provider(options);
+    const Project project = make_demo_project(DemoVariant::dry, false);
+    const ClientContext revoked = observer("revoked-client");
+    const ClientContext survivor = observer("surviving-client");
+
+    const Json completed = provider.submit(
+        "observe", {{"width", 640}, {"height", 360}},
+        project, repository.path(), revoked);
+    REQUIRE(completed.value("accepted", false));
+    const Json completedResult = waitFor(provider, completed, project, repository.path(), revoked);
+    const auto retiredPath = std::filesystem::path(
+        completedResult.at("media").at("path").get<std::string>());
+    const std::string retiredArtifact = completedResult.at("media").at("artifact_id").get<std::string>();
+    REQUIRE(std::filesystem::exists(retiredPath));
+
+    const Json running = provider.submit(
+        "listen", {{"start_seconds", 600.0}, {"duration_seconds", 0.1}},
+        project, repository.path(), revoked);
+    REQUIRE(running.value("accepted", false));
+    const auto activeDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (provider.stats().activeJobs == 0 && std::chrono::steady_clock::now() < activeDeadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    REQUIRE(provider.stats().activeJobs == 1);
+    const Json queued = provider.submit(
+        "observe", {{"width", 640}, {"height", 360}},
+        project, repository.path(), revoked);
+    REQUIRE(queued.value("accepted", false));
+    const Json peerJob = provider.submit(
+        "listen", {{"duration_seconds", 0.01}},
+        project, repository.path(), survivor);
+    REQUIRE(peerJob.value("accepted", false));
+
+    provider.revokeClient(revoked.clientId);
+    for (const Json* accepted : {&completed, &running, &queued}) {
+        const Json status = provider.submit(
+            "observation.status", {{"job_id", accepted->at("job_id")}},
+            project, repository.path(), revoked);
+        CHECK(status.value("state", "") == "cancelled");
+    }
+    CHECK_FALSE(std::filesystem::exists(retiredPath));
+    const Json deniedChunk = provider.submit("media.chunk",
+        {{"job_id", completed.at("job_id")}, {"artifact_id", retiredArtifact},
+         {"offset", 0}, {"max_bytes", 64}},
+        project, repository.path(), revoked);
+    CHECK(deniedChunk.at("error").at("code") == "NOT_FOUND");
+
+    const Json peerResult = waitFor(provider, peerJob, project, repository.path(), survivor);
+    CHECK(peerResult.at("frame_count") == 480);
+    CHECK(std::filesystem::exists(peerResult.at("media").at("path").get<std::string>()));
+    const auto idleDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (provider.stats().activeJobs != 0 && std::chrono::steady_clock::now() < idleDeadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    REQUIRE(provider.stats().activeJobs == 0);
+    const Json lateStatus = provider.submit("observation.status",
+        {{"job_id", running.at("job_id")}}, project, repository.path(), revoked);
+    CHECK(lateStatus.value("state", "") == "cancelled");
+    std::size_t retainedFiles = 0;
+    for (const auto& entry : std::filesystem::directory_iterator(repository.path() / ".observation-cache")) {
+        if (entry.is_regular_file()) ++retainedFiles;
+    }
+    CHECK(retainedFiles == 1); // Only the surviving client's WAV remains.
+}
+
 TEST_CASE("bus solo keeps a sidechain-only source active while isolating its audio") {
     TemporaryRepository repository;
     IndependentObservationProvider provider;

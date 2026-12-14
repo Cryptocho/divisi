@@ -99,7 +99,9 @@ signals:
     void changed();
     void grantIssued(const QString& id);
     void draftDiscarded();
-    /// Studio must enqueue this on the Session owner and re-check the epoch there.
+    /// Terminal grant/epoch/service cleanup only; ordinary transport disconnects
+    /// remain reconnectable and do not emit this signal.
+    /// Studio enqueues Session::revokeClient on the owner and re-checks the epoch.
     void releaseClientRequested(const QString& clientId, const QString& reason, quint64 epoch);
 
 private:

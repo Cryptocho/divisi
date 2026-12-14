@@ -199,6 +199,19 @@ if(BUILD_TESTING)
         tests/p3_elastic.cpp
         tests/p3_audio_take.cpp
         tests/p3_audio_storage.cpp
+        tests/p3_latency_param.cpp
+        tests/p3_pdc.cpp
+        tests/p3_pdc_kernel.cpp
+        tests/p3_feature_codec.cpp
+        tests/p3_feature_history.cpp
+        tests/p3_feature_io.cpp
+        tests/p3_freeze_dependencies.cpp
+        tests/p3_freeze_edit.cpp
+        tests/p3_pdc_live.cpp
+        tests/p3_pdc_media.cpp
+        tests/p3_pdc_observe.cpp
+        tests/p3_freeze_alignment.cpp
+        tests/p3_frozen_kernel.cpp
         tests/r2_mididata.cpp
         tests/live.cpp
         tests/p3_capture.cpp
@@ -236,7 +249,7 @@ if(BUILD_TESTING)
     )
     divisi_target_options(divisi-tests)
     add_test(NAME unit COMMAND divisi-tests
-        "--test-case-exclude=PipeWire*,TimelineClock*,P3 time ops:*,P3 elastic:*,P3 audio storage:*,P3 elastic edit:*,p3_audio_take_*,p3-audio-recording*")
+        "--test-case-exclude=PipeWire*,TimelineClock*,P3 time ops:*,P3 elastic:*,P3 audio storage:*,P3 elastic edit:*,p3_audio_take_*,p3-audio-recording*,*P3 PDC kernel*")
     add_test(NAME p3.clock COMMAND divisi-tests "--test-case=TimelineClock*")
     set_tests_properties(p3.clock PROPERTIES LABELS "unit;headless;clock" TIMEOUT 30
         FAIL_REGULAR_EXPRESSION "test cases: *0 ")
@@ -257,6 +270,9 @@ if(BUILD_TESTING)
         FAIL_REGULAR_EXPRESSION "test cases: *0 ")
     add_test(NAME p3.elastic_edit COMMAND divisi-tests "--test-case=P3 elastic edit:*")
     set_tests_properties(p3.elastic_edit PROPERTIES LABELS "unit;headless;elastic" TIMEOUT 180
+        FAIL_REGULAR_EXPRESSION "test cases: *0 ")
+    add_test(NAME p3.pdc_kernel COMMAND divisi-tests "--test-case=*P3 PDC kernel*")
+    set_tests_properties(p3.pdc_kernel PROPERTIES LABELS "unit;headless;pdc" TIMEOUT 30
         FAIL_REGULAR_EXPRESSION "test cases: *0 ")
     if(DIVISI_BUILD_PRODUCTION_TESTS)
         set_property(TARGET divisi-observation-acceptance PROPERTY EXCLUDE_FROM_ALL FALSE)

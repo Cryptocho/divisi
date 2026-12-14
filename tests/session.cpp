@@ -110,6 +110,7 @@ struct RecordingLiveInspector final : divisi::LiveInspector {
         page.status.sourceId = request.sourceId;
         page.status.kind = divisi::ProbeValueKind::stereo;
         page.status.sampleRate = 48'000;
+        page.status.delayCompensationFrames = context.graph.delayCompensationFrames;
         page.status.requestedFrames = static_cast<std::uint64_t>(request.durationMs) * 48;
         page.status.capturedFrames = 1;
         page.status.firstTimelineFrame = 100;
@@ -1453,6 +1454,8 @@ TEST_CASE("Session Live tap is branch-scoped, owner-scoped, bounded, and cleared
     inspector.context.graph.requestedBranch = "main";
     inspector.context.graph.requestedRevision = state.headRevision;
     inspector.context.graph.activeBranch = "main";
+    inspector.context.graph.delayCompensationFrames = 37;
+    inspector.context.graph.renderingOriginalSources = true;
     inspector.context.graph.activeRevision = state.headRevision;
     inspector.context.transport.state = divisi::LiveTransportSnapshot::State::playing;
     inspector.context.transport.timelineFrame = 123;
@@ -1486,6 +1489,8 @@ TEST_CASE("Session Live tap is branch-scoped, owner-scoped, bounded, and cleared
     }, monitor, "live-tap-inspect");
     REQUIRE(inspected.contains("result"));
     CHECK(inspected.at("result").at("live").at("transport").at("timeline_frame") == 123);
+    CHECK(inspected.at("result").at("live").at("delay_compensation_frames") == 37);
+    CHECK(inspected.at("result").at("live").at("rendering_original_sources") == true);
     REQUIRE(inspected.at("result").at("live").at("active_overrides").size() == 1);
 
     const auto started = rpc(*session, "tap.start", {
@@ -1522,6 +1527,7 @@ TEST_CASE("Session Live tap is branch-scoped, owner-scoped, bounded, and cleared
                           monitor, "live-tap-poll");
     REQUIRE(page.contains("result"));
     CHECK(page.at("result").at("branch") == "main");
+    CHECK(page.at("result").at("delay_compensation_frames") == 37);
     CHECK(page.at("result").at("revision") == state.headRevision);
     REQUIRE(page.at("result").at("samples").size() == 1);
     CHECK(page.at("result").at("samples")[0].at("timeline_frame") == 100);

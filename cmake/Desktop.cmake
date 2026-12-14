@@ -66,6 +66,7 @@ qt_add_resources(divisi studio_surface
         app/desktop/qml/DeviceChain.qml
         app/desktop/qml/DeviceRack.qml
         app/desktop/qml/DisplayMenu.qml
+        app/desktop/qml/DisplayProfiles.js
         app/desktop/qml/DockPopup.qml
         app/desktop/qml/EnvelopeScope.qml
         app/desktop/qml/FilterResponse.qml
@@ -116,6 +117,12 @@ if(BUILD_TESTING)
         "-DDIVISI_XVFB_RUN=${DIVISI_XVFB_RUN}"
         -P "${PROJECT_SOURCE_DIR}/cmake/RunTimelineSmoke.cmake")
     set_tests_properties(desktop.timeline_audio PROPERTIES LABELS "desktop;isolated" TIMEOUT 35)
+    add_executable(divisi-tests-display-profiles tests/desktop_display_profiles.cpp)
+    target_link_libraries(divisi-tests-display-profiles PRIVATE Qt6::Core Qt6::Qml)
+    divisi_target_options(divisi-tests-display-profiles)
+    add_test(NAME desktop.display_profiles.unit COMMAND divisi-tests-display-profiles
+        "${PROJECT_SOURCE_DIR}/app/desktop/qml/DisplayProfiles.js")
+    set_tests_properties(desktop.display_profiles.unit PROPERTIES LABELS "desktop;unit" TIMEOUT 15)
 endif()
 
 if(DIVISI_DEV_BRIDGE)

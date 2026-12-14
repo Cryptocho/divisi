@@ -117,6 +117,7 @@ Window {
         id: displayMenu
         settings: preferences
         x: win.width - width * scale - 12
+        screen: win.screen
         y: (toolbar.y + toolbar.height + 3) * win.textScale
     }
     property bool browser: true

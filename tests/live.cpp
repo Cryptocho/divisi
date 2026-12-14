@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <thread>
 #include <utility>
@@ -2760,4 +2761,185 @@ TEST_CASE("changing MIDI arm route does not panic arrangement notes on the new t
     CHECK(std::any_of(left.begin(), left.end(),
                       [](float sample) { return std::abs(sample) > 1.0e-6F; }));
     CHECK(live.stats().midiInputAppliedEvents == 0);
+}
+TEST_CASE("Live consumes main and monitor Engine faults and retains IDs across physical retirement") {
+    auto samples = std::make_shared<std::vector<Stereo>>(
+        16'384, Stereo{std::numeric_limits<float>::max(),
+                       std::numeric_limits<float>::max()});
+    std::array<Asset, 2> assets{};
+    std::array<std::string, 2> rackIds{
+        "fault.rack.a", "fault.rack.b"};
+    for (std::size_t index = 0; index < assets.size(); ++index) {
+        assets[index].id = index == 0 ? "fault.asset.a" : "fault.asset.b";
+        assets[index].contentHash = index == 0 ? "fault-fixture-a" : "fault-fixture-b";
+        assets[index].mediaType = "audio/wav";
+        assets[index].uri = "memory:fault";
+        assets[index].sampleRate = 48'000;
+        assets[index].channels = 2;
+        assets[index].frames = samples->size();
+    }
+
+    Project project;
+    project.id = "fault.live.project";
+    project.name = "Live DSP fault diagnosis";
+    project.sampleRate = 48'000;
+    project.tempoMap = {{MusicalTime{0, 1}, 120.0, {}}};
+    Track master;
+    master.id = "fault.master";
+    master.kind = TrackKind::master;
+    master.order = 100;
+    Track drums;
+    drums.id = "fault.drums";
+    drums.kind = TrackKind::instrument;
+    drums.order = 0;
+    drums.outputId = master.id;
+    drums.deviceIds = {rackIds[0], rackIds[1]};
+    project.tracks = {master, drums};
+    project.assets.assign(assets.begin(), assets.end());
+    for (std::size_t index = 0; index < assets.size(); ++index) {
+        Device rack;
+        rack.id = rackIds[index];
+        rack.kind = "drums";
+        rack.assetIds = {assets[index].id};
+        SamplePad pad;
+        pad.id = index == 0 ? "fault.pad.a" : "fault.pad.b";
+        pad.key = 60;
+        pad.assetId = assets[index].id;
+        pad.endFrame = samples->size();
+        pad.rootKey = 60;
+        pad.gain = 4.0;
+        rack.pads.push_back(pad);
+        project.devices.push_back(rack);
+    }
+    Pattern pattern;
+    pattern.id = "fault.pattern";
+    pattern.loopDuration = MusicalTime{8, 1};
+    Note note;
+    note.id = "fault.note";
+    note.start = MusicalTime{0, 1};
+    note.length = MusicalTime{8, 1};
+    note.pitch = 60;
+    note.velocity = 1.0;
+    pattern.notes.push_back(note);
+    project.patterns.push_back(pattern);
+    Clip clip;
+    clip.id = "fault.clip";
+    clip.trackId = drums.id;
+    clip.length = MusicalTime{8, 1};
+    clip.patternId = pattern.id;
+    project.clips.push_back(clip);
+
+    const auto makeFaultSnapshot = [&](const Project& source, std::string revision) {
+        LiveCommittedSnapshot committed = snapshot(source, std::move(revision));
+        committed.compileOptions.engine.faultEventCapacity = 1;
+        for (const Asset& asset : assets)
+            committed.compileOptions.assets.push_back(AudioAssetView{
+                asset.id, samples->data(), samples->size(), 48'000});
+        committed.compileOptions.assetOwner = samples;
+        return committed;
+    };
+    const auto waitForFault = [](LiveRuntime& live) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        LiveFaultDiagnostics diagnostics;
+        do {
+            diagnostics = live.fault_diagnostics();
+            if (diagnostics.total != 0) return diagnostics;
+            std::this_thread::yield();
+        } while (std::chrono::steady_clock::now() < deadline);
+        return diagnostics;
+    };
+    const auto exerciseConcurrentReads = [](LiveRuntime& live, bool sendMidi) {
+        if (sendMidi) {
+            if (!live.set_active_input_track("fault.drums") ||
+                !live.submit_midi_input(midiInput(
+                    0, 0, 0, 1, MidiInputKind::noteOn, 0, 60, 127)) ||
+                !live.submit_midi_input(midiInput(
+                    0, 0, kBlock, 2, MidiInputKind::watermark)))
+                return false;
+        } else if (!live.play()) {
+            return false;
+        }
+        std::atomic<bool> finished{};
+        std::atomic<bool> ordered{true};
+        std::atomic<std::uint64_t> reads{};
+        std::thread reader([&] {
+            std::uint64_t previousTotal = 0;
+            while (!finished.load(std::memory_order_acquire)) {
+                const LiveFaultDiagnostics diagnostics = live.fault_diagnostics();
+                if (diagnostics.total < previousTotal ||
+                    (diagnostics.total != 0 && diagnostics.recent.empty() &&
+                     diagnostics.diagnosticDrops == 0) ||
+                    (!diagnostics.recent.empty() &&
+                     diagnostics.recent.back().sequence > diagnostics.total))
+                    ordered.store(false, std::memory_order_relaxed);
+                previousTotal = diagnostics.total;
+                reads.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+        std::array<float, kBlock> left{};
+        std::array<float, kBlock> right{};
+        bool processed = true;
+        for (int block = 0; block < 16; ++block) {
+            if (!processBlock(live, left, right)) processed = false;
+            std::this_thread::yield();
+        }
+        finished.store(true, std::memory_order_release);
+        reader.join();
+        return processed && ordered.load(std::memory_order_relaxed) &&
+               reads.load(std::memory_order_relaxed) != 0;
+    };
+
+    LiveRuntime live;
+    REQUIRE(live.publish_committed_snapshot(makeFaultSnapshot(project, "fault-main-r1")));
+    const std::uint64_t firstRequest = live.graph_status().request;
+    REQUIRE(waitForActive(live, firstRequest, "fault-main-r1"));
+    const std::uint64_t firstAdoptions = live.stats().graphAdoptions;
+    REQUIRE(exerciseConcurrentReads(live, false));
+    const LiveFaultDiagnostics mainFaults = waitForFault(live);
+    REQUIRE_FALSE(mainFaults.recent.empty());
+    CHECK(std::any_of(mainFaults.recent.begin(), mainFaults.recent.end(),
+        [](const LiveFaultRecord& fault) {
+            return (fault.deviceId == "fault.rack.a" || fault.deviceId == "fault.rack.b") &&
+                   fault.code == 2 && !fault.monitor;
+        }));
+    CHECK(mainFaults.mainQueueOverflows > 0);
+
+    REQUIRE(live.stop(false));
+    std::array<float, kBlock> left{};
+    std::array<float, kBlock> right{};
+    REQUIRE(processBlock(live, left, right));
+    Project changedProject = project;
+    changedProject.id = "fault.live.project.structural";
+    Device gain;
+    gain.id = "fault.structural.gain";
+    gain.kind = "gain";
+    gain.parameters = {{"gain_db", 0.0}};
+    changedProject.devices.push_back(gain);
+    changedProject.tracks[1].deviceIds.push_back(gain.id);
+    REQUIRE(live.publish_committed_snapshot(
+        makeFaultSnapshot(changedProject, "fault-main-r2")));
+    const std::uint64_t secondRequest = live.graph_status().request;
+    REQUIRE(waitForActive(live, secondRequest, "fault-main-r2"));
+    CHECK(live.graph_status().activeRequest == secondRequest);
+    CHECK(live.stats().graphAdoptions > firstAdoptions);
+    const LiveFaultDiagnostics retiredGraphFaults = live.fault_diagnostics();
+    CHECK(std::any_of(retiredGraphFaults.recent.begin(), retiredGraphFaults.recent.end(),
+        [firstRequest](const LiveFaultRecord& fault) {
+            return (fault.deviceId == "fault.rack.a" || fault.deviceId == "fault.rack.b") &&
+                   fault.graphRequest == firstRequest;
+        }));
+
+    LiveRuntime monitor;
+    REQUIRE(monitor.publish_committed_snapshot(
+        makeFaultSnapshot(project, "fault-monitor-r1")));
+    REQUIRE(waitForActive(monitor, monitor.graph_status().request, "fault-monitor-r1"));
+    REQUIRE(exerciseConcurrentReads(monitor, true));
+    const LiveFaultDiagnostics monitorFaults = waitForFault(monitor);
+    REQUIRE_FALSE(monitorFaults.recent.empty());
+    CHECK(std::any_of(monitorFaults.recent.begin(), monitorFaults.recent.end(),
+        [](const LiveFaultRecord& fault) {
+            return (fault.deviceId == "fault.rack.a" || fault.deviceId == "fault.rack.b") &&
+                   fault.code == 2 && fault.monitor;
+        }));
+    CHECK(monitorFaults.monitorQueueOverflows > 0);
 }

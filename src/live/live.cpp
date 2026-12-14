@@ -24,6 +24,8 @@ constexpr std::size_t kMeterCapacity = 1024;
 constexpr std::size_t kTapCapacity = 256;
 constexpr std::size_t kQueueCapacity = 2048;
 constexpr std::size_t kRetireCapacity = 1024;
+constexpr std::size_t kFaultHistoryCapacity = 32;
+constexpr std::size_t kActiveFaultDrainBudgetPerEngine = 32;
 constexpr std::size_t kPendingEventCapacity = 4096;
 constexpr std::size_t kMidiSourceCapacity = 64;
 constexpr std::size_t kMidiTrackCapacity = 1024;
@@ -557,6 +559,8 @@ struct Graph {
     std::uint64_t branchId{};
     std::uint64_t topologyHash{};
     std::uint64_t request{};
+    std::uint64_t mainFaultDropsSeen{};
+    std::uint64_t monitorFaultDropsSeen{};
     std::uint64_t transportSequenceAtBuild{};
     std::uint64_t restartEpochAtBuild{};
     std::uint64_t adoptAt{};
@@ -756,6 +760,8 @@ struct LiveRuntime::Impl {
     std::array<CommitBatchState, 32> commitBatches{};
 
     mutable std::mutex workerMutex;
+    mutable std::mutex faultMutex;
+    LiveFaultDiagnostics faultDiagnosticSnapshot;
     std::condition_variable workerWake;
     std::thread worker;
     bool workerExit{};
@@ -846,6 +852,7 @@ struct LiveRuntime::Impl {
         pendingEvents.reserve(kPendingEventCapacity);
         pendingMidiEvents.reserve(kMidiPendingCapacity);
         rawMidiEvents.reserve(kMidiPendingCapacity);
+        faultDiagnosticSnapshot.recent.reserve(kFaultHistoryCapacity);
         midiNoteQueues = std::make_unique<MidiNotePairQueue[]>(kMidiKeyQueueCapacity);
         worker = std::thread([this] { workerLoop(); });
     }
@@ -859,8 +866,16 @@ struct LiveRuntime::Impl {
         workerWake.notify_all();
         if (worker.joinable()) worker.join();
         Graph* graph = nullptr;
-        while (readyQueue.pop(graph)) delete graph;
-        while (retiredQueue.pop(graph)) delete graph;
+        while (readyQueue.pop(graph)) {
+            collectGraphFaults(*graph);
+            delete graph;
+        }
+        while (retiredQueue.pop(graph)) {
+            collectGraphFaults(*graph);
+            delete graph;
+        }
+        if (stagedGraph != nullptr) collectGraphFaults(*stagedGraph);
+        if (activeGraph != nullptr) collectGraphFaults(*activeGraph);
         delete stagedGraph;
         delete activeGraph;
     }
@@ -1405,6 +1420,88 @@ struct LiveRuntime::Impl {
             return false;
         }
     }
+    void retainEngineFault(Graph& graph, Engine& engine, bool monitor,
+                           const EngineFault& fault) noexcept {
+        const std::string_view stableId = engine.device_id(fault.device);
+        std::string deviceId;
+        bool deviceIdCopied = true;
+        try {
+            deviceId.assign(stableId);
+        } catch (...) {
+            deviceIdCopied = false;
+        }
+        try {
+            std::lock_guard lock(faultMutex);
+            const std::uint64_t sequence = ++faultDiagnosticSnapshot.total;
+            if (!deviceIdCopied) {
+                ++faultDiagnosticSnapshot.diagnosticDrops;
+                return;
+            }
+            if (faultDiagnosticSnapshot.recent.size() == kFaultHistoryCapacity) {
+                faultDiagnosticSnapshot.recent.erase(
+                    faultDiagnosticSnapshot.recent.begin());
+                ++faultDiagnosticSnapshot.historyOverflows;
+            }
+            try {
+                faultDiagnosticSnapshot.recent.push_back(LiveFaultRecord{
+                    std::move(deviceId), fault.code, monitor, graph.request, sequence});
+            } catch (...) {
+                ++faultDiagnosticSnapshot.diagnosticDrops;
+            }
+        } catch (...) {
+        }
+    }
+
+    void collectEngineFaults(Graph& graph, Engine& engine, bool monitor,
+                             std::uint64_t& dropsSeen,
+                             std::size_t recordBudget) noexcept {
+        const auto collectDrops = [&] {
+            const std::uint64_t dropped = engine.dropped_faults();
+            if (dropped <= dropsSeen) return;
+            const std::uint64_t delta = dropped - dropsSeen;
+            dropsSeen = dropped;
+            try {
+                std::lock_guard lock(faultMutex);
+                auto& total = monitor
+                    ? faultDiagnosticSnapshot.monitorQueueOverflows
+                    : faultDiagnosticSnapshot.mainQueueOverflows;
+                total += delta;
+            } catch (...) {
+            }
+        };
+        collectDrops();
+        EngineFault fault;
+        while (recordBudget != 0 && engine.consume_fault(fault)) {
+            --recordBudget;
+            retainEngineFault(graph, engine, monitor, fault);
+        }
+        collectDrops();
+    }
+
+    void collectGraphFaults(
+        Graph& graph,
+        std::size_t recordsPerEngine = std::numeric_limits<std::size_t>::max()) noexcept {
+        if (graph.engine)
+            collectEngineFaults(graph, *graph.engine, false, graph.mainFaultDropsSeen,
+                                recordsPerEngine);
+        if (graph.monitorEngine)
+            collectEngineFaults(graph, *graph.monitorEngine, true,
+                                graph.monitorFaultDropsSeen, recordsPerEngine);
+    }
+
+    void drainActiveFaults() noexcept {
+        // Limit each active Engine independently so a fault storm cannot starve
+        // queued graph changes. Retired graphs are drained fully before deletion.
+        Graph* graph = activeGraphForCompile.load(std::memory_order_acquire);
+        if (graph != nullptr)
+            collectGraphFaults(*graph, kActiveFaultDrainBudgetPerEngine);
+    }
+
+    [[nodiscard]] LiveFaultDiagnostics faultDiagnostics() const {
+        std::lock_guard lock(faultMutex);
+        return faultDiagnosticSnapshot;
+    }
+
 
 
     void workerLoop() noexcept {
@@ -1428,6 +1525,7 @@ struct LiveRuntime::Impl {
                     haveRequest = true;
                 }
             }
+            drainActiveFaults();
             drainRetired();
             if (!haveRequest) continue;
             const std::uint64_t requestId = request.id;
@@ -1439,12 +1537,16 @@ struct LiveRuntime::Impl {
                 reportCompileFailure(requestId, "live graph worker allocation/processing failure");
             }
         }
+        drainActiveFaults();
         drainRetired();
     }
 
     void drainRetired() noexcept {
         Graph* graph = nullptr;
-        while (retiredQueue.pop(graph)) delete graph;
+        while (retiredQueue.pop(graph)) {
+            collectGraphFaults(*graph);
+            delete graph;
+        }
     }
     [[nodiscard]] static bool hasWetDelayOrReverb(const Device& device) noexcept {
         if (device.kind != "delay" && device.kind != "reverb") return false;
@@ -5471,6 +5573,9 @@ LiveStats LiveRuntime::stats() const noexcept {
     result.takeCaptureActive = impl_->takeCaptureActive.load(std::memory_order_acquire);
     result.pipewire = impl_->pipewire.stats();
     return result;
+}
+LiveFaultDiagnostics LiveRuntime::fault_diagnostics() const {
+    return impl_->faultDiagnostics();
 }
 std::string LiveRuntime::pipewire_error() const { return impl_->pipewire.last_error(); }
 

@@ -134,6 +134,26 @@ struct LiveTakeCaptureEvent {
     bool sourceTerminal{};
 };
 
+/// A control-thread copy of an Engine DSP diagnostic. `deviceId` remains valid
+/// after its compiled graph is retired; monitor distinguishes the paused engine.
+struct LiveFaultRecord {
+    std::string deviceId;
+    std::uint8_t code{};
+    bool monitor{};
+    std::uint64_t graphRequest{};
+    std::uint64_t sequence{};
+};
+
+/// Bounded recent history and cumulative fault/overflow counters.
+struct LiveFaultDiagnostics {
+    std::uint64_t total{};
+    std::uint64_t mainQueueOverflows{};
+    std::uint64_t monitorQueueOverflows{};
+    std::uint64_t historyOverflows{};
+    std::uint64_t diagnosticDrops{};
+    std::vector<LiveFaultRecord> recent;
+};
+
 struct LiveStats {
     std::uint64_t renderedCallbacks{};
     std::uint64_t renderedFrames{};
@@ -366,6 +386,8 @@ public:
     [[nodiscard]] std::vector<LiveTrackMeter> track_meters() const;
     [[nodiscard]] std::optional<LiveTapSnapshot> tap_snapshot(std::string_view nodeId) const;
     [[nodiscard]] LiveStats stats() const noexcept;
+    /// Control-side copy of recent main/monitor DSP faults and queue overflows.
+    [[nodiscard]] LiveFaultDiagnostics fault_diagnostics() const;
     [[nodiscard]] std::string pipewire_error() const;
 
 private:

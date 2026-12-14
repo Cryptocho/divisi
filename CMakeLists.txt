@@ -75,6 +75,9 @@ target_link_libraries(divisi_history PUBLIC divisi::model)
 divisi_library(take src/take/take.cpp)
 target_link_libraries(divisi_take PUBLIC divisi::model)
 
+divisi_library(recording src/recording/audio_take.cpp src/recording/audio_storage.cpp)
+target_link_libraries(divisi_recording PRIVATE OpenSSL::Crypto nlohmann_json::nlohmann_json Threads::Threads)
+
 divisi_library(analysis src/analysis/analysis.cpp)
 target_include_directories(divisi_analysis SYSTEM PRIVATE "${DIVISI_POCKETFFT_INCLUDE_DIR}")
 target_link_libraries(divisi_analysis PRIVATE Threads::Threads)
@@ -150,7 +153,7 @@ endif()
 set(divisi_production_targets
     divisi_model divisi_synth divisi_effects divisi_engine divisi_demo divisi_media
     divisi_audition divisi_script
-    divisi_sampler divisi_catalog divisi_pipewire divisi_commands divisi_journal divisi_history divisi_take divisi_analysis divisi_delivery divisi_live
+    divisi_sampler divisi_catalog divisi_pipewire divisi_commands divisi_journal divisi_history divisi_take divisi_recording divisi_analysis divisi_delivery divisi_live
     divisi_authorized_jobs divisi_session divisi_observation_views divisi_observation
     divisi_gateway divisi_cli_options divisi-cli)
 if(DIVISI_BUILD_DESKTOP)
@@ -195,6 +198,8 @@ if(BUILD_TESTING)
         tests/p3_io_clock.cpp
         tests/p3_time_ops.cpp
         tests/p3_elastic.cpp
+        tests/p3_audio_take.cpp
+        tests/p3_audio_storage.cpp
         tests/r2_mididata.cpp
         tests/live.cpp
         tests/r2_midiperform.cpp
@@ -223,10 +228,11 @@ if(BUILD_TESTING)
         divisi::audition divisi::script
         divisi::analysis divisi::sampler divisi::catalog divisi::delivery divisi::take
         PkgConfig::Cairo PkgConfig::PipeWire LibArchive::LibArchive OpenSSL::Crypto ${divisi_sqlite_target}
+        divisi::recording
     )
     divisi_target_options(divisi-tests)
     add_test(NAME unit COMMAND divisi-tests
-        "--test-case-exclude=PipeWire*,TimelineClock*,P3 time ops:*,P3 elastic:*")
+        "--test-case-exclude=PipeWire*,TimelineClock*,P3 time ops:*,P3 elastic:*,P3 audio storage:*,p3_audio_take_*")
     add_test(NAME p3.clock COMMAND divisi-tests "--test-case=TimelineClock*")
     set_tests_properties(p3.clock PROPERTIES LABELS "unit;headless;clock" TIMEOUT 30
         FAIL_REGULAR_EXPRESSION "test cases: *0 ")
@@ -235,6 +241,12 @@ if(BUILD_TESTING)
         FAIL_REGULAR_EXPRESSION "test cases: *0 ")
     add_test(NAME p3.elastic COMMAND divisi-tests "--test-case=P3 elastic:*")
     set_tests_properties(p3.elastic PROPERTIES LABELS "unit;headless;elastic" TIMEOUT 60
+        FAIL_REGULAR_EXPRESSION "test cases: *0 ")
+    add_test(NAME p3.audio_take COMMAND divisi-tests "--test-case=p3_audio_take_*")
+    set_tests_properties(p3.audio_take PROPERTIES LABELS "unit;headless;recording" TIMEOUT 45
+        FAIL_REGULAR_EXPRESSION "test cases: *0 ")
+    add_test(NAME p3.audio_storage COMMAND divisi-tests "--test-case=P3 audio storage:*")
+    set_tests_properties(p3.audio_storage PROPERTIES LABELS "unit;headless;recording" TIMEOUT 45
         FAIL_REGULAR_EXPRESSION "test cases: *0 ")
     if(DIVISI_BUILD_PRODUCTION_TESTS)
         set_property(TARGET divisi-observation-acceptance PROPERTY EXCLUDE_FROM_ALL FALSE)

@@ -788,6 +788,7 @@ Rectangle {
                     objectName: "audio.loop"
                     width: 96 * root.densityScale
                     height: 23 * root.densityScale; pixels: 11
+                    icon: "loop"; label: "循环"
                     checked: !!(root.audioClip && root.audioClip.loop)
                     enabled: root.validAudioClip && !root.operationPending
                     hint: "真实 clip.loop 字段；循环当前半开源区间"

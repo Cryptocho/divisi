@@ -14,6 +14,7 @@
 #include <spawn.h>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -95,7 +96,8 @@ struct ChildProcess {
 bool start_midi_sender(ChildProcess& child, const char* path,
                        const char* node_name = "divisi-test-midi-source",
                        std::uint32_t flood_count = 0,
-                       std::uint32_t interval_ms = 100) {
+                       std::uint32_t interval_ms = 100,
+                       const char* pattern = nullptr) {
     std::array<char*, 12> arguments{};
     std::string flood_argument;
     const std::string interval_argument = std::to_string(interval_ms);
@@ -111,6 +113,10 @@ bool start_midi_sender(ChildProcess& child, const char* path,
         flood_argument = std::to_string(flood_count);
         arguments[count++] = const_cast<char*>("--flood-count");
         arguments[count++] = const_cast<char*>(flood_argument.c_str());
+    }
+    if (pattern != nullptr) {
+        arguments[count++] = const_cast<char*>("--pattern");
+        arguments[count++] = const_cast<char*>(pattern);
     }
     arguments[count] = nullptr;
     return posix_spawn(&child.pid, path, nullptr, nullptr, arguments.data(), environ) == 0;
@@ -297,6 +303,202 @@ TEST_CASE("PipeWireMidi: private software source preserves channel, packet offse
     CHECK(input.state() == divisi::MidiInputState::stopped);
     sender.stop();
 
+}
+
+TEST_CASE("PipeWireMidi: skips well-formed MIDI messages without losing later channel events") {
+    const char* private_server = std::getenv("DIVISI_PRIVATE_PIPEWIRE");
+    REQUIRE(private_server != nullptr);
+    REQUIRE(std::strcmp(private_server, "1") == 0);
+    const char* sender_path = std::getenv("DIVISI_PRIVATE_MIDI_SENDER");
+    REQUIRE(sender_path != nullptr);
+    REQUIRE(sender_path[0] != '\0');
+
+    constexpr char node_name[] = "divisi-test-midi-mixed-source";
+    ChildProcess sender;
+    REQUIRE(start_midi_sender(sender, sender_path, node_name, 0, 1'000, "mixed"));
+    std::vector<divisi::MidiInputSource> sources;
+    REQUIRE(wait_for_midi_source(sources, node_name));
+    const auto source = std::find_if(sources.begin(), sources.end(), [&](const auto& item) {
+        return item.name == node_name;
+    });
+    REQUIRE(source != sources.end());
+
+    EventCapture capture;
+    divisi::MidiInput input;
+    const divisi::MidiInputConfig config{
+        .source_id = source->name,
+        .source_slot = 13,
+    };
+    REQUIRE_MESSAGE(input.start(config, capture_event, &capture), input.last_error());
+
+    std::vector<divisi::MidiInputEvent> events;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (std::chrono::steady_clock::now() < deadline) {
+        events = captured_events(capture);
+        if (std::count_if(events.begin(), events.end(), [](const auto& event) {
+                return event.kind == divisi::MidiInputKind::noteOn ||
+                       event.kind == divisi::MidiInputKind::noteOff;
+            }) == 5)
+            break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    CHECK(std::count_if(events.begin(), events.end(), [](const auto& event) {
+        return event.kind == divisi::MidiInputKind::noteOn &&
+               event.channel == 1 && event.data1 == 60 && event.data2 == 100;
+    }) == 1);
+    CHECK(std::count_if(events.begin(), events.end(), [](const auto& event) {
+        return event.kind == divisi::MidiInputKind::noteOff &&
+               event.channel == 1 && event.data1 == 61 && event.data2 == 0;
+    }) == 1);
+    CHECK(std::count_if(events.begin(), events.end(), [](const auto& event) {
+        return event.kind == divisi::MidiInputKind::noteOff &&
+               event.channel == 1 && event.data1 == 60 && event.data2 == 45;
+    }) == 1);
+    CHECK(std::count_if(events.begin(), events.end(), [](const auto& event) {
+        return (event.kind == divisi::MidiInputKind::noteOn ||
+                event.kind == divisi::MidiInputKind::noteOff) &&
+               event.channel == 0 && event.data1 == 62;
+    }) == 2);
+    CHECK(std::count_if(events.begin(), events.end(), [](const auto& event) {
+        return event.kind == divisi::MidiInputKind::noteOn ||
+               event.kind == divisi::MidiInputKind::noteOff;
+    }) == 5);
+    CHECK(std::none_of(events.begin(), events.end(), [](const auto& event) {
+        return event.kind == divisi::MidiInputKind::captureLoss ||
+               (event.kind == divisi::MidiInputKind::noteOn && event.data1 == 64);
+    }));
+    const auto stats = input.stats();
+    CHECK(stats.unsupported_packets >= 10);
+    CHECK(stats.malformed_packets == 0);
+    CHECK(stats.input_overflows == 0);
+    CHECK(stats.capture_loss_events == 0);
+
+    input.stop();
+    sender.stop();
+}
+
+TEST_CASE("PipeWireMidi: skips MIDI 2 and SysEx UMP by complete message length") {
+    const char* private_server = std::getenv("DIVISI_PRIVATE_PIPEWIRE");
+    REQUIRE(private_server != nullptr);
+    REQUIRE(std::strcmp(private_server, "1") == 0);
+    const char* sender_path = std::getenv("DIVISI_PRIVATE_MIDI_SENDER");
+    REQUIRE(sender_path != nullptr);
+    REQUIRE(sender_path[0] != '\0');
+
+    constexpr char node_name[] = "divisi-test-midi-ump-source";
+    ChildProcess sender;
+    REQUIRE(start_midi_sender(sender, sender_path, node_name, 0, 1'000, "ump"));
+    std::vector<divisi::MidiInputSource> sources;
+    REQUIRE(wait_for_midi_source(sources, node_name));
+    const auto source = std::find_if(sources.begin(), sources.end(), [&](const auto& item) {
+        return item.name == node_name;
+    });
+    REQUIRE(source != sources.end());
+
+    EventCapture capture;
+    divisi::MidiInput input;
+    const divisi::MidiInputConfig config{
+        .source_id = source->name,
+        .source_slot = 14,
+    };
+    REQUIRE_MESSAGE(input.start(config, capture_event, &capture), input.last_error());
+
+    std::vector<divisi::MidiInputEvent> events;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (std::chrono::steady_clock::now() < deadline) {
+        events = captured_events(capture);
+        if (std::any_of(events.begin(), events.end(), [](const auto& event) {
+                return event.kind == divisi::MidiInputKind::noteOff &&
+                       event.channel == 0 && event.data1 == 60;
+            }))
+            break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    CHECK(std::count_if(events.begin(), events.end(), [](const auto& event) {
+        return event.kind == divisi::MidiInputKind::noteOn &&
+               event.channel == 0 && event.data1 == 60 && event.data2 == 127;
+    }) == 1);
+    CHECK(std::count_if(events.begin(), events.end(), [](const auto& event) {
+        return event.kind == divisi::MidiInputKind::noteOff &&
+               event.channel == 0 && event.data1 == 60;
+    }) == 1);
+    CHECK(std::none_of(events.begin(), events.end(), [](const auto& event) {
+        return event.kind == divisi::MidiInputKind::captureLoss;
+    }));
+    const auto stats = input.stats();
+    CHECK(stats.unsupported_packets >= 7);
+    CHECK(stats.malformed_packets == 0);
+    CHECK(stats.input_overflows == 0);
+    CHECK(stats.capture_loss_events == 0);
+
+    input.stop();
+    sender.stop();
+}
+
+TEST_CASE("PipeWireMidi: truncated MIDI and UMP messages still produce safety loss") {
+    const char* private_server = std::getenv("DIVISI_PRIVATE_PIPEWIRE");
+    REQUIRE(private_server != nullptr);
+    REQUIRE(std::strcmp(private_server, "1") == 0);
+    const char* sender_path = std::getenv("DIVISI_PRIVATE_MIDI_SENDER");
+    REQUIRE(sender_path != nullptr);
+    REQUIRE(sender_path[0] != '\0');
+
+    for (const auto& fixture : std::array{
+             std::pair{"divisi-test-midi-truncated-source", "malformed"},
+             std::pair{"divisi-test-ump-truncated-source", "truncated-ump"}}) {
+        ChildProcess sender;
+        REQUIRE(start_midi_sender(sender, sender_path, fixture.first, 0, 1'000, fixture.second));
+        std::vector<divisi::MidiInputSource> sources;
+        REQUIRE(wait_for_midi_source(sources, fixture.first));
+        const auto source = std::find_if(sources.begin(), sources.end(), [&](const auto& item) {
+            return item.name == fixture.first;
+        });
+        REQUIRE(source != sources.end());
+
+        EventCapture capture;
+        divisi::MidiInput input;
+        const divisi::MidiInputConfig config{
+            .source_id = source->name,
+            .source_slot = fixture.second[0] == 'm' ? 15U : 16U,
+        };
+        REQUIRE_MESSAGE(input.start(config, capture_event, &capture), input.last_error());
+
+        std::vector<divisi::MidiInputEvent> events;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (std::chrono::steady_clock::now() < deadline) {
+            events = captured_events(capture);
+            const bool saw_loss = std::any_of(events.begin(), events.end(), [](const auto& event) {
+                return event.kind == divisi::MidiInputKind::captureLoss;
+            });
+            const bool saw_watermark = std::any_of(events.begin(), events.end(), [](const auto& event) {
+                return event.kind == divisi::MidiInputKind::watermark;
+            });
+            if (saw_loss && saw_watermark)
+                break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        const auto loss = std::find_if(events.begin(), events.end(), [](const auto& event) {
+            return event.kind == divisi::MidiInputKind::captureLoss;
+        });
+        REQUIRE(loss != events.end());
+        CHECK(loss->lossReason == divisi::MidiCaptureLossReason::malformedPacket);
+        CHECK_FALSE(loss->droppedEventCountExact);
+        CHECK(input.stats().malformed_packets >= 1);
+        CHECK(input.stats().capture_loss_events >= 1);
+        CHECK(std::none_of(events.begin(), events.end(), [](const auto& event) {
+            return event.kind == divisi::MidiInputKind::noteOn;
+        }));
+        std::array<bool, 16> panic_channels{};
+        for (const auto& event : events) {
+            if (event.kind == divisi::MidiInputKind::allNotesOff &&
+                event.channel < panic_channels.size())
+                panic_channels[event.channel] = true;
+        }
+        CHECK(std::all_of(panic_channels.begin(), panic_channels.end(),
+                          [](bool value) { return value; }));
+        input.stop();
+        sender.stop();
+    }
 }
 
 TEST_CASE("PipeWireMidi: rejected event causes a channel-specific safety panic") {

@@ -361,22 +361,6 @@ struct MidiInput::Impl {
                             std::uint64_t cycle_start, std::uint32_t rate,
                             std::uint32_t clock_id, std::uint32_t& events_this_cycle,
                             std::uint16_t& panic_channels) noexcept {
-        const auto mark_unsupported = [&](MidiCaptureLossReason reason,
-                                          std::uint16_t panic_mask) noexcept {
-            std::uint64_t source_frame = cycle_start;
-            if (!add_frame_offset(cycle_start, offset, source_frame))
-                source_frame = std::numeric_limits<std::uint64_t>::max();
-            const auto sequence = next_sequence();
-            record_cycle_loss(reason, source_frame, 1, false, sequence, sequence);
-            panic_channels |= panic_mask;
-        };
-        if (status < 0x80 || status >= 0xf0) {
-            unsupported_packets.fetch_add(1, std::memory_order_relaxed);
-            mark_unsupported(status < 0x80 ? MidiCaptureLossReason::malformedPacket
-                                           : MidiCaptureLossReason::unsupportedMessage,
-                             0xffffU);
-            return;
-        }
         const std::uint8_t channel = status & 0x0fU;
         switch (status & 0xf0U) {
         case 0x80U:
@@ -416,9 +400,10 @@ struct MidiInput::Impl {
                        events_this_cycle, panic_channels);
             break;
         default:
+            // Poly pressure, program change, and channel pressure are valid but
+            // have no MidiInputEvent representation. Skip them without declaring
+            // capture loss so later channel events in this stream remain usable.
             unsupported_packets.fetch_add(1, std::memory_order_relaxed);
-            mark_unsupported(MidiCaptureLossReason::unsupportedMessage,
-                             static_cast<std::uint16_t>(1U << channel));
             break;
         }
     }
@@ -428,35 +413,87 @@ struct MidiInput::Impl {
                           std::uint32_t rate, std::uint32_t clock_id,
                           std::uint32_t& events_this_cycle,
                           std::uint16_t& panic_channels) noexcept {
+        const auto reset_parser = [&]() noexcept {
+            running_status = 0;
+            pending_status = 0;
+            pending_data_count = 0;
+            pending_data_needed = 0;
+            in_sysex = false;
+        };
+        const auto mark_malformed = [&]() noexcept {
+            malformed_packets.fetch_add(1, std::memory_order_relaxed);
+            record_cycle_loss(MidiCaptureLossReason::malformedPacket, cycle_start,
+                              midiInputDroppedEventCountUnknown, false);
+            panic_channels = 0xffffU;
+            reset_parser();
+        };
         for (std::uint32_t index = 0; index < size; ++index) {
             const std::uint8_t byte = bytes[index];
-            if (byte >= 0xf8U) // MIDI realtime bytes do not alter running status.
+            if (byte >= 0xf8U) {
+                // Valid real-time bytes may occur between any data bytes and
+                // leave parser state intact; malformed reserved bytes reset it
+                // while reporting capture loss.
+                if (byte == 0xf9U || byte == 0xfdU) {
+                    mark_malformed();
+                    break;
+                }
+                unsupported_packets.fetch_add(1, std::memory_order_relaxed);
                 continue;
+            }
             if ((byte & 0x80U) != 0) {
-                if (byte >= 0xf0U) {
-                    if (byte == 0xf0U || (byte != 0xf7U && byte < 0xf8U)) {
-                        unsupported_packets.fetch_add(1, std::memory_order_relaxed);
-                        std::uint64_t source_frame = cycle_start;
-                        if (!add_frame_offset(cycle_start, offset, source_frame))
-                            source_frame = std::numeric_limits<std::uint64_t>::max();
-                        const auto sequence = next_sequence();
-                        record_cycle_loss(MidiCaptureLossReason::unsupportedMessage,
-                                          source_frame, 1, false, sequence, sequence);
-                        panic_channels = 0xffffU;
+                if (byte == 0xf7U) {
+                    if (pending_status != 0 || !in_sysex) {
+                        mark_malformed();
+                        break;
                     }
-                    if (byte == 0xf0U)
-                        in_sysex = true;
-                    else if (byte == 0xf7U)
-                        in_sysex = false;
+                    unsupported_packets.fetch_add(1, std::memory_order_relaxed);
+                    in_sysex = false;
                     running_status = 0;
                     pending_status = 0;
                     pending_data_count = 0;
                     pending_data_needed = 0;
+                    continue;
+                }
+                if (in_sysex) {
+                    mark_malformed();
+                    break;
+                }
+                if (pending_status != 0) {
+                    mark_malformed();
+                    break;
+                }
+                if (byte == 0xf0U) {
+                    in_sysex = true;
+                    running_status = 0;
+                    pending_data_count = 0;
+                    pending_data_needed = 0;
+                    continue;
+                }
+                if (byte >= 0xf0U) {
+                    running_status = 0;
+                    pending_status = byte;
+                    pending_data_count = 0;
+                    switch (byte) {
+                    case 0xf1U:
+                    case 0xf3U:
+                        pending_data_needed = 1;
+                        break;
+                    case 0xf2U:
+                        pending_data_needed = 2;
+                        break;
+                    case 0xf6U:
+                        pending_status = 0;
+                        pending_data_needed = 0;
+                        unsupported_packets.fetch_add(1, std::memory_order_relaxed);
+                        break;
+                    default:
+                        mark_malformed();
+                        break;
+                    }
                     if (cycle_loss.present && cycle_loss.reason != MidiCaptureLossReason::eventLimit)
                         break;
                     continue;
                 }
-                in_sysex = false;
                 running_status = byte;
                 pending_status = byte;
                 pending_data_count = 0;
@@ -468,11 +505,7 @@ struct MidiInput::Impl {
                 continue;
             if (pending_status == 0) {
                 if (running_status == 0) {
-                    malformed_packets.fetch_add(1, std::memory_order_relaxed);
-                    record_cycle_loss(MidiCaptureLossReason::malformedPacket,
-                                      cycle_start, midiInputDroppedEventCountUnknown,
-                                      false);
-                    panic_channels = 0xffffU;
+                    mark_malformed();
                     break;
                 }
                 pending_status = running_status;
@@ -481,14 +514,19 @@ struct MidiInput::Impl {
                                        (running_status & 0xf0U) == 0xd0U) ? 1 : 2;
             }
             if (pending_data_count < pending_data.size())
-                pending_data[pending_data_count++] = byte & 0x7fU;
+                pending_data[pending_data_count++] = byte;
             if (pending_data_count < pending_data_needed)
                 continue;
+
             const std::uint8_t status = pending_status;
-            const std::uint8_t data1 = pending_data[0];
-            const std::uint8_t data2 = pending_data_needed == 2 ? pending_data[1] : 0;
-            emit_short_message(status, data1, data2, offset, cycle_start, rate,
-                               clock_id, events_this_cycle, panic_channels);
+            if (status < 0xf0U) {
+                const std::uint8_t data1 = pending_data[0];
+                const std::uint8_t data2 = pending_data_needed == 2 ? pending_data[1] : 0;
+                emit_short_message(status, data1, data2, offset, cycle_start, rate,
+                                   clock_id, events_this_cycle, panic_channels);
+            } else {
+                unsupported_packets.fetch_add(1, std::memory_order_relaxed);
+            }
             pending_status = 0;
             pending_data_count = 0;
             pending_data_needed = 0;
@@ -516,11 +554,40 @@ struct MidiInput::Impl {
                    std::uint32_t rate, std::uint32_t clock_id,
                    std::uint32_t& events_this_cycle,
                    std::uint16_t& panic_channels) noexcept {
-        bool malformed_tail = (size & 3U) != 0;
-        if (malformed_tail) {
+        const auto mark_malformed = [&]() noexcept {
             malformed_packets.fetch_add(1, std::memory_order_relaxed);
+            record_cycle_loss(MidiCaptureLossReason::malformedPacket,
+                              cycle_start, midiInputDroppedEventCountUnknown, false);
+            panic_channels = 0xffffU;
+        };
+        const auto valid_system_message = [](std::uint32_t word) noexcept {
+            const auto status = static_cast<std::uint8_t>((word >> 16) & 0xffU);
+            const auto data1 = static_cast<std::uint8_t>((word >> 8) & 0xffU);
+            const auto data2 = static_cast<std::uint8_t>(word & 0xffU);
+            if ((word & 0x00008080U) != 0)
+                return false;
+            switch (status) {
+            case 0xf1U:
+            case 0xf3U:
+                return data2 == 0;
+            case 0xf2U:
+                return true;
+            case 0xf6U:
+            case 0xf7U:
+            case 0xf8U:
+            case 0xfaU:
+            case 0xfbU:
+            case 0xfcU:
+            case 0xfeU:
+            case 0xffU:
+                return data1 == 0 && data2 == 0;
+            default:
+                return false;
+            }
+        };
+        const bool malformed_tail = (size & 3U) != 0;
+        if (malformed_tail)
             size -= size & 3U;
-        }
         std::uint32_t consumed = 0;
         while (consumed < size) {
             std::uint32_t first{};
@@ -529,18 +596,25 @@ struct MidiInput::Impl {
             const std::uint32_t word_count = static_cast<std::uint32_t>(
                 spa_ump_message_size(message_type));
             if (word_count == 0 || word_count * sizeof(std::uint32_t) > size - consumed) {
-                malformed_packets.fetch_add(1, std::memory_order_relaxed);
-                record_cycle_loss(MidiCaptureLossReason::malformedPacket,
-                                  cycle_start, midiInputDroppedEventCountUnknown, false);
-                panic_channels = 0xffffU;
+                mark_malformed();
                 break;
             }
             std::uint32_t second{};
             if (word_count > 1)
                 std::memcpy(&second, bytes + consumed + sizeof(first), sizeof(second));
             const std::uint8_t channel = static_cast<std::uint8_t>((first >> 16) & 0x0fU);
-            if (message_type == 0x2U) {
+            if (message_type == 0x1U) {
+                if (!valid_system_message(first)) {
+                    mark_malformed();
+                    break;
+                }
+                unsupported_packets.fetch_add(1, std::memory_order_relaxed);
+            } else if (message_type == 0x2U) {
                 const auto status = static_cast<std::uint8_t>((first >> 16) & 0xffU);
+                if (status < 0x80U || status >= 0xf0U || (first & 0x00008080U) != 0) {
+                    mark_malformed();
+                    break;
+                }
                 const auto data1 = static_cast<std::uint8_t>((first >> 8) & 0x7fU);
                 const auto data2 = static_cast<std::uint8_t>(first & 0x7fU);
                 emit_short_message(status, data1, data2, offset, cycle_start, rate,
@@ -574,36 +648,23 @@ struct MidiInput::Impl {
                     break;
                 }
                 default:
+                    // Other MIDI 2.0 channel voice statuses are valid messages,
+                    // but are intentionally not represented by MidiInputEvent.
                     unsupported_packets.fetch_add(1, std::memory_order_relaxed);
                     break;
                 }
-                if (status != 0x8U && status != 0x9U && status != 0xbU && status != 0xeU) {
-                    const auto sequence = next_sequence();
-                    std::uint64_t source_frame = cycle_start;
-                    if (!add_frame_offset(cycle_start, offset, source_frame))
-                        source_frame = std::numeric_limits<std::uint64_t>::max();
-                    record_cycle_loss(MidiCaptureLossReason::unsupportedMessage,
-                                      source_frame, 1, false, sequence, sequence);
-                    panic_channels |= static_cast<std::uint16_t>(1U << channel);
-                }
-            } else if (message_type != 0x0U && message_type != 0x1U) {
+            } else {
+                // Utility, system, SysEx/data and newer UMP message types are
+                // length-checked above, counted, and skipped without affecting
+                // channel state or terminating later messages in this payload.
                 unsupported_packets.fetch_add(1, std::memory_order_relaxed);
-                const auto sequence = next_sequence();
-                std::uint64_t source_frame = cycle_start;
-                if (!add_frame_offset(cycle_start, offset, source_frame))
-                    source_frame = std::numeric_limits<std::uint64_t>::max();
-                record_cycle_loss(MidiCaptureLossReason::unsupportedMessage,
-                                  source_frame, 1, false, sequence, sequence);
-                panic_channels = 0xffffU;
             }
             consumed += word_count * sizeof(std::uint32_t);
             if (cycle_loss.present && cycle_loss.reason != MidiCaptureLossReason::eventLimit)
                 break;
         }
         if (malformed_tail) {
-            record_cycle_loss(MidiCaptureLossReason::malformedPacket,
-                              cycle_start, midiInputDroppedEventCountUnknown, false);
-            panic_channels = 0xffffU;
+            mark_malformed();
         }
     }
 
@@ -735,6 +796,13 @@ struct MidiInput::Impl {
                              std::uint64_t cycle_duration,
                              std::uint32_t rate, std::uint32_t clock_id,
                              std::uint16_t panic_channels) noexcept {
+        if (self.cycle_loss.present) {
+            self.running_status = 0;
+            self.pending_status = 0;
+            self.pending_data_count = 0;
+            self.pending_data_needed = 0;
+            self.in_sysex = false;
+        }
         self.emit_capture_loss(self.cycle_loss, cycle_start, cycle_duration, rate, clock_id);
         const auto offset = static_cast<std::uint32_t>(
             std::min<std::uint64_t>(cycle_duration, kMaximumFrameOffset));

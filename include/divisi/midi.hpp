@@ -99,7 +99,7 @@ struct MidiInputStats {
     std::uint64_t events{};
     std::uint64_t rejected_events{};
     std::uint64_t malformed_packets{};
-    std::uint64_t unsupported_packets{};
+    std::uint64_t unsupported_packets{}; ///< Input packets/messages skipped without sound events.
     std::uint64_t input_overflows{};
     std::uint64_t unavailable_buffers{};
     std::uint64_t capture_loss_events{};

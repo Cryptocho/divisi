@@ -27,11 +27,14 @@ volatile std::sig_atomic_t stop_requested = 0;
 
 void on_signal(int) { stop_requested = 1; }
 
+enum class Pattern : std::uint8_t { legacy, mixed, ump, malformed, truncatedUmp };
+
 struct Sender {
     std::string node_name{"divisi-test-midi-source"};
     std::uint32_t interval_ms{500};
     std::uint32_t duration_ms{};
     std::uint32_t flood_count{};
+    Pattern pattern{Pattern::legacy};
     std::array<std::uint8_t, 3 * 1024> flood_bytes{};
     std::uint64_t next_send_frame{};
     std::uint64_t fallback_frames{};
@@ -56,6 +59,27 @@ struct Sender {
     const std::array<std::uint8_t, 3> zero_velocity_off{0x99, 61, 0};
     const std::array<std::uint8_t, 3> sustain_off{0xb9, 64, 0};
     const std::array<std::uint8_t, 3> all_notes_off{0xb9, 123, 0};
+    const std::array<std::uint8_t, 2> partial_note{0x91, 60};
+    const std::array<std::uint8_t, 4> finish_running{0xf8, 100, 61, 0};
+    const std::array<std::uint8_t, 6> poly_pressure_then_off{
+        0xa2, 64, 77, 0x81, 60, 45};
+    const std::array<std::uint8_t, 12> other_midi{
+        0xd3, 88, 0xc4, 12, 0xf1, 7, 0xf2, 2, 3, 0xf3, 4, 0xf6};
+    const std::array<std::uint8_t, 4> sysex_start{0xf0, 0x7d, 1, 0xf8};
+    const std::array<std::uint8_t, 9> sysex_end_and_notes{
+        2, 3, 0xf7, 0x90, 62, 70, 0x80, 62, 0};
+    const std::array<std::uint8_t, 5> truncated_message{0xa2, 64, 0x91, 60, 100};
+    const std::array<std::uint32_t, 2> ump_sysex_start{0x31130001U, 0x02030000U};
+    const std::array<std::uint32_t, 2> ump_sysex_end{0x33320000U, 0x04050000U};
+    const std::array<std::uint32_t, 4> ump_sysex8{0x50110001U, 0x02030405U,
+                                                  0x06000000U, 0x00000000U};
+    const std::array<std::uint32_t, 2> ump_poly_pressure{0x40a03c00U, 0x12345678U};
+    const std::array<std::uint32_t, 2> ump_program_change{0x41c30000U, 0x00000007U};
+    const std::array<std::uint32_t, 2> ump_channel_pressure{0x42d40000U, 0x76543210U};
+    const std::array<std::uint32_t, 2> ump_note_on{0x40903c00U, 0xffff0000U};
+    const std::array<std::uint32_t, 2> ump_note_off{0x40803c00U, 0x40000000U};
+    const std::array<std::uint32_t, 1> ump_system_realtime{0x10f80000U};
+    const std::array<std::uint32_t, 1> truncated_ump{0x31130001U};
 
     static void state_changed(void* userdata, pw_stream_state, pw_stream_state state,
                               const char* error) {
@@ -124,21 +148,48 @@ struct Sender {
             spa_pod_builder builder = SPA_POD_BUILDER_INIT(data.data, data.maxsize);
             spa_pod_frame sequence_frame{};
             if (spa_pod_builder_push_sequence(&builder, &sequence_frame, 0) >= 0) {
-                const auto append = [&builder](std::uint32_t offset, const auto& bytes) {
-                    if (spa_pod_builder_control(&builder, offset, SPA_CONTROL_Midi) < 0)
+                const auto append = [&builder](std::uint32_t offset, std::uint32_t type,
+                                               const auto& bytes) {
+                    if (spa_pod_builder_control(&builder, offset, type) < 0)
                         return false;
-                    return spa_pod_builder_bytes(&builder, bytes.data(), bytes.size()) >= 0;
+                    return spa_pod_builder_bytes(
+                        &builder, bytes.data(), bytes.size() * sizeof(bytes[0])) >= 0;
                 };
                 bool success = false;
                 if (self.flood_count != 0) {
                     success = spa_pod_builder_control(&builder, 4, SPA_CONTROL_Midi) >= 0 &&
                         spa_pod_builder_bytes(&builder, self.flood_bytes.data(),
                                               static_cast<std::size_t>(self.flood_count) * 3U) >= 0;
+                } else if (self.pattern == Pattern::mixed) {
+                    success = append(4, SPA_CONTROL_Midi, self.partial_note) &&
+                        append(8, SPA_CONTROL_Midi, self.finish_running) &&
+                        append(12, SPA_CONTROL_Midi, self.poly_pressure_then_off) &&
+                        append(16, SPA_CONTROL_Midi, self.other_midi) &&
+                        append(20, SPA_CONTROL_Midi, self.sysex_start) &&
+                        append(24, SPA_CONTROL_Midi, self.sysex_end_and_notes);
+                } else if (self.pattern == Pattern::ump) {
+                    success = append(4, SPA_CONTROL_UMP, self.ump_sysex_start) &&
+                        append(8, SPA_CONTROL_UMP, self.ump_sysex_end) &&
+                        append(12, SPA_CONTROL_UMP, self.ump_sysex8) &&
+                        append(16, SPA_CONTROL_UMP, self.ump_system_realtime) &&
+                        append(20, SPA_CONTROL_UMP, self.ump_poly_pressure) &&
+                        append(24, SPA_CONTROL_UMP, self.ump_program_change) &&
+                        append(28, SPA_CONTROL_UMP, self.ump_channel_pressure) &&
+                        append(32, SPA_CONTROL_UMP, self.ump_note_on) &&
+                        append(36, SPA_CONTROL_UMP, self.ump_note_off);
+                } else if (self.pattern == Pattern::malformed) {
+                    success = append(4, SPA_CONTROL_Midi, self.truncated_message);
+                } else if (self.pattern == Pattern::truncatedUmp) {
+                    success = append(4, SPA_CONTROL_UMP, self.truncated_ump);
                 } else {
-                    success = append(4, self.note_on) && append(8, self.sustain_on) &&
-                        append(16, self.cc_one) && append(24, self.pitch) &&
-                        append(48, self.note_off) && append(56, self.zero_velocity_off) &&
-                        append(64, self.sustain_off) && append(80, self.all_notes_off);
+                    success = append(4, SPA_CONTROL_Midi, self.note_on) &&
+                        append(8, SPA_CONTROL_Midi, self.sustain_on) &&
+                        append(16, SPA_CONTROL_Midi, self.cc_one) &&
+                        append(24, SPA_CONTROL_Midi, self.pitch) &&
+                        append(48, SPA_CONTROL_Midi, self.note_off) &&
+                        append(56, SPA_CONTROL_Midi, self.zero_velocity_off) &&
+                        append(64, SPA_CONTROL_Midi, self.sustain_off) &&
+                        append(80, SPA_CONTROL_Midi, self.all_notes_off);
                 }
                 spa_pod_builder_pop(&builder, &sequence_frame);
                 if (success && builder.state.offset <= data.maxsize) {
@@ -280,7 +331,8 @@ int main(int argc, char** argv) {
     for (int index = 1; index < argc; ++index) {
         const std::string argument = argv[index];
         if ((argument == "--node-name" || argument == "--duration-ms" ||
-             argument == "--interval-ms" || argument == "--flood-count") && index + 1 >= argc) {
+             argument == "--interval-ms" || argument == "--flood-count" ||
+             argument == "--pattern") && index + 1 >= argc) {
             std::fprintf(stderr, "missing value for %s\n", argument.c_str());
             return 2;
         }
@@ -297,9 +349,23 @@ int main(int argc, char** argv) {
                 return 2;
             }
             sender.flood_count = static_cast<std::uint32_t>(count);
+        } else if (argument == "--pattern") {
+            const std::string name = argv[++index];
+            if (name == "mixed")
+                sender.pattern = Pattern::mixed;
+            else if (name == "ump")
+                sender.pattern = Pattern::ump;
+            else if (name == "malformed")
+                sender.pattern = Pattern::malformed;
+            else if (name == "truncated-ump")
+                sender.pattern = Pattern::truncatedUmp;
+            else {
+                std::fprintf(stderr, "unknown MIDI pattern: %s\n", name.c_str());
+                return 2;
+            }
         } else if (argument == "--help") {
             std::printf("usage: %s [--node-name NAME] [--duration-ms N] [--interval-ms N] "
-                        "[--flood-count N]\n", argv[0]);
+                        "[--flood-count N] [--pattern mixed|ump|malformed|truncated-ump]\n", argv[0]);
             std::printf("run under tests/pipewire/run-private.sh; emits MIDI on a silent source node\n");
             return 0;
         } else {

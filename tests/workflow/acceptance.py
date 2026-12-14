@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Repeatable integrated desktop + Python SDK acceptance. Run only after Main signals binary readiness."""
+"""Repeatable integrated desktop + Python SDK acceptance. Requires a built desktop binary (default: `build/desktop-dev/divisi`) and Xvfb/PipeWire test dependencies; the harness creates a private Xvfb/PipeWire session."""
 from __future__ import annotations
 
 import base64
@@ -15,6 +15,7 @@ import re
 import stat
 import time
 import traceback
+import math
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -28,7 +29,15 @@ if str(Path(__file__).resolve().parent) not in sys.path:
 from divisi.sdk import DivisiClient, DivisiError  # noqa: E402
 from workflowctl import DebugBridgeClient  # noqa: E402
 
-BINARY = ROOT / "build/desktop-dev/divisi"
+_binary_override = os.environ.get("DIVISI_WORKFLOW_BINARY")
+if _binary_override:
+    _candidate_binary = Path(_binary_override).expanduser()
+    if _candidate_binary.is_dir() or (not _candidate_binary.is_file() and _candidate_binary.name != "divisi"):
+        _candidate_binary = _candidate_binary / "divisi"
+    BINARY = _candidate_binary
+else:
+    BINARY = ROOT / "build/desktop-dev/divisi"
+BINARY = BINARY.resolve()
 PIPEWIRE_RUNNER = ROOT / "tests/pipewire/run-private.sh"
 
 
@@ -54,7 +63,10 @@ def qn_json(value: float) -> dict[str, int]:
 
 def clean(value: Any) -> Any:
     if isinstance(value, dict):
-        return {str(key): clean(item) for key, item in value.items() if key != "image"}
+        return {
+            str(key): clean(item) for key, item in value.items()
+            if key not in {"image", "base64", "data_base64", "audio_base64", "image_base64"}
+        }
     if isinstance(value, list):
         return [clean(item) for item in value]
     if isinstance(value, Path):
@@ -199,6 +211,15 @@ class Harness:
                 time.sleep(0.1)
         else:
             raise TimeoutError(f"Gateway did not become ready: {last_gateway_error}")
+        self.record("sdk_media_permissions", {
+            "requested": self.client.capabilities,
+            "negotiated": self.client.negotiated_capabilities,
+            "media_chunk_advertised": self.client.supports("media.chunk"),
+            "merge_method_advertised": self.client.supports("merge"),
+            "scope": self.client.scope,
+        })
+        require(self.client.negotiated_capabilities.get("local_file_refs") is True,
+                "A07 media capture requires provider-backed local_file_refs from the active observation provider")
         self.record("gateway_connected_after_startup", {
             "socket": str(self.gateway_socket), "attempts": gateway_attempts,
             "wait_ms": round((time.monotonic() - gateway_started) * 1000),
@@ -371,14 +392,54 @@ class Harness:
 
     def copy_media(self, result: dict[str, Any], name: str) -> dict[str, Any]:
         media = result.get("media", {})
-        source = Path(str(media.get("path", "")))
-        require(source.is_file(), f"observation artifact missing: {source}")
+        require(isinstance(media, dict), f"observation media metadata is missing: {media!r}")
         destination = self.out / name
-        shutil.copyfile(source, destination)
+        mime_type = media.get("mime_type")
+        if self.client is None:
+            raise AssertionError("A07 media retrieval requires the connected authorized SDK client")
+        require(self.client.negotiated_capabilities.get("local_file_refs") is True,
+                "A07 observation file capture requires negotiated local_file_refs")
+        source_path = media.get("path")
+        require(isinstance(source_path, str) and source_path,
+                f"A07 observation has no authorized local media path: {media!r}")
+        source = Path(source_path)
+        allowed_root = (self.private / "xdg" / "data").resolve()
+        require(source.is_absolute() and source.resolve().is_relative_to(allowed_root),
+                f"A07 observation path is outside private XDG data: {source}")
+        require(source.is_file(), f"authorized observation artifact missing from private XDG data: {source}")
+        reported_bytes = media.get("bytes")
+        require(isinstance(reported_bytes, int) and not isinstance(reported_bytes, bool) and
+                0 < reported_bytes <= 2 * 1024 * 1024,
+                f"A07 observation artifact has invalid or unbounded byte metadata: {media!r}")
+        source_bytes = source.read_bytes()
+        source_sha256 = hashlib.sha256(source_bytes).hexdigest()
+        if media.get("sha256"):
+            require(source_sha256 == str(media["sha256"]).lower(),
+                    f"A07 artifact does not match its descriptor SHA-256: {media!r}")
+        require(len(source_bytes) == reported_bytes,
+                f"A07 media byte metadata does not match the source: {reported_bytes} != {len(source_bytes)}")
+        destination.write_bytes(source_bytes)
+        copied_bytes = destination.read_bytes()
+        copied_sha256 = hashlib.sha256(copied_bytes).hexdigest()
+        require(len(source_bytes) > 0 and len(copied_bytes) == len(source_bytes),
+                f"observation artifact copy has an unexpected byte count: "
+                f"{len(source_bytes)} -> {len(copied_bytes)}")
+        require(copied_sha256 == source_sha256,
+                f"observation artifact copy failed SHA-256 verification: "
+                f"{source_sha256} != {copied_sha256}")
+        if mime_type == "audio/wav":
+            require(source_bytes.startswith(b"RIFF") and source_bytes[8:12] == b"WAVE",
+                    f"observation audio artifact is not a RIFF/WAVE file: {media!r}")
+        elif mime_type == "image/png":
+            require(source_bytes.startswith(b"\x89PNG\r\n\x1a\n"),
+                    f"observation image artifact is not a PNG file: {media!r}")
+        else:
+            raise AssertionError(f"unexpected observation media MIME type: {mime_type!r}")
         return {
-            "path": str(destination), "mime_type": media.get("mime_type"),
-            "bytes": destination.stat().st_size,
-            "sha256": hashlib.sha256(destination.read_bytes()).hexdigest(),
+            "path": str(destination), "source_path": str(source),
+            "mime_type": mime_type, "bytes": len(copied_bytes),
+            "source_sha256": source_sha256, "sha256": copied_sha256,
+            "copy_verified": True, "retrieval": "provider_authorized_private_local_file",
         }
 
     @staticmethod
@@ -577,6 +638,9 @@ class Harness:
         self.base_revision = str(summary.get("revision", ""))
         require(self.base_revision, f"demo summary omitted revision: {summary!r}")
         base = self.sdk_project(client, branch="main", revision=self.base_revision)
+        main_history_before_sdk = client.history(branch="main", limit=1000).get("revisions", [])
+        require(isinstance(main_history_before_sdk, list) and main_history_before_sdk,
+                "SDK could not snapshot main-branch history before candidate work")
         self.private_project = base
         initial_cutoff = self.cutoff(base, self.filter_id)
         require(initial_cutoff == 12000.0, f"demo Cutoff expected 12000 Hz, got {initial_cutoff}")
@@ -587,6 +651,7 @@ class Harness:
             "tracks": [item.get("id") for item in base.get("tracks", [])],
             "initial_modulations": base.get("modulations", []),
         }
+        self.evidence["demo_base"]["main_history_count_before_sdk_work"] = len(main_history_before_sdk)
         project_path = self.out / "inspect-initial-project.json"
         project_path.write_text(json.dumps(base, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         self.record("python_inspect_demo", {"summary": summary, "project_snapshot": str(project_path),
@@ -692,16 +757,32 @@ class Harness:
                          idempotency_key="workflow-denied-merge-" + self.run_id)
         except DivisiError as error:
             denial = error.as_dict()
-            require(error.code == "PERMISSION_DENIED",
-                    f"anonymous SDK main merge failed for wrong reason: {denial!r}")
+            scope = client.scope
+            merge_targets = scope.get("merge_targets") if isinstance(scope, dict) else None
+            writable_branches = scope.get("writable_branches") if isinstance(scope, dict) else None
+            require(isinstance(merge_targets, list) and "main" not in merge_targets and
+                    isinstance(writable_branches, list) and "main" not in writable_branches,
+                    f"SDK client scope unexpectedly authorizes main merge/write: {scope!r}")
+            if error.code == "METHOD_NOT_AVAILABLE":
+                require(client.supports("merge") is False,
+                        f"main merge method is unavailable for a reason other than scope filtering: {denial!r}")
+            else:
+                require(error.code == "PERMISSION_DENIED",
+                        f"anonymous SDK main merge failed for wrong reason: {denial!r}")
         else:
             raise AssertionError("anonymous SDK unexpectedly merged a private candidate into main")
         unchanged = self.sdk_summary(client)
+        unchanged_project = self.sdk_project(client, branch="main")
+        unchanged_history = client.history(branch="main", limit=1000).get("revisions", [])
         require(unchanged.get("revision") == self.base_revision,
                 "denied SDK main merge changed the main revision")
+        require(unchanged_project == base and unchanged_history == main_history_before_sdk,
+                "denied SDK main merge changed the main project or history")
         self.record("sdk_main_merge_denied_without_human_approval", {
             "error": denial, "main_revision_unchanged": unchanged.get("revision"),
             "scope": client.handshake.get("scope") if client.handshake else None,
+            "main_project_unchanged": unchanged_project == base,
+            "main_history_unchanged": unchanged_history == main_history_before_sdk,
         })
         a09_result = self.a09_gateway_transactions(client, self.base_revision)
 
@@ -813,6 +894,84 @@ class Harness:
         candidate_observe = self.observe_job(
             client, observe_submission, "a07-candidate-b-arrangement-outside-loop",
             self.candidate_branch_b)
+        audio_jobs = [
+            ("main", self.base_revision, base_listen),
+            (self.candidate_branch, self.candidate_revision, candidate_a_listen),
+            (self.candidate_branch_b, candidate_b_revision, candidate_b_listen),
+        ]
+        observation_ids: list[str] = []
+        expected_start_frame = round(
+            seconds_at_quarter_notes(audition_start_beat) * 48000)
+        expected_end_frame = round(
+            seconds_at_quarter_notes(audition_start_beat + audition_duration_beats) * 48000)
+        for branch_name, revision, result in audio_jobs:
+            metadata = {
+                "branch": result.get("branch"),
+                "revision": result.get("revision"),
+                "candidate_revision": result.get("candidate_revision"),
+                "signal_point": result.get("signal_point"),
+                "render_mode": result.get("render_mode"),
+                "media_mode": result.get("media_mode"),
+                "frame_start": result.get("frame_start"),
+                "frame_end": result.get("frame_end"),
+                "frame_count": result.get("frame_count"),
+                "sample_rate": result.get("sample_rate"),
+                "channels": result.get("channels"),
+                "format": result.get("format"),
+                "observation_id": result.get("observation_id"),
+            }
+            require(
+                metadata["branch"] == branch_name and
+                metadata["revision"] == revision and
+                metadata["candidate_revision"] == revision and
+                metadata["signal_point"] == self.bus_id and
+                metadata["render_mode"] == "offline" and
+                metadata["media_mode"] == "audio/wav" and
+                metadata["frame_start"] == expected_start_frame and
+                metadata["frame_end"] == expected_end_frame and
+                metadata["frame_count"] == expected_end_frame - expected_start_frame and
+                metadata["sample_rate"] == 48000 and metadata["channels"] == 2 and
+                metadata["format"] == "float32" and
+                isinstance(metadata["observation_id"], str) and metadata["observation_id"],
+                f"A07 audio job did not render its requested independent QN32–34 snapshot: {metadata!r}")
+            observation_ids.append(metadata["observation_id"])
+            level = result.get("level", {})
+            rms = float(level.get("rms", 0.0)) if isinstance(level, dict) else 0.0
+            require(rms > 0.0 and math.isfinite(rms),
+                    f"A07 {branch_name} audio job has no finite audible signal metric: {level!r}")
+        require(len(set(observation_ids)) == len(audio_jobs),
+                f"A07 main/A/B audio did not come from three independent jobs: {observation_ids!r}")
+        image_metadata = {
+            key: candidate_observe.get(key)
+            for key in ("branch", "revision", "candidate_revision", "render_mode",
+                        "media_mode", "signal_point", "view", "coordinate_transform")
+        }
+        transform = candidate_observe.get("coordinate_transform", {})
+        image_media = candidate_observe.get("media", {})
+        require(
+            image_metadata["branch"] == self.candidate_branch_b and
+            image_metadata["revision"] == candidate_b_revision and
+            image_metadata["candidate_revision"] == candidate_b_revision and
+            image_metadata["render_mode"] == "offline" and
+            image_metadata["media_mode"] == "image/png" and
+            image_metadata["signal_point"] == "arrangement" and
+            image_metadata["view"] == "arrangement" and
+            isinstance(transform, dict) and transform.get("space") == "quarter_notes" and
+            transform.get("start") == audition_start_beat and
+            transform.get("end") == audition_start_beat + audition_duration_beats and
+            isinstance(image_media, dict) and image_media.get("mime_type") == "image/png" and
+            image_media.get("width") == 1280 and image_media.get("height") == 720,
+            f"A07 candidate image lacks permitted QN32–34 arrangement provenance: {image_metadata!r}")
+        self.record("a07_observation_provenance", {
+            "audio_jobs": [
+                {"branch": branch_name, "revision": revision,
+                 "observation_id": result.get("observation_id"),
+                 "frame_start": result.get("frame_start"), "frame_end": result.get("frame_end")}
+                for branch_name, revision, result in audio_jobs
+            ],
+            "private_image_metadata": image_metadata,
+            "qn_range": [audition_start_beat, audition_start_beat + audition_duration_beats],
+        })
         base_audio_capture = self.copy_media(base_listen, "a07-main-reference-outside-loop.wav")
         candidate_a_capture = self.copy_media(candidate_a_listen, "a07-candidate-a-outside-loop.wav")
         candidate_b_capture = self.copy_media(candidate_b_listen, "a07-candidate-b-outside-loop.wav")
@@ -820,15 +979,12 @@ class Harness:
         rms_base = float(base_listen.get("level", {}).get("rms", 0.0))
         rms_candidate_a = float(candidate_a_listen.get("level", {}).get("rms", 0.0))
         rms_candidate_b = float(candidate_b_listen.get("level", {}).get("rms", 0.0))
-        require(base_audio_capture["sha256"] != candidate_a_capture["sha256"] or
-                rms_base != rms_candidate_a,
-                "A07 candidate A is byte- and RMS-identical to the main reference")
-        require(base_audio_capture["sha256"] != candidate_b_capture["sha256"] or
-                rms_base != rms_candidate_b,
-                "A07 candidate B is byte- and RMS-identical to the main reference")
-        require(candidate_a_capture["sha256"] != candidate_b_capture["sha256"] or
-                rms_candidate_a != rms_candidate_b,
-                "A07 candidate branches rendered byte- and RMS-identical audio")
+        require(base_audio_capture["sha256"] != candidate_a_capture["sha256"],
+                "A07 candidate A audio bytes are identical to the main reference")
+        require(base_audio_capture["sha256"] != candidate_b_capture["sha256"],
+                "A07 candidate B audio bytes are identical to the main reference")
+        require(candidate_a_capture["sha256"] != candidate_b_capture["sha256"],
+                "A07 candidate A and B audio bytes are identical")
 
         after_a07 = self.a07_user_state(client, track_ids)
         after_transport = after_a07["transport"]
@@ -858,6 +1014,23 @@ class Harness:
                 after_arrangement.get("loopStartQuarterNotes") == loop_start_beat and
                 after_arrangement.get("loopEndQuarterNotes") == loop_end_beat,
                 f"A07 offline work disturbed the QML arrangement loop: {after_arrangement!r}")
+        main_project_after_sdk = self.sdk_project(client, branch="main")
+        main_history_after_sdk = client.history(branch="main", limit=1000).get("revisions", [])
+        main_revision_after_sdk = str(self.sdk_summary(client, branch="main").get("revision", ""))
+        require(main_revision_after_sdk == self.base_revision,
+                f"SDK candidate/observation work wrote a new main revision: "
+                f"{self.base_revision} -> {main_revision_after_sdk}")
+        require(main_project_after_sdk == base,
+                "SDK candidate/observation work changed the main project snapshot")
+        require(main_history_after_sdk == main_history_before_sdk,
+                "SDK candidate/observation work changed main branch history")
+        self.record("sdk_did_not_write_main_before_human_takeover", {
+            "main_revision": main_revision_after_sdk,
+            "main_project_matches_initial_snapshot": True,
+            "main_history_count_before": len(main_history_before_sdk),
+            "main_history_count_after": len(main_history_after_sdk),
+            "main_history_unchanged": True,
+        })
 
         def stable_user_output(state: dict[str, Any]) -> dict[str, Any]:
             transport = state["transport"]

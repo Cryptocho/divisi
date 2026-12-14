@@ -851,17 +851,7 @@ void Compressor::prepare(double sample_rate) noexcept {
     attack_coefficient_ = coeff_for_ms(attack_ms_, sample_rate_);
     release_coefficient_ = coeff_for_ms(release_ms_, sample_rate_);
     makeup_ = db_to_gain(makeup_db_);
-    update_curve();
     reset();
-}
-void Compressor::update_curve() noexcept {
-    for (std::size_t i = 0; i < table_size; ++i) {
-        const float env = static_cast<float>(i) / 256.0F * 4.0F;
-        const float level = env <= 1.0e-8F ? -160.0F : 20.0F * std::log10(env);
-        const float gr = level > threshold_db_ ? (level - threshold_db_) * (1.0F - 1.0F / ratio_) : 0.0F;
-        gain_table_[i] = db_to_gain(makeup_db_ - gr);
-        reduction_table_[i] = gr;
-    }
 }
 bool Compressor::set_parameter(ParameterId id, float value) noexcept {
     if (!finite(value)) return false;
@@ -870,10 +860,12 @@ bool Compressor::set_parameter(ParameterId id, float value) noexcept {
     case ParameterId::compressor_ratio: ratio_ = std::clamp(value, 1.0F, 20.0F); break;
     case ParameterId::compressor_attack_ms: attack_ms_ = std::clamp(value, 0.1F, 200.0F); attack_coefficient_ = coeff_for_ms(attack_ms_, sample_rate_); break;
     case ParameterId::compressor_release_ms: release_ms_ = std::clamp(value, 1.0F, 2000.0F); release_coefficient_ = coeff_for_ms(release_ms_, sample_rate_); break;
-    case ParameterId::compressor_makeup_db: makeup_db_ = std::clamp(value, -24.0F, 24.0F); makeup_ = db_to_gain(makeup_db_); break;
+    case ParameterId::compressor_makeup_db:
+        makeup_db_ = std::clamp(value, -24.0F, 24.0F);
+        makeup_ = db_to_gain(makeup_db_);
+        break;
     default: return false;
     }
-    update_curve();
     return true;
 }
 Stereo Compressor::process(Stereo input, const Stereo* sidechain) noexcept {
@@ -884,11 +876,12 @@ Stereo Compressor::process(Stereo input, const Stereo* sidechain) noexcept {
     const float detector = sidechain ? peak(*sidechain) : peak(input);
     const float c = detector > envelope_ ? attack_coefficient_ : release_coefficient_;
     envelope_ = detector + c * (envelope_ - detector);
-    const float p = std::clamp(envelope_, 0.0F, 4.0F) * 64.0F;
-    const auto i = std::min<std::size_t>(static_cast<std::size_t>(p), 255);
-    const float f = p - static_cast<float>(i);
-    const float gain = gain_table_[i] + f * (gain_table_[i + 1] - gain_table_[i]);
-    gain_reduction_db_ = reduction_table_[i] + f * (reduction_table_[i + 1] - reduction_table_[i]);
+
+    const float level_db = envelope_ > 0.0F ? 20.0F * std::log10(envelope_) : -160.0F;
+    gain_reduction_db_ = level_db > threshold_db_
+        ? (level_db - threshold_db_) * (1.0F - 1.0F / ratio_)
+        : 0.0F;
+    const float gain = makeup_ * db_to_gain(-gain_reduction_db_);
     const Stereo out{input.l * gain, input.r * gain};
     if (!finite(out.l) || !finite(out.r)) {
         reset();

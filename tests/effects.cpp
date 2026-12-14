@@ -361,6 +361,45 @@ TEST_CASE("Delay, EQ, compressor and limiter have deterministic fixed-input beha
     CHECK(out.l == doctest::Approx(std::pow(10.0F, -6.0F / 20.0F)).epsilon(1e-5));
     CHECK(out.r == doctest::Approx(-out.l).epsilon(1e-5));
 }
+
+TEST_CASE("Compressor has an exact low-level threshold, meters gain and honors sidechain makeup and release") {
+    using namespace divisi;
+    Compressor compressor;
+    compressor.prepare(48000.0);
+    CHECK(compressor.set_parameter(ParameterId::compressor_threshold_db, -48.0F));
+    CHECK(compressor.set_parameter(ParameterId::compressor_ratio, 4.0F));
+    CHECK(compressor.set_parameter(ParameterId::compressor_attack_ms, 0.1F));
+    const float minus_60_dbfs = std::pow(10.0F, -60.0F / 20.0F);
+    Stereo out{};
+    for (int i = 0; i < 1000; ++i) out = compressor.process({minus_60_dbfs, minus_60_dbfs});
+    CHECK(out.l == doctest::Approx(minus_60_dbfs).epsilon(1e-5));
+    CHECK(std::abs(compressor.gain_reduction_db()) < 1e-6F);
+
+    compressor.reset();
+    const Stereo below_threshold{std::pow(10.0F, -48.1F / 20.0F), 0.0F};
+    for (int i = 0; i < 500; ++i) out = compressor.process({0.25F, 0.25F}, &below_threshold);
+    CHECK(std::abs(compressor.gain_reduction_db()) < 1e-6F);
+
+    const Stereo just_above_threshold{std::pow(10.0F, -47.9F / 20.0F), 0.0F};
+    for (int i = 0; i < 1000; ++i) out = compressor.process({0.25F, 0.25F}, &just_above_threshold);
+    CHECK(compressor.gain_reduction_db() == doctest::Approx(0.075F).epsilon(0.02));
+
+    CHECK(compressor.set_parameter(ParameterId::compressor_makeup_db, 6.0F));
+    const Stereo strong_sidechain{std::pow(10.0F, -36.0F / 20.0F), 0.0F};
+    for (int i = 0; i < 1000; ++i) out = compressor.process({0.25F, 0.25F}, &strong_sidechain);
+    CHECK(compressor.gain_reduction_db() == doctest::Approx(9.0F).epsilon(0.01));
+    CHECK(20.0F * std::log10(out.l / 0.25F) ==
+          doctest::Approx(6.0F - compressor.gain_reduction_db()).epsilon(0.01));
+
+    const float held_reduction = compressor.gain_reduction_db();
+    const Stereo no_sidechain{};
+    for (int i = 0; i < 4800; ++i) out = compressor.process({0.25F, 0.25F}, &no_sidechain);
+    CHECK(compressor.gain_reduction_db() > 0.0F);
+    CHECK(compressor.gain_reduction_db() < held_reduction);
+    CHECK(20.0F * std::log10(out.l / 0.25F) ==
+          doctest::Approx(6.0F - compressor.gain_reduction_db()).epsilon(0.01));
+}
+
 TEST_CASE("Tempo delay keeps legacy milliseconds and produces exact beat-synced echoes") {
     using namespace divisi;
     Delay delay;

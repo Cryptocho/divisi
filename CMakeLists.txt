@@ -98,10 +98,10 @@ target_link_libraries(divisi_live PUBLIC divisi::audition divisi::engine divisi:
 divisi_library(session
     src/session/session.cpp src/session/protocol.cpp src/session/assets.cpp
     src/session/device_assets.cpp src/session/kit.cpp src/session/save_as.cpp
-    src/session/elastic_edit.cpp)
+    src/session/audio_recording.cpp src/session/elastic_edit.cpp)
 target_link_libraries(divisi_session PUBLIC divisi::model PRIVATE
     divisi::authorized_jobs divisi::catalog divisi::commands divisi::demo divisi::engine divisi::history divisi::journal
-    divisi::live divisi::media divisi::sampler divisi::synth Threads::Threads)
+    divisi::live divisi::media divisi::recording divisi::sampler divisi::synth Threads::Threads)
 
 divisi_library(observation_views src/observation/views.cpp)
 target_link_libraries(divisi_observation_views PUBLIC divisi::analysis divisi::engine PRIVATE
@@ -212,6 +212,7 @@ if(BUILD_TESTING)
         tests/script.cpp
         tests/delivery.cpp
         tests/session.cpp
+        tests/p3_audio_recording.cpp
         tests/p3_elastic_edit.cpp
         tests/r2_touch.cpp
         tests/r2_revert.cpp
@@ -236,7 +237,7 @@ if(BUILD_TESTING)
     )
     divisi_target_options(divisi-tests)
     add_test(NAME unit COMMAND divisi-tests
-        "--test-case-exclude=PipeWire*,TimelineClock*,P3 time ops:*,P3 elastic:*,P3 audio storage:*,p3_audio_take_*,P3 elastic edit:*")
+        "--test-case-exclude=PipeWire*,TimelineClock*,P3 time ops:*,P3 elastic:*,P3 audio storage:*,p3_audio_take_*,P3 elastic edit:*,p3-audio-recording*")
     add_test(NAME p3.clock COMMAND divisi-tests "--test-case=TimelineClock*")
     set_tests_properties(p3.clock PROPERTIES LABELS "unit;headless;clock" TIMEOUT 30
         FAIL_REGULAR_EXPRESSION "test cases: *0 ")
@@ -251,6 +252,9 @@ if(BUILD_TESTING)
         FAIL_REGULAR_EXPRESSION "test cases: *0 ")
     add_test(NAME p3.audio_storage COMMAND divisi-tests "--test-case=P3 audio storage:*")
     set_tests_properties(p3.audio_storage PROPERTIES LABELS "unit;headless;recording" TIMEOUT 45
+        FAIL_REGULAR_EXPRESSION "test cases: *0 ")
+    add_test(NAME p3.audio-recording COMMAND divisi-tests "--test-case=p3-audio-recording*")
+    set_tests_properties(p3.audio-recording PROPERTIES LABELS "unit;headless;recording" TIMEOUT 45
         FAIL_REGULAR_EXPRESSION "test cases: *0 ")
     add_test(NAME p3.elastic_edit COMMAND divisi-tests "--test-case=P3 elastic edit:*")
     set_tests_properties(p3.elastic_edit PROPERTIES LABELS "unit;headless;elastic" TIMEOUT 180

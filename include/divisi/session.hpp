@@ -1,6 +1,7 @@
 #pragma once
 
 #include <divisi/model.hpp>
+#include <divisi/audio_recording.hpp>
 
 #include <nlohmann/json_fwd.hpp>
 
@@ -393,6 +394,15 @@ public:
                                                   const AssetRelinkRequest& request);
     [[nodiscard]] SessionResult replaceAsset(const ClientContext& client,
                                              const AssetReplacementRequest& request);
+
+    /// Trusted Studio-only recovery from the project's private audio take store.
+    /// Listing is path-free; acceptance/discard identity must match current state.
+    [[nodiscard]] AudioTakeListResult listRecoverableAudioTakes(
+        const ClientContext& client, std::string_view branch = {}) const;
+    [[nodiscard]] SessionResult discardAudioTake(
+        const ClientContext& client, const AudioTakeDiscard& request);
+    [[nodiscard]] SessionResult acceptAudioTake(
+        const ClientContext& client, const AudioTakeAcceptance& request);
 
     /// ElasticEdit owns these definitions and implementations.
     [[nodiscard]] SessionResult commitElasticEdit(

@@ -14,7 +14,7 @@
 namespace divisi {
 
 struct EngineConfig {
-    double sampleRate{48000.0};
+    double sampleRate{48000.0}; // Engine clock/DSP require an integral Hz rate.
     std::uint32_t maxFrames{1024};
     std::uint64_t seed{0xD1A1515EEDULL};
     std::uint32_t controlEventCapacity{4096};

@@ -1,4 +1,5 @@
 #include <divisi/engine.hpp>
+#include <divisi/timeline_clock.hpp>
 
 #include <divisi/effects.hpp>
 #include <divisi/synth.hpp>
@@ -123,109 +124,6 @@ void recordGraphDestroyed() noexcept {
     return left->value + (right->value - left->value) * static_cast<double>(amount);
 }
 
-struct TempoSegment {
-    long double beat{};
-    long double second{};
-    double bpm{120.0};
-};
-
-class TempoConverter {
-public:
-    TempoConverter(const Project& project, double sampleRate) : sampleRate_(sampleRate) {
-        auto points = project.tempoMap;
-        if (points.empty()) {
-            points.push_back({MusicalTime{0, 1}, 120.0, {}});
-        }
-        std::stable_sort(points.begin(), points.end(), [](const TempoPoint& a, const TempoPoint& b) {
-            return a.at < b.at;
-        });
-        long double seconds = 0.0L;
-        long double previousBeat = beatValueLong(points.front().at);
-        double previousBpm = points.front().bpm;
-        segments_.push_back({previousBeat, seconds, previousBpm});
-        for (std::size_t index = 1; index < points.size(); ++index) {
-            const long double beat = beatValueLong(points[index].at);
-            if (beat <= previousBeat || !std::isfinite(points[index].bpm) || points[index].bpm <= 0.0) {
-                throw std::invalid_argument("tempo map contains duplicate/reversed positions or invalid BPM");
-            }
-            seconds += (beat - previousBeat) * (60.0L / static_cast<long double>(previousBpm));
-            previousBeat = beat;
-            previousBpm = points[index].bpm;
-            segments_.push_back({beat, seconds, previousBpm});
-        }
-        if (segments_.front().beat > 0.0L) {
-            segments_.insert(segments_.begin(), {0.0L, 0.0L, segments_.front().bpm});
-        } else if (segments_.front().beat < 0.0L) {
-            const long double offset = -segments_.front().beat * (60.0L / segments_.front().bpm);
-            for (auto& segment : segments_) {
-                segment.second += offset;
-            }
-        }
-    }
-
-    [[nodiscard]] std::uint64_t frameAt(const MusicalTime& time) const {
-        return frameAtBeat(beatValueLong(time));
-    }
-
-    [[nodiscard]] std::uint64_t frameAtBeat(long double beat) const {
-        if (beat < 0.0L) {
-            throw std::invalid_argument("negative musical time cannot be scheduled");
-        }
-        const auto it = std::upper_bound(segments_.begin(), segments_.end(), beat,
-            [](long double value, const TempoSegment& segment) { return value < segment.beat; });
-        const TempoSegment& segment = it == segments_.begin() ? segments_.front() : *(it - 1);
-        const long double seconds = segment.second +
-            (beat - segment.beat) * (60.0L / static_cast<long double>(segment.bpm));
-        const long double exactFrame = seconds * static_cast<long double>(sampleRate_);
-        if (exactFrame < 0.0L || exactFrame > static_cast<long double>(std::numeric_limits<std::uint64_t>::max() - 1)) {
-            throw std::overflow_error("musical time is outside renderable frame range");
-        }
-        return static_cast<std::uint64_t>(std::floor(exactFrame + 0.5L));
-    }
-
-    [[nodiscard]] std::pair<long double, double> atFrame(std::uint64_t frame) const noexcept {
-        const long double seconds = static_cast<long double>(frame) / static_cast<long double>(sampleRate_);
-        const auto it = std::upper_bound(segments_.begin(), segments_.end(), seconds,
-            [](long double value, const TempoSegment& segment) { return value < segment.second; });
-        const TempoSegment& segment = it == segments_.begin() ? segments_.front() : *(it - 1);
-        return {segment.beat + (seconds - segment.second) *
-                (static_cast<long double>(segment.bpm) / 60.0L), segment.bpm};
-    }
-
-    [[nodiscard]] long double beatAtFrame(std::uint64_t frame) const noexcept {
-        return atFrame(frame).first;
-    }
-
-    [[nodiscard]] double bpmAt(const MusicalTime& time) const noexcept {
-        const long double beat = beatValueLong(time);
-        const auto it = std::upper_bound(segments_.begin(), segments_.end(), beat,
-            [](long double value, const TempoSegment& segment) { return value < segment.beat; });
-        const TempoSegment& segment = it == segments_.begin() ? segments_.front() : *(it - 1);
-        return segment.bpm;
-    }
-
-private:
-    double sampleRate_{};
-    std::vector<TempoSegment> segments_;
-};
-using UWide = __uint128_t;
-
-[[nodiscard]] bool roundRationalNearest(UWide numerator, UWide denominator,
-                                        std::uint64_t& result) noexcept {
-    if (denominator == 0) return false;
-    UWide rounded = numerator / denominator;
-    const UWide remainder = numerator % denominator;
-    if (remainder >= denominator - remainder) ++rounded;
-    if (rounded > static_cast<UWide>(std::numeric_limits<std::uint64_t>::max())) return false;
-    result = static_cast<std::uint64_t>(rounded);
-    return true;
-}
-
-[[nodiscard]] bool scaleProjectFrame(std::uint64_t projectFrame, std::uint32_t projectRate,
-                                     std::uint32_t renderRate, std::uint64_t& renderFrame) noexcept {
-    if (projectRate == 0 || renderRate == 0) return false;
-    return roundRationalNearest(static_cast<UWide>(projectFrame) * renderRate, projectRate, renderFrame);
-}
 
 
 [[nodiscard]] bool isBuiltinDeviceKind(std::string_view kind) noexcept {
@@ -633,7 +531,7 @@ struct Engine::Impl {
     std::vector<std::string> assetIds;
     std::vector<AudioAssetView> assetViews;
     std::map<std::string, AudioAssetView, std::less<>> assets;
-    std::unique_ptr<TempoConverter> tempo;
+    std::unique_ptr<const TimelineClock> clock;
     std::vector<RuntimeTrack> tracks;
     std::vector<RuntimeDevice> devices;
     std::vector<std::uint8_t> trackTransferFlags;
@@ -799,8 +697,10 @@ std::unique_ptr<Engine::Impl> Engine::Impl::create(const Project& source, Engine
                                                    std::string& error, bool checkpointBuild) {
     try {
         if (!std::isfinite(requested.sampleRate) || requested.sampleRate < kMinSampleRate ||
-            requested.sampleRate > kMaxSampleRate || requested.maxFrames == 0) {
-            error = "invalid engine sample rate or maximum block size";
+            requested.sampleRate > kMaxSampleRate ||
+            std::floor(requested.sampleRate) != requested.sampleRate ||
+            requested.maxFrames == 0) {
+            error = "invalid engine sample rate or maximum block size (sample rate must be an integer)";
             return {};
         }
         if (requested.controlEventCapacity == 0) {
@@ -867,7 +767,8 @@ std::unique_ptr<Engine::Impl> Engine::Impl::create(const Project& source, Engine
             return {};
         }
         if (!validateBuiltinAlgorithmVersions(source, error)) return {};
-        impl->tempo = std::make_unique<TempoConverter>(source, requested.sampleRate);
+        const auto renderRate = static_cast<std::uint32_t>(requested.sampleRate);
+        impl->clock = std::make_unique<TimelineClock>(source, renderRate);
         if (!impl->build(error)) return {};
         if (checkpointBuild) impl->preparingCheckpoint = true;
         return impl;
@@ -2110,7 +2011,7 @@ bool Engine::Impl::buildEventsAndClips(std::string& error) {
     std::map<std::string, const Pattern*, std::less<>> patternById;
     for (const Pattern& pattern : project.patterns) patternById.emplace(pattern.id, &pattern);
     std::map<std::string, AudioAssetView, std::less<>> assetById = assets;
-    const std::uint32_t renderRate = static_cast<std::uint32_t>(std::llround(config.sampleRate));
+    const std::uint32_t renderRate = clock->sample_rate();
     std::vector<const Clip*> orderedClips;
     orderedClips.reserve(project.clips.size());
     for (const Clip& clip : project.clips) orderedClips.push_back(&clip);
@@ -2154,17 +2055,22 @@ bool Engine::Impl::buildEventsAndClips(std::string& error) {
                 return false;
             }
             const std::uint64_t projectEnd = clip.absoluteFrameAnchor + clip.absoluteDurationFrames;
-            if (!scaleProjectFrame(clip.absoluteFrameAnchor, project.sampleRate, renderRate, startFrame)) {
+            const auto scaledStart = TimelineClock::scale_frame(
+                clip.absoluteFrameAnchor, project.sampleRate, renderRate);
+            if (!scaledStart) {
                 error = "absolute clip start frame cannot be represented at engine sample rate: " + clip.id;
                 return false;
             }
-            if (!scaleProjectFrame(projectEnd, project.sampleRate, renderRate, endFrame)) {
+            startFrame = *scaledStart;
+            const auto scaledEnd = TimelineClock::scale_frame(projectEnd, project.sampleRate, renderRate);
+            if (!scaledEnd) {
                 error = "absolute clip end frame cannot be represented at engine sample rate: " + clip.id;
                 return false;
             }
+            endFrame = *scaledEnd;
         } else {
-            startFrame = tempo->frameAt(clip.start);
-            endFrame = tempo->frameAt(clip.start + clip.length);
+            startFrame = clock->frame_at(clip.start);
+            endFrame = clock->frame_at(clip.start + clip.length);
         }
         if (endFrame <= startFrame) {
             error = "clip has empty or reversed interval: " + clip.id;
@@ -2198,12 +2104,13 @@ bool Engine::Impl::buildEventsAndClips(std::string& error) {
             if (period <= 0.0L) period = 4.0L;
         }
         const long double sourceOffset = beatValueLong(clip.sourceOffset);
-        const long double clipStart = beatValueLong(clip.start);
-        const long double clipLength = clip.timebase == ClipTimebase::musical
-            ? beatValueLong(clip.length)
-            : static_cast<long double>(endFrame - startFrame) * static_cast<long double>(tempo->bpmAt(clip.start)) /
-              (60.0L * static_cast<long double>(config.sampleRate));
-        const long double secondsPerBeat = 60.0L / static_cast<long double>(tempo->bpmAt(clip.start));
+        const long double clipStart = clip.timebase == ClipTimebase::musical
+            ? beatValueLong(clip.start)
+            : clock->at_frame(startFrame).qn;
+        const long double clipEndQuarter = clip.timebase == ClipTimebase::musical
+            ? clipStart + beatValueLong(clip.length)
+            : clock->at_frame(endFrame).qn;
+        const long double clipLength = clipEndQuarter - clipStart;
         for (const Note* notePtr : orderedNotes) {
             const Note& note = *notePtr;
             const long double notePosition = beatValueLong(note.start);
@@ -2238,17 +2145,10 @@ bool Engine::Impl::buildEventsAndClips(std::string& error) {
                     const long double localStart = std::max(0.0L, rawStart);
                     const long double localEnd = std::min(clipLength, rawEnd);
                     if (localEnd > localStart) {
-                        std::uint64_t noteStartFrame{};
-                        std::uint64_t noteEndFrame{};
-                        if (clip.timebase == ClipTimebase::absolute) {
-                            const long double startOffset = localStart * secondsPerBeat * static_cast<long double>(config.sampleRate);
-                            const long double endOffset = localEnd * secondsPerBeat * static_cast<long double>(config.sampleRate);
-                            noteStartFrame = startFrame + static_cast<std::uint64_t>(std::floor(startOffset + 0.5L));
-                            noteEndFrame = startFrame + static_cast<std::uint64_t>(std::floor(endOffset + 0.5L));
-                        } else {
-                            noteStartFrame = tempo->frameAtBeat(clipStart + localStart);
-                            noteEndFrame = tempo->frameAtBeat(clipStart + localEnd);
-                        }
+                        const long double noteStartQuarter = clipStart + localStart;
+                        const long double noteEndQuarter = clipStart + localEnd;
+                        std::uint64_t noteStartFrame = clock->frame_at_qn(noteStartQuarter);
+                        std::uint64_t noteEndFrame = clock->frame_at_qn(noteEndQuarter);
                         noteStartFrame = std::max(noteStartFrame, startFrame);
                         noteEndFrame = std::min(noteEndFrame, endFrame);
                         if (noteEndFrame > noteStartFrame) {
@@ -2265,9 +2165,9 @@ bool Engine::Impl::buildEventsAndClips(std::string& error) {
                                 std::clamp<int>(static_cast<int>(note.pitch) + clip.transpose, 0, 127));
                             const double noteVelocity = std::clamp(note.velocity * clip.gain, 0.0, 1.0);
                             const long double startQuarter = clip.timebase == ClipTimebase::absolute
-                                ? tempo->beatAtFrame(noteStartFrame) : clipStart + localStart;
+                                ? clock->at_frame(noteStartFrame).qn : clipStart + localStart;
                             const long double endQuarter = clip.timebase == ClipTimebase::absolute
-                                ? tempo->beatAtFrame(noteEndFrame) : clipStart + localEnd;
+                                ? clock->at_frame(noteEndFrame).qn : clipStart + localEnd;
                             const std::string& trackId = tracks[trackIndex].model.id;
                             scheduledNotes.push_back({trackId, clip.id, pattern.id, note.id, repetition,
                                 noteStartFrame, noteEndFrame, startQuarter, endQuarter, token, note.channel,
@@ -2292,14 +2192,7 @@ bool Engine::Impl::buildEventsAndClips(std::string& error) {
                                 if (offset <= elapsedAtStart || offset >= noteLength ||
                                     localAt <= localStart || localAt >= localEnd) continue;
                                 std::uint64_t expressionFrame{};
-                                if (clip.timebase == ClipTimebase::absolute) {
-                                    const long double frameOffset = localAt * secondsPerBeat *
-                                        static_cast<long double>(config.sampleRate);
-                                    expressionFrame = startFrame +
-                                        static_cast<std::uint64_t>(std::floor(frameOffset + 0.5L));
-                                } else {
-                                    expressionFrame = tempo->frameAtBeat(clipStart + localAt);
-                                }
+                                expressionFrame = clock->frame_at_qn(clipStart + localAt);
                                 expressionFrame = std::max(expressionFrame, noteStartFrame);
                                 if (expressionFrame >= noteEndFrame) continue;
                                 const double pitchCents = note.cents + expressionValueAt(note.pitchExpression, offset);
@@ -2327,15 +2220,7 @@ bool Engine::Impl::buildEventsAndClips(std::string& error) {
         };
         std::vector<ExpandedControl> expandedControls;
         const auto frameAtLocalControl = [&](long double localAt) {
-            std::uint64_t frame{};
-            if (clip.timebase == ClipTimebase::absolute) {
-                const long double frameOffset = localAt * secondsPerBeat *
-                    static_cast<long double>(config.sampleRate);
-                frame = startFrame +
-                    static_cast<std::uint64_t>(std::floor(frameOffset + 0.5L));
-            } else {
-                frame = tempo->frameAtBeat(clipStart + localAt);
-            }
+            const std::uint64_t frame = clock->frame_at_qn(clipStart + localAt);
             return std::clamp(frame, startFrame, endFrame - 1U);
         };
         const auto addControl = [&](const MidiControlPoint& point, std::size_t sourceOrder,
@@ -2348,7 +2233,7 @@ bool Engine::Impl::buildEventsAndClips(std::string& error) {
             }
             const std::uint64_t frame = frameAtLocalControl(localAt);
             const long double quarter = clip.timebase == ClipTimebase::absolute
-                ? tempo->beatAtFrame(frame)
+                ? clock->at_frame(frame).qn
                 : clipStart + localAt;
             expandedControls.push_back({&point, sourceOrder, repetition, sourceAt, frame, quarter});
             return true;
@@ -2499,7 +2384,7 @@ bool Engine::Impl::buildAutomationAndModulation(std::string& error) {
                 error = "automation value out of range for " + automation.target.deviceId + "/" + automation.target.key;
                 return false;
             }
-            target.automation.push_back({tempo->frameAt(point.at), point.value});
+            target.automation.push_back({clock->frame_at(point.at), point.value});
         }
         std::stable_sort(target.automation.begin(), target.automation.end(),
             [](const AutomationValue& a, const AutomationValue& b) { return a.frame < b.frame; });
@@ -3981,15 +3866,16 @@ void Engine::Impl::processSample(Stereo& output, std::uint32_t blockOffset, bool
     std::fill(postFader.begin(), postFader.end(), Stereo{});
     if (!stopped && !monitorOnly) dispatchEvents();
     applyPerformanceEventsAt(blockOffset);
-    const auto tempoContext = tempo->atFrame(timelineFrame);
-    currentBpm = tempoContext.second;
+    const auto tempoContext = clock->at_frame(timelineFrame);
     if (monitorOnly) {
-        if (!monitorClockActive) monitorQuarterPosition = tempoContext.first;
+        if (!monitorClockActive) monitorQuarterPosition = tempoContext.qn;
         monitorClockActive = true;
         currentQuarterPosition = monitorQuarterPosition;
+        currentBpm = clock->bpm_at_qn(monitorQuarterPosition);
     } else {
         monitorClockActive = false;
-        currentQuarterPosition = tempoContext.first;
+        currentQuarterPosition = tempoContext.qn;
+        currentBpm = tempoContext.bpm;
     }
     for (const std::size_t trackIndex : topoOrder) {
         RuntimeTrack& track = tracks[trackIndex];
@@ -4586,7 +4472,7 @@ std::uint32_t Engine::sample_rate() const noexcept {
 }
 std::uint32_t Engine::max_frames() const noexcept { return impl_ ? impl_->config.maxFrames : 0; }
 std::uint64_t Engine::frame_at(const MusicalTime& time) const {
-    return impl_ ? impl_->tempo->frameAt(time) : 0;
+    return impl_ ? impl_->clock->frame_at(time) : 0;
 }
 TrackHandle Engine::find_track(std::string_view trackId) const noexcept {
     if (!impl_) return {};

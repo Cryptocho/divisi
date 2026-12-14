@@ -138,6 +138,82 @@ function create(project,catalog,changes,snapshots = []) {
         }
         return undefined
     }
+    function snapshotObject(entity,id,snapshot) {
+        if (snapshot === undefined) return entities.get(id) || null
+        if (!Array.isArray(snapshot)) return null
+        const row = snapshot.find(row => row?.selector?.entity === entity && row.selector.id === id && row.object)
+        return row?.object || null
+    }
+    function snapshotProjectField(field,snapshot) {
+        if (snapshot === undefined) return project[field]
+        if (!Array.isArray(snapshot)) return null
+        const row = snapshot.find(row => row?.selector?.entity === 'project' &&
+            row.selector.id === project.id && row.selector.field === field)
+        return row ? row.object : null
+    }
+    function tempoPoints(snapshot) {
+        let source = snapshot === undefined ? project.tempo_map || [] : snapshotProjectField('tempo_map',snapshot)
+        if (snapshot !== undefined && source === null && Array.isArray(snapshot))
+            source = snapshot.filter(row => row?.selector?.entity === 'tempo_point' && row.object).map(row => row.object)
+        if (!Array.isArray(source)) return []
+        return source.map(point => ({at:qn(point.at),bpm:Number(point.bpm)}))
+            .filter(point => point.at !== null && Number.isFinite(point.at) && point.at >= 0 &&
+                Number.isFinite(point.bpm) && point.bpm > 0)
+            .sort((a,b) => a.at - b.at)
+    }
+    function sampleRate(snapshot) {
+        const raw = snapshot === undefined ? project.sample_rate : snapshotProjectField('sample_rate',snapshot)
+        const rate = Number(raw || 0)
+        return Number.isSafeInteger(rate) && rate > 0 ? rate : 0
+    }
+    function frameAtQN(position,snapshot) {
+        const rate = sampleRate(snapshot), points = tempoPoints(snapshot)
+        if (!rate || !Number.isFinite(position) || position < 0 || !points.length || points[0].at > 0)
+            return null
+        let cursor = 0, seconds = 0, bpm = points[0].bpm
+        for (const point of points) {
+            if (point.at > position) break
+            if (point.at < cursor) continue
+            seconds += (point.at - cursor) * 60 / bpm
+            cursor = point.at
+            bpm = point.bpm
+        }
+        seconds += (position - cursor) * 60 / bpm
+        const frame = Math.floor(seconds * rate + 0.5)
+        return Number.isSafeInteger(frame) && frame >= 0 ? frame : null
+    }
+    function qnAtFrame(frame,snapshot) {
+        const rate = sampleRate(snapshot), points = tempoPoints(snapshot)
+        if (!rate || !Number.isSafeInteger(frame) || frame < 0 || !points.length || points[0].at > 0)
+            return null
+        for (const point of points)
+            if (frameAtQN(point.at,snapshot) === frame) return point.at
+        const targetSeconds = frame / rate
+        let cursor = 0, seconds = 0, bpm = points[0].bpm
+        for (const point of points) {
+            if (point.at <= cursor) { bpm = point.bpm; continue }
+            const nextSeconds = seconds + (point.at - cursor) * 60 / bpm
+            if (targetSeconds < nextSeconds) return cursor + (targetSeconds - seconds) * bpm / 60
+            seconds = nextSeconds
+            cursor = point.at
+            bpm = point.bpm
+        }
+        return cursor + (targetSeconds - seconds) * bpm / 60
+    }
+    function clipRange(clip,snapshot) {
+        if (!clip || typeof clip !== 'object') return null
+        if (clip.timebase === 'absolute') {
+            const anchor = Number(clip.absolute_frame_anchor), duration = Number(clip.absolute_duration_frames)
+            const endFrame = anchor + duration
+            if (!Number.isSafeInteger(anchor) || anchor < 0 || !Number.isSafeInteger(duration) ||
+                    duration < 1 || !Number.isSafeInteger(endFrame)) return null
+            const start = qnAtFrame(anchor,snapshot), end = qnAtFrame(endFrame,snapshot)
+            return start !== null && end !== null && end > start ? {start:start,end:end} : null
+        }
+        const start = qn(clip.start), length = qn(clip.length)
+        return start !== null && length !== null && Number.isFinite(start) && Number.isFinite(length) && length > 0
+            ? {start:start,end:start + length} : null
+    }
     function idQN(id) {
         if (typeof id !== 'string') return null
         const parts = id.split('/')
@@ -235,14 +311,25 @@ function create(project,catalog,changes,snapshots = []) {
         const historicalItem = snapshotItem(change,snapshot)
         const item = historicalItem !== undefined ? historicalItem
             : snapshot === undefined ? entities.get(s.id) : null
+        if (s.entity === 'clip') {
+            if (s.field === '$entity' || historicalItem !== undefined || snapshot !== undefined) {
+                const clip = s.field === '$entity' ? value : historicalItem
+                const range = clipRange(clip,snapshot)
+                return range ? [[range.start,range.end]] : []
+            }
+            const clip = {}
+            if (item) for (const key of Object.keys(item)) clip[key] = item[key]
+            clip[s.field] = value
+            const range = clipRange(clip,snapshot)
+            if (range) return [[range.start,range.end]]
+            if (clip.timebase === 'absolute') return []
+            const start = qn(s.field === 'start' ? value : item?.start)
+            const length = qn(s.field === 'length' ? value : item?.length)
+            return start === null ? [] : [[start,length !== null && length > 0 ? start + length : start]]
+        }
         if (s.field === '$entity') {
             const start = qn(value?.start ?? value?.at)
             const length = qn(value?.length)
-            return start === null ? [] : [[start,length !== null && length > 0 ? start + length : start]]
-        }
-        if (s.entity === 'clip') {
-            const start = qn(s.field === 'start' ? value : item?.start)
-            const length = qn(s.field === 'length' ? value : item?.length)
             return start === null ? [] : [[start,length !== null && length > 0 ? start + length : start]]
         }
         if (s.field === 'at') {
@@ -307,17 +394,14 @@ function create(project,catalog,changes,snapshots = []) {
     }
     function historySelectors() {
         const patternIds = new Set(), clipIds = new Set(), trackIds = new Set()
-        const meterIds = new Set(), deviceIds = new Set(), automationIds = new Set(), modulationIds = new Set()
+        const projectFields = new Set()
+        const deviceIds = new Set(), automationIds = new Set(), modulationIds = new Set()
         const timelineEntities = ['note','pattern','clip','automation','tempo_point','time_signature_point']
         const ownerEntities = ['device','automation','modulation','track','pad','send']
         const needsTimeline = changes.some(change => timelineEntities.includes(change.selector.entity))
         const needsOwners = changes.some(change => ownerEntities.includes(change.selector.entity))
-        if (!needsTimeline && !needsOwners) return []
-        if (needsTimeline) for (const point of project.time_signature_map || []) {
-            const at = point.at
-            if (at && Number.isFinite(at.numerator) && Number.isFinite(at.denominator))
-                meterIds.add(at.numerator + '/' + at.denominator)
-        }
+        if (needsTimeline)
+            for (const field of ['sample_rate','tempo_map','time_signature_map']) projectFields.add(field)
         const addDevice = id => { if (id) deviceIds.add(id) }
         for (const change of changes) {
             const s = change.selector
@@ -330,7 +414,6 @@ function create(project,catalog,changes,snapshots = []) {
                     if (clip?.track_id) trackIds.add(clip.track_id)
                 }
             }
-            if (s.entity === 'time_signature_point') meterIds.add(s.id)
             if (s.entity === 'device') addDevice(s.id)
             if (s.entity === 'track') trackIds.add(s.id)
             if (s.entity === 'send' && s.parent_id) trackIds.add(s.parent_id)
@@ -352,7 +435,7 @@ function create(project,catalog,changes,snapshots = []) {
         for (const clip of project.clips || []) if (clipIds.has(clip.id) && clip.track_id) trackIds.add(clip.track_id)
         if (needsOwners) for (const track of project.tracks || []) trackIds.add(track.id)
         const selectors = []
-        for (const id of meterIds) selectors.push({entity:'time_signature_point',id:id,field:'$entity'})
+        for (const field of projectFields) selectors.push({entity:'project',id:project.id,field:field})
         for (const id of patternIds) selectors.push({entity:'pattern',id:id,field:'$entity'})
         for (const id of clipIds) selectors.push({entity:'clip',id:id,field:'$entity'})
         for (const id of trackIds) selectors.push({entity:'track',id:id,field:'$entity'})
@@ -368,22 +451,43 @@ function create(project,catalog,changes,snapshots = []) {
     function spec(id,key) { return catalog[entities.get(id)?.kind]?.find(p => p.key === key) }
     function target(a) { return a ? device(a.device_id) + ' · ' + (spec(a.device_id,a.key)?.name || a.key) : '' }
     function bar(qn,snapshot) {
-        if (snapshot === null) return null
-        const meter = snapshot === undefined ? (project.time_signature_map || [])
-            : snapshot.filter(row => row.selector?.entity === 'time_signature_point' && row.object)
-                 .map(row => row.object)
+        if (snapshot === null || !Number.isFinite(qn) || qn < 0) return null
+        // Historical labels use their captured meter rows, never today's project map.
+        let source = snapshot === undefined ? (project.time_signature_map || [])
+            : snapshotProjectField('time_signature_map',snapshot)
+        if (snapshot !== undefined && source === null && Array.isArray(snapshot))
+            source = snapshot.filter(row => row.selector?.entity === 'time_signature_point' && row.object)
+                .map(row => row.object)
+        if (!Array.isArray(source)) return null
+        const meter = source.map(point => ({
+            at:S.time(point.at), numerator:Number(point.numerator), denominator:Number(point.denominator)
+        })).filter(point => Number.isFinite(point.at) && point.at >= 0 && point.numerator > 0 &&
+            point.denominator > 0).sort((a,b) => a.at - b.at)
         let at = 0, measure = 1, length = 4
-        for (const m of meter) {
-            const next = S.time(m.at)
-            if (next > qn) break
-            measure += Math.ceil((next-at)/length); at = next
-            length = 4*m.numerator/m.denominator
+        for (const point of meter) {
+            if (point.at > qn) break
+            measure += Math.ceil((point.at - at) / length)
+            at = point.at
+            length = 4 * point.numerator / point.denominator
         }
-        return measure+(qn-at)/length
+        return measure + (qn - at) / length
     }
     function barLabel(qn,snapshot) {
         const measure = bar(qn,snapshot)
         return measure === null ? '小节位置未知' : S.fmt(measure,'')
+    }
+    function clipLabel(clip,snapshot) {
+        if (!clip || typeof clip !== 'object') return '片段位置未知'
+        if (clip.timebase === 'absolute') {
+            const range = clipRange(clip,snapshot)
+            if (range) return '绝对 · 第 ' + barLabel(range.start,snapshot) + ' 小节起 · ' +
+                S.fmt(range.end - range.start,'拍')
+            const anchor = Number(clip.absolute_frame_anchor), duration = Number(clip.absolute_duration_frames)
+            return Number.isSafeInteger(anchor) && Number.isSafeInteger(duration)
+                ? '绝对 · ' + anchor + ' 帧起 · ' + duration + ' 帧'
+                : '绝对 · 工程帧位置未知'
+        }
+        return '第 ' + barLabel(S.time(clip.start),snapshot) + ' 小节起 · ' + beat(clip.length)
     }
     function depth(m,v) {
         const unit = ['exponential','octave','octaves'].includes(m?.mapping) ? 'oct' : spec(m?.target?.device_id,m?.target?.key)?.unit
@@ -427,7 +531,17 @@ function create(project,catalog,changes,snapshots = []) {
             if (s.field === 'uri') return '音源引用'
             return modes[v] || S.kinds[v] || S.deviceTypes[v] || v
         }
-        if (v.denominator) return s.entity === 'clip' && s.field === 'start' ? '第 ' + barLabel(S.time(v),snapshot) + ' 小节' : beat(v)
+        if (v.denominator) {
+            if (s.entity !== 'clip' || s.field !== 'start') return beat(v)
+            const clip = snapshotObject('clip',s.id,snapshot)
+            if (!clip) return snapshot === undefined ? '小节位置未知' : '小节位置未知'
+            if (clip.timebase === 'absolute') {
+                const range = clipRange(clip,snapshot)
+                return range ? '绝对 · 第 ' + barLabel(range.start,snapshot) + ' 小节'
+                    : '绝对 · 帧 ' + Number(clip.absolute_frame_anchor || 0) + ' 起'
+            }
+            return '第 ' + barLabel(S.time(v),snapshot) + ' 小节'
+        }
         if (s.field !== '$entity') {
             if (v.at) return '第 ' + barLabel(S.time(v.at),snapshot) + ' 小节 · ' + S.fmt(v.value,spec(item?.target?.device_id,item?.target?.key)?.unit)
             if (v.offset) return '偏移 ' + beat(v.offset) + ' · ' + S.fmt(v.value,'')
@@ -441,7 +555,7 @@ function create(project,catalog,changes,snapshots = []) {
             const points = v.points || []
             return (modes[v.interpolation] || v.interpolation) + ' · ' + points.length + ' 点' + (points.length ? ' · 第 ' + barLabel(S.time(points[0].at),snapshot) + '–' + barLabel(S.time(points[points.length-1].at),snapshot) + ' 小节' : '')
         }
-        case 'clip': return '第 ' + barLabel(S.time(v.start),snapshot) + ' 小节起 · ' + beat(v.length)
+        case 'clip': return clipLabel(v,snapshot)
         case 'pattern': return (v.notes || []).length + ' 个音符 · ' + beat(v.loop_duration)
         case 'note': return pitch(v.pitch) + ' · 起 ' + beat(v.start) + ' · 长 ' + beat(v.length) + ' · 力度 ' + S.fmt(v.velocity,'%')
         case 'send': return name(v.target_track_id) + ' · ' + (v.pre_fader ? '推子前' : '推子后') + ' · ' + S.fmt(v.gain,'×')

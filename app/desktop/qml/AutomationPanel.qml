@@ -82,7 +82,6 @@ Rectangle {
         studio.automationWriteTarget === previewTargetAddress
     readonly property bool writeInterpolationSupported: !!lane &&
         ["linear", "step"].includes(lane.interpolation)
-    readonly property bool writeTempoSupported: (project.tempo_map || []).length <= 1
     readonly property bool writeReadHeadAvailable:
         Number.isFinite(studio.parameterReadouts[previewTargetAddress]?.automation)
     readonly property real writeSpanStart: lane?.points?.length ? qn(lane.points[0].at) : NaN
@@ -93,7 +92,7 @@ Rectangle {
         studio.playheadQuarterNotes < writeSpanEnd
     readonly property bool canArmAutomationWrite: !!lane && !!targetSpec &&
         writeTargetLanes.length === 1 && writeInterpolationSupported &&
-        writeTempoSupported && writeReadHeadAvailable && writePlayheadInSpan && !!studio.playing
+        writeReadHeadAvailable && writePlayheadInSpan && !!studio.playing
     readonly property string pinnedWriteTargetLabel: {
         const option = allTargets().find(item => item.value === studio.automationWriteTarget)
         return option?.label || studio.automationWriteTarget
@@ -105,7 +104,6 @@ Rectangle {
         : !targetSpec ? "当前曲线目标不支持写入"
         : writeTargetLanes.length > 1 ? "同一参数有多条曲线，无法安全写入"
         : !writeInterpolationSupported ? "仅支持线性或阶梯曲线写入"
-        : !writeTempoSupported ? "多段速度曲线暂不支持安全写入"
         : writeTargetArmed && !studio.playing ? "写入已锁定；播放期间才会录制"
         : !studio.playing ? "读取模式：播放后可武装写入"
         : !writePlayheadInSpan ? "游标在曲线区间外；不会填补曲线空白"
@@ -140,9 +138,10 @@ Rectangle {
         return true
     }
     function quantize(qnValue) {
-        const q = Math.max(0, qnValue)
-        return snapQuarterNotes > 0 ? Math.max(0, Math.round(q / snapQuarterNotes) * snapQuarterNotes)
-                                    : Math.round(q * 960) / 960
+        const q = Math.max(0, Number(qnValue) || 0)
+        const snapped = snapQuarterNotes > 0
+            ? Math.round(q / snapQuarterNotes) * snapQuarterNotes : q
+        return Math.max(0, Math.round(snapped * 960) / 960)
     }
     function meterAt(qnValue) {
         let meter = {at: 0, numerator: 4, denominator: 4}

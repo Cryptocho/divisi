@@ -17,8 +17,9 @@ Rectangle {
     readonly property var notes: pattern?.notes || []
     readonly property var note: visible && selectedIds.length === 1 ? S.byId(notes,selectedIds[0]) : null
     signal chooseNote(string id, real at)
+    readonly property var musicTime: studio?.musicTime || null
     readonly property var uses: (studio.project.clips || []).filter(c => c.pattern_id === pattern?.id)
-        .sort((a,b) => S.time(a.start) - S.time(b.start))
+        .sort((a,b) => clipStart(a) - clipStart(b))
     readonly property var instrumentTracks: (studio && studio.project && studio.project.tracks
         ? studio.project.tracks : []).filter(track => track.kind === "instrument" &&
             String(track.id) !== String(instance?.track_id || ""))
@@ -48,6 +49,42 @@ Rectangle {
     color: S.panel; clip: true
     function update(fields) { studio.dispatchOperation('clip.update',{clip_id:instance.id,fields:fields}) }
     function time(q) { return {numerator:Math.round(q * 960), denominator:960} }
+    function preciseTime(q) { const denominator = 1000000000; return {numerator:Math.round(q * denominator), denominator:denominator} }
+    function clipRange(clip) {
+        const range = clip && musicTime ? musicTime.clipRange(clip) : null
+        return range && range.valid ? range : null
+    }
+    function clipStart(clip) {
+        const range = clipRange(clip)
+        return range ? Number(range.start) : S.time(clip?.start)
+    }
+    function barValue(qn) {
+        if (!musicTime || !Number.isFinite(qn) || qn < 0) return NaN
+        const position = musicTime.positionAt(qn)
+        const length = Number(position.barEnd) - Number(position.barStart)
+        return position.valid && length > 0
+            ? Number(position.bar) + (qn - Number(position.barStart)) / length : NaN
+    }
+    function barText(qn) {
+        const value = barValue(qn)
+        return Number.isFinite(value) ? String(Number(value.toFixed(12))) : '—'
+    }
+    function qnAtBar(bar) {
+        if (!musicTime || !Number.isFinite(bar) || bar < 1) return NaN
+        const qn = Number(musicTime.quarterNotesAtBar(bar))
+        return Number.isFinite(qn) && qn >= 0 ? qn : NaN
+    }
+    function startFieldsForBar(bar) {
+        const qn = qnAtBar(bar)
+        if (!Number.isFinite(qn)) return null
+        const fields = {start:preciseTime(qn)}
+        if (instance?.timebase === 'absolute') {
+            const text = String(musicTime.frameAtQuarterNotes(qn,0))
+            if (!/^\d+$/.test(text) || !Number.isSafeInteger(Number(text))) return null
+            fields.absolute_frame_anchor = Number(text)
+        }
+        return fields
+    }
     function editNote(fields) {
         if (!note || !pattern || !instance) return
         const args = {pattern_id:pattern.id, note_id:note.id, fields:fields, scope:independent ? 'clip' : 'shared'}
@@ -98,8 +135,9 @@ Rectangle {
                 columns: root.narrow ? 1 : 2; columnSpacing: 6; rowSpacing: 5
                 readonly property int cellWidth: Math.floor((content.width - (columns - 1) * columnSpacing) / columns)
                 Field {
-                    label: '起始'; value: String(1 + S.time(root.instance?.start) / 4); hint: '起始小节'
-                    onCommit: v => root.update({start:root.time(Math.max(0,(Number(v)-1)*4))})
+                    preciseDisplay: true
+                    label: '起始'; value: root.barText(root.clipStart(root.instance)); hint: '起始小节（按当前拍号）'
+                    onCommit: v => { const fields = root.startFieldsForBar(Number(v)); if (fields) root.update(fields) }
                 }
                 Field {
                     label: '拍数'; value: String(S.time(root.instance?.length)); hint: '长度（四分音符数）'
@@ -227,7 +265,8 @@ Rectangle {
                     }
                     Ink {
                         x: 50; width: Math.min(120,parent.width - 126); height: parent.height; numeric: true; font.pixelSize: 11
-                        text: S.bars(S.time(eventRow.dataNote.start))
+                        text: S.bars(root.clipStart(root.instance) - S.time(root.instance?.source_offset)
+                                     + S.time(eventRow.dataNote.start),root.musicTime)
                     }
                     Ink {
                         visible: parent.width >= 365
@@ -251,9 +290,9 @@ Rectangle {
                     required property var modelData
                     width: content.width; height: 26; flat: true; checked: root.instance?.id === modelData.id
                     alignLeft: true; accent: root.accent; icon: 'link'; glyphSize: 14; pixels: 12
-                    label: String(Number((1 + S.time(modelData.start) / 4).toFixed(2))) + ' 小节'
+                    label: root.barText(root.clipStart(modelData)) + ' 小节'
                     hint: modelData.id
-                    onClicked: root.locate(modelData.id,S.time(modelData.start))
+                    onClicked: root.locate(modelData.id,root.clipStart(modelData))
                     Ink {
                         visible: !root.narrow; width: Math.max(0,parent.width - 118); x: 110; height: parent.height
                         text: S.title(S.byId(root.studio.project.tracks,parent.modelData.track_id)?.name)
@@ -268,6 +307,7 @@ Rectangle {
         required property string label
         required property string value
         property alias hint: input.hint
+        property bool preciseDisplay: false
         signal commit(string next)
         width: grid.cellWidth; height: 23
         Ink { width: 35; height: parent.height; font.pixelSize: 12; text: field.label; color: S.sub }
@@ -276,7 +316,7 @@ Rectangle {
             value: field.value
             x: 37; width: parent.width - x
             singleClick: true; numeric: true; pixels: 12; base: S.recess
-            display: String(Number(Number(value).toFixed(3)))
+            display: field.preciseDisplay ? field.value : String(Number(Number(value).toFixed(3)))
             onCommit: text => field.commit(text)
         }
     }

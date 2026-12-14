@@ -53,8 +53,10 @@ Item {
     Accessible.name: "自动化点 " + shownAt.toFixed(3) + " QN，" + S.fmt(shownValue, unit)
 
     function quantizeAt(qn) {
-        if (snapQuarterNotes > 0) return Math.max(0, Math.round(qn / snapQuarterNotes) * snapQuarterNotes)
-        return Math.max(0, Math.round(qn * 960) / 960)
+        const value = Math.max(0, Number(qn) || 0)
+        const snapped = snapQuarterNotes > 0
+            ? Math.round(value / snapQuarterNotes) * snapQuarterNotes : value
+        return Math.max(0, Math.round(snapped * 960) / 960)
     }
     function valueAtY(y) {
         const f = Math.max(0, Math.min(1, 1 - (y - laneTop) / Math.max(1, laneHeight)))

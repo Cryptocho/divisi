@@ -52,52 +52,24 @@ Item {
         lastStudioClipId = studio ? (studio.selectedClipId || "") : ""
         Qt.callLater(function() { root.localSelectionUpdate = false })
     }
-    function quarterValue(value) {
-        if (typeof value === "number") return value
-        if (!value) return 0
-        var denominator = Number(value.denominator)
-        return denominator > 0 ? Number(value.numerator) / denominator : 0
-    }
     function assetContentHash(sourceId) {
         var assets = project && project.assets ? project.assets : []
         for (var i = 0; i < assets.length; ++i)
             if (assets[i].id === sourceId) return String(assets[i].content_hash || "")
         return ""
     }
-    function quarterAtProjectFrame(frame) {
-        var sampleRate = Number(project && project.sample_rate) || 48000
-        var targetSeconds = Number(frame) / sampleRate
-        var tempos = (project && project.tempo_map ? project.tempo_map : []).slice()
-        tempos.sort(function(a, b) { return quarterValue(a.at) - quarterValue(b.at) })
-        var qn = 0
-        var seconds = 0
-        var bpm = 120
-        for (var i = 0; i < tempos.length; ++i) {
-            var at = quarterValue(tempos[i].at)
-            var nextBpm = Number(tempos[i].bpm)
-            if (!isFinite(nextBpm) || nextBpm <= 0) continue
-            if (at <= qn) { bpm = nextBpm; continue }
-            var segmentSeconds = (at - qn) * 60 / bpm
-            if (targetSeconds < seconds + segmentSeconds)
-                return qn + (targetSeconds - seconds) * bpm / 60
-            seconds += segmentSeconds
-            qn = at
-            bpm = nextBpm
-        }
-        return qn + (targetSeconds - seconds) * bpm / 60
-    }
 
     function clipTimeBounds(clip) {
-        var start = quarterValue(clip.start)
-        var length = quarterValue(clip.length)
-        if (clip.timebase === "absolute" && Number(clip.absolute_duration_frames) > 0) {
-            start = quarterAtProjectFrame(clip.absolute_frame_anchor)
-            var end = quarterAtProjectFrame(Number(clip.absolute_frame_anchor) +
-                                            Number(clip.absolute_duration_frames))
-            return { start: start, end: end }
-        }
-        return { start: start, end: start + length }
+        var musicTime = studio ? studio.musicTime : null
+        if (!musicTime || !musicTime.clipRange) return { start: NaN, end: NaN }
+        var range = musicTime.clipRange(clip)
+        if (!range || !range.valid) return { start: NaN, end: NaN }
+        var start = Number(range.start)
+        var end = Number(range.end)
+        return isFinite(start) && isFinite(end) && end >= start
+                ? { start: start, end: end } : { start: NaN, end: NaN }
     }
+
 
     function requestVisibleWaveforms() {
         if (!studio || !studio.requestWaveformPeaks || !project || !project.clips || width <= 0)
@@ -212,15 +184,17 @@ Item {
         if (initialViewportSet || !studio || width < 100 || !project ||
                 !project.tracks || project.tracks.length === 0)
             return
+        var musicTime = studio.musicTime
         var barLength = 4.0
-        var meters = project.time_signature_map || []
         var loopStart = Number(studio.loopStartQuarterNotes)
         var loopEnd = Number(studio.loopEndQuarterNotes)
         if (!isFinite(loopStart)) loopStart = 0
-        for (var i = 0; i < meters.length; ++i) {
-            var meterAt = Number(meters[i].at.numerator) / Number(meters[i].at.denominator)
-            if (meterAt <= loopStart)
-                barLength = Number(meters[i].numerator) * 4.0 / Number(meters[i].denominator)
+        if (musicTime && musicTime.positionAt) {
+            var position = musicTime.positionAt(Math.max(0, loopStart))
+            if (position && position.valid) {
+                var mappedBarLength = Number(position.numerator) * 4.0 / Number(position.denominator)
+                if (isFinite(mappedBarLength) && mappedBarLength > 0) barLength = mappedBarLength
+            }
         }
         if (!studio.loopEnabled || !isFinite(loopEnd) || loopEnd <= loopStart) {
             loopStart = 0
@@ -228,13 +202,17 @@ Item {
             var clips = project.clips || []
             if (clips.length > 0) {
                 var first = Infinity
-                var last = 0
+                var last = -Infinity
                 for (var c = 0; c < clips.length; ++c) {
                     var bounds = clipTimeBounds(clips[c])
+                    if (!isFinite(bounds.start) || !isFinite(bounds.end)) continue
                     first = Math.min(first, bounds.start)
                     last = Math.max(last, bounds.end)
                 }
-                if (last > first) { loopStart = first; loopEnd = last }
+                if (isFinite(first) && isFinite(last) && last > first) {
+                    loopStart = first
+                    loopEnd = last
+                }
             }
         }
         var span = Math.max(loopEnd - loopStart + 2 * barLength, 10 * barLength)

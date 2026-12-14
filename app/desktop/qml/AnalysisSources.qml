@@ -8,10 +8,9 @@ Flickable {
     required property var desk
     readonly property var studio: desk.studio
     readonly property var project: studio.project || ({})
-    readonly property real rate: project.sample_rate || 0
-    readonly property real bpm: project.tempo_map?.[0]?.bpm || 0
-    readonly property bool fixedTempo: bpm > 0 && project.tempo_map?.length === 1
-    readonly property real framesPerBeat: fixedTempo ? rate * 60 / bpm : 0
+    readonly property real rate: Number(project.sample_rate || 0)
+    readonly property var musicTime: studio.musicTime || null
+    readonly property bool clockAvailable: !!musicTime
     readonly property var tracks: (project.tracks || []).slice().sort((a,b) => a.order - b.order)
     readonly property var revisions: [{value: "", label: "当前 · " + studio.branchName, detail: studio.revisionId}].concat(
         (studio.history || []).filter(item => item.revision !== studio.revisionId)
@@ -94,20 +93,45 @@ Flickable {
     property real workBeat: 0
     property real refBeat: 0
     readonly property real offset: reference ? refBeat - workBeat : 0
-    property bool frameUnits: !fixedTempo
+    property bool frameUnits: false
     property var manualRange: null
-    readonly property var loopRange: studio.loopEndQuarterNotes > studio.loopStartQuarterNotes && fixedTempo
-        ? {startFrame: frameAt(studio.loopStartQuarterNotes), endFrame: frameAt(studio.loopEndQuarterNotes)} : null
-    readonly property var clipRange: clipWindow(desk.selectedClip)
-    readonly property var suggested: desk.reviewRange || (studio.loopEnabled && loopRange) || clipRange
-                                      || {startFrame: 0, endFrame: fixedTempo ? frameAt(4) : rate}
+    readonly property var loopRange: {
+        if (!current || !musicTime || !(studio.loopEndQuarterNotes > studio.loopStartQuarterNotes))
+            return null
+        const first = frameAt(studio.loopStartQuarterNotes)
+        const last = frameAt(studio.loopEndQuarterNotes)
+        return first >= 0 && last > first ? {startFrame:first, endFrame:last, sampleRate:rate} : null
+    }
+    readonly property var clipRange: current ? clipWindow(desk.selectedClip) : null
+    readonly property var suggested: (desk.reviewRange?.sampleRate === rate ? desk.reviewRange : null)
+                                      || manualRange || (studio.loopEnabled && loopRange) || clipRange
+                                      || {startFrame:0, endFrame:firstBarEndFrame, sampleRate:rate}
     readonly property real start: (manualRange || suggested).startFrame
     readonly property real end: (manualRange || suggested).endFrame
     readonly property real effectiveStart: start + offset
     readonly property real effectiveEnd: end + offset
-    readonly property bool frames: frameUnits || !fixedTempo
+    readonly property bool frames: frameUnits || !clockAvailable || !current
+    readonly property real firstBarEndFrame: {
+        if (!clockAvailable || !current) return rate
+        const qn = musicTime.quarterNotesAtBar(2)
+        const frame = frameAt(qn)
+        return frame > 0 ? frame : rate
+    }
+    readonly property real fourBarEndFrame: {
+        const qn = quarterNotesAtFrame(start)
+        if (qn < 0 || !musicTime || !current) return -1
+        const position = musicTime.positionAt(qn)
+        if (!position?.valid) return -1
+        const barSpan = Number(position.barEnd) - Number(position.barStart)
+        if (!Number.isFinite(barSpan) || barSpan <= 0) return -1
+        const bar = Number(position.bar) + (qn - Number(position.barStart)) / barSpan
+        return frameAt(musicTime.quarterNotesAtBar(bar + 4))
+    }
     readonly property string rangeIssue: {
         if (!rate || !revision) return "工程未就绪"
+        const window = manualRange || suggested
+        if (window.sampleRate && window.sampleRate !== rate)
+            return "时间窗采样率与当前工程不一致，请重新选择"
         if (!Number.isSafeInteger(effectiveStart) || !Number.isSafeInteger(effectiveEnd)) return "请输入有效的采样帧"
         if (effectiveStart < 0 || start < 0) return "对齐后起点早于曲首"
         if (end <= start) return "终点必须晚于起点"
@@ -139,28 +163,68 @@ Flickable {
             root.contentY = S.clamp(next, 0, Math.max(0, root.contentHeight - root.height))
         }
     }
-    function frameAt(qn) { return Math.round(qn * framesPerBeat) }
-    function clipWindow(c) {
-        if (!c) return null
-        if (c.timebase === "absolute") {
-            const start = c.absolute_frame_anchor
-            if (c.absolute_duration_frames > 0) return {startFrame:start, endFrame:start + c.absolute_duration_frames}
-            const asset = S.byId(project.assets, c.asset_id)
-            if (!asset?.sample_rate) return null
-            const length = (c.source_end_frame || asset.frames) - c.source_start_frame
-            return {startFrame:start, endFrame:start + Math.round(length * rate / asset.sample_rate)}
-        }
-        if (!fixedTempo) return null
-        const qn = S.time(c.start)
-        return {startFrame:frameAt(qn), endFrame:frameAt(qn + S.time(c.length))}
+    function frameAt(qn) {
+        if (!musicTime || !Number.isFinite(Number(qn)) || Number(qn) < 0) return -1
+        const text = String(musicTime.frameAtQuarterNotes(Number(qn), 0))
+        if (!/^[0-9]+$/.test(text)) return -1
+        const frame = Number(text)
+        return Number.isSafeInteger(frame) && frame >= 0 ? frame : -1
     }
-    function display(frame) { return frames ? String(frame) : String(Number((frame / framesPerBeat / 4 + 1).toFixed(7))) }
-    function parse(text) { return frames ? Math.round(Number(text)) : frameAt((Number(text) - 1) * 4) }
+    function quarterNotesAtFrame(frame) {
+        if (!musicTime || !Number.isSafeInteger(Number(frame)) || Number(frame) < 0) return -1
+        const qn = Number(musicTime.quarterNotesAtFrame(String(frame), 0))
+        return Number.isFinite(qn) && qn >= 0 ? qn : -1
+    }
+    function clipWindow(c) {
+        if (!c || !current || !musicTime) return null
+        if (c.timebase === "absolute") {
+            const start = Number(c.absolute_frame_anchor)
+            let duration = Number(c.absolute_duration_frames || 0)
+            if (!Number.isSafeInteger(start) || start < 0) return null
+            if (!duration) {
+                const asset = S.byId(project.assets, c.asset_id)
+                const sourceStart = Number(c.source_start_frame)
+                const sourceEnd = Number(c.source_end_frame || asset?.frames)
+                if (!(asset?.sample_rate > 0) || !Number.isSafeInteger(sourceStart) ||
+                        !Number.isSafeInteger(sourceEnd) || sourceEnd <= sourceStart) return null
+                const first = Math.round(sourceStart * rate / asset.sample_rate)
+                const last = Math.round(sourceEnd * rate / asset.sample_rate)
+                duration = last - first
+            }
+            if (!Number.isSafeInteger(duration) || duration <= 0 ||
+                    !Number.isSafeInteger(start + duration)) return null
+            return {startFrame:start, endFrame:start + duration, sampleRate:rate}
+        }
+        const range = musicTime.clipRange(c)
+        if (!range?.valid) return null
+        const startFrame = frameAt(range.start), endFrame = frameAt(range.end)
+        return startFrame >= 0 && endFrame > startFrame
+            ? {startFrame:startFrame, endFrame:endFrame, sampleRate:rate} : null
+    }
+    function display(frame) {
+        if (frames) return String(frame)
+        const qn = quarterNotesAtFrame(frame)
+        if (qn < 0) return "—"
+        const position = musicTime.positionAt(qn)
+        if (!position?.valid || position.barEnd <= position.barStart) return "—"
+        const bar = Number(position.bar) + (qn - Number(position.barStart)) /
+                    (Number(position.barEnd) - Number(position.barStart))
+        return String(Math.round(bar * 10000000) / 10000000)
+    }
+    function parse(text) {
+        const value = Number(text)
+        if (!Number.isFinite(value) || value < 0) return -1
+        if (frames) return Number.isSafeInteger(Math.round(value)) ? Math.round(value) : -1
+        const qn = Number(musicTime.quarterNotesAtBar(value))
+        return frameAt(qn)
+    }
     function useRange(first, last) {
-        if (Number.isSafeInteger(first) && Number.isSafeInteger(last)) manualRange = {startFrame:first, endFrame:last}
+        if (Number.isSafeInteger(first) && Number.isSafeInteger(last) &&
+                first >= 0 && last > first)
+            manualRange = {startFrame:first, endFrame:last, sampleRate:rate}
     }
     function takeRange(window, shift) {
-        if (!window) return
+        if (!window || (window.sampleRate && window.sampleRate !== rate)) return
         useRange(window.startFrame - shift, window.endFrame - shift)
     }
     function reset() {
@@ -300,7 +364,7 @@ Flickable {
                     id: units; objectName: "analysis.units"
                     label: root.frames ? "帧" : "小节"; hint: "切换小节或绝对采样帧"
                     icon: "grid"; pixels: 12; flat: true; height: parent.height
-                    enabled: root.fixedTempo
+                    enabled: root.clockAvailable && root.current
                     onClicked: root.frameUnits = !root.frameUnits
                 }
             }
@@ -331,7 +395,7 @@ Flickable {
                 }
                 Pad {
                     objectName: "analysis.locate"; label: "定位编曲"; pixels: 12; flat: true; height: root.rowHeight
-                    enabled: root.fixedTempo && !root.rangeIssue && root.current
+                    enabled: root.clockAvailable && !root.rangeIssue && root.current
                     onClicked: root.desk.locate(root.start, root.end)
                 }
             }
@@ -340,9 +404,13 @@ Flickable {
                 objectName: "analysis.shorten"
                 visible: root.rate > 0 && root.end - root.start > root.rate * 30
                 width: form.width; height: root.rowHeight; pixels: 12; tint: S.amber
-                label: root.fixedTempo && root.frameAt(16) <= root.rate * 30 ? "从起点取 4 小节" : "从起点取 8 秒"
-                onClicked: root.useRange(root.start, root.start + (root.fixedTempo && root.frameAt(16) <= root.rate * 30
-                                         ? root.frameAt(16) : root.rate * 8))
+                label: root.fourBarEndFrame > root.start &&
+                       root.fourBarEndFrame - root.start <= root.rate * 30
+                       ? "从起点取 4 小节" : "从起点取 8 秒"
+                onClicked: root.useRange(root.start,
+                    root.fourBarEndFrame > root.start &&
+                    root.fourBarEndFrame - root.start <= root.rate * 30
+                    ? root.fourBarEndFrame : root.start + root.rate * 8)
             }
             Column {
                 visible: root.reference

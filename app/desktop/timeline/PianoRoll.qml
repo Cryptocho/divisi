@@ -47,6 +47,17 @@ Item {
             studio.setTimelineSelection("note", clipId, ids)
         Qt.callLater(function() { root.localSelectionUpdate = false })
     }
+    function clipTimeBounds(clip) {
+        var musicTime = studio ? studio.musicTime : null
+        if (!musicTime || !musicTime.clipRange) return { start: NaN, end: NaN }
+        var range = musicTime.clipRange(clip)
+        if (!range || !range.valid) return { start: NaN, end: NaN }
+        var start = Number(range.start)
+        var end = Number(range.end)
+        return isFinite(start) && isFinite(end) && end >= start
+                ? { start: start, end: end } : { start: NaN, end: NaN }
+    }
+
 
     function deleteSelection() {
         // An empty piano selection must never fall back to deleting the active clip.
@@ -66,15 +77,17 @@ Item {
         if (initialViewportSet || !studio || width < 160 || !project ||
                 !project.tracks || project.tracks.length === 0)
             return
+        var musicTime = studio.musicTime
         var barLength = 4.0
-        var meters = project.time_signature_map || []
         var loopStart = Number(studio.loopStartQuarterNotes)
         var loopEnd = Number(studio.loopEndQuarterNotes)
         if (!isFinite(loopStart)) loopStart = 0
-        for (var i = 0; i < meters.length; ++i) {
-            var meterAt = Number(meters[i].at.numerator) / Number(meters[i].at.denominator)
-            if (meterAt <= loopStart)
-                barLength = Number(meters[i].numerator) * 4.0 / Number(meters[i].denominator)
+        if (musicTime && musicTime.positionAt) {
+            var position = musicTime.positionAt(Math.max(0, loopStart))
+            if (position && position.valid) {
+                var mappedBarLength = Number(position.numerator) * 4.0 / Number(position.denominator)
+                if (isFinite(mappedBarLength) && mappedBarLength > 0) barLength = mappedBarLength
+            }
         }
         if (!studio.loopEnabled || !isFinite(loopEnd) || loopEnd <= loopStart) {
             loopStart = 0
@@ -82,14 +95,17 @@ Item {
             var clips = project.clips || []
             if (clips.length > 0) {
                 var first = Infinity
-                var last = 0
+                var last = -Infinity
                 for (var c = 0; c < clips.length; ++c) {
-                    var clipStart = Number(clips[c].start.numerator) / Number(clips[c].start.denominator)
-                    var clipLength = Number(clips[c].length.numerator) / Number(clips[c].length.denominator)
-                    first = Math.min(first, clipStart)
-                    last = Math.max(last, clipStart + clipLength)
+                    var bounds = clipTimeBounds(clips[c])
+                    if (!isFinite(bounds.start) || !isFinite(bounds.end)) continue
+                    first = Math.min(first, bounds.start)
+                    last = Math.max(last, bounds.end)
                 }
-                if (last > first) { loopStart = first; loopEnd = last }
+                if (isFinite(first) && isFinite(last) && last > first) {
+                    loopStart = first
+                    loopEnd = last
+                }
             }
         }
         var span = Math.max(loopEnd - loopStart + 2 * barLength, 10 * barLength)

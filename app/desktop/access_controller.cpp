@@ -1,4 +1,5 @@
 #include "access_controller.hpp"
+#include "timeline/project_clock.hpp"
 #include <divisi/authorized_jobs.hpp>
 #include <divisi/script.hpp>
 
@@ -451,47 +452,15 @@ std::filesystem::path makePrivateRuntimeDirectory() {
     return directory;
 }
 std::optional<double> frameToQuarterNotes(std::uint64_t frames, const QJsonObject& project) {
-    const double sampleRate = project.value(QStringLiteral("sample_rate")).toDouble(48000.0);
-    if (!std::isfinite(sampleRate) || sampleRate <= 0.0) return std::nullopt;
-    struct Segment { double at; double bpm; };
-    std::vector<Segment> segments;
-    const auto tempoMap = project.value(QStringLiteral("tempo_map")).toArray();
-    segments.reserve(static_cast<std::size_t>(tempoMap.size()));
-    for (const auto& value : tempoMap) {
-        const auto point = value.toObject();
-        const auto atValue = point.value(QStringLiteral("at"));
-        double at = atValue.toDouble(0.0);
-        if (atValue.isObject()) {
-            const auto rational = atValue.toObject();
-            const double denominator = rational.value(QStringLiteral("denominator")).toDouble(1.0);
-            if (denominator == 0.0) continue;
-            at = rational.value(QStringLiteral("numerator")).toDouble() / denominator;
-        }
-        const double bpm = point.value(QStringLiteral("bpm")).toDouble(120.0);
-        if (std::isfinite(at) && std::isfinite(bpm) && bpm > 0.0)
-            segments.push_back({at, bpm});
-    }
-    std::sort(segments.begin(), segments.end(),
-              [](const Segment& left, const Segment& right) { return left.at < right.at; });
-    if (segments.empty() || segments.front().at > 0.0) segments.insert(segments.begin(), {0.0, 120.0});
-    double remaining = static_cast<double>(frames);
-    for (std::size_t i = 0; i < segments.size(); ++i) {
-        const double segmentStart = std::max(0.0, segments[i].at);
-        const double next = i + 1 < segments.size()
-            ? segments[i + 1].at : std::numeric_limits<double>::infinity();
-        if (next <= segmentStart) continue;
-        const double framesPerQuarter = 60.0 * sampleRate / segments[i].bpm;
-        const double span = std::isfinite(next)
-            ? (next - segmentStart) * framesPerQuarter
-            : std::numeric_limits<double>::infinity();
-        if (remaining <= span) {
-            const double qn = segmentStart + remaining / framesPerQuarter;
-            if (std::isfinite(qn)) return qn;
-            return std::nullopt;
-        }
-        remaining -= span;
-    }
-    return std::nullopt;
+    const auto clock = clockFromJson(project);
+    if (!clock) return std::nullopt;
+    const auto time = clock->time_at_frame(frames);
+    if (!time) return std::nullopt;
+    const long double qn = static_cast<long double>(time->numerator) /
+                           static_cast<long double>(time->denominator);
+    if (!std::isfinite(qn) || qn > std::numeric_limits<double>::max()) return std::nullopt;
+    const double result = static_cast<double>(qn);
+    return std::isfinite(result) ? std::optional<double>{result} : std::nullopt;
 }
 
 QJsonValue frameJson(std::uint64_t frame) {
@@ -1182,42 +1151,52 @@ void AccessController::publishCurrentMonitorSnapshot(bool force) {
         {"loop_enabled", studio->property("loopEnabled").toBool()},
     };
 
-    const auto tempoMap = project.value(QStringLiteral("tempo_map")).toArray();
-    if (tempoMap.size() == 1) {
-        const QJsonObject tempo = tempoMap.first().toObject();
-        const QJsonValue tempoAt = tempo.value(QStringLiteral("at"));
-        double firstTempoQn = tempoAt.toDouble(0.0);
-        if (tempoAt.isObject()) {
-            const QJsonObject rational = tempoAt.toObject();
-            const double denominator = rational.value(QStringLiteral("denominator")).toDouble(1.0);
-            if (denominator == 0.0) firstTempoQn = std::numeric_limits<double>::quiet_NaN();
-            else firstTempoQn = rational.value(QStringLiteral("numerator")).toDouble() / denominator;
-        }
-        const double bpm = tempo.value(QStringLiteral("bpm")).toDouble();
+    if (const auto clock = clockFromJson(project)) {
         const double loopStart = studio->property("loopStartQuarterNotes").toDouble();
         const double loopEnd = studio->property("loopEndQuarterNotes").toDouble();
-        if (std::isfinite(firstTempoQn) && firstTempoQn == 0.0 &&
-            std::isfinite(bpm) && bpm > 0.0 && std::isfinite(loopStart) &&
-            std::isfinite(loopEnd) && loopStart >= 0.0 && loopEnd > loopStart) {
-            const double framesPerBeat = sampleRate * 60.0 / bpm;
-            const double frameStart = std::round(loopStart * framesPerBeat);
-            const double frameEnd = std::round(loopEnd * framesPerBeat);
-            constexpr double maxSafeInteger = 9007199254740991.0;
-            if (std::isfinite(frameStart) && std::isfinite(frameEnd) &&
-                frameStart >= 0.0 && frameEnd > frameStart &&
-                frameEnd <= maxSafeInteger) {
-                event["frame_start"] = static_cast<std::uint64_t>(frameStart);
-                event["frame_end"] = static_cast<std::uint64_t>(frameEnd);
+        if (std::isfinite(loopStart) && std::isfinite(loopEnd) &&
+            loopStart >= 0.0 && loopEnd > loopStart) {
+            try {
+                const std::uint64_t frameStart =
+                    clock->frame_at_qn(static_cast<long double>(loopStart));
+                const std::uint64_t frameEnd =
+                    clock->frame_at_qn(static_cast<long double>(loopEnd));
+                constexpr std::uint64_t maxSafeInteger = 9007199254740991ULL;
+                if (frameEnd > frameStart && frameEnd <= maxSafeInteger) {
+                    event["frame_start"] = frameStart;
+                    event["frame_end"] = frameEnd;
+                }
+            } catch (const std::exception&) {
+                // A malformed or unrepresentable loop stays absent from the snapshot.
             }
         }
     }
     if (snapshot.contains(QStringLiteral("review_window"))) {
         const QJsonObject window = snapshot.value(QStringLiteral("review_window")).toObject();
-        event["review_window"] = {
-            {"frame_start", static_cast<std::uint64_t>(window.value(QStringLiteral("frame_start")).toDouble())},
-            {"frame_end", static_cast<std::uint64_t>(window.value(QStringLiteral("frame_end")).toDouble())},
-            {"sample_rate", static_cast<std::uint64_t>(window.value(QStringLiteral("sample_rate")).toDouble())},
+        const auto exactInteger = [](const QJsonValue& value, double minimum,
+                                     double maximum, double& result) {
+            if (!value.isDouble()) return false;
+            result = value.toDouble();
+            return std::isfinite(result) && result >= minimum && result <= maximum &&
+                   std::floor(result) == result;
         };
+        constexpr double maxSafeInteger = 9007199254740991.0;
+        double frameStart = 0.0;
+        double frameEnd = 0.0;
+        double reviewRate = 0.0;
+        if (exactInteger(window.value(QStringLiteral("frame_start")), 0.0,
+                         maxSafeInteger, frameStart) &&
+            exactInteger(window.value(QStringLiteral("frame_end")), 1.0,
+                         maxSafeInteger, frameEnd) &&
+            exactInteger(window.value(QStringLiteral("sample_rate")), 8000.0,
+                         768000.0, reviewRate) &&
+            reviewRate == sampleRate && frameEnd > frameStart) {
+            event["review_window"] = {
+                {"frame_start", static_cast<std::uint64_t>(frameStart)},
+                {"frame_end", static_cast<std::uint64_t>(frameEnd)},
+                {"sample_rate", static_cast<std::uint64_t>(reviewRate)},
+            };
+        }
     }
     if (snapshot.contains(QStringLiteral("selected_track_id"))) {
         const QString selected = studio->property("selectedTrackId").toString();

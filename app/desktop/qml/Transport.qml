@@ -5,6 +5,7 @@ import "Style.js" as S
 
 Rectangle {
     id: root
+    color: S.panel
     required property var studio
     required property var shortcutsModel
     required property bool monitoring
@@ -19,16 +20,86 @@ Rectangle {
     readonly property bool recording: (studio.midiTakes || []).some(t => ['starting','recording','stopping'].includes(t.status))
     readonly property bool audio: !!studio.capabilities?.audio
     readonly property var armed: S.byId(studio.project.tracks,studio.armedMidiTrackId)
-    readonly property real bpm: studio.project.tempo_map?.[0]?.bpm || 0
+    readonly property real bpm: Number(studio.project.tempo_map?.[0]?.bpm || 0)
+    readonly property var playheadTime: available && studio.musicTime
+        ? studio.musicTime.positionAt(studio.playheadQuarterNotes) : ({valid:false})
+    readonly property real activeBpm: playheadTime.valid ? Number(playheadTime.bpm) : 0
+    readonly property string playheadText: {
+        if (!playheadTime.valid) return '—'
+        const bar = String(playheadTime.bar).padStart(3, '0')
+        const beat = String(playheadTime.beat)
+        const subdivision = String(Math.max(0, Math.min(959, Math.floor(Number(playheadTime.fraction) * 960 + 0.5)))).padStart(3, '0')
+        return bar + '.' + beat + '.' + subdivision
+    }
+    readonly property real barPosition: {
+        if (!playheadTime.valid || !(playheadTime.barEnd > playheadTime.barStart)) return 1
+        return Number(playheadTime.bar) +
+            (Number(studio.playheadQuarterNotes) - Number(playheadTime.barStart)) /
+            (Number(playheadTime.barEnd) - Number(playheadTime.barStart))
+    }
+    readonly property string activeSignature: playheadTime.valid
+        ? Number(playheadTime.numerator) + '/' + Number(playheadTime.denominator) : '—'
+    property string tempoFeedback: ''
+    property string positionFeedback: ''
+    property var bpmEditContext: null
+    property var positionEditContext: null
     readonly property bool available: !!studio.project.id && !studio.loading
     signal fileAction(string action)
+    function editContextSnapshot() {
+        return {
+            projectId: String(studio.project.id || ''),
+            branch: String(studio.branchName || ''),
+            revision: String(studio.revisionId || ''),
+            epoch: String(studio.projectEpoch)
+        }
+    }
+    function editContextCurrent(snapshot) {
+        return !!snapshot && snapshot.projectId === String(studio.project.id || '') &&
+            snapshot.branch === String(studio.branchName || '') &&
+            snapshot.revision === String(studio.revisionId || '') &&
+            snapshot.epoch === String(studio.projectEpoch)
+    }
     function record() {
         if (!available) return
         if (recording) { studio.stopMidiTake(); return }
         fileAction('performance')
         if (audio && armed) studio.beginMidiTake()
     }
-    color: S.panel
+    function editGlobalTempo(text) {
+        if (recording || monitoring || !available) return
+        if (!editContextCurrent(bpmEditContext)) {
+            tempoFeedback = '工程版本、分支或项目已变化；已取消过期的速度输入。'
+            return
+        }
+        const value = Number(text)
+        if (!Number.isFinite(value) || value < 10 || value > 1000) {
+            tempoFeedback = '速度必须为 10–1000 BPM。'
+            return
+        }
+        tempoFeedback = ''
+        // The explicit global first point is updated transactionally; other map nodes survive.
+        studio.dispatchBatch([{op: 'tempo.set', bpm: value}], '设置全局首点速度',
+            bpmEditContext.revision, bpmEditContext.branch)
+    }
+    function seekBar(text) {
+        if (recording || monitoring || !available || !studio.musicTime) return
+        if (!editContextCurrent(positionEditContext)) {
+            positionFeedback = '工程版本、分支或项目已变化；已取消过期的小节定位。'
+            return
+        }
+        const bar = Number(text)
+        if (!Number.isFinite(bar) || bar < 1) {
+            positionFeedback = '小节位置必须是大于或等于 1 的数字。'
+            return
+        }
+        const qn = Number(studio.musicTime.quarterNotesAtBar(bar))
+        if (!Number.isFinite(qn) || qn < 0) {
+            positionFeedback = '该小节超出工程时间范围，未定位。'
+            return
+        }
+        positionFeedback = ''
+        studio.seek(qn)
+    }
     function togglePlay() {
         if (!canTogglePlay) return
         if (studio.playing) studio.pause()
@@ -149,16 +220,40 @@ Rectangle {
             onClicked: { if (root.audio) root.studio.setMetronomeEnabled(!checked); else root.fileAction('performance') }
         }
         Rectangle {
-            color: '#111519'; radius: 4; width: root.narrow ? 126 : root.compact ? 144 : 166; height: 38; border.color: S.edge
+            id: positionBox
+            color: '#111519'; radius: 4; width: root.narrow ? 136 : root.compact ? 166 : 184; height: 38; border.color: S.edge
             Entry {
-                anchors.fill: parent; value: String(root.studio.playheadQuarterNotes / 4 + 1)
+                x: 3; width: parent.width - 48; height: parent.height
+                value: String(root.barPosition)
                 objectName: 'transport.position'
-                enabled: !root.monitoring
-                display: S.bars(root.studio.playheadQuarterNotes)
-                numeric: true; pixels: root.narrow ? 14 : root.compact ? 16 : 18; tint: S.amber
-                hint: '小节 · 拍 · 分拍    双击定位到小节'
-                onCommit: text => root.studio.seek(Math.max(0, (Number(text) - 1) * 4))
+                enabled: !root.monitoring && !root.recording && root.available
+                onEditingChanged: if (editing) root.positionEditContext = root.editContextSnapshot()
+                display: root.playheadText
+                numeric: true; pixels: root.narrow ? 13 : root.compact ? 15 : 17; tint: S.amber
+                hint: root.positionFeedback || '当前小节 · 拍 · 分拍；双击输入小节位置定位'
+                onCommit: text => root.seekBar(text)
             }
+            Column {
+                x: parent.width - 45; width: 42; height: parent.height - 4; y: 2; spacing: 0
+                Ink {
+                    objectName: 'transport.activeBpm'
+                    width: parent.width; height: 19; text: root.activeBpm ? root.activeBpm.toFixed(1) : '—'
+                    color: S.mint; font.pixelSize: root.narrow ? 10 : 11; numeric: true
+                    horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter
+                }
+                Ink {
+                    width: parent.width; height: 12; text: 'BPM'; color: S.dim; font.pixelSize: 8
+                    horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter
+                }
+            }
+            ToolTip.visible: positionHover.hovered
+            ToolTip.delay: 450
+            ToolTip.text: root.playheadTime.valid
+                ? '播放头：第 ' + root.playheadTime.bar + ' 小节 · 第 ' + root.playheadTime.beat +
+                    ' 拍 · ' + Math.round(root.playheadTime.fraction * 960) + ' 分拍\n当前速度：' +
+                    root.activeBpm.toFixed(2) + ' BPM · ' + root.activeSignature
+                : '工程时间信息暂不可用'
+            HoverHandler { id: positionHover }
         }
         Rectangle {
             color: S.recess; radius: 4; width: root.width < 820 ? 60 : root.narrow ? 86 : root.compact ? 96 : 115; height: 38
@@ -166,16 +261,33 @@ Rectangle {
                 x: 3; width: parent.width - (root.width < 820 ? 6 : 37); height: parent.height
                 numeric: true; pixels: root.narrow ? 13 : 15; value: String(root.bpm); display: root.bpm ? root.bpm.toFixed(1) : '—'
                 objectName: 'transport.bpm'
-                hint: '双击设置全曲速度'
-                onCommit: text => root.studio.dispatchOperation('tempo.set', {bpm: Number(text)})
+                enabled: !root.monitoring && !root.recording && root.available
+                onEditingChanged: if (editing) root.bpmEditContext = root.editContextSnapshot()
+                hint: root.tempoFeedback || '双击设置全局首点速度（0 QN）；不会清除其他速度点'
+                onCommit: text => root.editGlobalTempo(text)
             }
             Ink { visible: root.width >= 820; x: parent.width - 34; height: parent.height; text: 'BPM'; color: S.dim; font.pixelSize: 11 }
         }
-        Ink {
-            visible: root.width >= 860
-            height: 38; width: root.narrow ? 30 : 42; text: '4/4'; horizontalAlignment: Text.AlignHCenter; numeric: true
-            font.pixelSize: 14; color: S.sub
+        Pad {
+            id: signatureButton
+            objectName: 'transport.timeSignature'
+            width: root.width < 820 ? 68 : root.narrow ? 70 : root.compact ? 74 : 78; height: 38
+            label: root.activeSignature; pixels: root.narrow ? 11 : 13
+            checked: tempoMapEditor.visible; accent: S.amber; tint: S.ink
+            enabled: root.available
+            hint: root.playheadTime.valid
+                ? '点击编辑速度 / 拍号图 · 播放头当前 ' + root.activeSignature
+                : '编辑速度 / 拍号图'
+            onClicked: if (tempoMapEditor.visible) tempoMapEditor.close(); else tempoMapEditor.open()
         }
+    }
+    TempoMapEditor {
+        id: tempoMapEditor
+        studio: root.studio
+        recording: root.recording
+        monitoring: root.monitoring
+        anchorItem: signatureButton
+        hostVisible: root.visible
     }
     Row {
         anchors.right: parent.right; anchors.rightMargin: 13; anchors.verticalCenter: parent.verticalCenter

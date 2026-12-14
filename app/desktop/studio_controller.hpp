@@ -23,6 +23,8 @@
 #include <stop_token>
 
 namespace divisi::desktop {
+class ProjectMusicTime;
+
 class AccessController;
 class ReviewController;
 
@@ -64,6 +66,7 @@ class StudioController final : public QObject {
     Q_PROPERTY(QJsonObject modulationSourceCatalog READ modulationSourceCatalog CONSTANT)
     Q_PROPERTY(QJsonArray synthModulationSourceCatalog READ synthModulationSourceCatalog CONSTANT)
     Q_PROPERTY(QObject* delivery READ delivery CONSTANT)
+    Q_PROPERTY(QObject* musicTime READ musicTime NOTIFY projectChanged)
     Q_PROPERTY(bool canUndo READ canUndo NOTIFY historyChanged)
     Q_PROPERTY(bool canRedo READ canRedo NOTIFY historyChanged)
     Q_PROPERTY(QJsonArray history READ history NOTIFY historyChanged)
@@ -145,6 +148,7 @@ public:
     [[nodiscard]] double viewportQuarterNotesPerPixel() const;
     [[nodiscard]] double viewportVerticalOffset() const;
     [[nodiscard]] QObject* review() const;
+    [[nodiscard]] QObject* musicTime() const;
     [[nodiscard]] QObject* access() const;
     [[nodiscard]] quint64 projectEpoch() const noexcept {
         return projectEpoch_.load(std::memory_order_acquire);
@@ -376,6 +380,7 @@ private:
     Worker* worker_{};
     ReviewController* review_{};
     AccessController* access_{};
+    ProjectMusicTime* musicTime_{};
     std::atomic<quint64> projectEpoch_{1};
     std::atomic_bool reviewBlind_{false};
     std::atomic_bool shuttingDown_{false};

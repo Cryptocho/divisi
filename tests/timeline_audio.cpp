@@ -35,6 +35,22 @@ int colorVertexCount(QSGGeometryNode* node, const QColor& color) {
             ++count;
     return count;
 }
+bool hasGridVertexAt(QSGGeometryNode* node, const QColor& color, double expectedX) {
+    if (!node || !node->geometry()) return false;
+    const auto* vertices = node->geometry()->vertexDataAsColoredPoint2D();
+    const int red = (color.red() * color.alpha() + 127) / 255;
+    const int green = (color.green() * color.alpha() + 127) / 255;
+    const int blue = (color.blue() * color.alpha() + 127) / 255;
+    for (int i = 0; i < node->geometry()->vertexCount(); ++i) {
+        const auto& vertex = vertices[i];
+        if (std::abs(vertex.x - expectedX) < 0.02 &&
+            vertex.r == red && vertex.g == green && vertex.b == blue &&
+            vertex.a == color.alpha())
+            return true;
+    }
+    return false;
+}
+
 
 QJsonObject timeValue(int numerator, int denominator = 1) {
     return {{QStringLiteral("numerator"), numerator}, {QStringLiteral("denominator"), denominator}};
@@ -69,6 +85,38 @@ QJsonObject audioProject(const QString& timebase = QStringLiteral("musical"),
         {QStringLiteral("patterns"), QJsonArray{}}, {QStringLiteral("tempo_map"), tempo},
         {QStringLiteral("time_signature_map"), QJsonArray{QJsonObject{{QStringLiteral("at"), timeValue(0)},
             {QStringLiteral("numerator"), 4}, {QStringLiteral("denominator"), 4}}}}};
+}
+QJsonObject nonuniformAbsoluteProject() {
+    QJsonObject project = audioProject(QStringLiteral("absolute"), true);
+    project.insert(QStringLiteral("sample_rate"), 44'100);
+    project.insert(QStringLiteral("tempo_map"), QJsonArray{
+        QJsonObject{{QStringLiteral("at"), timeValue(0)}, {QStringLiteral("bpm"), 120.0}},
+        QJsonObject{{QStringLiteral("at"), timeValue(4)}, {QStringLiteral("bpm"), 90.0}},
+        QJsonObject{{QStringLiteral("at"), timeValue(7)}, {QStringLiteral("bpm"), 150.0}}});
+    project.insert(QStringLiteral("time_signature_map"), QJsonArray{
+        QJsonObject{{QStringLiteral("at"), timeValue(0)},
+            {QStringLiteral("numerator"), 4}, {QStringLiteral("denominator"), 4}},
+        QJsonObject{{QStringLiteral("at"), timeValue(4)},
+            {QStringLiteral("numerator"), 3}, {QStringLiteral("denominator"), 4}},
+        QJsonObject{{QStringLiteral("at"), timeValue(7)},
+            {QStringLiteral("numerator"), 7}, {QStringLiteral("denominator"), 8}}});
+    QJsonObject clip = project.value(QStringLiteral("clips")).toArray().first().toObject();
+    // Deliberately stale musical fields prove the absolute frame anchor wins.
+    clip.insert(QStringLiteral("start"), timeValue(20));
+    clip.insert(QStringLiteral("length"), timeValue(2));
+    clip.insert(QStringLiteral("source_start_frame"), 500);
+    clip.insert(QStringLiteral("source_end_frame"), 108'545);
+    clip.insert(QStringLiteral("absolute_frame_anchor"), 77'175); // QN 3.5 at 44.1 kHz.
+    clip.insert(QStringLiteral("absolute_duration_frames"), 108'045); // QN 7.5.
+    project.insert(QStringLiteral("clips"), QJsonArray{clip});
+    return project;
+}
+
+double qnField(const QJsonObject& object, const QString& field) {
+    const QJsonObject time = object.value(field).toObject();
+    const double denominator = time.value(QStringLiteral("denominator")).toDouble();
+    return denominator > 0.0
+        ? time.value(QStringLiteral("numerator")).toDouble() / denominator : 0.0;
 }
 
 class ArrangementProbe final : public ArrangementCanvas {
@@ -169,6 +217,59 @@ void testAbsoluteLeftTrimUpdatesProjectAndSourceFrames() {
     check(fields.value(QStringLiteral("absolute_duration_frames")).toDouble() == 72'000.0,
           "absolute trim did not preserve the absolute right edge");
 }
+void testNonuniformAbsolutePositionAndTrimAt44100() {
+    ArrangementProbe canvas;
+    setup(canvas, nonuniformAbsoluteProject());
+    QString operation;
+    QJsonObject arguments;
+    QObject::connect(&canvas, &TimelineCanvas::editRequested, &canvas,
+        [&](const QString& op, const QJsonObject& args) { operation = op; arguments = args; });
+
+    // At 44.1 kHz, absolute frame 77,175 maps to QN 3.5. A stale JSON start
+    // would put this clip outside the viewport and miss the trim hit target.
+    check(canvas.press({176.0, 50.0}), "44.1 kHz absolute clip was not positioned from its frame anchor");
+    check(canvas.move({200.0, 50.0}), "44.1 kHz nonuniform absolute trim preview did not move");
+    check(canvas.release({200.0, 50.0}), "44.1 kHz nonuniform absolute trim did not finish");
+    const auto fields = lastFields(arguments);
+    check(operation == QStringLiteral("clip.update"), "nonuniform absolute trim did not issue clip.update");
+    check(qnField(fields, QStringLiteral("start")) == 4.0 &&
+          qnField(fields, QStringLiteral("length")) == 3.5,
+          "absolute trim did not retain the canonical right endpoint at QN 7.5");
+    check(fields.value(QStringLiteral("absolute_frame_anchor")).toDouble() == 88'200.0,
+          "44.1 kHz trim did not map QN 4 to the absolute frame anchor");
+    check(fields.value(QStringLiteral("absolute_duration_frames")).toDouble() == 97'020.0,
+          "44.1 kHz trim did not preserve the original absolute end frame");
+    check(fields.value(QStringLiteral("source_start_frame")).toDouble() == 11'525.0,
+          "44.1 kHz absolute trim did not rescale the frame-anchored source offset");
+    check(fields.value(QStringLiteral("source_end_frame")).toDouble() == 108'545.0,
+          "44.1 kHz absolute trim changed the half-open source end");
+}
+
+void testNonuniformAbsoluteSplitIsTimeAnchoredAt44100() {
+    ArrangementProbe canvas;
+    setup(canvas, nonuniformAbsoluteProject());
+    canvas.setSelectedIds({QStringLiteral("clip-a")});
+    canvas.setPlayheadQuarterNotes(4.25);
+    QJsonArray operations;
+    QObject::connect(&canvas, &TimelineCanvas::editBatchRequested, &canvas,
+        [&](const QJsonArray& ops, const QString&) { operations = ops; });
+    check(canvas.splitSelectedAudioAtPlayhead(), "44.1 kHz absolute split at QN 4.25 was rejected");
+    check(operations.size() == 2, "44.1 kHz absolute split must stay one two-operation batch");
+    const auto leftFields = operations[0].toObject().value(QStringLiteral("fields")).toObject();
+    const auto right = operations[1].toObject().value(QStringLiteral("clip")).toObject();
+    check(leftFields.value(QStringLiteral("source_end_frame")).toDouble() == 18'875.0 &&
+          right.value(QStringLiteral("source_start_frame")).toDouble() == 18'875.0,
+          "absolute split did not use the canonical 44.1 kHz frame at QN 4.25");
+    check(leftFields.value(QStringLiteral("absolute_duration_frames")).toDouble() == 18'375.0,
+          "absolute split left half was not anchored to the frame-time endpoint");
+    check(right.value(QStringLiteral("absolute_frame_anchor")).toDouble() == 95'550.0 &&
+          right.value(QStringLiteral("absolute_duration_frames")).toDouble() == 89'670.0,
+          "absolute split right half did not preserve its exact project-frame window");
+    check(qnField(right, QStringLiteral("start")) == 4.25 &&
+          qnField(right, QStringLiteral("length")) == 3.25,
+          "absolute split did not publish the matching musical frame-window projection");
+}
+
 
 void testSplitIsOneBatchWithAdjacentHalfOpenSourceRanges() {
     ArrangementProbe canvas;
@@ -673,6 +774,9 @@ void testArrangementRulerLabelsHaveReadableLightInkAtDenseZoom() {
     window.setColor(QColor("#181b20"));
     window.resize(420, 72);
     const QJsonObject project{
+        {QStringLiteral("sample_rate"), 48'000},
+        {QStringLiteral("tempo_map"), QJsonArray{QJsonObject{
+            {QStringLiteral("at"), timeValue(0)}, {QStringLiteral("bpm"), 120.0}}}},
         {QStringLiteral("tracks"), QJsonArray{}},
         {QStringLiteral("patterns"), QJsonArray{}},
         {QStringLiteral("clips"), QJsonArray{}},
@@ -704,6 +808,71 @@ void testArrangementRulerLabelsHaveReadableLightInkAtDenseZoom() {
     check(readablePixels > 20,
           "far-zoom high-digit bar labels are missing or lack high-contrast light ink");
 }
+void testNonuniformRulerMarkersShortBarsAndSevenEighthBeats() {
+    QJsonObject project = nonuniformAbsoluteProject();
+    project.insert(QStringLiteral("time_signature_map"), QJsonArray{
+        QJsonObject{{QStringLiteral("at"), timeValue(0)},
+            {QStringLiteral("numerator"), 4}, {QStringLiteral("denominator"), 4}},
+        QJsonObject{{QStringLiteral("at"), timeValue(5)},
+            {QStringLiteral("numerator"), 3}, {QStringLiteral("denominator"), 4}},
+        QJsonObject{{QStringLiteral("at"), timeValue(7)},
+            {QStringLiteral("numerator"), 7}, {QStringLiteral("denominator"), 8}}});
+    ArrangementProbe canvas;
+    setup(canvas, project);
+    QSGNode* root = canvas.renderOnce();
+    auto* grid = static_cast<QSGGeometryNode*>(root->childAtIndex(0));
+    const QColor tempoMarker(0xe2, 0xa2, 0x62, 190);
+    const QColor meterMarker(0x78, 0xb9, 0xc8, 200);
+    const QColor beatLine(0x58, 0x60, 0x6b, 90);
+    check(hasGridVertexAt(grid, tempoMarker, 200.5) &&
+          hasGridVertexAt(grid, meterMarker, 250.5) &&
+          hasGridVertexAt(grid, meterMarker, 350.5),
+          "nonuniform tempo/meter boundaries or shortened bar start were not drawn at canonical QN positions");
+    check(hasGridVertexAt(grid, beatLine, 375.5),
+          "7/8 beat grid did not place the second eighth-note beat at QN 7.5");
+    delete root;
+
+    ArrangementProbe legacy;
+    setup(legacy, audioProject(QStringLiteral("musical"), false));
+    root = legacy.renderOnce();
+    grid = static_cast<QSGGeometryNode*>(root->childAtIndex(0));
+    check(!hasGridVertexAt(grid, tempoMarker, 200.5) &&
+          !hasGridVertexAt(grid, meterMarker, 200.5),
+          "legacy single-tempo 4/4 ruler gained unnecessary map markers");
+    delete root;
+
+    QQuickWindow window;
+    window.setColor(QColor("#181b20"));
+    window.resize(560, 76);
+    ArrangementProbe labels(window.contentItem());
+    labels.setWidth(560);
+    labels.setHeight(76);
+    labels.setHeaderHeight(32.0);
+    labels.setPixelsPerQuarter(50.0);
+    labels.setVisibleStartQuarterNotes(3.0);
+    labels.setProject(project);
+    window.show();
+    QGuiApplication::processEvents();
+    const QImage image = window.grabWindow();
+    check(!image.isNull(), "nonuniform timing ruler did not render a QQuickWindow frame");
+    const double ratio = window.effectiveDevicePixelRatio();
+    const int markerLeft = static_cast<int>(std::floor((200.0 + 5.0) * ratio));
+    const int markerRight = static_cast<int>(std::ceil((320.0) * ratio));
+    const int rulerBottom = std::min(image.height(), static_cast<int>(std::ceil(15.0 * ratio)));
+    int markerInkPixels = 0;
+    for (int y = 0; y < rulerBottom; ++y) {
+        for (int x = markerLeft; x < std::min(markerRight, image.width()); ++x) {
+            const QColor pixel = image.pixelColor(x, y);
+            if (pixel.green() > 110 && pixel.blue() > 100 &&
+                pixel.green() > pixel.red() + 25 && pixel.blue() > pixel.red() + 15)
+                ++markerInkPixels;
+        }
+    }
+    window.hide();
+    check(markerInkPixels > 5,
+          "multi-segment ruler did not label the 150 BPM / 7/8 marker in its timing context");
+}
+
 
 void testQsgPathBatchesOneHundredThousandNotes() {
     QJsonArray notes;
@@ -742,6 +911,8 @@ int main(int argc, char** argv) {
         testMusicalLeftTrimUsesAssetRateAndTempoMap();
         testMusicalRightTrimUsesSourceRate();
         testAbsoluteLeftTrimUpdatesProjectAndSourceFrames();
+        testNonuniformAbsolutePositionAndTrimAt44100();
+        testNonuniformAbsoluteSplitIsTimeAnchoredAt44100();
         testSplitIsOneBatchWithAdjacentHalfOpenSourceRanges();
         testAudioDoubleClickUsesAudioScopeAndEmptyProjectClearsSelection();
         testVelocityHitTestingUsesStemAndDisambiguatesChords();
@@ -749,6 +920,7 @@ int main(int argc, char** argv) {
         testGhostNotesAreOptionalDimAndReadOnly();
         testStagedMergeMarksRenderAndClearWithoutAffectingCommittedNotes();
         testArrangementRulerLabelsHaveReadableLightInkAtDenseZoom();
+        testNonuniformRulerMarkersShortBarsAndSevenEighthBeats();
         testQsgPathBatchesOneHundredThousandNotes();
     } catch (const std::exception& error) {
         std::cerr << "timeline_audio: " << error.what() << '\n';

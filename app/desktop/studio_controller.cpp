@@ -1,4 +1,5 @@
 #include "studio_controller.hpp"
+#include "timeline/project_clock.hpp"
 #include "delivery_controller.hpp"
 #include "access_controller.hpp"
 #include "review_controller.hpp"
@@ -263,6 +264,33 @@ double quarterNotes(const QJsonValue& value) {
     if (denominator == 0.0) return 0.0;
     return time.value(QStringLiteral("numerator")).toDouble() / denominator;
 }
+
+std::optional<divisi::MusicalTime> musicalTimeValue(const QJsonValue& value) {
+    try {
+        if (value.isObject()) {
+            const QJsonObject object = value.toObject();
+            bool numeratorOk = false;
+            bool denominatorOk = false;
+            const qlonglong numerator = object.value(QStringLiteral("numerator"))
+                                            .toVariant().toLongLong(&numeratorOk);
+            const qlonglong denominator = object.value(QStringLiteral("denominator"))
+                                              .toVariant().toLongLong(&denominatorOk);
+            if (!numeratorOk || !denominatorOk || denominator <= 0) return std::nullopt;
+            return divisi::MusicalTime{numerator, denominator};
+        }
+        if (!value.isDouble()) return std::nullopt;
+        const double qn = value.toDouble();
+        if (!std::isfinite(qn)) return std::nullopt;
+        constexpr std::int64_t denominator = 1'000'000'000;
+        const long double scaled = static_cast<long double>(qn) * denominator;
+        if (scaled < static_cast<long double>(std::numeric_limits<std::int64_t>::min()) ||
+            scaled > static_cast<long double>(std::numeric_limits<std::int64_t>::max()))
+            return std::nullopt;
+        return divisi::MusicalTime{static_cast<std::int64_t>(std::llround(scaled)), denominator};
+    } catch (...) {
+        return std::nullopt;
+    }
+}
 Json rationalTime(double qn) {
     if (!std::isfinite(qn)) throw std::invalid_argument("musical position must be finite");
     constexpr std::int64_t denominator = 9600;
@@ -273,6 +301,23 @@ Json rationalTime(double qn) {
     const auto numerator = static_cast<std::int64_t>(std::llround(scaled));
     const auto divisor = std::gcd(numerator < 0 ? -numerator : numerator, denominator);
     return Json{{"numerator", numerator / divisor}, {"denominator", denominator / divisor}};
+}
+
+std::optional<divisi::MusicalTime> musicalTimeFromQuarterNotes(double qn) {
+    if (!std::isfinite(qn)) return std::nullopt;
+    constexpr std::int64_t denominator = 9600;
+    const long double scaled = static_cast<long double>(qn) * denominator;
+    if (scaled < static_cast<long double>(std::numeric_limits<std::int64_t>::min()) ||
+        scaled > static_cast<long double>(std::numeric_limits<std::int64_t>::max())) return std::nullopt;
+    return divisi::MusicalTime{static_cast<std::int64_t>(std::llround(scaled)), denominator};
+}
+
+std::optional<std::uint64_t> unsignedJsonValue(const QJsonValue& value) {
+    if (!value.isDouble()) return std::nullopt;
+    const double number = value.toDouble();
+    if (!std::isfinite(number) || number < 0.0 || std::trunc(number) != number ||
+        static_cast<long double>(number) >= std::ldexp(1.0L, 64)) return std::nullopt;
+    return static_cast<std::uint64_t>(number);
 }
 
 void normalizeTime(Json& object, const char* key, const char* quarterNotesKey) {
@@ -321,98 +366,86 @@ void normalizeOperationFields(Json& op) {
     }
 }
 
-struct TempoSegment {
-    double at{};
-    double bpm{120.0};
+struct ScheduledAutomationPoint {
+    std::uint64_t frame{};
+    double value{};
 };
 
-std::vector<TempoSegment> tempoSegments(const QJsonObject& project) {
-    std::vector<TempoSegment> segments;
-    const QJsonArray tempoMap = project.value(QStringLiteral("tempo_map")).toArray();
-    segments.reserve(static_cast<std::size_t>(tempoMap.size()));
-    for (const auto& value : tempoMap) {
-        const QJsonObject point = value.toObject();
-        const double bpm = point.value(QStringLiteral("bpm")).toDouble(120.0);
-        if (bpm > 0.0 && std::isfinite(bpm))
-            segments.push_back({quarterNotes(point.value(QStringLiteral("at"))), bpm});
-    }
-    std::sort(segments.begin(), segments.end(), [](const auto& a, const auto& b) { return a.at < b.at; });
-    if (segments.empty() || segments.front().at > 0.0) segments.insert(segments.begin(), {0.0, 120.0});
-    return segments;
+struct ScheduledAutomationLane {
+    QString interpolation;
+    std::vector<ScheduledAutomationPoint> points;
+};
+
+using ScheduledAutomation = std::map<QString, ScheduledAutomationLane>;
+
+QString automationAddress(const QString& deviceId, const QString& key) {
+    return deviceId + QChar(0x1f) + key;
 }
 
-std::uint64_t qnToFrame(double qn, const QJsonObject& project) {
-    if (!std::isfinite(qn) || qn <= 0.0) return 0;
-    const auto segments = tempoSegments(project);
-    double frameCount = 0.0;
-    double cursor = 0.0;
-    double bpm = segments.front().bpm;
-    for (const auto& segment : segments) {
-        if (segment.at <= 0.0) { bpm = segment.bpm; continue; }
-        if (segment.at >= qn) break;
-        frameCount += (segment.at - cursor) * 60.0 * project.value(QStringLiteral("sample_rate")).toDouble(48000.0) / bpm;
-        cursor = segment.at;
-        bpm = segment.bpm;
-    }
-    frameCount += (qn - cursor) * 60.0 * project.value(QStringLiteral("sample_rate")).toDouble(48000.0) / bpm;
-    if (!std::isfinite(frameCount) || frameCount <= 0.0) return 0;
-    return static_cast<std::uint64_t>(std::llround(frameCount));
-}
-
-double frameToQn(std::uint64_t frames, const QJsonObject& project,
-                 double actualSampleRate = 0.0) {
-    const double sampleRate = actualSampleRate > 0.0
-        ? actualSampleRate
-        : project.value(QStringLiteral("sample_rate")).toDouble(48'000.0);
-    double remaining = static_cast<double>(frames);
-    double qn = 0.0;
-    const auto segments = tempoSegments(project);
-    for (std::size_t i = 0; i < segments.size(); ++i) {
-        const double segmentStart = std::max(0.0, segments[i].at);
-        const double next = (i + 1 < segments.size()) ? segments[i + 1].at : std::numeric_limits<double>::infinity();
-        if (next <= segmentStart) continue;
-        const double rate = 60.0 * sampleRate / segments[i].bpm;
-        const double span = std::isfinite(next) ? (next - segmentStart) * rate : std::numeric_limits<double>::infinity();
-        if (remaining <= span) return segmentStart + remaining / rate;
-        remaining -= span;
-        qn = next;
-    }
-    return qn;
-}
-
-std::optional<double> automationAt(const QJsonObject& project,
-                                   const QString& deviceId,
-                                   const QString& key,
-                                   double qn) {
+ScheduledAutomation compileAutomation(const QJsonObject& project,
+                                      const divisi::TimelineClock& clock) {
+    ScheduledAutomation result;
     const QJsonArray lanes = project.value(QStringLiteral("automation")).toArray();
-    for (const auto& laneValue : lanes) {
+    for (const QJsonValue& laneValue : lanes) {
+        if (!laneValue.isObject()) continue;
         const QJsonObject lane = laneValue.toObject();
         const QJsonObject target = lane.value(QStringLiteral("target")).toObject();
-        if (target.value(QStringLiteral("device_id")).toString() != deviceId ||
-            target.value(QStringLiteral("key")).toString() != key) continue;
+        const QString deviceId = target.value(QStringLiteral("device_id")).toString();
+        const QString key = target.value(QStringLiteral("key")).toString();
         const QJsonArray points = lane.value(QStringLiteral("points")).toArray();
-        if (points.isEmpty()) continue;
-        const auto first = points.first().toObject();
-        const double firstAt = quarterNotes(first.value(QStringLiteral("at")));
-        if (qn <= firstAt) {
-            if (qn == firstAt) return first.value(QStringLiteral("value")).toDouble();
-            continue;
+        if (deviceId.isEmpty() || key.isEmpty() || points.isEmpty()) continue;
+        ScheduledAutomationLane schedule;
+        schedule.interpolation = lane.value(QStringLiteral("interpolation")).toString();
+        schedule.points.reserve(static_cast<std::size_t>(points.size()));
+        bool valid = true;
+        for (const QJsonValue& pointValue : points) {
+            if (!pointValue.isObject()) { valid = false; break; }
+            const QJsonObject point = pointValue.toObject();
+            const auto at = musicalTimeValue(point.value(QStringLiteral("at")));
+            const QJsonValue value = point.value(QStringLiteral("value"));
+            if (!at || !value.isDouble() || !std::isfinite(value.toDouble())) {
+                valid = false;
+                break;
+            }
+            try {
+                schedule.points.push_back({clock.frame_at(*at), value.toDouble()});
+            } catch (...) {
+                valid = false;
+                break;
+            }
         }
-        for (qsizetype i = 1; i < points.size(); ++i) {
-            const auto left = points.at(i - 1).toObject();
-            const auto right = points.at(i).toObject();
-            const double leftAt = quarterNotes(left.value(QStringLiteral("at")));
-            const double rightAt = quarterNotes(right.value(QStringLiteral("at")));
-            if (qn > rightAt) continue;
-            const double leftValue = left.value(QStringLiteral("value")).toDouble();
-            const double rightValue = right.value(QStringLiteral("value")).toDouble();
-            if (lane.value(QStringLiteral("interpolation")).toString() == QStringLiteral("step") || rightAt <= leftAt)
-                return leftValue;
-            const double alpha = (qn - leftAt) / (rightAt - leftAt);
-            return leftValue + (rightValue - leftValue) * alpha;
-        }
+        if (!valid || schedule.points.empty()) continue;
+        std::stable_sort(schedule.points.begin(), schedule.points.end(),
+            [](const auto& left, const auto& right) { return left.frame < right.frame; });
+        result.emplace(automationAddress(deviceId, key), std::move(schedule));
     }
-    return std::nullopt;
+    return result;
+}
+
+std::optional<double> automationAt(const ScheduledAutomation& automation,
+                                   const QString& deviceId,
+                                   const QString& key,
+                                   std::uint64_t frame) {
+    const auto lane = automation.find(automationAddress(deviceId, key));
+    if (lane == automation.end() || lane->second.points.empty()) return std::nullopt;
+    const auto& points = lane->second.points;
+    const auto upper = std::upper_bound(points.begin(), points.end(), frame,
+        [](std::uint64_t at, const ScheduledAutomationPoint& point) { return at < point.frame; });
+    if (upper == points.begin() || upper == points.end()) {
+        if (upper == points.begin()) return std::nullopt;
+        const auto& last = points.back();
+        return frame == last.frame ? std::optional<double>(last.value) : std::nullopt;
+    }
+    const auto& left = *(upper - 1);
+    const auto& right = *upper;
+    if ((lane->second.interpolation != QStringLiteral("linear") &&
+         lane->second.interpolation != QStringLiteral("cubic")) || right.frame == left.frame)
+        return left.value;
+    double fraction = static_cast<double>(frame - left.frame) /
+                      static_cast<double>(right.frame - left.frame);
+    if (lane->second.interpolation == QStringLiteral("cubic"))
+        fraction = fraction * fraction * (3.0 - 2.0 * fraction);
+    return left.value + (right.value - left.value) * fraction;
 }
 
 QJsonArray modulationSources(const QJsonObject& project,
@@ -826,6 +859,14 @@ struct StudioController::Worker {
     QString cachedBranch;
     QString cachedRevision;
     bool cachedCanUndo{};
+    QJsonArray cachedClockTempoMap;
+    QJsonArray cachedClockMeterMap;
+    QJsonArray cachedAutomationSource;
+    std::uint32_t cachedClockRate{};
+    QJsonValue cachedClockProjectRate;
+    bool clockCacheInitialized{};
+    std::optional<divisi::TimelineClock> cachedClock;
+    ScheduledAutomation scheduledAutomation;
     bool cachedCanRedo{};
     QString editScope{QStringLiteral("shared")};
     QString gestureKind;
@@ -1166,6 +1207,29 @@ struct StudioController::Worker {
             throw std::runtime_error("Session 返回的工程快照不是有效 JSON 对象");
         return document.object();
     }
+
+    const divisi::TimelineClock* clockForProject(const QJsonObject& project,
+                                                  std::uint32_t rate) {
+        const QJsonArray tempo = project.value(QStringLiteral("tempo_map")).toArray();
+        const QJsonArray meter = project.value(QStringLiteral("time_signature_map")).toArray();
+        const QJsonArray automation = project.value(QStringLiteral("automation")).toArray();
+        const QJsonValue projectRate = project.value(QStringLiteral("sample_rate"));
+        if (!clockCacheInitialized || cachedClockTempoMap != tempo ||
+            cachedClockMeterMap != meter || cachedAutomationSource != automation ||
+            cachedClockProjectRate != projectRate || cachedClockRate != rate) {
+            cachedClockTempoMap = tempo;
+            cachedClockMeterMap = meter;
+            cachedAutomationSource = automation;
+            cachedClockProjectRate = projectRate;
+            cachedClockRate = rate;
+            clockCacheInitialized = true;
+            cachedClock = clockFromJson(project, rate);
+            scheduledAutomation = cachedClock ? compileAutomation(project, *cachedClock)
+                                              : ScheduledAutomation{};
+        }
+        return cachedClock ? &*cachedClock : nullptr;
+    }
+
 
     void submitReviewJob(const QString& method, const QString& requestId,
                          std::uint64_t epoch, const QJsonObject& input) {
@@ -2710,11 +2774,21 @@ struct StudioController::Worker {
             const QJsonObject clip = value.toObject();
             if (clip.value(QStringLiteral("track_id")).toString() == trackId) clips.push_back(clip);
         }
-        std::sort(clips.begin(), clips.end(), [](const QJsonObject& a, const QJsonObject& b) {
-            const double aStart = quarterNotes(a.value(QStringLiteral("start")));
-            const double bStart = quarterNotes(b.value(QStringLiteral("start")));
+        const auto projectClock = clockFromJson(project);
+        const auto clipStart = [&projectClock](const QJsonObject& clip) {
+            if (clip.value(QStringLiteral("timebase")).toString() != QStringLiteral("absolute"))
+                return quarterNotes(clip.value(QStringLiteral("start")));
+            const auto anchor = unsignedJsonValue(clip.value(QStringLiteral("absolute_frame_anchor")));
+            if (!anchor || !projectClock) return std::numeric_limits<double>::infinity();
+            const auto time = projectClock->time_at_frame(*anchor);
+            return time ? time->quarterNotes() : std::numeric_limits<double>::infinity();
+        };
+        std::sort(clips.begin(), clips.end(), [&clipStart](const QJsonObject& a, const QJsonObject& b) {
+            const double aStart = clipStart(a);
+            const double bStart = clipStart(b);
             if (aStart != bStart) return aStart < bStart;
-            return a.value(QStringLiteral("id")).toString() < b.value(QStringLiteral("id")).toString();
+            return a.value(QStringLiteral("id")).toString() <
+                   b.value(QStringLiteral("id")).toString();
         });
         if (!clips.isEmpty()) clipId = clips.front().value(QStringLiteral("id")).toString();
         return {trackId, clipId};
@@ -3220,37 +3294,37 @@ struct StudioController::Worker {
                 demoTransportPending = false;
             } else if (demoTransportPending && !graph.compiling &&
                        graph.activeRevision == service.headRevision) {
-                const auto startFrame = qnToFrame(64.0, state.project);
-                const auto endFrame = qnToFrame(96.0, state.project);
                 const auto transport = live->transport();
-                const bool loopMatches = transport.loop &&
-                    transport.loop->startFrame == startFrame && transport.loop->endFrame == endFrame;
-                if (!loopMatches || !demoTransportRequestSent) {
-                    const bool loopAccepted = live->set_loop(divisi::LoopRegion{
-                        startFrame, endFrame, divisi::LoopMode::restartFromPreRoll});
-                    const bool seekAccepted = live->seek(startFrame);
-                    demoTransportRequestSent = loopAccepted && seekAccepted;
-                    demoSeekReissued = seekAccepted;
-                } else if (transport.timelineFrame == startFrame) {
+                const auto* clock = clockForProject(state.project, transport.sampleRate);
+                if (!clock) {
                     demoTransportPending = false;
-                    demoSeekReissued = false;
-                } else if (!demoSeekReissued) {
-                    demoSeekReissued = live->seek(startFrame);
+                } else {
+                    const auto startFrame = clock->frame_at_qn(64.0L);
+                    const auto endFrame = clock->frame_at_qn(96.0L);
+                    const bool loopMatches = transport.loop &&
+                        transport.loop->startFrame == startFrame && transport.loop->endFrame == endFrame;
+                    if (!loopMatches || !demoTransportRequestSent) {
+                        const bool loopAccepted = live->set_musical_loop(
+                            divisi::MusicalTime{64, 1}, divisi::MusicalTime{96, 1},
+                            divisi::LoopMode::restartFromPreRoll);
+                        const bool seekAccepted = live->seek(startFrame);
+                        demoTransportRequestSent = loopAccepted && seekAccepted;
+                        demoSeekReissued = seekAccepted;
+                    } else if (transport.timelineFrame == startFrame) {
+                        demoTransportPending = false;
+                        demoSeekReissued = false;
+                    } else if (!demoSeekReissued) {
+                        demoSeekReissued = live->seek(startFrame);
+                    }
                 }
             }
             if (audioStreaming) {
             const auto transport = live->transport();
             state.playing = transport.state == divisi::LiveTransportSnapshot::State::playing;
-            const double playbackSampleRate = static_cast<double>(transport.sampleRate);
-            state.playheadQuarterNotes = frameToQn(
-                transport.timelineFrame, state.project, playbackSampleRate);
+            const auto* playbackClock = clockForProject(state.project, transport.sampleRate);
+            state.playheadQuarterNotes = playbackClock
+                ? static_cast<double>(playbackClock->at_frame(transport.timelineFrame).qn) : 0.0;
             state.loopEnabled = transport.loop.has_value();
-            if (transport.loop) {
-                loopSelectionStartQuarterNotes = frameToQn(
-                    transport.loop->startFrame, state.project, playbackSampleRate);
-                loopSelectionEndQuarterNotes = frameToQn(
-                    transport.loop->endFrame, state.project, playbackSampleRate);
-            }
             state.loopStartQuarterNotes = loopSelectionStartQuarterNotes;
             state.loopEndQuarterNotes = loopSelectionEndQuarterNotes;
             if (audioStreaming) {
@@ -3292,7 +3366,6 @@ struct StudioController::Worker {
                 const QJsonObject storedParameters = device.value(QStringLiteral("parameters")).toObject();
                 for (const QString& key : storedParameters.keys()) addKey(key);
             }
-            const double currentQn = state.playheadQuarterNotes;
             QJsonObject readouts;
             for (const auto& parameter : live->parameter_snapshots()) {
                 if (parameter.target.branch != service.activeBranch) continue;
@@ -3301,7 +3374,8 @@ struct StudioController::Worker {
                 if (!currentParameterAddresses.contains(deviceId + addressSeparator + key)) continue;
                 const QString address = qString(divisi::formatParameterAddress(parameter.target.address));
                 QJsonValue automationValue(QJsonValue::Null);
-                if (const auto value = automationAt(state.project, deviceId, key, currentQn))
+                if (const auto value = automationAt(
+                        scheduledAutomation, deviceId, key, transport.timelineFrame))
                     automationValue = *value;
                 readouts.insert(address, QJsonObject{
                     {QStringLiteral("automation"), automationValue},
@@ -3701,23 +3775,16 @@ struct StudioController::Worker {
     }
 
     double safeFirstLoopEndQuarterNotes(const QJsonObject& project) const {
-        // Project currently stores no transport-loop field; use a safe four-bar span.
-        double quarterNotesPerBar = 4.0;
-        const QJsonArray meters = project.value(QStringLiteral("time_signature_map")).toArray();
-        for (const auto& value : meters) {
-            const QJsonObject meter = value.toObject();
-            if (quarterNotes(meter.value(QStringLiteral("at"))) > 0.0) continue;
-            const double numerator = meter.value(QStringLiteral("numerator")).toDouble(4.0);
-            const double denominator = meter.value(QStringLiteral("denominator")).toDouble(4.0);
-            if (std::isfinite(numerator) && std::isfinite(denominator) &&
-                numerator > 0.0 && denominator > 0.0) {
-                quarterNotesPerBar = numerator * 4.0 / denominator;
+        // Four actual bars can span several meter segments.
+        const auto clock = clockFromJson(project);
+        if (clock) {
+            try {
+                const long double end = clock->qn_at_bar(5.0L);
+                if (std::isfinite(end) && end > 0.0L) return static_cast<double>(end);
+            } catch (...) {
             }
-            break;
         }
-        const double endQuarterNotes = quarterNotesPerBar * 4.0;
-        return std::isfinite(endQuarterNotes) && endQuarterNotes > 0.0
-            ? endQuarterNotes : 16.0;
+        return 16.0;
     }
 
     QString resetTransportForProject(const QJsonObject& project) {
@@ -5402,7 +5469,17 @@ struct StudioController::Worker {
         if (parameterGestureActive && parameterGestureAutomationWriting)
             finishParameterGesture(false);
         const auto project = currentProject();
-        const bool ok = live->seek(qnToFrame(qn, project));
+        const auto transport = live->transport();
+        const auto clock = clockFromJson(project, transport.sampleRate);
+        if (!clock) { fail(QStringLiteral("工程音乐时钟无效，未执行定位")); return; }
+        std::uint64_t frame = 0;
+        try {
+            frame = clock->frame_at_qn(static_cast<long double>(qn));
+        } catch (...) {
+            fail(QStringLiteral("播放位置超出实时引擎范围"));
+            return;
+        }
+        const bool ok = live->seek(frame);
         if (!ok) { fail(QStringLiteral("实时引擎未接受定位请求")); return; }
         succeed(QStringLiteral("正在定位"));
     }
@@ -5417,9 +5494,15 @@ struct StudioController::Worker {
         }
         if (parameterGestureActive && parameterGestureAutomationWriting)
             finishParameterGesture(false);
-        if (validRange) {
-            loopSelectionStartQuarterNotes = startQn;
-            loopSelectionEndQuarterNotes = endQn;
+        const auto startTime = musicalTimeFromQuarterNotes(startQn);
+        const auto endTime = musicalTimeFromQuarterNotes(endQn);
+        if (enabled && (!startTime || !endTime || *endTime <= *startTime)) {
+            fail(QStringLiteral("循环范围无法精确表示"));
+            return;
+        }
+        if (validRange && startTime && endTime) {
+            loopSelectionStartQuarterNotes = startTime->quarterNotes();
+            loopSelectionEndQuarterNotes = endTime->quarterNotes();
         }
         if (!live || !audioAvailable) {
             if (!enabled) {
@@ -5429,11 +5512,9 @@ struct StudioController::Worker {
             fail(QStringLiteral("音频设备不可用；循环范围已保留但未启用"));
             return;
         }
-        const QJsonObject project = currentProject();
         const bool ok = enabled
-            ? live->set_loop(divisi::LoopRegion{qnToFrame(startQn, project),
-                                               qnToFrame(endQn, project),
-                                               divisi::LoopMode::restartFromPreRoll})
+            ? live->set_musical_loop(*startTime, *endTime,
+                                     divisi::LoopMode::restartFromPreRoll)
             : live->clear_loop();
         if (!ok) { fail(QStringLiteral("实时引擎未接受循环设置")); return; }
         succeed(enabled ? QStringLiteral("循环已启用")
@@ -6233,8 +6314,31 @@ struct StudioController::Worker {
                 if (found == clips.end()) continue;
                 const QJsonObject source = found->toObject();
                 const QString newId = generatedId(QStringLiteral("clip"));
-                const double startQn = quarterNotes(source.value(QStringLiteral("start"))) +
-                                       quarterNotes(source.value(QStringLiteral("length")));
+                const bool absolute =
+                    source.value(QStringLiteral("timebase")).toString() == QStringLiteral("absolute");
+                double startQn = 0.0;
+                std::optional<std::uint64_t> absoluteEndFrame;
+                std::optional<divisi::MusicalTime> absoluteEndTime;
+                if (absolute) {
+                    const auto anchor = unsignedJsonValue(source.value(QStringLiteral("absolute_frame_anchor")));
+                    const auto duration = unsignedJsonValue(source.value(QStringLiteral("absolute_duration_frames")));
+                    const auto clock = clockFromJson(project);
+                    if (!anchor || !duration || *duration == 0 ||
+                        *duration > std::numeric_limits<std::uint64_t>::max() - *anchor || !clock) {
+                        fail(QStringLiteral("绝对片段的帧范围无效，无法粘贴副本"));
+                        return;
+                    }
+                    absoluteEndFrame = *anchor + *duration;
+                    absoluteEndTime = clock->time_at_frame(*absoluteEndFrame);
+                    if (!absoluteEndTime) {
+                        fail(QStringLiteral("绝对片段结束帧无法映射到工程音乐时间"));
+                        return;
+                    }
+                    startQn = absoluteEndTime->quarterNotes();
+                } else {
+                    startQn = quarterNotes(source.value(QStringLiteral("start"))) +
+                              quarterNotes(source.value(QStringLiteral("length")));
+                }
                 if (!std::isfinite(startQn) || startQn < 0.0) {
                     fail(QStringLiteral("片段副本的新位置无效"));
                     return;
@@ -6242,15 +6346,18 @@ struct StudioController::Worker {
                 if (!source.value(QStringLiteral("asset_id")).toString().isEmpty()) {
                     Json body = fromQJsonObject(source);
                     body["id"] = newId.toStdString();
-                    body["start"] = rationalTime(startQn);
-                    if (source.value(QStringLiteral("timebase")).toString() == QStringLiteral("absolute"))
-                        body["absolute_frame_anchor"] = qnToFrame(startQn, project);
+                    body["start"] = absolute
+                        ? Json{{"numerator", absoluteEndTime->numerator},
+                               {"denominator", absoluteEndTime->denominator}}
+                        : rationalTime(startQn);
+                    if (absolute) body["absolute_frame_anchor"] = *absoluteEndFrame;
                     operations.push_back({{"op", "clip.create"}, {"clip", std::move(body)}});
                 } else if (!source.value(QStringLiteral("pattern_id")).toString().isEmpty()) {
                     const QString scope = editScope == QStringLiteral("this_copy")
                         ? QStringLiteral("independent") : QStringLiteral("shared");
                     Json op{{"op", "clip.copy"}, {"clip_id", id.toStdString()}, {"id", newId.toStdString()},
-                            {"scope", scope.toStdString()}, {"start", rationalTime(startQn)}};
+                            {"scope", scope.toStdString()}};
+                    if (!absolute) op["start"] = rationalTime(startQn);
                     if (scope == QStringLiteral("independent"))
                         op["new_pattern_id"] = generatedId(QStringLiteral("pattern")).toStdString();
                     operations.push_back(std::move(op));
@@ -6383,6 +6490,16 @@ struct StudioController::Worker {
         if (ids.isEmpty()) { fail(QStringLiteral("没有选中可移动的片段")); return; }
         const QJsonObject project = currentProject();
         const QJsonArray clips = project.value(QStringLiteral("clips")).toArray();
+        const auto projectClock = clockFromJson(project);
+        const auto clipStartQuarterNotes = [&projectClock](const QJsonObject& clip)
+            -> std::optional<double> {
+            if (clip.value(QStringLiteral("timebase")).toString() != QStringLiteral("absolute"))
+                return quarterNotes(clip.value(QStringLiteral("start")));
+            const auto anchor = unsignedJsonValue(clip.value(QStringLiteral("absolute_frame_anchor")));
+            if (!anchor || !projectClock) return std::nullopt;
+            const auto time = projectClock->time_at_frame(*anchor);
+            return time ? std::optional<double>(time->quarterNotes()) : std::nullopt;
+        };
         double delta = args.value(QStringLiteral("deltaStartQuarterNotes")).toDouble(
             args.value(QStringLiteral("delta_start")).toDouble(std::numeric_limits<double>::quiet_NaN()));
         if (!std::isfinite(delta) && args.contains(QStringLiteral("startQuarterNotes"))) {
@@ -6390,8 +6507,11 @@ struct StudioController::Worker {
             const auto anchor = std::find_if(clips.begin(), clips.end(), [&](const QJsonValue& value) {
                 return value.toObject().value(QStringLiteral("id")).toString() == anchorId;
             });
-            if (anchor != clips.end()) delta = args.value(QStringLiteral("startQuarterNotes")).toDouble() -
-                                                  quarterNotes(anchor->toObject().value(QStringLiteral("start")));
+            if (anchor != clips.end()) {
+                const auto anchorStart = clipStartQuarterNotes(anchor->toObject());
+                if (!anchorStart) { fail(QStringLiteral("片段锚点时间无效")); return; }
+                delta = args.value(QStringLiteral("startQuarterNotes")).toDouble() - *anchorStart;
+            }
         }
         const QString trackId = args.value(QStringLiteral("targetTrackId")).toString(
             args.value(QStringLiteral("target_track_id")).toString());
@@ -6402,26 +6522,18 @@ struct StudioController::Worker {
             });
             if (clip == clips.end()) { fail(QStringLiteral("所选片段已不存在：%1").arg(id)); return; }
             const QJsonObject source = clip->toObject();
+            const auto sourceStart = clipStartQuarterNotes(source);
             const double start = std::isfinite(delta)
-                ? quarterNotes(source.value(QStringLiteral("start"))) + delta
+                ? sourceStart ? *sourceStart + delta : std::numeric_limits<double>::quiet_NaN()
                 : args.value(QStringLiteral("startQuarterNotes")).toDouble();
             if (!std::isfinite(start) || start < 0.0) {
                 fail(QStringLiteral("片段的新位置无效"));
                 return;
             }
-            const QString timebase = source.value(QStringLiteral("timebase")).toString();
-            if (timebase == QStringLiteral("absolute")) {
-                Json fields{{"start", rationalTime(start)},
-                            {"absolute_frame_anchor", qnToFrame(start, project)}};
-                if (!trackId.isEmpty()) fields["track_id"] = trackId.toStdString();
-                operations.push_back({{"op", "clip.update"}, {"clip_id", id.toStdString()},
-                                      {"fields", std::move(fields)}});
-            } else {
-                Json operation{{"op", "clip.move"}, {"clip_id", id.toStdString()},
-                               {"start", rationalTime(start)}};
-                if (!trackId.isEmpty()) operation["track_id"] = trackId.toStdString();
-                operations.push_back(std::move(operation));
-            }
+            Json operation{{"op", "clip.move"}, {"clip_id", id.toStdString()},
+                           {"start", rationalTime(start)}};
+            if (!trackId.isEmpty()) operation["track_id"] = trackId.toStdString();
+            operations.push_back(std::move(operation));
         }
         applyOperations(operations, QStringLiteral("移动片段"));
     }
@@ -6639,8 +6751,10 @@ struct StudioController::Worker {
         if (loopPass) *loopPass = transport.loopPass;
         if (transportGeneration) *transportGeneration = transport.transportGeneration;
         if (sampleRate) *sampleRate = transport.sampleRate;
-        return frameToQn(transport.timelineFrame, project,
-                        static_cast<double>(transport.sampleRate));
+        const auto clock = clockFromJson(project, transport.sampleRate);
+        if (!clock) return std::nullopt;
+        const auto mappedTime = clock->time_at_frame(transport.timelineFrame);
+        return mappedTime ? std::optional<double>(mappedTime->quarterNotes()) : std::nullopt;
     }
 
     void beginParameterGesture(const QString& deviceId, const QString& key, double value) {
@@ -6659,10 +6773,6 @@ struct StudioController::Worker {
             std::uint32_t captureSampleRate{};
             if (writeTarget) {
                 captureProject = currentProject();
-                if (captureProject.value(QStringLiteral("tempo_map")).toArray().size() > 1) {
-                    fail(QStringLiteral("多段速度曲线暂不支持安全自动化写入"));
-                    return;
-                }
                 captureAt = parameterGestureCapturePosition(
                     &captureLoopPass, &captureTransportGeneration, &captureSampleRate);
                 if (!captureAt) {
@@ -7038,7 +7148,11 @@ struct StudioController::Worker {
                 }
                 try {
                     const QJsonObject frozenProject = toQJsonObject(divisi::toJson(take.start.project));
-                    take.startQuarterNotes = frameToQn(captured.timelineFrame, frozenProject);
+                    const auto clock = clockFromJson(frozenProject, captured.sampleRate);
+                    if (!clock) throw std::runtime_error("frozen take clock is invalid");
+                    const auto startTime = clock->time_at_frame(captured.timelineFrame);
+                    if (!startTime) throw std::runtime_error("take start frame is outside the project timeline");
+                    take.startQuarterNotes = startTime->quarterNotes();
                     take.recorder = std::make_unique<divisi::MidiTakeRecorder>(std::move(take.start));
                     if (take.pendingDroppedEvents != 0)
                         take.recorder->markOverflow(take.pendingDroppedEvents);
@@ -7199,6 +7313,7 @@ StudioController::StudioController(LaunchOptions options, QObject* parent)
     modulationSourceCatalog_ = createModulationSourceCatalog();
     synthModulationSourceCatalog_ = createSynthModulationSourceCatalog();
     delivery_ = new DeliveryController(this);
+    musicTime_ = new ProjectMusicTime(this);
     review_ = new ReviewController(this);
     access_ = new AccessController(this);
     waveformCache_ = std::make_shared<WaveformCache>();
@@ -7988,6 +8103,7 @@ DIVISI_GETTER(audioOutputError, audioOutputError_, QString)
 DIVISI_GETTER(armedMidiTrackId, armedMidiTrackId_, QString)
 DIVISI_GETTER(midiMonitorEnabled, midiMonitorEnabled_, bool)
 DIVISI_GETTER(metronomeEnabled, metronomeEnabled_, bool)
+DIVISI_GETTER(musicTime, musicTime_, QObject*)
 DIVISI_GETTER(delivery, delivery_, QObject*)
 DIVISI_GETTER(viewportStartQuarterNotes, viewportStartQuarterNotes_, double)
 DIVISI_GETTER(viewportQuarterNotesPerPixel, viewportQuarterNotesPerPixel_, double)
@@ -8048,6 +8164,7 @@ void StudioController::applyState(State state) {
     branchName_ = std::move(state.branchName);
     revisionId_ = std::move(state.revisionId);
     project_ = std::move(state.project);
+    if (projectChanged && musicTime_) musicTime_->setProject(project_);
     loading_ = state.loading;
     dirty_ = state.dirty;
     playing_ = state.playing;

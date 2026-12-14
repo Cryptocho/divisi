@@ -46,8 +46,17 @@ Rectangle {
     readonly property var pinned: group.window || ({})
     readonly property real frames: pinned.endFrame - pinned.startFrame
     readonly property string groupId: blind ? '' : group.groupId || ''
-    readonly property int rate: studio.project?.sample_rate || 0
-    readonly property real bpm: studio.project?.tempo_map?.[0]?.bpm || 0
+    readonly property int rate: Number(studio.project?.sample_rate || 0)
+    readonly property var musicTime: studio.musicTime || null
+    readonly property string clockCompatibility: {
+        if (!ready || blind) return ''
+        const keys = slots.map(slot => clockKeyForSlot(slot))
+        if (keys.some(key => !key))
+            return '历史版本时间图未完整提供；本次按相同工程帧比较，不推断小节对应。'
+        return new Set(keys).size === 1
+            ? '版本速度图与拍号图一致。'
+            : '版本时钟不兼容；仍按固定帧区间试听，不代表相同小节位置。'
+    }
     readonly property var epoch: review?.projectEpoch
     readonly property int gap: Math.round(10 * densityScale)
     readonly property bool wide: !blind && width >= 1060
@@ -84,28 +93,37 @@ Rectangle {
         return Array.from({length: memberCount},
             (_, i) => i === 0 ? original : chosen[i - 1] || options[i] || null)
     }
-    readonly property var loopWindow: musicalWindow(studio.loopStartQuarterNotes, studio.loopEndQuarterNotes)
+    readonly property var loopWindow: musicTime
+        ? musicalWindow(studio.loopStartQuarterNotes, studio.loopEndQuarterNotes) : null
     readonly property var clipWindow: {
         const clip = selectedClip
-        if (!clip) return null
-        if (clip.timebase !== 'absolute') {
-            const start = S.time(clip.start)
-            return musicalWindow(start, start + S.time(clip.length))
+        if (!clip || !musicTime) return null
+        if (clip.timebase === 'absolute') {
+            const anchor = Number(clip.absolute_frame_anchor)
+            let duration = Number(clip.absolute_duration_frames || 0)
+            if (!Number.isSafeInteger(anchor) || anchor < 0 || rate <= 0) return null
+            if (!duration) {
+                const asset = S.byId(studio.project?.assets, clip.asset_id)
+                const sourceStart = Number(clip.source_start_frame)
+                const sourceEnd = Number(clip.source_end_frame || asset?.frames)
+                if (!(asset?.sample_rate > 0) || !Number.isSafeInteger(sourceStart) ||
+                        !Number.isSafeInteger(sourceEnd) || sourceEnd <= sourceStart) return null
+                const first = Math.round(sourceStart * rate / asset.sample_rate)
+                const last = Math.round(sourceEnd * rate / asset.sample_rate)
+                duration = last - first
+            }
+            if (!Number.isSafeInteger(duration) || duration <= 0 ||
+                    !Number.isSafeInteger(anchor + duration)) return null
+            return {startFrame:anchor, endFrame:anchor + duration, sampleRate:rate}
         }
-        const anchor = clip.absolute_frame_anchor
-        if (!Number.isSafeInteger(anchor) || anchor < 0) return null
-        let duration = clip.absolute_duration_frames
-        if (duration === undefined || duration === 0) {
-            const asset = S.byId(studio.project?.assets, clip.asset_id)
-            if (!(asset?.sample_rate > 0 && rate > 0)) return null
-            const length = (clip.source_end_frame || asset.frames) - clip.source_start_frame
-            duration = Math.round(length * rate / asset.sample_rate)
-        }
-        if (!Number.isSafeInteger(duration) || duration <= 0 || !Number.isSafeInteger(anchor + duration)) return null
-        return {startFrame: anchor, endFrame: anchor + duration}
+        const clipTime = musicTime.clipRange(clip)
+        if (!clipTime?.valid) return null
+        return musicalWindow(clipTime.start, clipTime.end)
     }
     readonly property var range: manualRange || reviewRange || (studio.loopEnabled ? loopWindow : null)
-                                 || clipWindow || musicalWindow(0, 16) || ({startFrame: 0, endFrame: 0})
+                                 || clipWindow
+                                 || musicalWindow(0, musicTime ? musicTime.quarterNotesAtBar(5) : -1)
+                                 || ({startFrame: 0, endFrame: 0, sampleRate:rate})
     readonly property string problem: {
         if (blind) return ''
         if (rangeProblem) return rangeProblem
@@ -189,13 +207,35 @@ Rectangle {
         countOverride = 0
         armed = 0
     }
+    function frameAt(qn) {
+        if (!musicTime || !Number.isFinite(Number(qn)) || Number(qn) < 0) return -1
+        const text = String(musicTime.frameAtQuarterNotes(Number(qn), 0))
+        if (!/^[0-9]+$/.test(text)) return -1
+        const frame = Number(text)
+        return Number.isSafeInteger(frame) && frame >= 0 ? frame : -1
+    }
     function musicalWindow(start, end) {
-        if (!rate || !bpm || !(start >= 0 && end > start)) return null
-        return {startFrame: Math.round(start * 60 * rate / bpm), endFrame: Math.round(end * 60 * rate / bpm)}
+        const firstQn = Number(start), lastQn = Number(end)
+        if (!rate || !musicTime || !Number.isFinite(firstQn) ||
+                !Number.isFinite(lastQn) || firstQn < 0 || lastQn <= firstQn) return null
+        const startFrame = frameAt(firstQn), endFrame = frameAt(lastQn)
+        return startFrame >= 0 && endFrame > startFrame
+            ? {startFrame:startFrame, endFrame:endFrame, sampleRate:rate} : null
+    }
+    function clockKeyForSlot(slot) {
+        const clock = slot.clock || slot.clock_snapshot || slot
+        const current = slot.revision === studio.revisionId
+        const tempo = clock.tempo_map || clock.tempoMap ||
+            (current ? studio.project?.tempo_map : null)
+        const meters = clock.time_signature_map || clock.meter_map || clock.meterMap ||
+            (current ? studio.project?.time_signature_map : null)
+        const sampleRate = Number(clock.sample_rate || slot.sample_rate || (current ? rate : 0))
+        if (!Array.isArray(tempo) || !Array.isArray(meters) || !sampleRate) return ''
+        return JSON.stringify([sampleRate, tempo, meters])
     }
     function chooseRange(next) {
         if (!next || blind) return
-        manualRange = next
+        manualRange = {startFrame:next.startFrame, endFrame:next.endFrame, sampleRate:rate}
         rangeSelected(next.startFrame, next.endFrame)
     }
     function prepare(anonymous, merge = false) {
@@ -418,6 +458,13 @@ Rectangle {
                 text: root.problem || (root.seconds(root.range.endFrame - root.range.startFrame, root.rate)
                       + '   ·   ' + root.rate + ' Hz   ·   主混音 / 立体声')
             }
+            Ink {
+                objectName: 'compare.clockCompatibility'
+                visible: !root.blind && root.ready && !!root.clockCompatibility
+                width: setup.width; wrapMode: Text.Wrap; font.pixelSize: 12
+                color: root.clockCompatibility.includes('不兼容') ? S.amber : S.sub
+                text: root.clockCompatibility
+            }
             Row {
                 spacing: 8
                 Pad {
@@ -485,34 +532,46 @@ Rectangle {
             }
             Rectangle {
                 id: span
-                visible: root.wide && !root.ready && !root.rangeProblem && root.bpm > 0
+                visible: root.wide && !root.ready && !root.rangeProblem &&
+                         startQn >= 0 && endQn > startQn
                 width: stage.width; height: 106; radius: 4; color: S.recess
-                readonly property real framesPerBar: 240 * root.rate / root.bpm
-                readonly property real startBar: root.range.startFrame / framesPerBar
-                readonly property real endBar: root.range.endFrame / framesPerBar
-                function position(bar: real): string {
-                    return S.bars(Math.round(bar * 3840) / 960)
+                readonly property real startQn: root.musicTime
+                    ? Number(root.musicTime.quarterNotesAtFrame(String(root.range.startFrame), 0)) : -1
+                readonly property real endQn: root.musicTime
+                    ? Number(root.musicTime.quarterNotesAtFrame(String(root.range.endFrame), 0)) : -1
+                readonly property var barTicks: {
+                    if (!root.musicTime || endQn <= startQn) return []
+                    const first = root.musicTime.positionAt(startQn)
+                    const last = root.musicTime.positionAt(endQn)
+                    if (!first?.valid || !last?.valid) return []
+                    const marks = []
+                    for (let bar = Number(first.bar) + 1;
+                         bar <= Number(last.bar) && marks.length < 100; ++bar) {
+                        const at = Number(root.musicTime.quarterNotesAtBar(bar))
+                        if (at > startQn && at < endQn) marks.push((at - startQn) / (endQn - startQn))
+                    }
+                    return marks
                 }
+                function position(qn) { return S.bars(qn, root.musicTime) }
                 Row {
                     x: 16; y: 9; spacing: 14
                     Ink { height: 30; text: '起点'; color: S.sub }
-                    Ink { height: 30; text: span.position(span.startBar); numeric: true; font.pixelSize: 16 }
+                    Ink { height: 30; text: span.position(span.startQn); numeric: true; font.pixelSize: 16 }
                 }
                 Row {
                     anchors.right: parent.right; anchors.rightMargin: 16; y: 9; spacing: 14
                     Ink { height: 30; text: '终点（不含）'; color: S.sub }
-                    Ink { height: 30; text: span.position(span.endBar); numeric: true; font.pixelSize: 16 }
+                    Ink { height: 30; text: span.position(span.endQn); numeric: true; font.pixelSize: 16 }
                 }
                 Rectangle {
                     x: 16; y: 45; width: span.width - 32; height: 18
                     color: Qt.alpha(S.amber, 0.12)
                     border.color: Qt.alpha(S.amber, 0.65)
                     Repeater {
-                        model: span.visible ? S.clamp(Math.ceil(span.endBar) - Math.floor(span.startBar) - 1, 0, 100) : 0
+                        model: span.visible ? span.barTicks : []
                         delegate: Rectangle {
-                            required property int index
-                            x: (Math.floor(span.startBar) + index + 1 - span.startBar)
-                               / (span.endBar - span.startBar) * (span.width - 32)
+                            required property real modelData
+                            x: modelData * (span.width - 32)
                             width: 1; height: 18; color: Qt.alpha(S.amber, 0.5)
                         }
                     }
@@ -521,7 +580,7 @@ Rectangle {
                     x: 16; y: 68; height: 30; width: span.width - 32; color: S.sub
                     text: '待准备   ·   ' + (root.range.endFrame - root.range.startFrame) + ' 帧   ·   '
                         + root.seconds(root.range.endFrame - root.range.startFrame, root.rate)
-                        + '     小节位置按当前工程速度显示，比较以帧为准。'
+                        + '     小节标注按当前工程时间图；比较固定按帧。'
                 }
             }
             Ink {
@@ -683,7 +742,7 @@ Rectangle {
             validator: RegularExpressionValidator { regularExpression: /[0-9]{0,15}/ }
             text: Number.isFinite(root.range[input.field]) ? String(root.range[input.field]) : ''
             onTextEdited: {
-                const next = {startFrame: root.range.startFrame, endFrame: root.range.endFrame}
+                const next = {startFrame: root.range.startFrame, endFrame: root.range.endFrame, sampleRate:root.rate}
                 next[input.field] = text ? Number(text) : NaN
                 root.manualRange = next
             }

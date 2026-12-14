@@ -7,11 +7,13 @@ find_package(Qt6 6.6 REQUIRED COMPONENTS ${divisi_qt_components})
 add_library(divisi_desktop_timeline STATIC
     app/desktop/timeline/timeline_canvas.cpp
     app/desktop/timeline/timeline_canvas.hpp
+    app/desktop/timeline/project_clock.cpp
+    app/desktop/timeline/project_clock.hpp
     app/desktop/timeline/timeline_qml.cpp
     app/desktop/timeline/timeline_qml.hpp
 )
 set_target_properties(divisi_desktop_timeline PROPERTIES AUTOMOC ON)
-target_link_libraries(divisi_desktop_timeline PUBLIC Qt6::Core Qt6::Gui Qt6::Quick PRIVATE Qt6::Qml)
+target_link_libraries(divisi_desktop_timeline PUBLIC Qt6::Core Qt6::Gui Qt6::Quick divisi::model PRIVATE Qt6::Qml)
 divisi_target_options(divisi_desktop_timeline)
 
 add_executable(divisi
@@ -98,6 +100,7 @@ qt_add_resources(divisi studio_surface
         app/desktop/qml/SynthPanel.qml
         app/desktop/qml/SynthPlot.qml
         app/desktop/qml/SynthWavetable.qml
+        app/desktop/qml/TempoMapEditor.qml
         app/desktop/qml/TrackHeaders.qml
         app/desktop/qml/Transport.qml
         app/desktop/qml/Style.js

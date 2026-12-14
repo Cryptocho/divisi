@@ -24,6 +24,8 @@ Rectangle {
     objectName: "editor.audio"
 
     readonly property var project: studio && studio.project ? studio.project : ({})
+    readonly property var musicTime: studio?.musicTime || null
+    readonly property var clockRange: audioClip && musicTime ? musicTime.clipRange(audioClip) : null
     readonly property string assetId: audioClip && audioClip.asset_id ? String(audioClip.asset_id) : ""
     readonly property var asset: (project.assets || []).find(item => item.id === root.assetId) || null
     readonly property string assetContentHash: asset ? String(asset.content_hash || "") : ""
@@ -45,19 +47,11 @@ Rectangle {
                                              ? Number(audioClip.source_end_frame) : totalFrames
     readonly property real absoluteDurationFrames: audioClip && Number(audioClip.absolute_duration_frames || 0) > 0
                                                         ? Number(audioClip.absolute_duration_frames)
-                                                        : audioClip ? Math.max(0, Number(audioClip.source_end_frame || 0)
-                                                                                   - Number(audioClip.source_start_frame || 0)) : 0
-    readonly property real absoluteDurationSeconds: projectRate > 0 ? absoluteDurationFrames / projectRate : 0
-    readonly property real clipStartQn: audioClip
-                                                ? (audioClip.timebase === "absolute"
-                                                   ? (projectRate > 0 ? qnAfterSeconds(0, Number(audioClip.absolute_frame_anchor || 0) / projectRate) : 0)
-                                                   : (audioClip.start ? Number(audioClip.start.numerator) / Math.max(1, Number(audioClip.start.denominator)) : 0))
-                                                : 0
-    readonly property real clipLengthQn: audioClip
-                                                 ? (audioClip.timebase === "absolute"
-                                                    ? Math.max(0, qnAfterSeconds(clipStartQn, absoluteDurationSeconds) - clipStartQn)
-                                                    : (audioClip.length ? Number(audioClip.length.numerator) / Math.max(1, Number(audioClip.length.denominator)) : 0))
-                                                 : 0
+                                                        : sourceRate > 0 && projectRate > 0
+                                                            ? Math.max(0,Math.round((sourceEnd - sourceStart) * projectRate / sourceRate)) : 0
+    readonly property real clipStartQn: clockRange?.valid ? Number(clockRange.start) : 0
+    readonly property real clipLengthQn: clockRange?.valid
+                                                 ? Math.max(0,Number(clockRange.end) - Number(clockRange.start)) : 0
     readonly property bool validAudioClip: !!audioClip && !!audioClip.asset_id
     readonly property bool validSource: validAudioClip && !!asset && sourceRate > 0 && totalFrames > 0
     readonly property bool validAudioTrack: !!track && (track.kind === "audio" || track.kind === "reference")
@@ -123,108 +117,36 @@ Rectangle {
         return time && Number(time.denominator) !== 0 ? Number(time.numerator) / Number(time.denominator) : 0
     }
     function timeObject(value) {
-        const scale = 1000000
+        const scale = 1000000000
         return { numerator: Math.round(Number(value) * scale), denominator: scale }
     }
-    function tempoPoints() {
-        const source = (project.tempo_map || []).slice().map(item => ({ at: root.qn(item.at), bpm: Number(item.bpm || 120) }))
-        source.sort((a, b) => a.at - b.at)
-        return source.length ? source : [{ at: 0, bpm: 120 }]
+    function frameAtQn(position) {
+        if (!musicTime || !Number.isFinite(position) || position < 0) return NaN
+        const text = String(musicTime.frameAtQuarterNotes(position,0))
+        if (!/^\d+$/.test(text)) return NaN
+        const frame = Number(text)
+        return Number.isSafeInteger(frame) ? frame : NaN
     }
-    function bpmAt(position) {
-        const points = tempoPoints()
-        let bpm = points[0].bpm
-        for (let i = 0; i < points.length; ++i) {
-            if (points[i].at > position) break
-            bpm = points[i].bpm
-        }
-        return bpm > 0 ? bpm : 120
-    }
-    function nextTempoAt(position) {
-        const points = tempoPoints()
-        for (let i = 0; i < points.length; ++i)
-            if (points[i].at > position + 1e-10) return points[i].at
-        return Infinity
-    }
-    function previousTempoAt(position) {
-        const points = tempoPoints()
-        let previous = -Infinity
-        for (let i = 0; i < points.length; ++i) {
-            if (points[i].at >= position - 1e-10) break
-            previous = points[i].at
-        }
-        return previous
-    }
-    function secondsBetween(start, end) {
-        if (end < start) return -secondsBetween(end, start)
-        let cursor = start, seconds = 0, guard = 0
-        while (cursor < end - 1e-10 && guard++ < 10000) {
-            const bpm = bpmAt(cursor)
-            const boundary = Math.min(end, nextTempoAt(cursor))
-            const stepEnd = Number.isFinite(boundary) ? boundary : end
-            seconds += (stepEnd - cursor) * 60 / bpm
-            if (stepEnd <= cursor) break
-            cursor = stepEnd
-        }
-        return seconds
-    }
-    function qnAfterSeconds(start, durationSeconds) {
-        if (!Number.isFinite(start) || !Number.isFinite(durationSeconds) || durationSeconds < 0) return NaN
-        let cursor = start, left = durationSeconds, guard = 0
-        while (left > 1e-10 && guard++ < 10000) {
-            const bpm = bpmAt(cursor)
-            const boundary = nextTempoAt(cursor)
-            if (!Number.isFinite(boundary)) return cursor + left * bpm / 60
-            const available = Math.max(0, (boundary - cursor) * 60 / bpm)
-            if (left <= available + 1e-10) return cursor + left * bpm / 60
-            left -= available
-            cursor = boundary
-        }
-        return cursor
-    }
-    function qnBeforeSeconds(end, durationSeconds) {
-        if (!Number.isFinite(end) || !Number.isFinite(durationSeconds) || durationSeconds < 0) return NaN
-        let cursor = end, left = durationSeconds, guard = 0
-        while (left > 1e-10 && guard++ < 10000) {
-            const segmentStart = previousTempoAt(cursor)
-            if (!Number.isFinite(segmentStart)) return NaN
-            const bpm = bpmAt(segmentStart)
-            const available = Math.max(0, (cursor - segmentStart) * 60 / bpm)
-            if (left <= available + 1e-10) return cursor - left * bpm / 60
-            left -= available
-            cursor = segmentStart
-        }
-        return cursor
-    }
-    function frameAtQn(position) { return Math.max(0, Math.round(root.secondsBetween(0, position) * root.projectRate)) }
-    function signatureAt(position) {
-        const values = (project.time_signature_map || []).slice().map(item => ({ at: root.qn(item.at), numerator: Number(item.numerator || 4), denominator: Number(item.denominator || 4) }))
-        values.sort((a, b) => a.at - b.at)
-        let result = values.length ? values[0] : { at: 0, numerator: 4, denominator: 4 }
-        for (let i = 0; i < values.length; ++i) {
-            if (values[i].at > position) break
-            result = values[i]
-        }
-        return result
+    function qnAtFrame(frame) {
+        if (!musicTime || !Number.isSafeInteger(frame) || frame < 0) return NaN
+        const qn = Number(musicTime.quarterNotesAtFrame(String(frame),0))
+        return Number.isFinite(qn) && qn >= 0 ? qn : NaN
     }
     function nearestBarDownbeat(position) {
-        const signature = signatureAt(position)
-        const barLength = signature.numerator * 4 / signature.denominator
-        if (!(barLength > 0)) return Math.max(0, position)
-        const bar = Math.round((position - signature.at) / barLength)
-        return Math.max(0, signature.at + bar * barLength)
+        if (!musicTime || !Number.isFinite(position) || position < 0) return NaN
+        const location = musicTime.positionAt(position)
+        if (!location.valid || !(Number(location.barEnd) > Number(location.barStart))) return NaN
+        const before = Math.max(0,Number(location.barStart)), after = Number(location.barEnd)
+        return position - before < after - position ? before : after
     }
     function barBeatLabel(position) {
-        const signature = signatureAt(position)
-        const beatLength = 4 / signature.denominator
-        const barLength = signature.numerator * beatLength
-        if (!(beatLength > 0 && barLength > 0)) return "—"
-        const local = Math.max(0, position - signature.at)
-        const bar = Math.floor(local / barLength) + 1
-        const beat = Math.floor((local % barLength) / beatLength + 1e-7) + 1
-        return "小节 " + bar + " · 拍 " + beat
+        if (!musicTime || !Number.isFinite(position) || position < 0) return "—"
+        const location = musicTime.positionAt(position)
+        if (!location.valid) return "—"
+        const fraction = Number(location.fraction)
+        const offset = fraction > 0 ? "+" + String(Number(fraction.toFixed(6))) : ""
+        return "小节 " + location.bar + " · 拍 " + location.beat + offset
     }
-    function sourceSeconds(frame) { return root.sourceRate > 0 ? Number(frame) / root.sourceRate : 0 }
     function updatePanelStatus(text) { panelStatus = text }
     function syncClipState(force) {
         const nextClipId = audioClip && audioClip.id ? String(audioClip.id) : ""
@@ -400,10 +322,20 @@ Rectangle {
         }
         if (!audioClip.loop) {
             const duration = (regionEndFrame - regionStartFrame) / sourceRate
-            const endQn = qnAfterSeconds(clipStartQn, duration)
-            if (!Number.isFinite(endQn) || endQn <= clipStartQn) { panelStatus = "无法按工程速度换算所选源区间"; return }
-            fields.length = timeObject(endQn - clipStartQn)
-            if (audioClip.timebase === "absolute") fields.absolute_duration_frames = Math.max(1, Math.round(duration * projectRate))
+            const startFrame = frameAtQn(clipStartQn)
+            const durationFrames = Math.max(1,Math.round(duration * projectRate))
+            const endFrame = startFrame + durationFrames
+            const endQn = qnAtFrame(endFrame)
+            if (!Number.isSafeInteger(startFrame) || !Number.isSafeInteger(durationFrames) ||
+                    !Number.isSafeInteger(endFrame) || !Number.isFinite(endQn) || endQn <= clipStartQn) {
+                panelStatus = "无法按工程帧换算所选源区间"; return
+            }
+            const length = timeObject(endQn - clipStartQn)
+            if (frameAtQn(clipStartQn + qn(length)) !== endFrame) {
+                panelStatus = "当前拍点精度不能保留所选源区间的工程帧终点"; return
+            }
+            fields.length = length
+            if (audioClip.timebase === "absolute") fields.absolute_duration_frames = durationFrames
         }
         dispatchClipFields(fields, "正在应用源切点…", rangeBaseRevision, rangeBaseBranch, true)
     }
@@ -457,11 +389,12 @@ Rectangle {
         } else {
             const startFrame = Number(audioClip.absolute_frame_anchor || 0)
             const durationFrames = Number(absoluteDurationFrames)
+            const endFrame = startFrame + durationFrames
             if (!Number.isSafeInteger(startFrame) || startFrame < 0 ||
-                    !Number.isSafeInteger(durationFrames) || durationFrames < 1)
+                    !Number.isSafeInteger(durationFrames) || durationFrames < 1 ||
+                    !Number.isSafeInteger(endFrame))
                 return { ok: false, error: "绝对帧起止无效；未切换到随拍定位" }
-            const startQn = clipStartQn
-            const endQn = qnAfterSeconds(startQn, durationFrames / projectRate)
+            const startQn = qnAtFrame(startFrame), endQn = qnAtFrame(endFrame)
             const lengthQn = endQn - startQn
             if (!Number.isFinite(startQn) || !Number.isFinite(lengthQn) || startQn < 0 || lengthQn <= 0)
                 return { ok: false, error: "绝对帧区间无法换算成非零拍点时长；未切换" }
@@ -469,7 +402,7 @@ Rectangle {
             if (!Number.isSafeInteger(start.numerator) || !Number.isSafeInteger(length.numerator) ||
                     length.numerator <= 0 ||
                     frameAtQn(qn(start)) !== startFrame ||
-                    frameAtQn(qn(start) + qn(length)) !== startFrame + durationFrames)
+                    frameAtQn(qn(start) + qn(length)) !== endFrame)
                 return { ok: false, error: "当前速度下的拍点精度不能保留原工程帧起止；未切换" }
             fields.start = start
             fields.length = length
@@ -492,26 +425,34 @@ Rectangle {
             panelStatus = "请先在所选源区间内标记一个强拍"
             return
         }
-        const sourceOffsetSeconds = (sourceDownbeatFrame - regionStartFrame) / sourceRate
-        const nextStart = qnBeforeSeconds(songDownbeatQn, sourceOffsetSeconds)
-        if (!Number.isFinite(nextStart) || nextStart < -1e-8) {
+        const sourceOffsetFrames = Math.round((sourceDownbeatFrame - regionStartFrame) * projectRate / sourceRate)
+        const durationFrames = Math.max(1,Math.round((regionEndFrame - regionStartFrame) * projectRate / sourceRate))
+        const targetFrame = frameAtQn(songDownbeatQn)
+        const startFrame = targetFrame - sourceOffsetFrames
+        const endFrame = startFrame + durationFrames
+        if (!Number.isSafeInteger(targetFrame) || !Number.isSafeInteger(sourceOffsetFrames) ||
+                !Number.isSafeInteger(durationFrames) || !Number.isSafeInteger(startFrame) ||
+                !Number.isSafeInteger(endFrame) || startFrame < 0) {
             panelStatus = "源强拍位于目标之前；无法在曲首前放置片段"
             return
         }
-        const duration = (regionEndFrame - regionStartFrame) / sourceRate
-        const nextEnd = qnAfterSeconds(Math.max(0, nextStart), duration)
-        if (!Number.isFinite(nextEnd) || nextEnd <= nextStart) { panelStatus = "无法按原始采样率换算片段长度"; return }
+        const nextStart = qnAtFrame(startFrame), nextEnd = qnAtFrame(endFrame)
+        if (!Number.isFinite(nextStart) || !Number.isFinite(nextEnd) || nextEnd <= nextStart) {
+            panelStatus = "无法按源采样帧换算片段长度"; return
+        }
+        const start = timeObject(nextStart), length = timeObject(nextEnd - nextStart)
+        if (frameAtQn(qn(start)) !== startFrame || frameAtQn(qn(start) + qn(length)) !== endFrame) {
+            panelStatus = "当前拍点精度不能保留对齐后的工程帧起止"; return
+        }
         const fields = {
-            start: timeObject(Math.max(0, nextStart)),
-            length: timeObject(nextEnd - Math.max(0, nextStart)),
+            start: start,
+            length: length,
             source_start_frame: Math.round(regionStartFrame),
             source_end_frame: Math.round(regionEndFrame)
         }
         if (audioClip.timebase === "absolute") {
-            const anchorFrame = frameAtQn(songDownbeatQn) - Math.round(sourceOffsetSeconds * projectRate)
-            if (anchorFrame < 0) { panelStatus = "强拍对应位置会落在曲首之前，未更改片段"; return }
-            fields.absolute_frame_anchor = anchorFrame
-            fields.absolute_duration_frames = Math.max(1, Math.round(duration * projectRate))
+            fields.absolute_frame_anchor = startFrame
+            fields.absolute_duration_frames = durationFrames
         }
         dispatchClipFields(fields, "正在按源强拍对齐到 " + barBeatLabel(songDownbeatQn) + "…",
                            rangeBaseRevision, rangeBaseBranch, true)
@@ -940,20 +881,18 @@ Rectangle {
                             const segEnd = Math.min(end, m + 1 < meters.length ? meters[m + 1].at : end)
                             if (segEnd <= segStart) continue
                             const beat = 4 / meter.denominator
-                            const bar = meter.numerator * beat
-                            if (!(beat > 0 && bar > 0)) continue
+                            if (!(beat > 0)) continue
                             let q = meter.at + Math.ceil((segStart - meter.at - 1e-8) / beat) * beat
                             for (let count = 0; q <= segEnd + 1e-8 && count < 2000; q += beat, ++count) {
                                 const x = origin + (q - begin) * scale
-                                const local = Math.max(0, q - meter.at)
-                                const isBar = Math.abs((local % bar)) < 1e-7 || Math.abs((local % bar) - bar) < 1e-7
+                                const position = root.musicTime ? root.musicTime.positionAt(q) : null
+                                const isBar = position?.valid && Math.abs(q - Number(position.barStart)) < 1e-7
                                 ctx.strokeStyle = isBar ? "#636a74" : "#3b4149"
                                 ctx.lineWidth = isBar ? 1.4 : 1
                                 ctx.beginPath(); ctx.moveTo(x, isBar ? 0 : 12); ctx.lineTo(x, 31); ctx.stroke()
                                 if (isBar) {
-                                    const barNumber = Math.floor(local / bar) + 1
                                     ctx.fillStyle = "#abb1bb"
-                                    ctx.fillText(String(barNumber), x + 3, 11)
+                                    ctx.fillText(String(position.bar), x + 3, 11)
                                 }
                             }
                         }

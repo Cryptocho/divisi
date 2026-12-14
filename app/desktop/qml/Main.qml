@@ -87,6 +87,34 @@ Window {
             reviewPane.compareHistory(request.branch,request.beforeRevision,request.afterRevision)
         })
     }
+    function qnAtBar(bar) {
+        if (!Number.isFinite(bar) || bar < 1 || !studio.musicTime) return NaN
+        const qn = Number(studio.musicTime.quarterNotesAtBar(bar))
+        return Number.isFinite(qn) && qn >= 0 ? qn : NaN
+    }
+    function barAtQn(qn) {
+        if (!Number.isFinite(qn) || qn < 0 || !studio.musicTime) return NaN
+        const position = studio.musicTime.positionAt(qn)
+        const length = Number(position.barEnd) - Number(position.barStart)
+        if (!position.valid || !(length > 0)) return NaN
+        return Number(position.bar) + (qn - Number(position.barStart)) / length
+    }
+    function barText(qn) {
+        const value = barAtQn(qn)
+        return Number.isFinite(value) ? String(Number(value.toFixed(12))) : '—'
+    }
+    function clipRange(instance) {
+        const range = instance && studio.musicTime ? studio.musicTime.clipRange(instance) : null
+        return range && range.valid ? range : null
+    }
+    function clipStart(instance) {
+        const range = clipRange(instance)
+        return range ? Number(range.start) : S.time(instance?.start)
+    }
+    function clipEnd(instance) {
+        const range = clipRange(instance)
+        return range ? Number(range.end) : clipStart(instance) + S.time(instance?.length)
+    }
     function setViewport(start,scale) {
         if (blind) return
         stopFollowing()
@@ -198,8 +226,8 @@ Window {
         const instance = S.byId(studio.project.clips,id)
         if (!instance) return
         studio.selectClip(id)
-        const start = S.time(instance.start), left = arrange.visibleStartQuarterNotes
-        if (start + S.time(instance.length) <= left || start >= left + arrange.width / arrange.pixelsPerQuarter)
+        const start = clipStart(instance), end = clipEnd(instance), left = arrange.visibleStartQuarterNotes
+        if (end <= left || start >= left + arrange.width / arrange.pixelsPerQuarter)
             arrange.visibleStartQuarterNotes = Math.max(0,start - 1)
         editor = instance.asset_id ? 'audio' : 'piano'; collapsed = false
         if (workspace > 1 || editor === 'audio') workspace = 0
@@ -255,7 +283,7 @@ Window {
             if (clipId) {
                 win.openClip(clipId)
                 if (draw) win.tool = 'draw'
-                const q = S.time(win.clip?.start), left = arrange.visibleStartQuarterNotes
+                const q = win.clipStart(win.clip), left = arrange.visibleStartQuarterNotes
                 if (q < left || q >= left + arrange.width / arrange.pixelsPerQuarter)
                     arrange.visibleStartQuarterNotes = Math.max(0,q - 1)
             } else if (!deviceId) win.showDock(win.track?.kind === 'bus' ? 'routing' : 'rack')
@@ -386,15 +414,11 @@ Window {
                 // Studio has not echoed the first endpoint yet.
                 property var pendingRange: null
                 function frameAt(qn) {
-                    const rate = win.studio.project.sample_rate || 48000
-                    let cursor = 0, frames = 0, bpm = 120
-                    for (const point of win.studio.project.tempo_map || []) {
-                        const at = S.time(point.at)
-                        if (at >= qn) break
-                        frames += (at - cursor) * 60 * rate / bpm
-                        cursor = at; bpm = point.bpm
-                    }
-                    return Math.round(frames + (qn - cursor) * 60 * rate / bpm)
+                    if (!win.studio.musicTime || !Number.isFinite(qn)) return NaN
+                    const text = String(win.studio.musicTime.frameAtQuarterNotes(qn,0))
+                    if (!/^\d+$/.test(text)) return NaN
+                    const frame = Number(text)
+                    return Number.isSafeInteger(frame) ? frame : NaN
                 }
                 function setBar(text, first) {
                     if (!enabled || win.blind) return
@@ -403,18 +427,20 @@ Window {
                         rangeTip.show('请输入不小于 1 的小节位置，可用小数。',3200)
                         return
                     }
-                    if (!first && bar === 1) {
-                        rangeTip.show('终点不含该小节，必须晚于第 1 小节。',3200)
+                    const requested = win.qnAtBar(bar)
+                    if (!Number.isFinite(requested) || (!first && requested <= 0)) {
+                        rangeTip.show('该小节位置无效；循环终点必须晚于第 1 小节。',3200)
                         return
                     }
                     let start = pendingRange?.start ?? win.studio.loopStartQuarterNotes
                     let end = pendingRange?.end ?? win.studio.loopEndQuarterNotes
-                    const length = end > start ? end - start : 4
+                    const firstBarLength = win.qnAtBar(2) - win.qnAtBar(1)
+                    const length = end > start ? end - start : firstBarLength
                     if (first) {
-                        start = (bar - 1) * 4
+                        start = requested
                         if (start >= end) end = start + length
                     } else {
-                        end = (bar - 1) * 4
+                        end = requested
                         if (end <= start) start = Math.max(0,end - length)
                     }
                     const a = frameAt(start), b = frameAt(end)
@@ -445,7 +471,7 @@ Window {
                 Entry {
                     objectName: 'loop.startBar'
                     height: 28; width: loopRange.narrow ? 32 : 53; alignment: Text.AlignHCenter; pixels: 12; base: S.recess; tint: S.sub
-                    value: String(1 + win.studio.loopStartQuarterNotes / 4)
+                    value: win.barText(win.studio.loopStartQuarterNotes)
                     hint: '双击设置起始小节，回车确认。达到或超过原终点时，保持时长向后平移。'
                     onCommit: next => loopRange.setBar(next,true)
                 }
@@ -453,7 +479,7 @@ Window {
                 Entry {
                     objectName: 'loop.endBar'
                     height: 28; width: loopRange.narrow ? 32 : 53; alignment: Text.AlignHCenter; pixels: 12; base: S.recess; tint: S.sub
-                    value: String(1 + win.studio.loopEndQuarterNotes / 4)
+                    value: win.barText(win.studio.loopEndQuarterNotes)
                     hint: '双击设置结束小节（不含），回车确认。移到起点前会一并前移起点，最早至第 1 小节。'
                     onCommit: next => loopRange.setBar(next,false)
                 }
@@ -678,7 +704,7 @@ Window {
                     onChooseNote: (id, at) => {
                         win.pianoTarget = true
                         piano.setSelection([id])
-                        const q = S.time(win.clip.start) - S.time(win.clip.source_offset) + at
+                        const q = win.clipStart(win.clip) - S.time(win.clip.source_offset) + at
                         const start = arrange.visibleStartQuarterNotes
                         if (q < start || q >= start + arrange.width / arrange.pixelsPerQuarter)
                             arrange.visibleStartQuarterNotes = Math.max(0,q - 1)

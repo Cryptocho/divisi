@@ -113,8 +113,10 @@ Rectangle {
         return (stale ? "历史快照  ·  " : changed ? "设置已变 · 上次观测  ·  " : "已完成  ·  ") + result.signal_point + "  /  " + result.channel
     }
     function locate(start, end) {
-        if (sources.framesPerBeat > 0 && end > start)
-            viewportRequested(start / sources.framesPerBeat, (width - timeOrigin) * sources.framesPerBeat / (end - start))
+        const first = sources.quarterNotesAtFrame(start)
+        const last = sources.quarterNotesAtFrame(end)
+        if (sources.clockAvailable && sources.current && last > first)
+            viewportRequested(first, (width - timeOrigin) / (last - first))
     }
     function setLive(next) {
         if (live && !next && host.tapBusy) host.cancelTap()
@@ -305,17 +307,24 @@ Rectangle {
                 visible: root.viewKey !== "routing" && root.viewKey !== "tap"
                 anchors.fill: parent; anchors.topMargin: tabbar.height
                 imageInfo: root.artifact
-                canMatch: !root.stale && sources.fixedTempo && root.timeOrigin > 0 && root.result.sample_rate === sources.rate
+                canMatch: !root.stale && sources.clockAvailable && sources.current
+                          && root.timeOrigin > 0 && root.result.sample_rate === sources.rate
                 arrangementOrigin: root.timeOrigin - stage.x
-                arrangementStartX: arrangementOrigin + (root.result.frame_start / sources.framesPerBeat - root.visibleStartQuarterNotes) * root.pixelsPerQuarter
-                arrangementEndX: arrangementOrigin + (root.result.frame_end / sources.framesPerBeat - root.visibleStartQuarterNotes) * root.pixelsPerQuarter
+                arrangementStartX: arrangementOrigin +
+                    (sources.quarterNotesAtFrame(root.result.frame_start) - root.visibleStartQuarterNotes) *
+                    root.pixelsPerQuarter
+                arrangementEndX: arrangementOrigin +
+                    (sources.quarterNotesAtFrame(root.result.frame_end) - root.visibleStartQuarterNotes) *
+                    root.pixelsPerQuarter
                 onMatchRequested: {
                     if (arrangementOrigin < 48) root.showSource = false
                     if (arrangementOrigin > width - 250) root.showReadouts = false
                     alignRulers = true
                     zoomCenter(1)
-                    root.viewportRequested(root.result.frame_start / sources.framesPerBeat,
-                                           rulerWidth * sources.framesPerBeat / root.result.frame_count)
+                    const first = sources.quarterNotesAtFrame(root.result.frame_start)
+                    const last = sources.quarterNotesAtFrame(root.result.frame_end)
+                    if (last > first)
+                        root.viewportRequested(first, rulerWidth / (last - first))
                 }
                 imageUrl: root.imageUri
                 marker: root.marker

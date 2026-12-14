@@ -1029,7 +1029,9 @@ QJsonObject ReviewController::publicComparisonProjection(qulonglong epoch,
                                        QStringLiteral("member_id"), QStringLiteral("observation_id"),
                                        QStringLiteral("sample_rate"), QStringLiteral("frame_start"),
                                        QStringLiteral("frame_end"), QStringLiteral("frame_count"),
-                                       QStringLiteral("signal_point"), QStringLiteral("channel")}) {
+                                       QStringLiteral("signal_point"), QStringLiteral("channel"),
+                                       QStringLiteral("tempo_map"), QStringLiteral("time_signature_map"),
+                                       QStringLiteral("clock"), QStringLiteral("clock_snapshot")}) {
                 if (member.contains(key)) slot.insert(key, safeProjectionValue(member.value(key)));
             }
             const QJsonObject projectedMetrics = comparisonMetrics(member, match);

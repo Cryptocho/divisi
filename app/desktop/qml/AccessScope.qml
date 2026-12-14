@@ -70,12 +70,16 @@ Flickable {
         }
         const clip = studio?.project?.clips?.find(c =>
             c.id === studio.selectedClipId && c.track_id === liveTrack?.id)
-        if (!clip) return null
-        const start = musicalTime(clip.start)
-        const length = musicalTime(clip.length)
-        if (!start || !length || start.numerator < 0 || qnValue(length) <= 0) return null
-        const end = addMusicalTime(start, length)
-        return end ? { startQn: start, endQn: end, source: '当前片段' } : null
+        if (!clip || !studio?.musicTime) return null
+        const range = studio.musicTime.clipRange(clip)
+        if (!range?.valid) return null
+        const start = musicalTime(range.start)
+        const end = musicalTime(range.end)
+        if (!start || !end || qnValue(start) < 0 || qnValue(end) <= qnValue(start)) return null
+        return {
+            startQn: start, endQn: end,
+            source: clip.timebase === 'absolute' ? '绝对时间片段' : '当前片段'
+        }
     }
     readonly property bool liveSelectionStale: {
         const selected = confirmation?.liveEditScope
@@ -146,12 +150,9 @@ Flickable {
             return null
         }
         if (typeof value !== 'number' || !Number.isFinite(value)) return null
-        const text = String(value)
-        const match = /^(-?)(\d+)(?:\.(\d+))?$/.exec(text)
-        if (!match || (match[3] || '').length > 9) return null
-        const denominator = Math.pow(10, (match[3] || '').length)
-        const numerator = Number((match[1] || '') + match[2] + (match[3] || ''))
-        if (!Number.isSafeInteger(numerator) || !Number.isSafeInteger(denominator)) return null
+        const denominator = 1000000000
+        const numerator = Math.round(value * denominator)
+        if (!Number.isSafeInteger(numerator)) return null
         return reduceMusicalTime({ numerator: numerator, denominator: denominator })
     }
     function reduceMusicalTime(value) {

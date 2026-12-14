@@ -220,7 +220,8 @@ def run_media(harness: AccessHarness) -> None:
         observe_schema = by_name["observe"].get("inputSchema", {}).get("properties", {})
         require({"signal", "bus_id", "start_frame", "duration_seconds", "sample_rate",
                  "format", "channel"} <= set(listen_schema) and
-                {"view", "width", "height", "start_beat", "duration_beats"} <= set(observe_schema),
+                {"view", "width", "height", "start_beat", "duration_beats", "sample_rate"} <=
+                set(observe_schema),
                 "live MCP media schemas omitted canonical request fields")
 
         summary = client.payload(client.call("inspect", {"branch": "main", "object": "summary"}))
@@ -288,22 +289,35 @@ def run_media(harness: AccessHarness) -> None:
         observe_args = {
             "branch": "main", "revision": revision, "view": "arrangement",
             "width": 640, "height": 360, "start_beat": 2.5, "duration_beats": 3.25,
+            "sample_rate": 32_000,
         }
         observation = client.payload(client.call("observe", observe_args))
         observe_id = observation.get("observation_id")
         transform = observation.get("coordinate_transform")
         image = observation.get("media")
+        musical_range = observation.get("musical_range")
+        projected_start = musical_range.get("start") if isinstance(musical_range, dict) else None
+        projected_end = musical_range.get("end") if isinstance(musical_range, dict) else None
         require(isinstance(observe_id, str) and observe_id and observation.get("view") == "arrangement" and
-                isinstance(transform, dict) and transform.get("start") == 2.5 and
-                transform.get("end") == 5.75 and isinstance(image, dict) and
-                image.get("mime_type") == "image/png" and image.get("width") == 640 and
-                image.get("height") == 360 and "path" not in image,
-                "MCP observe result did not preserve requested view, dimensions, and beat window")
+                observation.get("sample_rate") == 32_000 and
+                observation.get("frame_start") == 40_000 and observation.get("frame_end") == 92_000 and
+                isinstance(transform, dict) and transform.get("sample_rate") == 32_000 and
+                transform.get("frame_start") == 40_000 and transform.get("frame_end") == 92_000 and
+                transform.get("start") == 2.5 and transform.get("end") == 5.75 and
+                isinstance(musical_range, dict) and musical_range.get("sample_rate") == 32_000 and
+                musical_range.get("frame_start") == 40_000 and musical_range.get("frame_end") == 92_000 and
+                isinstance(projected_start, dict) and projected_start.get("qn") == 2.5 and
+                isinstance(projected_end, dict) and projected_end.get("qn") == 5.75 and
+                isinstance(image, dict) and image.get("mime_type") == "image/png" and
+                image.get("width") == 640 and image.get("height") == 360 and "path" not in image,
+                "MCP observe result did not preserve 32 kHz PNG projection and beat/frame metadata")
         observe_job = completed_job(client, observe_id)
         require(observe_job.get("view") == "arrangement" and
+                observe_job.get("sample_rate") == 32_000 and
+                observe_job.get("frame_start") == 40_000 and observe_job.get("frame_end") == 92_000 and
                 observe_job.get("media", {}).get("width") == 640 and
                 observe_job.get("media", {}).get("height") == 360,
-                "MCP observation.get did not return the exact image job")
+                "MCP observation.get did not return the exact 32 kHz image job and frame range")
         png_bytes = collect_inline_media(client, observe_id, image)
         require(png_bytes[:8] == b"\x89PNG\r\n\x1a\n" and len(png_bytes) >= 24 and
                 png_bytes[12:16] == b"IHDR" and struct.unpack(">II", png_bytes[16:24]) == (640, 360),
@@ -324,6 +338,7 @@ def run_media(harness: AccessHarness) -> None:
         harness.record("mcp_stdio_actual_observe_png_verified", {
             "tools_list_and_call": True, "job_status_and_get": True,
             "view": "arrangement", "dimensions": [640, 360],
+            "sample_rate": 32_000, "frame_range": [40_000, 92_000],
             "beat_range": [2.5, 5.75], "png_magic_and_ihdr_verified": True,
         })
     finally:

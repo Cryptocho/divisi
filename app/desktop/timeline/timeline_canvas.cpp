@@ -1,4 +1,6 @@
 #include "timeline_canvas.hpp"
+#include "project_clock.hpp"
+
 
 #include <QColor>
 #include <QJsonArray>
@@ -26,6 +28,7 @@
 #include <numeric>
 #include <cstdint>
 #include <vector>
+#include <optional>
 
 namespace divisi::desktop {
 namespace {
@@ -100,11 +103,7 @@ struct ClipVisual {
     double gain{1.0};
     bool loop{};
 };
-struct SignatureVisual {
-    double at{};
-    int numerator{4};
-    int denominator{4};
-};
+
 struct Quad {
     QRectF rect;
     QColor color;
@@ -162,105 +161,43 @@ double timeField(const QJsonObject& object, const QString& field, double fallbac
     const double result = timeValue(object.value(field));
     return std::isfinite(result) ? result : fallback;
 }
-struct TempoSegment {
-    double at{};
-    double bpm{120.0};
-};
-
-QVector<TempoSegment> tempoSegments(const QJsonObject& project) {
-    QVector<TempoSegment> segments;
-    for (const auto& value : project.value(QStringLiteral("tempo_map")).toArray()) {
-        const auto point = value.toObject();
-        const double at = timeField(point, QStringLiteral("at"));
-        const double bpm = point.value(QStringLiteral("bpm")).toDouble(120.0);
-        if (std::isfinite(at) && at >= 0.0 && std::isfinite(bpm) && bpm > 0.0)
-            segments.push_back({at, bpm});
-    }
-    std::stable_sort(segments.begin(), segments.end(),
-        [](const auto& left, const auto& right) { return left.at < right.at; });
-    if (segments.isEmpty() || segments.front().at > 0.0) segments.prepend({0.0, 120.0});
-    return segments;
-}
-
-long double secondsAtQuarter(const QJsonObject& project, double quarterNotes) {
-    if (!std::isfinite(quarterNotes)) return 0.0L;
-    const auto segments = tempoSegments(project);
-    long double seconds = 0.0L;
-    double cursor = 0.0;
-    double bpm = segments.front().bpm;
-    if (quarterNotes < 0.0)
-        return static_cast<long double>(quarterNotes) * 60.0L / bpm;
-    for (qsizetype index = 1; index < segments.size(); ++index) {
-        const auto& segment = segments[index];
-        if (segment.at >= quarterNotes) break;
-        if (segment.at > cursor) {
-            seconds += static_cast<long double>(segment.at - cursor) * 60.0L / bpm;
-            cursor = segment.at;
-        }
-        bpm = segment.bpm;
-    }
-    if (quarterNotes > cursor)
-        seconds += static_cast<long double>(quarterNotes - cursor) * 60.0L / bpm;
-    return seconds;
-}
-
-double quarterAtSeconds(const QJsonObject& project, long double seconds) {
-    if (!std::isfinite(static_cast<double>(seconds))) return 0.0;
-    const auto segments = tempoSegments(project);
-    if (seconds < 0.0L)
-        return static_cast<double>(seconds * segments.front().bpm / 60.0L);
-    long double cursorSeconds = 0.0L;
-    double cursorQuarter = 0.0;
-    double bpm = segments.front().bpm;
-    for (qsizetype index = 1; index < segments.size(); ++index) {
-        const auto& segment = segments[index];
-        const long double nextSeconds = cursorSeconds +
-            static_cast<long double>(segment.at - cursorQuarter) * 60.0L / bpm;
-        if (seconds < nextSeconds)
-            return cursorQuarter + static_cast<double>((seconds - cursorSeconds) * bpm / 60.0L);
-        cursorQuarter = segment.at;
-        cursorSeconds = nextSeconds;
-        bpm = segment.bpm;
-    }
-    return cursorQuarter + static_cast<double>((seconds - cursorSeconds) * bpm / 60.0L);
-}
-
-double projectSampleRate(const QJsonObject& project) {
-    const double rate = project.value(QStringLiteral("sample_rate")).toDouble(48000.0);
-    return std::isfinite(rate) && rate > 0.0 ? rate : 48000.0;
+bool sameClockProjection(const QJsonObject& left, const QJsonObject& right) {
+    return left.value(QStringLiteral("sample_rate")) == right.value(QStringLiteral("sample_rate")) &&
+           left.value(QStringLiteral("tempo_map")) == right.value(QStringLiteral("tempo_map")) &&
+           left.value(QStringLiteral("time_signature_map")) ==
+               right.value(QStringLiteral("time_signature_map"));
 }
 
 std::uint64_t roundedFrame(long double frames) {
     if (!(frames > 0.0L)) return 0;
     const long double maxFrame = static_cast<long double>(std::numeric_limits<std::uint64_t>::max());
     if (frames >= maxFrame) return std::numeric_limits<std::uint64_t>::max();
-    return static_cast<std::uint64_t>(std::llround(frames));
+    return static_cast<std::uint64_t>(std::floor(frames + 0.5L));
 }
 
-std::uint64_t projectFrameAtQuarter(const QJsonObject& project, double quarterNotes) {
-    return roundedFrame(secondsAtQuarter(project, quarterNotes) * projectSampleRate(project));
+std::uint64_t projectFrameAtQuarter(const divisi::TimelineClock* clock, double quarterNotes) noexcept {
+    if (!clock || !std::isfinite(quarterNotes) || quarterNotes <= 0.0) return 0;
+    return clock->frame_at_qn_rt(static_cast<long double>(quarterNotes)).value_or(0);
 }
 
-double quarterAtProjectFrame(const QJsonObject& project, std::uint64_t frame) {
-    return quarterAtSeconds(project, static_cast<long double>(frame) / projectSampleRate(project));
+double quarterAtProjectFrame(const divisi::TimelineClock* clock, std::uint64_t frame) noexcept {
+    if (!clock) return std::numeric_limits<double>::quiet_NaN();
+    const long double qn = clock->at_frame(frame).qn;
+    return std::isfinite(qn) && qn <= std::numeric_limits<double>::max()
+        ? static_cast<double>(qn) : std::numeric_limits<double>::quiet_NaN();
 }
 
-std::uint64_t sourceFrameDelta(const ClipVisual& clip, const QJsonObject& project,
+std::uint64_t sourceFrameDelta(const ClipVisual& clip, const divisi::TimelineClock* clock,
                                double fromQuarter, double toQuarter) {
-    if (!std::isfinite(fromQuarter) || !std::isfinite(toQuarter) || clip.sourceRate <= 0.0)
+    if (!clock || !std::isfinite(fromQuarter) || !std::isfinite(toQuarter) ||
+        clip.sourceRate <= 0.0 || toQuarter <= fromQuarter)
         return 0;
-    long double frames = 0.0L;
-    if (clip.timebase == QStringLiteral("absolute")) {
-        const auto from = projectFrameAtQuarter(project, fromQuarter);
-        const auto to = projectFrameAtQuarter(project, toQuarter);
-        if (to <= from) return 0;
-        frames = static_cast<long double>(to - from) * clip.sourceRate / projectSampleRate(project);
-    } else {
-        const long double elapsed = secondsAtQuarter(project, toQuarter) -
-                                    secondsAtQuarter(project, fromQuarter);
-        frames = elapsed * clip.sourceRate;
-    }
-    return roundedFrame(frames);
+    const std::uint64_t from = projectFrameAtQuarter(clock, fromQuarter);
+    const std::uint64_t to = projectFrameAtQuarter(clock, toQuarter);
+    if (to <= from) return 0;
+    const long double sourceFrames = static_cast<long double>(to - from) * clip.sourceRate /
+                                     static_cast<long double>(clock->sample_rate());
+    return roundedFrame(sourceFrames);
 }
 
 QJsonObject rationalTime(double quarterNotes) {
@@ -296,30 +233,35 @@ std::uint64_t absoluteEndFrame(const ClipVisual& clip) {
     return clip.absoluteFrameAnchor + clip.absoluteDurationFrames;
 }
 
-double clipEndQuarter(const ClipVisual& clip, const QJsonObject& project) {
+double clipEndQuarter(const ClipVisual& clip, const divisi::TimelineClock* clock) {
     if (clip.timebase == QStringLiteral("absolute")) {
         const std::uint64_t endFrame = absoluteEndFrame(clip);
-        if (endFrame > clip.absoluteFrameAnchor) return quarterAtProjectFrame(project, endFrame);
+        if (clock && endFrame > clip.absoluteFrameAnchor)
+            return quarterAtProjectFrame(clock, endFrame);
+        return std::numeric_limits<double>::quiet_NaN();
     }
     return clip.start + clip.length;
 }
 
-std::uint64_t sourceFrameAtQuarter(const ClipVisual& clip, const QJsonObject& project,
+std::uint64_t sourceFrameAtQuarter(const ClipVisual& clip, const divisi::TimelineClock* clock,
                                    double quarterNotes) {
-    if (clip.sourceRate <= 0.0 || quarterNotes <= clip.start) return clip.sourceStartFrame;
+    if (!clock || clip.sourceRate <= 0.0 || quarterNotes <= clip.start)
+        return clip.sourceStartFrame;
     std::uint64_t delta = 0;
     if (clip.timebase == QStringLiteral("absolute")) {
-        const std::uint64_t frame = projectFrameAtQuarter(project, quarterNotes);
+        const std::uint64_t frame = projectFrameAtQuarter(clock, quarterNotes);
         if (frame <= clip.absoluteFrameAnchor) return clip.sourceStartFrame;
         delta = roundedFrame(static_cast<long double>(frame - clip.absoluteFrameAnchor) *
-                             clip.sourceRate / projectSampleRate(project));
+                             clip.sourceRate / static_cast<long double>(clock->sample_rate()));
     } else {
-        delta = sourceFrameDelta(clip, project, clip.start, quarterNotes);
+        delta = sourceFrameDelta(clip, clock, clip.start, quarterNotes);
     }
     if (delta > std::numeric_limits<std::uint64_t>::max() - clip.sourceStartFrame)
         return std::numeric_limits<std::uint64_t>::max();
     return clip.sourceStartFrame + delta;
 }
+
+
 
 
 QVector<NoteVisual> readNotes(const QJsonArray& array) {
@@ -503,64 +445,102 @@ QColor paletteColor(int index) {
     return colors[index % static_cast<int>(std::size(colors))];
 }
 
-void buildSignatures(const QJsonObject& project, QVector<SignatureVisual>& signatures) {
-    const auto array = project.value(QStringLiteral("time_signature_map")).toArray();
-    signatures.reserve(std::max<qsizetype>(1, array.size()));
-    for (const auto& value : array) {
-        const auto object = value.toObject();
-        const int numerator = std::clamp(object.value(QStringLiteral("numerator")).toInt(4), 1, 64);
-        const int denominator = std::clamp(object.value(QStringLiteral("denominator")).toInt(4), 1, 64);
-        signatures.push_back({timeField(object, QStringLiteral("at")), numerator, denominator});
-    }
-    if (signatures.isEmpty()) signatures.push_back({0.0, 4, 4});
-    std::stable_sort(signatures.begin(), signatures.end(), [](const auto& a, const auto& b) { return a.at < b.at; });
+long double quarterNotes(const divisi::MusicalTime& time) {
+    return static_cast<long double>(time.numerator) / static_cast<long double>(time.denominator);
 }
 
 void appendMusicalGrid(QVector<Quad>& quads, double visibleStart, double scale, double xOrigin,
-                       double width, double top, double bottom, const QVector<SignatureVisual>& signatures,
+                       double width, double top, double bottom, const divisi::TimelineClock* clock,
                        const QRectF& bounds, double devicePixelRatio) {
-    if (scale <= 0.0 || signatures.isEmpty()) return;
+    if (!clock || scale <= 0.0) return;
     const double visibleEnd = visibleStart + std::max(0.0, width - xOrigin) / scale;
-    int barNumber = 1;
-    for (int segment = 0; segment < signatures.size(); ++segment) {
-        const auto& sig = signatures[segment];
-        if (segment > 0) {
-            const auto& previous = signatures[segment - 1];
-            const double previousBar = previous.numerator * 4.0 / previous.denominator;
-            const double bars = std::max(1.0, std::ceil((sig.at - previous.at) / previousBar - 1e-9));
-            barNumber += static_cast<int>(bars);
-        }
-        const double barLength = sig.numerator * 4.0 / sig.denominator;
-        const double beatLength = 4.0 / sig.denominator;
-        const double segEnd = segment + 1 < signatures.size() ? signatures[segment + 1].at : visibleEnd;
-        if (segEnd < visibleStart || sig.at > visibleEnd) continue;
-        const double localStart = std::max(sig.at, visibleStart);
-        const int firstBarOffset = std::max(0, static_cast<int>(std::floor((localStart - sig.at) / barLength)));
-        double barAt = sig.at + firstBarOffset * barLength;
-        int currentBar = barNumber + firstBarOffset;
-        for (; barAt <= std::min(segEnd, visibleEnd) + 1e-9; barAt += barLength, ++currentBar) {
-            const double x = xOrigin + (barAt - visibleStart) * scale;
-            appendLineX(quads, x, top, bottom - top, QColor(0x67, 0x70, 0x7c, 145), bounds, 1.0, devicePixelRatio);
-            if (scale * beatLength >= 6.0) {
-                for (int beat = 1; beat < sig.numerator; ++beat) {
-                    const double beatAt = barAt + beat * beatLength;
-                    if (beatAt >= segEnd) break;
-                    const double beatX = xOrigin + (beatAt - visibleStart) * scale;
-                    appendLineX(quads, beatX, top, bottom - top, QColor(0x58, 0x60, 0x6b, 90), bounds, 1.0, devicePixelRatio);
+    const bool hasChanges = clock->tempo_map().size() > 1 || clock->meter_map().size() > 1;
+    const auto line = [&](long double at, const QColor& color, double thickness = 1.0) {
+        const double x = xOrigin + (static_cast<double>(at) - visibleStart) * scale;
+        appendLineX(quads, x, top, bottom - top, color, bounds, thickness, devicePixelRatio);
+    };
+
+    // Negative QN is a visual pre-roll only; extrapolate the initial meter without
+    // feeding negative positions to the canonical nonnegative clock API.
+    if (visibleStart < 0.0 && !clock->meter_map().empty()) {
+        const auto& first = clock->meter_map().front();
+        const long double beatLength = 4.0L / first.denominator;
+        const long double barLength = beatLength * first.numerator;
+        long double offset = std::floor(static_cast<long double>(visibleStart) / barLength);
+        for (std::size_t count = 0; count < 100'000; ++count) {
+            const long double barAt = offset * barLength;
+            if (!std::isfinite(barAt) || barAt >= 0.0L || barAt > visibleEnd) break;
+            if (barAt >= visibleStart)
+                line(barAt, QColor(0x67, 0x70, 0x7c, 145));
+            if (scale * static_cast<double>(beatLength) >= 6.0) {
+                for (std::uint16_t beat = 1; beat < first.numerator; ++beat) {
+                    const long double beatAt = barAt + beat * beatLength;
+                    if (beatAt >= visibleStart && beatAt <= visibleEnd)
+                        line(beatAt, QColor(0x58, 0x60, 0x6b, 90));
                 }
             }
-            if (scale * beatLength >= 26.0) {
-                const double subdivision = beatLength / 4.0;
-                for (int beat = 0; beat < sig.numerator; ++beat) {
-                    for (int sub = 1; sub < 4; ++sub) {
-                        const double subAt = barAt + beat * beatLength + sub * subdivision;
-                        const double subX = xOrigin + (subAt - visibleStart) * scale;
-                        appendLineX(quads, subX, top, bottom - top, QColor(0x50, 0x56, 0x61, 50), bounds, 1.0, devicePixelRatio);
+            if (scale * static_cast<double>(beatLength) >= 26.0) {
+                for (std::uint16_t beat = 0; beat < first.numerator; ++beat) {
+                    for (int subdivision = 1; subdivision < 4; ++subdivision) {
+                        const long double subdivisionAt =
+                            barAt + beat * beatLength + subdivision * beatLength / 4.0L;
+                        if (subdivisionAt >= visibleStart && subdivisionAt <= visibleEnd)
+                            line(subdivisionAt, QColor(0x50, 0x56, 0x61, 50));
                     }
                 }
             }
-            Q_UNUSED(currentBar);
+            const long double nextOffset = offset + 1.0L;
+            if (!(nextOffset > offset)) break;
+            offset = nextOffset;
         }
+    }
+
+    long double at = std::max(0.0, visibleStart);
+    try {
+        auto position = clock->bar_at_qn(at);
+        for (std::size_t count = 0; count < 100'000; ++count) {
+            const long double barAt = position.barStart;
+            const long double barEnd = position.barEnd;
+            if (!(barEnd > barAt) || barAt > visibleEnd) break;
+            if (barAt >= visibleStart)
+                line(barAt, QColor(0x67, 0x70, 0x7c, 145));
+
+            const long double beatLength = 4.0L / position.denominator;
+            if (scale * static_cast<double>(beatLength) >= 6.0) {
+                for (std::uint16_t beat = 1; beat < position.numerator; ++beat) {
+                    const long double beatAt = barAt + beat * beatLength;
+                    if (beatAt >= barEnd) break;
+                    line(beatAt, QColor(0x58, 0x60, 0x6b, 90));
+                }
+            }
+            if (scale * static_cast<double>(beatLength) >= 26.0) {
+                for (std::uint16_t beat = 0; beat < position.numerator; ++beat) {
+                    for (int subdivision = 1; subdivision < 4; ++subdivision) {
+                        const long double subdivisionAt =
+                            barAt + beat * beatLength + subdivision * beatLength / 4.0L;
+                        if (subdivisionAt >= barEnd) break;
+                        line(subdivisionAt, QColor(0x50, 0x56, 0x61, 50));
+                    }
+                }
+            }
+            if (barEnd >= visibleEnd) break;
+            at = barEnd;
+            position = clock->bar_at_qn(at);
+        }
+    } catch (const std::exception&) {
+        // Invalid or unrepresentable viewport coordinates must not break scene rendering.
+    }
+
+    if (hasChanges) {
+        const auto addMapLine = [&](const divisi::MusicalTime& time, const QColor& color) {
+            const long double qn = quarterNotes(time);
+            if (qn >= visibleStart && qn <= visibleEnd)
+                line(qn, color, 1.35);
+        };
+        for (const auto& point : clock->tempo_map())
+            addMapLine(point.at, QColor(0xe2, 0xa2, 0x62, 190));
+        for (const auto& point : clock->meter_map())
+            addMapLine(point.at, QColor(0x78, 0xb9, 0xc8, 200));
     }
 }
 
@@ -574,11 +554,12 @@ QImage transparentLabelStrip(double width, double height, double ratio) {
 }
 
 QImage renderRulerLabels(TimelineCanvas* item, bool piano, double xOrigin, double rulerHeight,
-                         const QVector<SignatureVisual>& signatures, double visibleStart,
+                         const divisi::TimelineClock* clock, double visibleStart,
                          double scale, double textScale) {
     const double ratio = item->window() ? item->window()->effectiveDevicePixelRatio() : 1.0;
     const double stripWidth = std::max(0.0, item->width() - xOrigin);
     QImage image = transparentLabelStrip(stripWidth, rulerHeight, ratio);
+    if (!clock) return image;
     QPainter painter(&image);
     painter.setRenderHint(QPainter::TextAntialiasing, true);
     QFont font = painter.font();
@@ -587,32 +568,118 @@ QImage renderRulerLabels(TimelineCanvas* item, bool piano, double xOrigin, doubl
     const QFontMetricsF metrics(painter.font());
     const double baseline = (rulerHeight - metrics.height()) * 0.5 + metrics.ascent();
     const QRectF visibleBounds(0.0, 0.0, stripWidth, rulerHeight);
-    painter.setPen(QColor("#eeeae3"));
     const double safeScale = std::max(1e-6, scale);
     const double end = visibleStart + stripWidth / safeScale;
-    int barNumber = 1;
-    double lastLabelRight = -std::numeric_limits<double>::infinity();
-    for (int segment = 0; segment < signatures.size(); ++segment) {
-        const auto& sig = signatures[segment];
-        if (segment > 0) {
-            const auto& prev = signatures[segment - 1];
-            const double prevBar = prev.numerator * 4.0 / prev.denominator;
-            barNumber += static_cast<int>(std::max(1.0, std::ceil((sig.at - prev.at) / prevBar - 1e-9)));
-        }
-        const double barLength = sig.numerator * 4.0 / sig.denominator;
-        const double segEnd = segment + 1 < signatures.size() ? signatures[segment + 1].at : end;
-        const int offset = std::max(0, static_cast<int>(std::floor((visibleStart - sig.at) / barLength)));
-        for (int i = offset; sig.at + i * barLength <= std::min(end, segEnd) + 1e-9; ++i) {
-            const double x = (sig.at + i * barLength - visibleStart) * safeScale + 4.0;
-            const QString label = QString::number(barNumber + i);
-            const QRectF glyphBounds = metrics.tightBoundingRect(label).translated(x, baseline)
-                .adjusted(-0.5, -0.5, 0.5, 0.5);
-            if (visibleBounds.contains(glyphBounds) &&
-                glyphBounds.left() >= lastLabelRight + std::max(1.0, textScale)) {
-                painter.drawText(QPointF(x, baseline), label);
-                lastLabelRight = glyphBounds.right();
+    const bool hasChanges = clock->tempo_map().size() > 1 || clock->meter_map().size() > 1;
+    const bool showBeats = hasChanges;
+
+    struct Marker { long double at{}; QString text; };
+    QVector<Marker> markers;
+    const auto addMarker = [&](long double at, const QString& text) {
+        for (auto& marker : markers) {
+            if (std::abs(marker.at - at) <= 1e-12L) {
+                if (!marker.text.isEmpty()) marker.text += QStringLiteral(" · ");
+                marker.text += text;
+                return;
             }
         }
+        markers.push_back({at, text});
+    };
+    if (hasChanges) {
+        if (!clock->tempo_map().empty())
+            addMarker(quarterNotes(clock->tempo_map().front().at),
+                      QStringLiteral("%1 BPM").arg(clock->tempo_map().front().bpm, 0, 'g', 4));
+        if (!clock->meter_map().empty())
+            addMarker(quarterNotes(clock->meter_map().front().at),
+                      QStringLiteral("%1/%2").arg(clock->meter_map().front().numerator)
+                          .arg(clock->meter_map().front().denominator));
+        for (std::size_t index = 1; index < clock->tempo_map().size(); ++index) {
+            const auto& point = clock->tempo_map()[index];
+            addMarker(quarterNotes(point.at), QStringLiteral("%1 BPM").arg(point.bpm, 0, 'g', 4));
+        }
+        for (std::size_t index = 1; index < clock->meter_map().size(); ++index) {
+            const auto& point = clock->meter_map()[index];
+            addMarker(quarterNotes(point.at), QStringLiteral("%1/%2").arg(point.numerator).arg(point.denominator));
+        }
+    }
+    std::stable_sort(markers.begin(), markers.end(),
+        [](const Marker& left, const Marker& right) { return left.at < right.at; });
+    QFont markerFont = font;
+    markerFont.setPixelSize(std::max(8, static_cast<int>(std::lround(9.0 * textScale))));
+    painter.setFont(markerFont);
+    const QFontMetricsF markerMetrics(markerFont);
+    const double markerBaseline = std::min(rulerHeight - 1.0, markerMetrics.ascent() + 1.0);
+    double lastMarkerRight = -std::numeric_limits<double>::infinity();
+    for (const auto& marker : markers) {
+        if (marker.at < visibleStart || marker.at > end) continue;
+        const double x = (static_cast<double>(marker.at) - visibleStart) * safeScale + 3.0;
+        const QRectF textBounds = markerMetrics.tightBoundingRect(marker.text).translated(x, markerBaseline);
+        const QRectF pill = textBounds.adjusted(-3.0, -1.0, 3.0, 1.0);
+        if (!visibleBounds.contains(pill) || pill.left() < lastMarkerRight + 2.0) continue;
+        painter.fillRect(pill, QColor(0x25, 0x2c, 0x32, 230));
+        painter.setPen(QColor("#9bd8d0"));
+        painter.drawText(QPointF(x, markerBaseline), marker.text);
+        lastMarkerRight = pill.right();
+    }
+
+    painter.setFont(font);
+    painter.setPen(QColor("#eeeae3"));
+    double lastLabelRight = -std::numeric_limits<double>::infinity();
+    const auto drawLabel = [&](long double at, const QString& label) {
+        const double x = (static_cast<double>(at) - visibleStart) * safeScale + 4.0;
+        const QRectF glyphBounds = metrics.tightBoundingRect(label).translated(x, baseline)
+            .adjusted(-0.5, -0.5, 0.5, 0.5);
+        if (visibleBounds.contains(glyphBounds) &&
+            glyphBounds.left() >= lastLabelRight + std::max(1.0, textScale)) {
+            painter.drawText(QPointF(x, baseline), label);
+            lastLabelRight = glyphBounds.right();
+        }
+    };
+
+    // Pre-roll bars are numbered backwards from the one and only QN-zero label.
+    if (visibleStart < 0.0 && !clock->meter_map().empty()) {
+        const auto& first = clock->meter_map().front();
+        const long double beatLength = 4.0L / first.denominator;
+        const long double barLength = beatLength * first.numerator;
+        long double offset = std::floor(static_cast<long double>(visibleStart) / barLength);
+        const long double lowestLabel = static_cast<long double>(std::numeric_limits<qlonglong>::min());
+        const long double highestLabel = static_cast<long double>(std::numeric_limits<qlonglong>::max());
+        for (std::size_t count = 0; count < 100'000; ++count) {
+            const long double barAt = offset * barLength;
+            if (!std::isfinite(barAt) || barAt >= 0.0L || barAt > end) break;
+            const long double label = 1.0L + offset;
+            if (barAt >= visibleStart && label >= lowestLabel && label <= highestLabel)
+                drawLabel(barAt, QString::number(static_cast<qlonglong>(label)));
+            const long double nextOffset = offset + 1.0L;
+            if (!(nextOffset > offset)) break;
+            offset = nextOffset;
+        }
+    }
+
+    long double at = std::max(0.0, visibleStart);
+    try {
+        auto position = clock->bar_at_qn(at);
+        for (std::size_t count = 0; count < 100'000; ++count) {
+            const long double barAt = position.barStart;
+            const long double barEnd = position.barEnd;
+            if (!(barEnd > barAt) || barAt > end) break;
+            const long double beatLength = 4.0L / position.denominator;
+            if (showBeats && safeScale * static_cast<double>(beatLength) >= 18.0) {
+                for (std::uint16_t beat = 0; beat < position.numerator; ++beat) {
+                    const long double beatAt = barAt + beat * beatLength;
+                    if (beatAt >= barEnd) break;
+                    const auto beatPosition = clock->bar_at_qn(beatAt);
+                    drawLabel(beatAt, QStringLiteral("%1.%2").arg(beatPosition.bar).arg(beatPosition.beat));
+                }
+            } else {
+                drawLabel(barAt, QString::number(static_cast<qulonglong>(position.bar)));
+            }
+            if (barEnd >= end) break;
+            at = barEnd;
+            position = clock->bar_at_qn(at);
+        }
+    } catch (const std::exception&) {
+        // An invalid or unrepresentable viewport position leaves the ruler unlabelled.
     }
     painter.end();
     return image;
@@ -683,6 +750,8 @@ struct TimelineCanvas::Private {
                       clipTrimRight, clipCreate, noteMove, noteResize, noteVelocity, noteCreate };
     QJsonObject project;
     QJsonObject waveforms;
+    std::optional<divisi::TimelineClock> clock;
+    bool clockResolved{};
     QVector<TrackVisual> tracks;
     QVector<ClipVisual> clips;
     QHash<QString, AssetVisual> assets;
@@ -700,7 +769,6 @@ struct TimelineCanvas::Private {
     QVector<ClipVisual> previewDeletedClips;
     QHash<QString, int> trackIndex;
     QHash<QString, PatternVisual> patterns;
-    QVector<SignatureVisual> signatures;
     bool cacheValid{};
     double pixelsPerQuarter{56.0};
     double visibleStart{};
@@ -783,8 +851,6 @@ void ensureProjectCache(TimelineCanvas::Private& d) {
     d.clipIndex.clear();
     d.trackIndex.clear();
     d.patterns.clear();
-    d.signatures.clear();
-    buildSignatures(d.project, d.signatures);
     const auto tracks = d.project.value(QStringLiteral("tracks")).toArray();
     d.tracks.reserve(tracks.size());
     for (const auto& value : tracks) {
@@ -858,11 +924,12 @@ void ensureProjectCache(TimelineCanvas::Private& d) {
             clip.sourceFrames = unsignedField(waveform, QStringLiteral("source_frame_count"));
         }
         if (clip.timebase == QStringLiteral("absolute")) {
+            if (!d.clock) continue;
             const std::uint64_t endFrame = absoluteEndFrame(clip);
             if (endFrame <= clip.absoluteFrameAnchor) continue;
-            clip.start = quarterAtProjectFrame(d.project, clip.absoluteFrameAnchor);
-            clip.length = quarterAtProjectFrame(d.project, endFrame) - clip.start;
-            if (!std::isfinite(clip.length) || clip.length <= 0.0) continue;
+            clip.start = quarterAtProjectFrame(&*d.clock, clip.absoluteFrameAnchor);
+            clip.length = quarterAtProjectFrame(&*d.clock, endFrame) - clip.start;
+            if (!std::isfinite(clip.start) || !std::isfinite(clip.length) || clip.length <= 0.0) continue;
         }
         d.clips.push_back(std::move(clip));
     }
@@ -914,6 +981,9 @@ void rebuildStagedPreviewCache(TimelineCanvas::Private& d) {
     TimelineCanvas::Private candidate;
     candidate.project = d.stagedPreview.value(QStringLiteral("project")).toObject();
     candidate.waveforms = d.waveforms;
+    candidate.clock = sameClockProjection(candidate.project, d.project)
+        ? d.clock : clockFromJson(candidate.project);
+    candidate.clockResolved = true;
     ensureProjectCache(candidate);
     d.previewProject = candidate.project;
     d.previewTracks = std::move(candidate.tracks);
@@ -1083,7 +1153,7 @@ void arrangeGrid(QVector<Quad>& quads, TimelineCanvas* item, TimelineCanvas::Pri
     appendRect(quads, QRectF(0, 0, item->width(), d.headerHeight), QColor("#20242a"), bounds);
     appendLineY(quads, 0, d.headerHeight, item->width(), QColor("#3b4048"), bounds, 1.0, d.devicePixelRatio);
     appendMusicalGrid(quads, d.visibleStart, d.pixelsPerQuarter, 0.0, item->width(),
-                      0.0, item->height(), d.signatures, bounds, d.devicePixelRatio);
+                      0.0, item->height(), d.clock ? &*d.clock : nullptr, bounds, d.devicePixelRatio);
     for (int index = 0; index <= d.tracks.size(); ++index) {
         const double y = d.headerHeight + index * d.rowHeight - d.scrollY;
         appendLineY(quads, 0, y, item->width(), QColor(0x66, 0x6d, 0x78, 75), bounds, 1.0, d.devicePixelRatio);
@@ -1442,7 +1512,7 @@ void pianoGrid(QVector<Quad>& quads, TimelineCanvas* item, TimelineCanvas::Priva
                     rowBounds, 1.0, d.devicePixelRatio);
     }
     appendMusicalGrid(quads, d.visibleStart, d.pixelsPerQuarter, d.keyboardWidth, item->width(),
-                      d.rulerHeight, bottom, d.signatures, bounds, d.devicePixelRatio);
+                      d.rulerHeight, bottom, d.clock ? &*d.clock : nullptr, bounds, d.devicePixelRatio);
     appendLineX(quads, d.keyboardWidth, d.rulerHeight, std::max(0.0, bottom - d.rulerHeight),
                 QColor("#444a54"), rowBounds, 1.0, d.devicePixelRatio);
     appendRect(quads, QRectF(0, bottom, item->width(), d.velocityLaneHeight), QColor("#1b1e24"), bounds);
@@ -1474,7 +1544,7 @@ void appendGhostNotes(QVector<Quad>& quads, QQuickItem* item, TimelineCanvas::Pr
         const auto patternIt = d.patterns.constFind(clip.patternId);
         if (patternIt == d.patterns.cend() || patternIt->notes.isEmpty()) continue;
         const auto& pattern = patternIt.value();
-        const double clipEnd = clipEndQuarter(clip, d.project);
+        const double clipEnd = clipEndQuarter(clip, d.clock ? &*d.clock : nullptr);
         if (clipEnd <= clip.start || clip.start >= visibleEnd || clipEnd <= visibleStart) continue;
         const double clipDuration = clipEnd - clip.start;
         const double loopLength = pattern.loopDuration > 0.0 ? pattern.loopDuration : clipDuration;
@@ -1903,7 +1973,7 @@ void refreshScene(TimelineCanvas* item, TimelineCanvas::Private& d, SceneRoot* r
         const double rulerHeight = piano ? d.rulerHeight : d.headerHeight;
         const QRectF rulerRect(xOrigin, 0.0, std::max(0.0, item->width() - xOrigin), rulerHeight);
         const QImage rulerImage = renderRulerLabels(item, piano, xOrigin, rulerHeight,
-            d.signatures, d.visibleStart, d.pixelsPerQuarter, d.textScale);
+            d.clock ? &*d.clock : nullptr, d.visibleStart, d.pixelsPerQuarter, d.textScale);
         setLabelImage(root, root->rulerLabels, item->window(), rulerImage, rulerRect);
     }
     if (item->window() && (dirty & dirtyKeyboardLabels) &&
@@ -1938,7 +2008,12 @@ TimelineCanvas::~TimelineCanvas() = default;
 QJsonObject TimelineCanvas::project() const { return d->project; }
 void TimelineCanvas::setProject(const QJsonObject& value) {
     if (d->project == value) return;
+    const bool clockChanged = !sameClockProjection(value, d->project);
     d->project = value;
+    if (clockChanged || !d->clockResolved) {
+        d->clock = clockFromJson(value);
+        d->clockResolved = true;
+    }
     invalidateProjectCache();
     emit projectChanged();
 }
@@ -2424,7 +2499,7 @@ void ArrangementCanvas::openSelectedClip() {
 }
 bool ArrangementCanvas::splitSelectedAudioAtPlayhead() {
     ensureProjectCache(*d);
-    if (d->selected.isEmpty()) return false;
+    if (!d->clock || d->selected.isEmpty()) return false;
     const QJsonArray sourceClips = d->project.value(QStringLiteral("clips")).toArray();
     QJsonArray operations;
     for (const QString& clipId : d->selected) {
@@ -2432,10 +2507,10 @@ bool ArrangementCanvas::splitSelectedAudioAtPlayhead() {
         if (index < 0) continue;
         const auto& clip = d->clips[index];
         if (clip.assetId.isEmpty() || clip.sourceRate <= 0.0 || clip.sourceFrames == 0) continue;
-        const double endQuarter = clipEndQuarter(clip, d->project);
+        const double endQuarter = clipEndQuarter(clip, d->clock ? &*d->clock : nullptr);
         if (d->playhead <= clip.start || d->playhead >= endQuarter) continue;
         const std::uint64_t sourceEnd = sourceEndFrame(clip);
-        const std::uint64_t sourceSplit = sourceFrameAtQuarter(clip, d->project, d->playhead);
+        const std::uint64_t sourceSplit = sourceFrameAtQuarter(clip, d->clock ? &*d->clock : nullptr, d->playhead);
         if (sourceSplit <= clip.sourceStartFrame || sourceSplit >= sourceEnd) continue;
         const auto sourceObjectIt = std::find_if(sourceClips.begin(), sourceClips.end(),
             [&](const QJsonValue& value) {
@@ -2454,11 +2529,11 @@ bool ArrangementCanvas::splitSelectedAudioAtPlayhead() {
             {QStringLiteral("source_end_frame"), jsonFrame(sourceSplit)}};
         if (clip.timebase == QStringLiteral("absolute")) {
             const std::uint64_t endFrame = absoluteEndFrame(clip);
-            const std::uint64_t splitFrame = projectFrameAtQuarter(d->project, d->playhead);
+            const std::uint64_t splitFrame = projectFrameAtQuarter(d->clock ? &*d->clock : nullptr, d->playhead);
             if (splitFrame <= clip.absoluteFrameAnchor || splitFrame >= endFrame) continue;
             const std::uint64_t leftDuration = splitFrame - clip.absoluteFrameAnchor;
             const std::uint64_t rightDuration = endFrame - splitFrame;
-            const double frameEndQuarter = quarterAtProjectFrame(d->project, endFrame);
+            const double frameEndQuarter = quarterAtProjectFrame(d->clock ? &*d->clock : nullptr, endFrame);
             rightClip.insert(QStringLiteral("length"), rationalTime(frameEndQuarter - d->playhead));
             rightClip.insert(QStringLiteral("absolute_frame_anchor"), jsonFrame(splitFrame));
             rightClip.insert(QStringLiteral("absolute_duration_frames"), jsonFrame(rightDuration));
@@ -2510,7 +2585,7 @@ bool ArrangementCanvas::mousePressAt(const QPointF& point, Qt::MouseButton butto
         d->targetId = clip.id;
         d->targetPatternId = clip.patternId;
         d->initialStart = clip.start;
-        d->initialLength = std::max(0.0, clipEndQuarter(clip, d->project) - clip.start);
+        d->initialLength = std::max(0.0, clipEndQuarter(clip, d->clock ? &*d->clock : nullptr) - clip.start);
         d->initialSourceStartFrame = clip.sourceStartFrame;
         d->initialSourceEndFrame = sourceEndFrame(clip);
         d->previewSourceStartFrame = d->initialSourceStartFrame;
@@ -2524,7 +2599,7 @@ bool ArrangementCanvas::mousePressAt(const QPointF& point, Qt::MouseButton butto
         const double leftDistance = std::abs(point.x() - x);
         const double rightDistance = std::abs(point.x() - (x + clipWidth));
         const bool audio = !clip.assetId.isEmpty();
-        const bool trimReady = audio && clip.sourceRate > 0.0 && clip.sourceFrames > 0 &&
+        const bool trimReady = d->clock && audio && clip.sourceRate > 0.0 && clip.sourceFrames > 0 &&
             d->initialSourceEndFrame > d->initialSourceStartFrame &&
             (clip.timebase != QStringLiteral("absolute") || clip.absoluteDurationFrames > 0);
         const bool trimLeft = trimReady && leftDistance <= trimWidth && leftDistance <= rightDistance;
@@ -2631,7 +2706,7 @@ bool ArrangementCanvas::mouseMoveAt(const QPointF& point, Qt::MouseButtons butto
         const int clipIndex = d->clipIndex.value(d->targetId, -1);
         if (clipIndex < 0) return false;
         const auto& clip = d->clips[clipIndex];
-        const double clipEnd = clipEndQuarter(clip, d->project);
+        const double clipEnd = clipEndQuarter(clip, d->clock ? &*d->clock : nullptr);
         const double minimumLength = std::min(d->initialLength, d->snap > 0.0 ? d->snap : 0.0625);
         const double newStart = std::clamp(d->initialStart + time - d->startTime,
                                            d->initialStart, clipEnd - minimumLength);
@@ -2639,7 +2714,7 @@ bool ArrangementCanvas::mouseMoveAt(const QPointF& point, Qt::MouseButtons butto
         d->previewDeltaLength = clipEnd - newStart - d->initialLength;
         const std::uint64_t lastValidSourceStart = d->initialSourceEndFrame > d->initialSourceStartFrame
             ? d->initialSourceEndFrame - 1 : d->initialSourceStartFrame;
-        d->previewSourceStartFrame = std::clamp(sourceFrameAtQuarter(clip, d->project, newStart),
+        d->previewSourceStartFrame = std::clamp(sourceFrameAtQuarter(clip, d->clock ? &*d->clock : nullptr, newStart),
             d->initialSourceStartFrame, lastValidSourceStart);
         d->previewSourceEndFrame = d->initialSourceEndFrame;
         markDirty(*d, dirtyContent);
@@ -2651,7 +2726,7 @@ bool ArrangementCanvas::mouseMoveAt(const QPointF& point, Qt::MouseButtons butto
         const int clipIndex = d->clipIndex.value(d->targetId, -1);
         if (clipIndex < 0) return false;
         const auto& clip = d->clips[clipIndex];
-        const double clipEnd = clipEndQuarter(clip, d->project);
+        const double clipEnd = clipEndQuarter(clip, d->clock ? &*d->clock : nullptr);
         const double minimumLength = std::min(d->initialLength, d->snap > 0.0 ? d->snap : 0.0625);
         const double newEnd = std::clamp(d->initialStart + d->initialLength + time - d->startTime,
                                          d->initialStart + minimumLength, clipEnd);
@@ -2659,7 +2734,7 @@ bool ArrangementCanvas::mouseMoveAt(const QPointF& point, Qt::MouseButtons butto
         d->previewDeltaLength = newEnd - d->initialStart - d->initialLength;
         const std::uint64_t firstValidSourceEnd = std::min(d->initialSourceEndFrame,
             d->initialSourceStartFrame + 1);
-        d->previewSourceEndFrame = std::clamp(sourceFrameAtQuarter(clip, d->project, newEnd),
+        d->previewSourceEndFrame = std::clamp(sourceFrameAtQuarter(clip, d->clock ? &*d->clock : nullptr, newEnd),
             firstValidSourceEnd, d->initialSourceEndFrame);
         d->previewSourceStartFrame = d->initialSourceStartFrame;
         markDirty(*d, dirtyContent);
@@ -2717,11 +2792,11 @@ bool ArrangementCanvas::mouseReleaseAt(const QPointF& point, Qt::MouseButton but
                 std::uint64_t anchor = d->initialAbsoluteFrameAnchor;
                 std::uint64_t duration = 0;
                 if (d->drag == Private::Drag::clipTrimLeft) {
-                    anchor = projectFrameAtQuarter(d->project, start);
+                    anchor = projectFrameAtQuarter(d->clock ? &*d->clock : nullptr, start);
                     validAbsoluteRange = originalEnd > anchor;
                     duration = validAbsoluteRange ? originalEnd - anchor : 0;
                 } else {
-                    const std::uint64_t newEnd = projectFrameAtQuarter(d->project, start + length);
+                    const std::uint64_t newEnd = projectFrameAtQuarter(d->clock ? &*d->clock : nullptr, start + length);
                     validAbsoluteRange = newEnd > anchor;
                     duration = validAbsoluteRange ? newEnd - anchor : 0;
                 }

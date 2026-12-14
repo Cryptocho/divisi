@@ -653,6 +653,30 @@ const clipProject = {tracks:[{id:"t",name:"Track"}],
                      clips:[{id:"c",track_id:"t",pattern_id:"p"}]}
 const oneBar = create(clipProject, {}, [clipChange(4)]).summary([clipChange(4)])
 const longSpan = create(clipProject, {}, [clipChange(404)]).summary([clipChange(404)])
+const historicalProject = {
+    id:"project",sample_rate:48000,
+    tempo_map:[{at:{numerator:0,denominator:1},bpm:120}],
+    time_signature_map:[{at:{numerator:0,denominator:1},numerator:4,denominator:4}],
+    tracks:[{id:"t",name:"Track"}],
+    clips:[{id:"c",track_id:"t",timebase:"absolute",absolute_frame_anchor:192000,absolute_duration_frames:19200}]
+}
+const historicalContext = [
+    {selector:{entity:"project",id:"project",field:"sample_rate"},object:48000},
+    {selector:{entity:"project",id:"project",field:"tempo_map"},object:[
+        {at:{numerator:0,denominator:1},bpm:120},
+        {at:{numerator:4,denominator:1},bpm:90},
+        {at:{numerator:7,denominator:1},bpm:150}]},
+    {selector:{entity:"project",id:"project",field:"time_signature_map"},object:[
+        {at:{numerator:0,denominator:1},numerator:4,denominator:4},
+        {at:{numerator:4,denominator:1},numerator:3,denominator:4},
+        {at:{numerator:7,denominator:1},numerator:7,denominator:8}]}
+]
+const historicalChange = {selector:{entity:"clip",id:"c",field:"length",interval_start:7,interval_end:8},
+                          before:1,after:1}
+const historicalLabels = create(historicalProject,{},[historicalChange],[historicalContext,historicalContext])
+const historicalMixedMeter = historicalLabels.summary([historicalChange])
+const historicalAbsolute = historicalLabels.describe(
+    {entity:"clip",id:"c",field:"$entity"},historicalProject.clips[0],historicalContext)
 
 const pattern = {id:"p",loop_duration:16,notes:[{id:"n",start:12,length:1,velocity:80}]}
 const clip1 = {id:"c1",pattern_id:"p",track_id:"t1",timebase:"musical",
@@ -682,7 +706,8 @@ const parameter = {selector:{entity:"device",id:"filter",field:"parameters",key:
 const baseValue = create(deviceProject, {}, [parameter]).summary([parameter])
 const timedParameter = {...parameter,selector:{...parameter.selector,interval_start:0,interval_end:4}}
 const timeScoped = create(deviceProject, {}, [timedParameter]).summary([timedParameter])
-console.log(JSON.stringify({oneBar,longSpan,sharedNote,unlocatedNote,baseValue,timeScoped}))
+console.log(JSON.stringify({oneBar,longSpan,sharedNote,unlocatedNote,baseValue,timeScoped,
+                            historicalMixedMeter,historicalAbsolute}))
 '''
     try:
         result = subprocess.run([bun, "-e", script], cwd=ROOT, text=True,
@@ -700,6 +725,8 @@ console.log(JSON.stringify({oneBar,longSpan,sharedNote,unlocatedNote,baseValue,t
         "longSpan":"Track  ·  第 1–101 小节  ·  1 项",
         "sharedNote":"Chord Bus、Pluck  ·  第 6–14 小节  ·  1 项",
         "baseValue":"Chord Bus  ·  全曲基础值  ·  1 项",
+        "historicalMixedMeter":"Track  ·  第 3 小节  ·  1 项",
+        "historicalAbsolute":"绝对 · 第 3 小节起 · 1",
     }
     for key, value in expected.items():
         require(observed.get(key) == value, "ChangeLabels formatter probe " + key, value, observed.get(key))

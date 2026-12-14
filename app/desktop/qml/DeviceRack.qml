@@ -52,12 +52,10 @@ Rectangle {
         studio.playheadQuarterNotes < automationSpanEnd
     readonly property bool targetWriteArmed: studio.automationWriteArmed &&
         studio.automationWriteTarget === address
-    readonly property bool automationWriteTempoSupported:
-        (studio.project.tempo_map || []).length <= 1
     readonly property bool automationReadHeadAvailable: Number.isFinite(readout.automation)
     readonly property bool canArmAutomation: !!spec?.automatable &&
-        automationWriteInterpolationSupported && automationWriteTempoSupported &&
-        automationReadHeadAvailable && automationPlayheadInSpan && !!studio.playing
+        automationWriteInterpolationSupported && automationReadHeadAvailable &&
+        automationPlayheadInSpan && !!studio.playing
     readonly property string automationWriteHint:
         studio.automationWriteArmed && !targetWriteArmed
             ? '写入目标：' + automationWriteTargetLabel
@@ -65,7 +63,6 @@ Rectangle {
         : automationLanes.length === 0 ? '读取模式：先为此参数创建自动化曲线'
         : automationLanes.length > 1 ? '存在多条同目标曲线，无法安全写入'
         : automationLanes[0].interpolation === 'cubic' ? '平滑立方曲线暂不支持保形写入'
-        : !automationWriteTempoSupported ? '多段速度曲线暂不支持安全写入'
         : targetWriteArmed && !studio.playing ? '写入已锁定；播放期间才会录制'
         : !studio.playing ? '读取模式：播放后可武装写入'
         : !automationPlayheadInSpan ? '游标在曲线区间外；不会填补曲线空白'

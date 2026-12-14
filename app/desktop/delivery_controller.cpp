@@ -1,6 +1,7 @@
 #include "delivery_controller.hpp"
 
 #include "studio_controller.hpp"
+#include "timeline/project_clock.hpp"
 
 #include <divisi/delivery.hpp>
 #include <divisi/journal.hpp>
@@ -76,6 +77,32 @@ std::string utf8(const QString& text) {
 
 QString frameString(std::uint64_t value) {
     return QString::number(static_cast<qulonglong>(value));
+}
+
+std::optional<divisi::MusicalTime> musicalTime(const QJsonValue& value) {
+    constexpr double maxExactInteger = 9007199254740991.0;
+    if (value.isDouble()) {
+        const double qn = value.toDouble();
+        constexpr std::int64_t precision = 1'000'000'000;
+        const long double scaled = static_cast<long double>(qn) * precision;
+        if (!std::isfinite(qn) || std::abs(scaled) > maxExactInteger) return std::nullopt;
+        return divisi::MusicalTime(static_cast<std::int64_t>(std::round(scaled)), precision);
+    }
+    const QJsonObject object = value.toObject();
+    const double numerator = object.value(QStringLiteral("numerator")).toDouble(
+        std::numeric_limits<double>::quiet_NaN());
+    const double denominator = object.value(QStringLiteral("denominator")).toDouble(1.0);
+    if (!std::isfinite(numerator) || !std::isfinite(denominator) ||
+        std::floor(numerator) != numerator || std::floor(denominator) != denominator ||
+        std::abs(numerator) > maxExactInteger || denominator <= 0.0 ||
+        denominator > maxExactInteger) return std::nullopt;
+    return divisi::MusicalTime(static_cast<std::int64_t>(numerator),
+                               static_cast<std::int64_t>(denominator));
+}
+
+QString barLabel(const divisi::TimelineClock::BarPosition& position) {
+    return QStringLiteral("%1.%2").arg(static_cast<qulonglong>(position.bar))
+        .arg(static_cast<unsigned int>(position.beat));
 }
 
 QJsonObject artifactJson(const ExportArtifact& artifact) {
@@ -197,110 +224,6 @@ QString packErrorText(const std::exception& exception) {
     return QStringLiteral("Journal 打包错误：%1").arg(QString::fromUtf8(exception.what()));
 }
 
-struct TempoSegment {
-    double at{};
-    double bpm{120.0};
-};
-
-struct MeterSegment {
-    double at{};
-    int numerator{4};
-    int denominator{4};
-    int firstBar{1};
-};
-
-double rational(const QJsonValue& value) {
-    const QJsonObject object = value.toObject();
-    const double numerator = object.value(QStringLiteral("numerator")).toDouble();
-    const double denominator = object.value(QStringLiteral("denominator")).toDouble(1.0);
-    return denominator == 0.0 ? 0.0 : numerator / denominator;
-}
-
-std::vector<TempoSegment> tempoSegments(const QJsonObject& project) {
-    std::vector<TempoSegment> segments;
-    for (const QJsonValue value : project.value(QStringLiteral("tempo_map")).toArray()) {
-        const QJsonObject point = value.toObject();
-        const double bpm = point.value(QStringLiteral("bpm")).toDouble(120.0);
-        if (std::isfinite(bpm) && bpm > 0.0)
-            segments.push_back({rational(point.value(QStringLiteral("at"))), bpm});
-    }
-    if (segments.empty()) segments.push_back({0.0, 120.0});
-    std::sort(segments.begin(), segments.end(), [](const auto& left, const auto& right) { return left.at < right.at; });
-    return segments;
-}
-
-double qnToFrames(double qn, double sampleRate, const std::vector<TempoSegment>& tempos) {
-    if (qn <= 0.0 || sampleRate <= 0.0) return 0.0;
-    double frames = 0.0;
-    double cursor = 0.0;
-    double bpm = tempos.front().bpm;
-    for (const TempoSegment& segment : tempos) {
-        if (segment.at <= cursor) { bpm = segment.bpm; continue; }
-        if (segment.at >= qn) break;
-        frames += (segment.at - cursor) * 60.0 * sampleRate / bpm;
-        cursor = segment.at;
-        bpm = segment.bpm;
-    }
-    frames += (qn - cursor) * 60.0 * sampleRate / bpm;
-    return frames;
-}
-
-double framesToQn(double frame, double sampleRate, const std::vector<TempoSegment>& tempos) {
-    if (frame <= 0.0 || sampleRate <= 0.0) return 0.0;
-    double consumed = 0.0;
-    double cursor = 0.0;
-    double bpm = tempos.front().bpm;
-    for (const TempoSegment& segment : tempos) {
-        if (segment.at <= cursor) { bpm = segment.bpm; continue; }
-        const double segmentFrames = (segment.at - cursor) * 60.0 * sampleRate / bpm;
-        if (frame <= consumed + segmentFrames)
-            return cursor + (frame - consumed) * bpm / (60.0 * sampleRate);
-        consumed += segmentFrames;
-        cursor = segment.at;
-        bpm = segment.bpm;
-    }
-    return cursor + (frame - consumed) * bpm / (60.0 * sampleRate);
-}
-
-std::vector<MeterSegment> meterSegments(const QJsonObject& project) {
-    std::vector<MeterSegment> raw;
-    for (const QJsonValue value : project.value(QStringLiteral("time_signature_map")).toArray()) {
-        const QJsonObject point = value.toObject();
-        const int numerator = point.value(QStringLiteral("numerator")).toInt(4);
-        const int denominator = point.value(QStringLiteral("denominator")).toInt(4);
-        if (numerator > 0 && denominator > 0)
-            raw.push_back({rational(point.value(QStringLiteral("at"))), numerator, denominator, 1});
-    }
-    if (raw.empty()) raw.push_back({0.0, 4, 4, 1});
-    std::sort(raw.begin(), raw.end(), [](const auto& left, const auto& right) { return left.at < right.at; });
-    std::vector<MeterSegment> result;
-    int firstBar = 1;
-    for (std::size_t i = 0; i < raw.size(); ++i) {
-        raw[i].firstBar = firstBar;
-        result.push_back(raw[i]);
-        if (i + 1 < raw.size()) {
-            const double barLength = static_cast<double>(raw[i].numerator) * 4.0 / raw[i].denominator;
-            const double length = std::max(0.0, raw[i + 1].at - raw[i].at);
-            firstBar += std::max(1, static_cast<int>(std::ceil(length / barLength - 1e-10)));
-        }
-    }
-    return result;
-}
-
-QString barLabel(double qn, const std::vector<MeterSegment>& meters) {
-    const MeterSegment* current = &meters.front();
-    for (const MeterSegment& meter : meters) {
-        if (meter.at <= qn) current = &meter;
-        else break;
-    }
-    const double barLength = static_cast<double>(current->numerator) * 4.0 / current->denominator;
-    const double beatLength = 4.0 / current->denominator;
-    const double offset = std::max(0.0, qn - current->at);
-    const auto barOffset = static_cast<int>(std::floor(offset / barLength + 1e-10));
-    const double beatRemainder = offset - static_cast<double>(barOffset) * barLength;
-    const auto beat = static_cast<int>(std::floor(beatRemainder / beatLength + 1e-10)) + 1;
-    return QStringLiteral("%1.%2").arg(current->firstBar + barOffset).arg(beat);
-}
 
 bool validHash(std::string_view hash) {
     return hash.size() == 64 && std::all_of(hash.begin(), hash.end(), [](unsigned char ch) {
@@ -1266,51 +1189,65 @@ void DeliveryController::restorePack(const QString& archive,
 QString DeliveryController::suggestedEndFrame(int sampleRate) const {
     if (!studio_) return QStringLiteral("0");
     const QJsonObject project = studio_->project();
-    const double projectRate = project.value(QStringLiteral("sample_rate")).toDouble(48000.0);
-    const double targetRate = sampleRate > 0 ? static_cast<double>(sampleRate) : projectRate;
-    const auto tempos = tempoSegments(project);
+    const auto projectClock = clockFromJson(project);
+    const auto targetClock = clockFromJson(
+        project, sampleRate > 0 ? static_cast<std::uint32_t>(sampleRate) : 0U);
+    if (!projectClock || !targetClock) return QStringLiteral("0");
+
     QHash<QString, QString> trackKinds;
     for (const QJsonValue value : project.value(QStringLiteral("tracks")).toArray()) {
         const QJsonObject track = value.toObject();
-        trackKinds.insert(track.value(QStringLiteral("id")).toString(), track.value(QStringLiteral("kind")).toString());
+        trackKinds.insert(track.value(QStringLiteral("id")).toString(),
+                          track.value(QStringLiteral("kind")).toString());
     }
-    double endQn = 0.0;
+    std::uint64_t suggested = 0;
     for (const QJsonValue value : project.value(QStringLiteral("clips")).toArray()) {
         const QJsonObject clip = value.toObject();
-        const QString kind = trackKinds.value(clip.value(QStringLiteral("track_id")).toString());
-        if (kind == QStringLiteral("reference")) continue;
-        double clipEnd = 0.0;
-        if (clip.value(QStringLiteral("timebase")).toString() == QStringLiteral("absolute")) {
-            bool anchorOk = false;
-            bool durationOk = false;
-            const double anchor = clip.value(QStringLiteral("absolute_frame_anchor")).toVariant().toDouble(&anchorOk);
-            const double duration = clip.value(QStringLiteral("absolute_duration_frames")).toVariant().toDouble(&durationOk);
-            if (anchorOk && durationOk) clipEnd = framesToQn(anchor + duration, projectRate, tempos);
-        } else {
-            clipEnd = rational(clip.value(QStringLiteral("start"))) + rational(clip.value(QStringLiteral("length")));
+        if (trackKinds.value(clip.value(QStringLiteral("track_id")).toString()) ==
+            QStringLiteral("reference")) continue;
+        try {
+            std::optional<divisi::MusicalTime> end;
+            if (clip.value(QStringLiteral("timebase")).toString() ==
+                QStringLiteral("absolute")) {
+                const std::uint64_t anchor = parseFrame(
+                    clip.value(QStringLiteral("absolute_frame_anchor")), "absolute_frame_anchor");
+                const std::uint64_t duration = parseFrame(
+                    clip.value(QStringLiteral("absolute_duration_frames")), "absolute_duration_frames");
+                if (duration > std::numeric_limits<std::uint64_t>::max() - anchor) continue;
+                end = projectClock->time_at_frame(anchor + duration);
+            } else {
+                const auto start = musicalTime(clip.value(QStringLiteral("start")));
+                const auto length = musicalTime(clip.value(QStringLiteral("length")));
+                if (!start || !length) continue;
+                end = *start + *length;
+            }
+            if (!end || end->numerator <= 0) continue;
+            suggested = std::max(suggested, targetClock->frame_at(*end));
+        } catch (const std::exception&) {
+            continue;
         }
-        if (std::isfinite(clipEnd)) endQn = std::max(endQn, clipEnd);
     }
-    if (endQn <= 0.0) {
-        const auto meters = meterSegments(project);
-        const MeterSegment* meter = &meters.front();
-        for (const MeterSegment& candidate : meters) if (candidate.at <= 0.0) meter = &candidate;
-        endQn = static_cast<double>(meter->numerator) * 4.0 / meter->denominator;
+    if (suggested == 0) {
+        try {
+            suggested = targetClock->frame_at_qn(projectClock->qn_at_bar(2.0L));
+        } catch (const std::exception&) {
+            return QStringLiteral("1");
+        }
     }
-    const double frames = qnToFrames(endQn, targetRate, tempos);
-    if (!std::isfinite(frames) || frames <= 0.0) return QStringLiteral("1");
-    return frameString(static_cast<std::uint64_t>(std::ceil(frames)));
+    return frameString(suggested == 0 ? 1 : suggested);
 }
 
 QString DeliveryController::frameAtQuarterNotes(double quarterNotesValue, int sampleRate) const {
     if (!studio_ || !std::isfinite(quarterNotesValue) || quarterNotesValue < 0.0)
         return QStringLiteral("0");
-    const QJsonObject project = studio_->project();
-    const double projectRate = project.value(QStringLiteral("sample_rate")).toDouble(48000.0);
-    const double rate = sampleRate > 0 ? static_cast<double>(sampleRate) : projectRate;
-    const double frames = qnToFrames(quarterNotesValue, rate, tempoSegments(project));
-    if (!std::isfinite(frames) || frames < 0.0) return QStringLiteral("0");
-    return frameString(static_cast<std::uint64_t>(std::ceil(frames)));
+    const auto clock = clockFromJson(studio_->project(),
+        sampleRate > 0 ? static_cast<std::uint32_t>(sampleRate) : 0U);
+    if (!clock) return QStringLiteral("0");
+    try {
+        return frameString(clock->frame_at_qn(static_cast<long double>(quarterNotesValue)));
+    } catch (const std::exception&) {
+        return QStringLiteral("0");
+    }
 }
 
 QJsonObject DeliveryController::rangeInfo(const QString& startFrameText,
@@ -1320,32 +1257,45 @@ QJsonObject DeliveryController::rangeInfo(const QString& startFrameText,
     bool endOk = false;
     const qulonglong startFrame = startFrameText.toULongLong(&startOk);
     const qulonglong endFrame = endFrameText.toULongLong(&endOk);
-    if (!startOk || !endOk || endFrame <= startFrame) {
-        return {
-            {QStringLiteral("valid"), false},
-            {QStringLiteral("description"), QStringLiteral("Enter a valid non-empty half-open frame range.")},
-        };
-    }
-    const QJsonObject project = studio_ ? studio_->project() : QJsonObject{};
-    const double rate = sampleRate > 0 ? static_cast<double>(sampleRate)
-        : project.value(QStringLiteral("sample_rate")).toDouble(48000.0);
-    const auto tempos = tempoSegments(project);
-    const auto meters = meterSegments(project);
-    const double startQn = framesToQn(static_cast<double>(startFrame), rate, tempos);
-    const double endQn = framesToQn(static_cast<double>(endFrame), rate, tempos);
-    const QString description = QStringLiteral("[%1, %2) · %3 frames · %4 s · bars %5–%6 · %7 Hz")
-        .arg(frameString(startFrame), frameString(endFrame), frameString(endFrame - startFrame),
-             QString::number(static_cast<double>(endFrame - startFrame) / rate, 'f', 3),
-             barLabel(startQn, meters), barLabel(endQn, meters), QString::number(static_cast<int>(rate)));
-    return {
-        {QStringLiteral("valid"), true},
-        {QStringLiteral("startFrame"), frameString(startFrame)},
-        {QStringLiteral("endFrame"), frameString(endFrame)},
-        {QStringLiteral("frameCount"), frameString(endFrame - startFrame)},
-        {QStringLiteral("startBar"), barLabel(startQn, meters)},
-        {QStringLiteral("endBar"), barLabel(endQn, meters)},
-        {QStringLiteral("description"), description},
+    const auto invalid = [](const QString& reason) {
+        return QJsonObject{{QStringLiteral("valid"), false},
+                            {QStringLiteral("description"), reason}};
     };
+    if (!startOk || !endOk || endFrame <= startFrame)
+        return invalid(QStringLiteral("请输入有效的非空半开帧区间。"));
+    const auto clock = studio_ ? clockFromJson(studio_->project(),
+        sampleRate > 0 ? static_cast<std::uint32_t>(sampleRate) : 0U) : std::nullopt;
+    if (!clock || clock->sample_rate() == 0)
+        return invalid(QStringLiteral("工程时间图无效，无法标注小节。"));
+    try {
+        const auto startTime = clock->time_at_frame(startFrame);
+        const auto endTime = clock->time_at_frame(endFrame);
+        if (!startTime || !endTime)
+            return invalid(QStringLiteral("帧位置超出工程时间图范围。"));
+        const long double startQn = static_cast<long double>(startTime->numerator) /
+                                    static_cast<long double>(startTime->denominator);
+        const long double endQn = static_cast<long double>(endTime->numerator) /
+                                  static_cast<long double>(endTime->denominator);
+        const QString startBar = barLabel(clock->bar_at_qn(startQn));
+        const QString endBar = barLabel(clock->bar_at_qn(endQn));
+        const QString rateText = QString::number(static_cast<unsigned int>(clock->sample_rate()));
+        const QString description = QStringLiteral("[%1, %2) · %3 帧 · %4 s · 小节 %5–%6 · %7 Hz")
+            .arg(frameString(startFrame), frameString(endFrame), frameString(endFrame - startFrame),
+                 QString::number(static_cast<double>(endFrame - startFrame) /
+                                 static_cast<double>(clock->sample_rate()), 'f', 3),
+                 startBar, endBar, rateText);
+        return {
+            {QStringLiteral("valid"), true},
+            {QStringLiteral("startFrame"), frameString(startFrame)},
+            {QStringLiteral("endFrame"), frameString(endFrame)},
+            {QStringLiteral("frameCount"), frameString(endFrame - startFrame)},
+            {QStringLiteral("startBar"), startBar},
+            {QStringLiteral("endBar"), endBar},
+            {QStringLiteral("description"), description},
+        };
+    } catch (const std::exception&) {
+        return invalid(QStringLiteral("工程时间图无法转换所选帧位置。"));
+    }
 }
 
 

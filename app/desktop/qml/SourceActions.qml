@@ -21,8 +21,25 @@ Item {
     function uid(type) { return studio.newEntityId(type) }
     function position() {
         const grid = snap || 1/960
-        const tick = Math.round(Math.round(studio.playheadQuarterNotes/grid) * grid * 960)
-        return {numerator:Math.max(0,tick),denominator:960}
+        const qn = Math.max(0,Math.round(studio.playheadQuarterNotes/grid) * grid)
+        const denominator = 1000000000
+        return {numerator:Math.round(qn * denominator),denominator:denominator}
+    }
+    function frameAt(qn) {
+        if (!studio.musicTime || !Number.isFinite(qn)) return NaN
+        const text = String(studio.musicTime.frameAtQuarterNotes(qn,0))
+        if (!/^\d+$/.test(text)) return NaN
+        const frame = Number(text)
+        return Number.isSafeInteger(frame) && frame >= 0 ? frame : NaN
+    }
+    function qnAtFrame(frame) {
+        if (!studio.musicTime || !Number.isSafeInteger(frame) || frame < 0) return NaN
+        const qn = Number(studio.musicTime.quarterNotesAtFrame(String(frame),0))
+        return Number.isFinite(qn) && qn >= 0 ? qn : NaN
+    }
+    function timeObject(qn) {
+        const denominator = 1000000000
+        return {numerator:Math.round(qn * denominator),denominator:denominator}
     }
     // Wait for the exact committed IDs before transferring keyboard and track selection.
     function reveal() {
@@ -114,34 +131,25 @@ Item {
         const label = S.byId(tracks,instance?.track_id)?.name
         return (label || (pad ? '鼓垫 ' + pad.key : '音源')) + ' · ' + asset.id.slice(-8)
     }
-    // Convert across all tempo segments. Absolute anchors are in project frames,
-    // whereas source trim offsets remain in the asset's native sample rate.
+    // Absolute clip endpoints use the project clock; source frames keep their native rate.
     function extent(startQN,asset) {
-        const tempo = project.tempo_map, rate = project.sample_rate
-        const frames = Math.max(1,Math.ceil(asset.frames*rate/asset.sample_rate))
-        let anchorSeconds = 0
-        for (let i = 0; i < tempo.length; ++i) {
-            const at = S.time(tempo[i].at), next = i+1 < tempo.length ? S.time(tempo[i+1].at) : Infinity
-            anchorSeconds += Math.max(0,Math.min(next,startQN)-at) * 60/tempo[i].bpm
-            if (next >= startQN) break
-        }
-        const anchor = Math.round(anchorSeconds*rate)
-        let qn = 0, segment = 0
-        for (let i = 0; i < tempo.length; ++i) {
-            const spq = 60/tempo[i].bpm
-            const next = i+1 < tempo.length ? segment + (S.time(tempo[i+1].at)-S.time(tempo[i].at))*spq : Infinity
-            qn += Math.max(0,Math.min(next,(anchor+frames)/rate) - Math.max(segment,anchor/rate))/spq
-            segment = next
-            if (next >= (anchor+frames)/rate) break
-        }
-        return {anchor:anchor,frames:frames,length:{numerator:Math.max(1,Math.round(qn*1000000)),denominator:1000000}}
+        const rate = Number(project.sample_rate || 0)
+        if (!(rate > 0) || !(Number(asset?.frames) > 0) || !(Number(asset?.sample_rate) > 0)) return null
+        const anchor = frameAt(startQN)
+        const frames = Math.max(1,Math.ceil(Number(asset.frames) * rate / Number(asset.sample_rate)))
+        const endFrame = anchor + frames
+        if (!Number.isSafeInteger(anchor) || !Number.isSafeInteger(frames) || !Number.isSafeInteger(endFrame)) return null
+        const start = qnAtFrame(anchor), end = qnAtFrame(endFrame)
+        if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) return null
+        return {anchor:anchor,frames:frames,start:timeObject(start),length:timeObject(end - start)}
     }
     function insertAsset(asset) {
         if (!asset?.frames || !asset.sample_rate) { present('repair',asset?.id); return }
-        const ops = [], id = uid('clip'), start = position()
+        const start = position(), span = extent(S.time(start),asset)
+        if (!span) return
+        const ops = [], id = uid('clip')
         const targetId = ['reference','audio'].includes(track?.kind) ? track.id : appendTrack(ops,'audio',assetName(asset))
-        const span = extent(S.time(start),asset)
-        ops.push({op:'clip.create',clip:{id:id,track_id:targetId,start:start,length:span.length,
+        ops.push({op:'clip.create',clip:{id:id,track_id:targetId,start:span.start,length:span.length,
             timebase:'absolute',asset_id:asset.id,source_start_frame:0,source_end_frame:asset.frames,
             absolute_frame_anchor:span.anchor,absolute_duration_frames:span.frames}})
         send(ops,'插入音源',targetId,'',id,false)
@@ -204,7 +212,7 @@ Item {
             case 'saveAs': return '保存工程副本并切换到新工程。选择父目录后可编辑目标文件夹名。'
             case 'kit': return 'Drop Kit   /   新建乐器轨道，生成并保存鼓组音源、鼓垫和切片。可在鼓架中调整各垫音色。'
             case 'repair': return replace ? '替换会修改全部引用。请确认所选文件可代替原音源。' : '重新链接只接受与原文件 SHA-256 一致的音源。'
-            default: return (owner ? S.byId(root.tracks,owner)?.name || '' : mode === 'audio' ? '新建音频轨道' : '新建参考轨道') + '    /    ' + S.bars(at) + (mode === 'reference' ? '    /    独立监听，不进入混音' : '')
+            default: return (owner ? S.byId(root.tracks,owner)?.name || '' : mode === 'audio' ? '新建音频轨道' : '新建参考轨道') + '    /    ' + S.bars(at,root.studio.musicTime) + (mode === 'reference' ? '    /    独立监听，不进入混音' : '')
             }
         }
         readonly property bool canSubmit: mode === 'kit' || (!!pathField.text.trim() && (mode !== 'repair' || !!status?.sha256))

@@ -31,7 +31,13 @@ function trackColor(track, index) {
 function clamp(n, low, high) { return Math.max(low, Math.min(n, high)) }
 function time(at) { return at ? at.numerator / at.denominator : 0 }
 function pad(n, length) { return String(n).padStart(length || 2, '0') }
-function bars(q) {
+function bars(q, musicTime) {
+    const position = musicTime && Number.isFinite(q) ? musicTime.positionAt(q) : null
+    if (position?.valid) {
+        const fraction = Math.max(0, Math.min(0.999999999, Number(position.fraction)))
+        const ticks = Math.min(959, Math.floor(fraction * 960))
+        return pad(position.bar, 3) + ' . ' + position.beat + ' . ' + pad(ticks, 3)
+    }
     const ticks = Math.max(0, Math.floor(q * 960))
     return pad(1 + Math.floor(ticks / 3840), 3) + ' . ' + (1 + Math.floor(ticks / 960) % 4)
         + ' . ' + pad(ticks % 960, 3)

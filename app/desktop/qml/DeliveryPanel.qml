@@ -18,7 +18,8 @@ Rectangle {
     property string lastOperationContextKey: ""
     readonly property bool operationContextCurrent: lastOperationContextKey === projectContextKey
     readonly property var currentResult: operationContextCurrent && delivery ? delivery.result : ({})
-    property int sampleRate: Number(studio && studio.project.sample_rate ? studio.project.sample_rate : 48000)
+    property int sampleRate: Number(studio?.project?.sample_rate || 0)
+    property bool sampleRateCustomized: false
     property string rangeMode: "project"
     property string startFrameText: "0"
     property string endFrameText: "0"
@@ -49,7 +50,8 @@ Rectangle {
     property string fixedTailText: "0"
     property string minimumTailText: "0"
     property string thresholdDbText: "-80"
-    property string quietFramesText: "48000"
+    property string quietFramesText: String(sampleRate)
+    property bool quietFramesCustomized: false
     property string maxTailText: "0"
     property bool allTracksSelected: true
     property var selectedTrackIds: []
@@ -93,6 +95,7 @@ Rectangle {
             rangeError = "采样率须为 8,000–384,000 Hz。"
             return
         }
+        sampleRateCustomized = true
         sampleRate = next
         rangeError = ""
         updateSuggestedRange()
@@ -156,6 +159,7 @@ Rectangle {
         if (retained.length === 0) allTracksSelected = true
     }
     onAvailableTracksChanged: reconcileSelectedTracks()
+    onSampleRateChanged: if (!quietFramesCustomized && sampleRate > 0) quietFramesText = String(sampleRate)
     function localPath(url) {
         const encoded = url.toString()
         return encoded.startsWith("file://") ? decodeURIComponent(encoded.slice(7)) : ""
@@ -340,7 +344,8 @@ Rectangle {
         restoreOpenDialog.close()
         lastOperationContextKey = ""
         rangeMode = "project"
-        sampleRate = Number(studio.project?.sample_rate || 48000)
+        sampleRateCustomized = false
+        sampleRate = Number(studio.project?.sample_rate || 0)
         startFrameText = "0"; endFrameText = "0"; rangeError = ""
         outputParent = ""; exportName = "Delivery"
         packPath = ""; restoreArchive = ""; restoreName = "Restored Project"
@@ -352,7 +357,7 @@ Rectangle {
         exportMasterMix = true; exportMidi = false; exportDryStems = false
         exportWetStems = false; exportBuses = false; exportFxReturns = false
         tailMode = "none"; fixedTailText = "0"; minimumTailText = "0"
-        thresholdDbText = "-80"; quietFramesText = "48000"; maxTailText = "0"
+        thresholdDbText = "-80"; quietFramesCustomized = false; quietFramesText = String(sampleRate); maxTailText = "0"
         allTracksSelected = true; selectedTrackIds = []
         updateSuggestedRange()
         if (visible && delivery && !delivery.busy && !delivery.packAssetsBusy)
@@ -404,6 +409,8 @@ Rectangle {
         target: root.studio
         function onProjectChanged() {
             if (packReview.opened) packReview.close()
+            if (!root.sampleRateCustomized && Number(root.studio.project?.sample_rate) > 0)
+                root.sampleRate = Number(root.studio.project.sample_rate)
             if (root.rangeMode === "project") root.updateSuggestedRange()
             root.schedulePackInventoryScan()
         }
@@ -705,7 +712,7 @@ Rectangle {
                                 value: root.quietFramesText
                                 display: "静音 " + value + " 帧"
                                 numeric: true; pixels: 11; base: S.recess
-                                onCommit: next => root.quietFramesText = next
+                                onCommit: next => { root.quietFramesText = next; root.quietFramesCustomized = true }
                             }
                             Entry {
                                 visible: root.tailMode !== "none"

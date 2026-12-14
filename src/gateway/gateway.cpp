@@ -1458,8 +1458,8 @@ struct LocalGateway::Impl {
 
     void handleFocus(const std::shared_ptr<Connection>& connection, const Json& request) {
         const auto id = idFor(request);
-        const auto fail = [&](Json response) {
-            if (!isNotification(request)) enqueueRpcResponse(connection, request, std::move(response));
+        const auto fail = [&](const Json& response) {
+            if (!isNotification(request)) enqueueRpcResponse(connection, request, response);
         };
         if (!options.activityHandler) {
             fail(rpcError(id, -32601, "focus reporting is unavailable", "METHOD_NOT_AVAILABLE"));
@@ -1591,8 +1591,8 @@ struct LocalGateway::Impl {
             return;
         }
         const auto method = methodFrom(request);
-        const auto reply = [&](Json response) {
-            if (!isNotification(request)) enqueueRpcResponse(connection, request, std::move(response));
+        const auto reply = [&](const Json& response) {
+            if (!isNotification(request)) enqueueRpcResponse(connection, request, response);
         };
         if (!connection->handshaken) {
             if (method != "gateway.handshake" || isNotification(request)) {
@@ -1965,8 +1965,8 @@ struct LocalGateway::Impl {
 
     void pollMonitor(const std::shared_ptr<Connection>& connection, const Json& request) {
         const auto id = idFor(request);
-        const auto fail = [&](Json response) {
-            if (!isNotification(request)) enqueueRpcResponse(connection, request, std::move(response));
+        const auto fail = [&](const Json& response) {
+            if (!isNotification(request)) enqueueRpcResponse(connection, request, response);
         };
         if (!connection->client.sharedMonitor) {
             fail(rpcError(id, -32004, "shared monitoring is not granted", "PERMISSION_DENIED"));
@@ -2028,7 +2028,7 @@ struct LocalGateway::Impl {
                 {"next_sequence", next}, {"lost_events", lost}});
             GatewayModalityActivity ignored;
             sanitizeJsonPaths(response, noMedia, ignored);
-            if (!isNotification(request)) enqueueRpcResponse(connection, request, std::move(response));
+            if (!isNotification(request)) enqueueRpcResponse(connection, request, response);
         } catch (const std::exception& error) {
             fail(rpcError(id, -32602, error.what(), "INVALID_PARAMS"));
         }

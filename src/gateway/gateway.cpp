@@ -1256,16 +1256,27 @@ struct LocalGateway::Impl {
         }
         std::string branch;
         std::string revision;
-        if (request.request.contains("params") && request.request["params"].is_object()) {
+        const bool isCommit = event.method == "commit";
+        if (!isCommit && request.request.contains("params") &&
+            request.request["params"].is_object()) {
             const auto& params = request.request["params"];
-            if (params.contains("branch") && params["branch"].is_string()) branch = params["branch"].get<std::string>();
-            if (params.contains("revision") && params["revision"].is_string()) revision = params["revision"].get<std::string>();
+            if (params.contains("branch") && params["branch"].is_string())
+                branch = params["branch"].get<std::string>();
+            if (params.contains("revision") && params["revision"].is_string())
+                revision = params["revision"].get<std::string>();
         }
-        if (branch.empty() && response.contains("result") && response["result"].is_object()) {
+        if (response.contains("result") && response["result"].is_object()) {
             const auto& result = response["result"];
-            if (result.contains("branch") && result["branch"].is_string()) branch = result["branch"].get<std::string>();
-            if (revision.empty() && result.contains("revision") && result["revision"].is_string()) {
-                revision = result["revision"].get<std::string>();
+            if (isCommit) {
+                if (event.success && result.contains("branch") && result["branch"].is_string())
+                    branch = result["branch"].get<std::string>();
+                if (event.success && result.contains("revision") && result["revision"].is_string())
+                    revision = result["revision"].get<std::string>();
+            } else {
+                if (branch.empty() && result.contains("branch") && result["branch"].is_string())
+                    branch = result["branch"].get<std::string>();
+                if (revision.empty() && result.contains("revision") && result["revision"].is_string())
+                    revision = result["revision"].get<std::string>();
             }
         }
         if (connection && connection->client.readableBranches.contains(branch) &&
@@ -1274,11 +1285,12 @@ struct LocalGateway::Impl {
             event.revision = std::move(revision);
         }
         if (event.method == "commit" && event.success && event.hostGrant && connection &&
-            connection->client.liveEditScope && response.contains("result") &&
-            response["result"].is_object() &&
+            connection->client.liveEditScope && !event.branch.empty() && !event.revision.empty() &&
+            response.contains("result") && response["result"].is_object() &&
             response["result"].value("branch", std::string{}) ==
                 connection->client.liveEditScope->branch &&
             event.branch == connection->client.liveEditScope->branch &&
+            event.revision == response["result"].value("revision", std::string{}) &&
             response["result"].contains("live_edit_change")) {
             event.liveEditChange = parseLiveEditChange(
                 response["result"]["live_edit_change"], *connection->client.liveEditScope);

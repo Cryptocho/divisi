@@ -17,6 +17,11 @@
 #include <vector>
 #include <utility>
 #include <condition_variable>
+#include <deque>
+#include <exception>
+#include <functional>
+#include <future>
+#include <thread>
 #include <cstring>
 #include <mutex>
 #include <poll.h>
@@ -250,6 +255,87 @@ public:
 private:
     int fd_{-1};
     std::string pending_;
+};
+class SessionDispatcher {
+    using Work = std::function<void(Session&)>;
+public:
+    SessionDispatcher(std::filesystem::path root, Project project)
+        : worker_([this, root = std::move(root), project = std::move(project)]() mutable {
+            SessionOptions options;
+            options.compileCandidate = [](const Project&) -> std::optional<std::string> {
+                return std::nullopt;
+            };
+            std::unique_ptr<Session> session;
+            try {
+                session = Session::createNew(root, std::move(project), std::move(options));
+                initialized_.set_value();
+            } catch (...) {
+                initialized_.set_exception(std::current_exception());
+                return;
+            }
+            for (;;) {
+                Work work;
+                {
+                    std::unique_lock lock(mutex_);
+                    changed_.wait(lock, [this] { return stopping_ || !pending_.empty(); });
+                    if (stopping_ && pending_.empty()) return;
+                    work = std::move(pending_.front());
+                    pending_.pop_front();
+                }
+                work(*session);
+            }
+        }) {
+        try {
+            initialized_.get_future().get();
+        } catch (...) {
+            if (worker_.joinable()) worker_.join();
+            throw;
+        }
+    }
+
+    ~SessionDispatcher() {
+        {
+            std::lock_guard lock(mutex_);
+            stopping_ = true;
+        }
+        changed_.notify_all();
+        if (worker_.joinable()) worker_.join();
+    }
+
+    void dispatch(Json request, ClientContext client, std::stop_token stopToken,
+                  GatewayCompletion completion) {
+        {
+            std::lock_guard lock(mutex_);
+            pending_.push_back(
+                [request = std::move(request), client = std::move(client), stopToken,
+                 completion = std::move(completion)](Session& session) mutable {
+                    const Json id = request.value("id", Json(nullptr));
+                    if (stopToken.stop_requested()) {
+                        completion({{"jsonrpc", "2.0"}, {"id", id},
+                                    {"error", {{"code", -32800}, {"message", "request cancelled"},
+                                               {"data", {{"code", "CANCELLED"}}}}}});
+                        return;
+                    }
+                    Json response;
+                    try {
+                        response = session.dispatch(request, client);
+                    } catch (...) {
+                        response = {{"jsonrpc", "2.0"}, {"id", id},
+                                    {"error", {{"code", -32603}, {"message", "Session dispatch failed"}}}};
+                    }
+                    completion(std::move(response));
+                });
+        }
+        changed_.notify_one();
+    }
+
+private:
+    std::promise<void> initialized_;
+    std::mutex mutex_;
+    std::condition_variable changed_;
+    std::deque<Work> pending_;
+    bool stopping_{false};
+    std::thread worker_;
 };
 } // namespace
 
@@ -605,13 +691,16 @@ TEST_CASE("Gateway emits a validated live-edit activity only for matching commit
             const std::string track = index == 1 ? "track-outside" : "track-a";
             const int startQn = index == 2 ? 63 : 64;
             const int endQn = index == 2 ? 65 : 72;
+            Json result{{"branch", "take-a"}, {"revision", "r2"},
+                {"live_edit_change", {{"branch", "take-a"}, {"track_id", track},
+                    {"device_id", nullptr}, {"parameter_id", nullptr},
+                    {"start_qn", {{"numerator", startQn}, {"denominator", 1}}},
+                    {"end_qn", {{"numerator", endQn}, {"denominator", 1}}},
+                    {"operations", Json::array({"track.notes"})}}}};
+            if (index == 3) result.erase("revision");
+            if (index == 4) result.erase("branch");
             complete({{"jsonrpc", "2.0"}, {"id", request.at("id")},
-                {"result", {{"branch", "take-a"}, {"revision", "r2"},
-                    {"live_edit_change", {{"branch", "take-a"}, {"track_id", track},
-                        {"device_id", nullptr}, {"parameter_id", nullptr},
-                        {"start_qn", {{"numerator", startQn}, {"denominator", 1}}},
-                        {"end_qn", {{"numerator", endQn}, {"denominator", 1}}},
-                        {"operations", Json::array({"track.notes"})}}}}}});
+                      {"result", std::move(result)}});
         });
 
     LiveEditScope scope;
@@ -644,6 +733,7 @@ TEST_CASE("Gateway emits a validated live-edit activity only for matching commit
     const auto sendCommit = [&](int id) {
         client.send({{"jsonrpc", "2.0"}, {"id", id}, {"method", "commit"},
             {"params", {{"branch", "take-a"}, {"expected_head", "r1"},
+                {"revision", "fabricated-old-revision"},
                 {"transaction_id", "tx-" + std::to_string(id)}}}});
         return client.receive();
     };
@@ -667,6 +757,9 @@ TEST_CASE("Gateway emits a validated live-edit activity only for matching commit
             });
         REQUIRE(event != activities.end());
         REQUIRE(event->liveEditChange.has_value());
+        CHECK(event->branch == "take-a");
+        CHECK(event->revision == "r2");
+        CHECK(event->revision != "fabricated-old-revision");
         CHECK(event->hostGrant);
         CHECK(event->liveEditChange->trackId == "track-a");
         CHECK(event->liveEditChange->operations.contains(LiveEditOperation::trackNotes));
@@ -702,6 +795,169 @@ TEST_CASE("Gateway emits a validated live-edit activity only for matching commit
         }
         REQUIRE(latest != nullptr);
         CHECK_FALSE(latest->liveEditChange.has_value());
+    }
+
+    REQUIRE(sendCommit(5).contains("result"));
+    REQUIRE(waitForCommitActivity(4));
+    {
+        std::lock_guard lock(activityMutex);
+        std::size_t commitCount = 0;
+        const GatewayActivityEvent* latest = nullptr;
+        for (const auto& event : activities) {
+            if (event.kind != GatewayActivityKind::rpcResponse || event.method != "commit") continue;
+            if (++commitCount == 4) latest = &event;
+        }
+        REQUIRE(latest != nullptr);
+        CHECK(latest->branch == "take-a");
+        CHECK(latest->revision.empty());
+        CHECK_FALSE(latest->liveEditChange.has_value());
+    }
+
+    REQUIRE(sendCommit(6).contains("result"));
+    REQUIRE(waitForCommitActivity(5));
+    {
+        std::lock_guard lock(activityMutex);
+        std::size_t commitCount = 0;
+        const GatewayActivityEvent* latest = nullptr;
+        for (const auto& event : activities) {
+            if (event.kind != GatewayActivityKind::rpcResponse || event.method != "commit") continue;
+            if (++commitCount == 5) latest = &event;
+        }
+        REQUIRE(latest != nullptr);
+        CHECK(latest->branch.empty());
+        CHECK(latest->revision.empty());
+        CHECK_FALSE(latest->liveEditChange.has_value());
+    }
+    server->stop();
+}
+
+TEST_CASE("real Session commits carry only trusted result revisions into live activity") {
+    TempRoot root;
+    const auto runtime = root.path / "gateway";
+    std::filesystem::create_directories(runtime);
+    std::filesystem::permissions(runtime, std::filesystem::perms::owner_all,
+                                 std::filesystem::perm_options::replace);
+    SessionDispatcher dispatcher(root.path / "session.divisi", scopeProject());
+    std::mutex activityMutex;
+    std::condition_variable activityChanged;
+    std::vector<GatewayActivityEvent> activities;
+    GatewayOptions options;
+    options.runtimeDirectory = runtime;
+    options.requireGrant = true;
+    options.activityHandler = [&](GatewayActivityEvent event) {
+        {
+            std::lock_guard lock(activityMutex);
+            activities.push_back(std::move(event));
+        }
+        activityChanged.notify_all();
+    };
+    auto server = LocalGateway::start(std::move(options),
+        [&dispatcher](Json request, ClientContext client, std::stop_token stopToken,
+                      GatewayCompletion complete) {
+            dispatcher.dispatch(std::move(request), std::move(client), stopToken,
+                                std::move(complete));
+        });
+
+    LiveEditScope live;
+    live.branch = "main";
+    live.trackId = std::string(kDemoChordBusTrackId);
+    live.operations = {LiveEditOperation::parameterSet};
+    live.mainWriteOptIn = true;
+    live.confirmedMainWrite = true;
+    GatewayScope grantScope;
+    grantScope.permissions = {Permission::readProject, Permission::writeMain};
+    grantScope.readableBranches = {"main"};
+    grantScope.liveEditScope = std::make_shared<const LiveEditScope>(live);
+    const auto grant = server->issueGrant("session-activity-client", grantScope);
+    SocketClient client(server->socketPath());
+    client.send({{"jsonrpc", "2.0"}, {"id", 1}, {"method", "gateway.handshake"},
+        {"params", {{"api_version", 1}, {"client_identity", grant.clientIdentity},
+            {"grant", grant.token},
+            {"capabilities", {{"audio", false}, {"image", false},
+                {"structured_data", true}, {"local_file_refs", false}}}}}});
+    const auto hello = client.receive();
+    REQUIRE(hello.contains("result"));
+    CHECK(hello["result"]["scope"]["writable_branches"].empty());
+    CHECK(hello["result"]["scope"]["live_edit_scope"]["track_id"] == kDemoChordBusTrackId);
+
+    const auto sendRpc = [&](int id, std::string_view method, Json params) {
+        client.send({{"jsonrpc", "2.0"}, {"id", id}, {"method", method},
+                     {"params", std::move(params)}});
+        return client.receive();
+    };
+    const auto summary = sendRpc(2, "inspect", {{"branch", "main"}, {"object", "summary"}});
+    REQUIRE(summary.contains("result"));
+    const auto baseRevision = summary["result"].value("revision", std::string{});
+    REQUIRE_FALSE(baseRevision.empty());
+    const auto staged = sendRpc(3, "edit", {
+        {"branch", "main"}, {"base_revision", baseRevision},
+        {"label", "activity projection regression"},
+        {"idempotency_key", "activity-projection-real-session-edit"},
+        {"ops", Json::array({{{"op", "parameter.set"},
+            {"target", "demo.chord_bus.filter/cutoff"}, {"value", 10'500.0}, {"unit", "Hz"}}})},
+    });
+    REQUIRE(staged.contains("result"));
+    const auto committed = sendRpc(4, "commit", {
+        {"branch", "main"}, {"expected_head", baseRevision},
+        {"revision", "fabricated-old-revision"},
+        {"transaction_id", staged["result"].at("transaction_id")},
+        {"idempotency_key", "activity-projection-real-session-commit"},
+    });
+    REQUIRE(committed.contains("result"));
+    const auto& result = committed["result"];
+    const auto committedRevision = result.value("revision", std::string{});
+    REQUIRE_FALSE(committedRevision.empty());
+    REQUIRE(result.contains("live_edit_change"));
+    CHECK(result["live_edit_change"]["branch"] == "main");
+    CHECK(result["live_edit_change"]["track_id"] == kDemoChordBusTrackId);
+    CHECK(result["live_edit_change"]["operations"] == Json::array({"parameter.set"}));
+    CHECK_FALSE(result["live_edit_change"].contains("label"));
+    CHECK_FALSE(result["live_edit_change"].contains("transaction_id"));
+    CHECK_FALSE(result["live_edit_change"].contains("value"));
+
+    const auto waitForMethod = [&](std::string_view method, std::size_t count) {
+        std::unique_lock lock(activityMutex);
+        return activityChanged.wait_for(lock, std::chrono::seconds(3), [&] {
+            return std::count_if(activities.begin(), activities.end(),
+                [method](const GatewayActivityEvent& event) {
+                    return event.kind == GatewayActivityKind::rpcResponse && event.method == method;
+                }) >= static_cast<std::ptrdiff_t>(count);
+        });
+    };
+    REQUIRE(waitForMethod("commit", 1));
+    std::optional<GatewayActivityEvent> commitActivity;
+    {
+        std::lock_guard lock(activityMutex);
+        const auto found = std::find_if(activities.begin(), activities.end(),
+            [](const GatewayActivityEvent& event) {
+                return event.kind == GatewayActivityKind::rpcResponse && event.method == "commit";
+            });
+        REQUIRE(found != activities.end());
+        commitActivity = *found;
+    }
+    REQUIRE(commitActivity->liveEditChange.has_value());
+    CHECK(commitActivity->hostGrant);
+    CHECK(commitActivity->activityIdentity == grant.clientIdentity);
+    CHECK(commitActivity->permissions.contains(Permission::writeMain));
+    CHECK(commitActivity->branch == "main");
+    CHECK(commitActivity->revision == committedRevision);
+    CHECK(commitActivity->revision != "fabricated-old-revision");
+    CHECK(commitActivity->liveEditChange->branch == "main");
+    CHECK(commitActivity->liveEditChange->trackId == kDemoChordBusTrackId);
+    CHECK(commitActivity->liveEditChange->operations.contains(LiveEditOperation::parameterSet));
+
+    const auto status = sendRpc(5, "inspect", {{"branch", "main"}, {"object", "summary"}});
+    REQUIRE(status.contains("result"));
+    REQUIRE(waitForMethod("inspect", 2));
+    {
+        std::lock_guard lock(activityMutex);
+        const auto found = std::find_if(activities.rbegin(), activities.rend(),
+            [](const GatewayActivityEvent& event) {
+                return event.kind == GatewayActivityKind::rpcResponse && event.method == "inspect";
+            });
+        REQUIRE(found != activities.rend());
+        CHECK(found->revision == committedRevision);
+        CHECK_FALSE(found->liveEditChange.has_value());
     }
     server->stop();
 }

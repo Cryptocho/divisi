@@ -345,7 +345,7 @@ def _normalize_observation_aliases(method: str, options: Mapping[str, Any]) -> d
             raise ValueError("legacy start/end must be non-negative increasing beats")
         params["start_beat"] = start
         params["duration_beats"] = end - start
-    allowed = {"view", "width", "height", "start_beat", "duration_beats"}
+    allowed = {"view", "width", "height", "start_beat", "duration_beats", "sample_rate"}
     unknown = set(params) - allowed
     if unknown:
         raise ValueError(f"observe contains unsupported fields: {', '.join(sorted(unknown))}")
@@ -363,6 +363,11 @@ def _normalize_observation_aliases(method: str, options: Mapping[str, Any]) -> d
         duration = _finite_number(params["duration_beats"], "duration_beats")
         if not 0 < duration <= 1024:
             raise ValueError("duration_beats must be greater than 0 and at most 1024")
+    if "sample_rate" in params:
+        sample_rate = params["sample_rate"]
+        if isinstance(sample_rate, bool) or not isinstance(sample_rate, int) or \
+                not 8_000 <= sample_rate <= 96_000:
+            raise ValueError("sample_rate must be in 8000..96000 Hz")
     return params
 
 

@@ -157,6 +157,7 @@ _OBSERVE_PROPERTIES = {
     "height": {"type": "integer", "minimum": 200, "maximum": 4096},
     "start_beat": {"type": "number", "minimum": 0},
     "duration_beats": {"type": "number", "exclusiveMinimum": 0, "maximum": 1024},
+    "sample_rate": {"type": "integer", "minimum": 8000, "maximum": 96000},
     "start": {"type": "number", "minimum": 0, "deprecated": True,
               "description": "Legacy beat-position alias; requires end and conflicts with canonical timing."},
     "end": {"type": "number", "exclusiveMinimum": 0, "deprecated": True,
@@ -228,11 +229,28 @@ _TOOL_SPECS: dict[str, tuple[str, str, dict[str, Any]]] = {
         "idempotency_key": _IDEMPOTENCY_KEY,
     }, ("name",))),
     "branches": ("branches", "List branches visible to this session.", _schema()),
-    "edit": ("edit", "Validate and stage operations on a private candidate branch.", _schema({
-        "branch": _NONEMPTY, "base_revision": _NONEMPTY,
-        "ops": {"type": "array", "items": {"type": "object"}},
-        "label": _STRING, "idempotency_key": _IDEMPOTENCY_KEY,
-    }, ("branch", "base_revision", "ops"))),
+    "edit": (
+        "edit",
+        "Stage structural edits on a private candidate branch; "
+        "time-map ops do not directly control live transport or clock.",
+        _schema({
+            "branch": _NONEMPTY, "base_revision": _NONEMPTY,
+            "ops": {
+                "type": "array",
+                "description": (
+                    "Canonical tempo/time-signature map ops: tempo.set, tempo.point.add, "
+                    "tempo.point.update, tempo.point.remove, time_signature.set, "
+                    "time_signature.point.add, time_signature.point.update, "
+                    "time_signature.point.remove. at is a non-negative QN integer or "
+                    "rational {numerator, denominator}; it defaults to zero for set/add/update "
+                    "and is required for remove. bpm (or legacy value) is 10..1000. "
+                    "Time-signature numerator is 1..255 and denominator is a power of two "
+                    "in 1..256. Initial points at QN zero cannot be removed."
+                ),
+                "items": {"type": "object"},
+            },
+            "label": _STRING, "idempotency_key": _IDEMPOTENCY_KEY,
+        }, ("branch", "base_revision", "ops"))),
     "commit": ("commit", "Commit a staged candidate transaction on its explicit branch.", _schema({
         "branch": _NONEMPTY, "transaction_id": _NONEMPTY, "expected_head": _NONEMPTY,
         "idempotency_key": _IDEMPOTENCY_KEY,

@@ -209,9 +209,12 @@ class MCPStdioTests(unittest.TestCase):
                          {"stereo", "left", "right", "mid", "side", "mono"})
         observe_schema = tools["observe"]["inputSchema"]
         self.assertFalse(observe_schema["additionalProperties"])
-        for key in ("view", "width", "height", "start_beat", "duration_beats"):
+        for key in ("view", "width", "height", "start_beat", "duration_beats", "sample_rate"):
             self.assertIn(key, observe_schema["properties"])
         self.assertEqual(observe_schema["properties"]["view"]["enum"], ["arrangement"])
+        self.assertEqual(observe_schema["properties"]["sample_rate"]["type"], "integer")
+        self.assertEqual(observe_schema["properties"]["sample_rate"]["minimum"], 8000)
+        self.assertEqual(observe_schema["properties"]["sample_rate"]["maximum"], 96000)
         self.assertTrue(listen_schema["allOf"])
         self.assertTrue(observe_schema["allOf"])
         self.assertEqual(listen_schema["properties"]["end_frame"]["deprecated"], True)
@@ -262,6 +265,86 @@ class MCPStdioTests(unittest.TestCase):
         caps = next(r["params"]["capabilities"] for r in gateway.requests
                     if r["method"] == "gateway.handshake")
         self.assertFalse(caps["local_file_refs"])
+
+    def test_observe_sample_rate_is_forwarded_and_invalid_rates_are_rejected(self) -> None:
+        def handler(request: dict[str, Any]) -> dict[str, Any]:
+            if request["method"] == "observe":
+                return {"result": {"sample_rate": request["params"]["sample_rate"],
+                                   "frame_start": 40_000, "frame_end": 92_000}}
+            return {"result": {"ok": True}}
+
+        base = {"branch": "main", "start_beat": 2.5, "duration_beats": 3.25}
+        messages = [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+             "params": {"protocolVersion": "2025-11-25"}},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+            {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+             "params": {"name": "observe", "arguments": {**base, "sample_rate": 32_000}}},
+        ]
+        messages.extend(
+            {"jsonrpc": "2.0", "id": request_id, "method": "tools/call",
+             "params": {"name": "observe", "arguments": {**base, "sample_rate": rate}}}
+            for request_id, rate in enumerate((True, 32_000.5, 7_999, 96_001), start=4)
+        )
+        with SocketGatewayMock(handler, methods=MCP_METHODS) as gateway:
+            completed = mcp_process(gateway, messages)
+
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertEqual(completed.stderr, "")
+        by_id = {frame.get("id"): frame for frame in parse_frames(completed.stdout)}
+        self.assertEqual(by_id[3]["result"]["structuredContent"], {
+            "sample_rate": 32_000, "frame_start": 40_000, "frame_end": 92_000,
+        })
+        for request_id in range(4, 8):
+            with self.subTest(request_id=request_id):
+                self.assertEqual(by_id[request_id]["error"]["code"], -32602)
+        observe_requests = [request for request in gateway.requests if request["method"] == "observe"]
+        self.assertEqual(len(observe_requests), 1)
+        self.assertEqual(observe_requests[0]["params"], {
+            **base, "sample_rate": 32_000,
+        })
+
+    def test_edit_time_map_ops_are_discoverable_and_forwarded(self) -> None:
+        ops = [
+            {"op": "tempo.set", "at": {"numerator": 3, "denominator": 2}, "bpm": 120},
+            {"op": "time_signature.set", "at": {"numerator": 7, "denominator": 2},
+             "numerator": 7, "denominator": 8},
+        ]
+        messages = [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+             "params": {"protocolVersion": "2025-11-25"}},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+            {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+             "params": {"name": "edit", "arguments": {
+                 "branch": "candidate", "base_revision": "r1", "ops": ops,
+             }}},
+        ]
+        with SocketGatewayMock(methods=MCP_METHODS) as gateway:
+            completed = mcp_process(gateway, messages)
+
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertEqual(completed.stderr, "")
+        by_id = {frame.get("id"): frame for frame in parse_frames(completed.stdout)}
+        edit_tool = next(tool for tool in by_id[2]["result"]["tools"] if tool["name"] == "edit")
+        edit_schema = edit_tool["inputSchema"]
+        ops_schema = edit_schema["properties"]["ops"]
+        description = edit_tool["description"] + " " + ops_schema["description"]
+        for operation in (
+            "tempo.set", "tempo.point.add", "tempo.point.update", "tempo.point.remove",
+            "time_signature.set", "time_signature.point.add",
+            "time_signature.point.update", "time_signature.point.remove",
+            "numerator", "denominator", "bpm", "10..1000", "1..255", "1..256",
+            "non-negative", "rational", "zero", "structural", "live transport",
+        ):
+            with self.subTest(operation=operation):
+                self.assertIn(operation, description)
+        self.assertEqual(ops_schema["type"], "array")
+        self.assertEqual(ops_schema["items"], {"type": "object"})
+        self.assertFalse(by_id[3]["result"]["isError"])
+        edit_request = next(request for request in gateway.requests if request["method"] == "edit")
+        self.assertEqual(edit_request["params"]["branch"], "candidate")
+        self.assertEqual(edit_request["params"]["base_revision"], "r1")
+        self.assertEqual(edit_request["params"]["ops"], ops)
 
     def test_mcp_modality_opt_in_keeps_local_reference_transport_without_inline_bytes(self) -> None:
         messages = [

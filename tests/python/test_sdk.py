@@ -459,7 +459,7 @@ class SDKTests(unittest.TestCase):
                 client.listen(branch="候选", signal="master", start_frame=100, end_frame=700,
                               sample_rate=48_000)
                 client.observe(branch="候选", view="arrangement", width=1024, height=768,
-                               start_beat=4.5, duration_beats=16)
+                               start_beat=4.5, duration_beats=16, sample_rate=32_000)
                 client.observe(branch="候选", start=2.5, end=10)
 
                 with self.assertRaisesRegex(ValueError, "conflicts"):
@@ -473,6 +473,10 @@ class SDKTests(unittest.TestCase):
                     client.observe(branch="候选", start=2)
                 with self.assertRaisesRegex(ValueError, "unsupported fields"):
                     client.observe(branch="候选", arbitrary=True)
+                for sample_rate in (True, 32_000.5, 7_999, 96_001):
+                    with self.subTest(sample_rate=sample_rate):
+                        with self.assertRaisesRegex(ValueError, "sample_rate must be"):
+                            client.observe(branch="候选", sample_rate=sample_rate)
 
         listen_params = [r["params"] for r in gateway.requests if r["method"] == "listen"]
         self.assertEqual(listen_params[0], {
@@ -490,7 +494,7 @@ class SDKTests(unittest.TestCase):
         observe_params = [r["params"] for r in gateway.requests if r["method"] == "observe"]
         self.assertEqual(observe_params[0], {
             "branch": "候选", "view": "arrangement", "width": 1024, "height": 768,
-            "start_beat": 4.5, "duration_beats": 16,
+            "start_beat": 4.5, "duration_beats": 16, "sample_rate": 32_000,
         })
         self.assertEqual(observe_params[1]["start_beat"], 2.5)
         self.assertEqual(observe_params[1]["duration_beats"], 7.5)

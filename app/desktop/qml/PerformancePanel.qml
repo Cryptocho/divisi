@@ -100,7 +100,7 @@ Item {
         if (status === 'stale') return '版本冲突 · 基线已变化'
         if (status === 'failed') return '提交失败 · 录音已保留'
         if (status === 'committing') return '正在提交'
-        if (status === 'empty') return '没有可用音符'
+        if (status === 'empty') return '没有可用音符或控制事件'
         if (status === 'invalid') return '录音计划无效'
         return status || '已保留'
     }
@@ -111,6 +111,18 @@ Item {
         if (take.source_terminal) label += ' · MIDI 源终止'
         if (take.partial_accepted) label += ' · 已接受部分'
         return label
+    }
+    function hasTakeContent(take) {
+        return Number(take?.note_count || 0) > 0 ||
+               Number(take?.control_count || 0) > 0
+    }
+    function takeContentSummary(take) {
+        const parts = []
+        const noteCount = Number(take?.note_count || 0)
+        const controlCount = Number(take?.control_count || 0)
+        if (noteCount > 0) parts.push(noteCount + ' 个音符')
+        if (controlCount > 0) parts.push(controlCount + ' 个控制事件（CC/弯音）')
+        return parts.length ? parts.join(' · ') : '0 个 MIDI 事件'
     }
     function hasConflict(take) {
         if (take.status === 'stale') return true
@@ -264,7 +276,7 @@ Item {
                         width: parent.width; height: 14
                         text: root.activeTake?.status === 'starting' ? '等待实时传输 · ' + root.trackName(root.activeTake.track_id)
                             : root.activeTake?.status === 'stopping' ? '正在收尾 · ' + root.trackName(root.activeTake.track_id)
-                            : root.activeTake ? '录制中：' + root.trackName(root.activeTake.track_id) + ' · ' + root.activeTake.note_count + ' 音符'
+                            : root.activeTake ? '录制中：' + root.trackName(root.activeTake.track_id) + ' · ' + root.takeContentSummary(root.activeTake)
                             : root.selectedInstrument ? root.track.name : '尚未选择乐器轨道'
                         color: root.activeTake?.status === 'recording' ? S.red : root.activeTake ? S.amber : S.sub; font.pixelSize: 11
                     }
@@ -569,8 +581,8 @@ Item {
                 }
                 Ink {
                     text: root.activeTake?.status === 'starting' ? '等待实时传输就绪；确认后才进入录制状态'
-                        : root.activeTake?.status === 'stopping' ? (root.activeTake.note_count + ' 个音符 · 正在排空结束边界')
-                        : root.activeTake ? root.activeTake.note_count + ' 个音符 · 停止请使用顶部 Record 按钮'
+                        : root.activeTake?.status === 'stopping' ? (root.takeContentSummary(root.activeTake) + ' · 正在排空结束边界')
+                        : root.activeTake ? root.takeContentSummary(root.activeTake) + ' · 停止请使用顶部 Record 按钮'
                         : root.retainedTakes.length ? root.retainedTakes.length + ' 条待处理录音' : '停止录音后会在此保留，可提交、重试或丢弃'
                     color: root.activeTake?.status === 'recording' ? S.red : root.activeTake ? S.amber : S.sub; font.pixelSize: 11
                     width: Math.max(0, parent.width - x - 6); elide: Text.ElideRight
@@ -591,7 +603,7 @@ Item {
                             color: S.ink; font.pixelSize: 12; font.weight: Font.DemiBold; height: 17
                         }
                         Ink {
-                            text: root.activeTake ? (root.activeTake.note_count || 0) + ' 个已接收音符  ·  基线 ' +
+                            text: root.activeTake ? '已接收 ' + root.takeContentSummary(root.activeTake) + ' · 基线 ' +
                                   (root.activeTake.base_revision || '—') +
                                   (root.takeReason(root.activeTake) ? ' · ' + root.takeReason(root.activeTake) : '') : ''
                             color: root.activeTake && root.hasConflict(root.activeTake) ? S.red
@@ -622,7 +634,7 @@ Item {
                             width: parent.width; height: 19; spacing: 7
                             Glyph { icon: root.hasConflict(takeRow.modelData) ? 'diamond' : 'record'; width: 14; height: 14; anchors.verticalCenter: parent.verticalCenter; tint: root.hasConflict(takeRow.modelData) ? S.red : S.amber }
                             Ink {
-                                text: 'Take ' + takeRow.modelData.id + ' · ' + root.trackName(takeRow.modelData.track_id) + ' · ' + (takeRow.modelData.note_count || 0) + ' 音符'
+                                text: 'Take ' + takeRow.modelData.id + ' · ' + root.trackName(takeRow.modelData.track_id) + ' · ' + root.takeContentSummary(takeRow.modelData)
                                 color: S.ink; font.pixelSize: 12; font.weight: Font.DemiBold
                                 width: Math.max(100, parent.width - actions.width - x - 8); elide: Text.ElideRight
                             }
@@ -638,7 +650,7 @@ Item {
                                     checked: true; solid: true
                                     visible: !takeRow.modelData.submission_attempted &&
                                              ['ready', 'incomplete', 'stale'].includes(takeRow.modelData.status) &&
-                                             Number(takeRow.modelData.note_count || 0) > 0
+                                             root.hasTakeContent(takeRow.modelData)
                                     hint: root.acceptHint(takeRow.modelData)
                                     onClicked: root.studio.acceptTake(takeRow.modelData.id)
                                 }

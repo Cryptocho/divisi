@@ -27,7 +27,7 @@ volatile std::sig_atomic_t stop_requested = 0;
 
 void on_signal(int) { stop_requested = 1; }
 
-enum class Pattern : std::uint8_t { legacy, mixed, ump, malformed, truncatedUmp };
+enum class Pattern : std::uint8_t { legacy, mixed, ump, malformed, truncatedUmp, controls };
 
 struct Sender {
     std::string node_name{"divisi-test-midi-source"};
@@ -181,6 +181,9 @@ struct Sender {
                     success = append(4, SPA_CONTROL_Midi, self.truncated_message);
                 } else if (self.pattern == Pattern::truncatedUmp) {
                     success = append(4, SPA_CONTROL_UMP, self.truncated_ump);
+                } else if (self.pattern == Pattern::controls) {
+                    success = append(4, SPA_CONTROL_Midi, self.cc_one) &&
+                        append(8, SPA_CONTROL_Midi, self.pitch);
                 } else {
                     success = append(4, SPA_CONTROL_Midi, self.note_on) &&
                         append(8, SPA_CONTROL_Midi, self.sustain_on) &&
@@ -359,13 +362,15 @@ int main(int argc, char** argv) {
                 sender.pattern = Pattern::malformed;
             else if (name == "truncated-ump")
                 sender.pattern = Pattern::truncatedUmp;
+            else if (name == "controls")
+                sender.pattern = Pattern::controls;
             else {
                 std::fprintf(stderr, "unknown MIDI pattern: %s\n", name.c_str());
                 return 2;
             }
         } else if (argument == "--help") {
             std::printf("usage: %s [--node-name NAME] [--duration-ms N] [--interval-ms N] "
-                        "[--flood-count N] [--pattern mixed|ump|malformed|truncated-ump]\n", argv[0]);
+                        "[--flood-count N] [--pattern mixed|ump|malformed|truncated-ump|controls]\n", argv[0]);
             std::printf("run under tests/pipewire/run-private.sh; emits MIDI on a silent source node\n");
             return 0;
         } else {

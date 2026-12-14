@@ -199,6 +199,75 @@ def project_content_digest(project: dict[str, Any]) -> str:
                          separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(payload).hexdigest()
 
+
+def pattern_control_data(project: dict[str, Any]) -> dict[str, Any]:
+    controls_by_pattern: dict[str, Any] = {}
+    for pattern in project.get("patterns", []):
+        pattern_id = str(pattern.get("id", ""))
+        require(pattern_id and pattern_id not in controls_by_pattern,
+                f"工程 pattern id 缺失或重复：{pattern!r}")
+        controls = pattern.get("midi_controls", [])
+        require(isinstance(controls, list), f"pattern midi_controls 不是数组：{pattern!r}")
+        controls_by_pattern[pattern_id] = controls
+    return controls_by_pattern
+
+
+def observe_recorded_midi_controls(before: dict[str, Any],
+                                   after: dict[str, Any]) -> dict[str, Any]:
+    before_ids = set(pattern_control_data(before))
+    created = [pattern for pattern in after.get("patterns", [])
+               if str(pattern.get("id", "")) not in before_ids]
+    require(len(created) == 1,
+            f"一次 MIDI Take 应只新增其 pattern：{[p.get('id') for p in created]!r}")
+    pattern = created[0]
+    controls = pattern.get("midi_controls", [])
+    require(isinstance(controls, list) and controls,
+            f"新录制 pattern 缺少 midi_controls：{pattern!r}")
+
+    previous: tuple[int, int] | None = None
+    for index, control in enumerate(controls):
+        require(isinstance(control, dict), f"midi_controls[{index}] 不是对象：{control!r}")
+        at = control.get("at")
+        require(isinstance(at, dict) and type(at.get("numerator")) is int and
+                type(at.get("denominator")) is int and at["numerator"] >= 0 and
+                at["denominator"] > 0 and
+                math.gcd(at["numerator"], at["denominator"]) == 1,
+                f"midi_controls[{index}].at 不是规范的非负有理数：{at!r}")
+        position = (at["numerator"], at["denominator"])
+        if previous is not None:
+            require(previous[0] * position[1] <= position[0] * previous[1],
+                    f"新 pattern 的 midi_controls 未按有理位置排序：{controls!r}")
+        previous = position
+
+    cc = [control for control in controls if control.get("kind") == "cc"]
+    bends = [control for control in controls if control.get("kind") == "pitch_bend"]
+    bend_value = 0x20 | (0x50 << 7)
+    require(cc and all(type(control.get("channel")) is int and control.get("channel") == 9 and
+                       type(control.get("controller")) is int and control.get("controller") == 1 and
+                       type(control.get("value")) is int and control.get("value") == 80
+                       for control in cc),
+            f"新 pattern 未准确保留 channel 9 CC1=80：{controls!r}")
+    require(bends and all(type(control.get("channel")) is int and control.get("channel") == 9 and
+                          type(control.get("controller")) is int and control.get("controller") == 0 and
+                          type(control.get("value")) is int and control.get("value") == bend_value
+                          for control in bends),
+            f"新 pattern 未准确保留 channel 9 pitch bend={bend_value}：{controls!r}")
+    require(len(cc) + len(bends) == len(controls),
+            f"新 pattern 包含默认 MIDI sender 未发送的控制类型：{controls!r}")
+
+    def positions(events: list[dict[str, Any]]) -> dict[str, Any]:
+        return {"first_at": events[0]["at"], "last_at": events[-1]["at"]}
+
+    return {
+        "pattern_id": str(pattern["id"]),
+        "midi_control_count": len(controls),
+        "positions_rational_and_sorted": True,
+        "cc1": {"kind": "cc", "channel": 9, "controller": 1, "value": 80,
+                **positions(cc)},
+        "pitch_bend": {"kind": "pitch_bend", "channel": 9, "controller": 0,
+                       "value": bend_value, **positions(bends)},
+    }
+
 def is_disconnected_incomplete_take(take: dict[str, Any]) -> bool:
     reason = " ".join(str(take.get(key, "")) for key in
                       ("reason", "loss_reason", "termination_reason")).lower()
@@ -3390,6 +3459,7 @@ class ProductionHarness(Harness):
                            if str(node.get("objectName", "")).startswith("performance.take.accept.")
                            and node.get("visible") is True and node.get("enabled") is True]
         before_notes = sum(len(pattern.get("notes", [])) for pattern in project.get("patterns", []))
+        original_pattern_control_data = pattern_control_data(project)
 
         def accepted() -> bool:
             current = self.read_project()
@@ -3399,6 +3469,7 @@ class ProductionHarness(Harness):
             self.wait_for("GUI Record stop auto-committed its ready PipeWire MIDI Take", accepted, timeout=20)
             _, accepted_project, accepted_meta = self.snapshot("midi-take-auto-committed")
             accepted_notes = sum(len(pattern.get("notes", [])) for pattern in accepted_project.get("patterns", []))
+            control_observation = observe_recorded_midi_controls(project, accepted_project)
             self.capture("midi-03-take-auto-committed")
             self.click("edit.undo")
 
@@ -3408,13 +3479,18 @@ class ProductionHarness(Harness):
 
             self.wait_for("GUI Undo reversed the automatically committed MIDI Take", auto_commit_undone, timeout=20)
             _, undone_project, undone_meta = self.snapshot("midi-take-auto-commit-undo")
+            undone_control_data = pattern_control_data(undone_project)
+            require(undone_control_data == original_pattern_control_data,
+                    "GUI Undo did not restore the original patterns' exact MIDI control data")
             self.record("gui_pipewire_midi_take_auto_commit_and_undo", {
                 "take_id": None, "source_node": MIDI_NODE,
                 "record_duration_seconds": round(time.monotonic() - start_time, 3),
                 "record_start_transport": record_start, "record_end_transport": record_end,
                 "pattern_note_count_before": before_notes,
                 "pattern_note_count_after_auto_commit": accepted_notes,
+                "committed_pattern_midi_controls": control_observation,
                 "pattern_note_count_after_undo": sum(len(p.get("notes", [])) for p in undone_project.get("patterns", [])),
+                "original_pattern_control_data_restored_after_undo": True,
                 "revision_after_auto_commit": accepted_meta.get("revision"),
                 "revision_after_undo": undone_meta.get("revision"),
                 "private_midi_sender_log": str(self.midi_sender_log),
@@ -3440,6 +3516,7 @@ class ProductionHarness(Harness):
         self.wait_for("GUI Accept committed actual PipeWire MIDI notes to project", accepted, timeout=20)
         _, accepted_project, accepted_meta = self.snapshot("midi-take-accepted")
         accepted_notes = sum(len(pattern.get("notes", [])) for pattern in accepted_project.get("patterns", []))
+        control_observation = observe_recorded_midi_controls(project, accepted_project)
         require(accepted_notes > before_notes,
                 f"Take accept did not produce audible instrument-pattern note data: {before_notes} -> {accepted_notes}")
         self.capture("midi-03-take-accepted")
@@ -3451,12 +3528,17 @@ class ProductionHarness(Harness):
 
         self.wait_for("GUI Undo reversed the single accepted MIDI Take transaction", undone, timeout=20)
         _, undone_project, undone_meta = self.snapshot("midi-take-undo")
+        undone_control_data = pattern_control_data(undone_project)
+        require(undone_control_data == original_pattern_control_data,
+                "GUI Undo did not restore the original patterns' exact MIDI control data")
         self.record("gui_pipewire_midi_take_accept_and_undo", {
             "take_id": take_id, "source_node": MIDI_NODE,
             "record_duration_seconds": round(time.monotonic() - start_time, 3),
             "record_start_transport": record_start, "record_end_transport": record_end,
             "pattern_note_count_before_accept": before_notes,
+            "committed_pattern_midi_controls": control_observation,
             "pattern_note_count_after_accept": accepted_notes,
+            "original_pattern_control_data_restored_after_undo": True,
             "pattern_note_count_after_undo": sum(len(p.get("notes", [])) for p in undone_project.get("patterns", [])),
             "revision_after_accept": accepted_meta.get("revision"),
             "revision_after_undo": undone_meta.get("revision"),

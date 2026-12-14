@@ -20,6 +20,8 @@ EXAMPLES = """Examples (keep one persistent session; candidates stay private, au
   divisi> commit --branch take-b --transaction-id <transaction-id-from-edit> --expected-head <current-head>
   divisi> listen --branch take-b
   divisi> analyze --branch take-b --params '{"start_frame":0,"end_frame":48000,"signal":{"kind":"probe","probe_id":"synth-id/voice/0/out"},"outputs":["metrics"]}'
+  divisi> resync --branch take-b --known-revision r42 --previous-session-id <last-session> --after-sequence 71
+
 
 Optional find/analyze/compare/render/execute/tap/focus/media operations are accepted only
 when the connected Gateway advertises the method and the active grant/media scope permits it.
@@ -201,6 +203,18 @@ def _add_commands(parser: argparse.ArgumentParser) -> None:
     diff.add_argument("--offset", type=int, default=0)
     diff.add_argument("--limit", type=int, default=100)
 
+    resync = sub.add_parser("resync", help="read an authorized branch summary/diff and resume events across session epochs")
+    resync.add_argument("--branch", required=True)
+    resync.add_argument("--known-revision", required=True)
+    resync.add_argument("--after-sequence", type=int, help="cursor paired with --previous-session-id")
+    resync.add_argument("--previous-client-id", help="identity.client_id from the prior connection")
+    resync.add_argument("--previous-session-id", help="identity.session_id paired with --after-sequence")
+    resync.add_argument("--pending-transactions", metavar="JSON|@FILE|-", default="[]",
+                        help="JSON array of {branch,base_revision,transaction_id} staged transactions")
+    resync.add_argument("--diff-page-size", type=int, default=1000)
+
+
+
     for command in ("undo", "redo"):
         cmd = sub.add_parser(command, help=f"append a {command} commit; published history is retained")
         cmd.add_argument("--branch")
@@ -327,6 +341,15 @@ def _run(client: DivisiClient, args: argparse.Namespace) -> Any:
     if command == "diff":
         return client.diff(args.branch, args.base_revision, args.candidate_revision,
                            offset=args.offset, limit=args.limit)
+    if command == "resync":
+        pending = _json_arg(args.pending_transactions, label="pending-transactions")
+        if not isinstance(pending, list) or any(not isinstance(item, dict) for item in pending):
+            raise ValueError("--pending-transactions must decode to an array of transaction objects")
+        return client.resync(
+            args.branch, args.known_revision, after_sequence=args.after_sequence,
+            pending_transactions=pending, previous_client_id=args.previous_client_id,
+            previous_session_id=args.previous_session_id, diff_page_size=args.diff_page_size,
+        )
     if command in {"undo", "redo"}:
         return getattr(client, command)(args.branch)
     if command == "focus":

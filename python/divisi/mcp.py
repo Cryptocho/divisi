@@ -271,6 +271,19 @@ _TOOL_SPECS: dict[str, tuple[str, str, dict[str, Any]]] = {
         "branch": _NONEMPTY, "base_revision": _NONEMPTY, "candidate_revision": _NONEMPTY,
         "offset": _INT, "limit": {"type": "integer", "minimum": 1, "maximum": 1000},
     }, ("branch", "base_revision", "candidate_revision"))),
+    "resync": (
+        "inspect",
+        "Reconnect safely: returns an authorized branch summary and typed diff, drains monitor events with a resumable cursor, and reports lost/incomplete batches and identity changes. Persist event_cursor with identity.session_id and pass both on reconnect; session changes reset the cursor. Staged transactions are only reported, never replayed.",
+        _schema({
+            "branch": _NONEMPTY, "known_revision": _NONEMPTY, "after_sequence": _UINT64,
+            "previous_client_id": _NONEMPTY, "previous_session_id": _NONEMPTY,
+            "pending_transactions": {"type": "array", "maxItems": 1000, "items": _schema({
+                "branch": _NONEMPTY, "base_revision": _NONEMPTY, "transaction_id": _NONEMPTY,
+            }, ("branch", "base_revision", "transaction_id"))},
+            "diff_page_size": {"type": "integer", "minimum": 1, "maximum": 1000},
+        }, ("branch", "known_revision")),
+    ),
+
     "undo": ("undo", "Append a reverse commit to an authorized writable branch.", _schema({"branch": _NONEMPTY})),
     "redo": ("redo", "Append a forward commit to an authorized writable branch.", _schema({"branch": _NONEMPTY})),
     "listen": ("listen", "Request a bounded offline audition for an authorized snapshot.", _LISTEN_SCHEMA),
@@ -360,6 +373,9 @@ class MCPBridge:
                              _media_modality_allowed(caps, scope, "image/png")))
         tools: list[dict[str, Any]] = []
         for name, (method, description, schema) in _TOOL_SPECS.items():
+            if name == "resync" and not {"branches", "inspect", "diff"}.issubset(supported):
+                continue
+
             if method not in supported:
                 continue
             if name.startswith("tap.") and not audio_tap:
@@ -386,7 +402,15 @@ class MCPBridge:
                     "protocolVersion": self.protocol_version,
                     "capabilities": {"tools": {"listChanged": False}},
                     "serverInfo": {"name": "divisi-local", "version": "0.1.0"},
-                    "instructions": "Use private candidate branches for experiments. listen/observe use an authorized immutable snapshot; media is omitted unless both modality and transport are explicitly negotiated.",
+                    "instructions": (
+                        "Use private candidate branches for experiments. After reconnect, call resync "
+                        "with the branch and last known revision; persist identity.session_id and "
+                        "event_cursor together and pass previous_session_id plus after_sequence. A new "
+                        "session resets the event cursor; inspect event_continuous, event_batch_complete, "
+                        "lost_events, history_available, and transaction statuses. Staged writes are never "
+                        "replayed. listen/observe use an authorized immutable snapshot; media is omitted "
+                        "unless both modality and transport are explicitly negotiated."
+                    ),
                 }
                 await self._response(request_id, result)
                 return
@@ -479,6 +503,15 @@ class MCPBridge:
         if name == "rewind":
             return self.client.rewind(args["revision"], name=args.get("name"),
                                       idempotency_key=args.get("idempotency_key"))
+        if name == "resync":
+            return self.client.resync(
+                args["branch"], args["known_revision"],
+                after_sequence=args.get("after_sequence"),
+                pending_transactions=args.get("pending_transactions", ()),
+                previous_client_id=args.get("previous_client_id"),
+                previous_session_id=args.get("previous_session_id"),
+                diff_page_size=args.get("diff_page_size", 1000),
+            )
         if name == "history":
             return self.client.history(args.get("branch"), offset=args.get("offset", 0), limit=args.get("limit", 100))
         if name == "inspect":

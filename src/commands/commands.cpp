@@ -2,6 +2,8 @@
 
 #include <divisi/catalog.hpp>
 
+#include <divisi/timeline_clock.hpp>
+
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -124,6 +126,54 @@ MusicalTime timeValue(const Json& value, std::string_view path) {
     }
     if (result.numerator < 0) fail(std::string(path), "invalid_time", "musical positions cannot be negative");
     return result;
+}
+void rejectUnknownKeys(const Json& object, std::initializer_list<std::string_view> allowed,
+                       std::string_view path) {
+    for (auto it = object.begin(); it != object.end(); ++it) {
+        const bool known = std::find(allowed.begin(), allowed.end(), it.key()) != allowed.end();
+        if (!known) fail(std::string(path) + "." + it.key(), "unexpected_field", "unexpected command field");
+    }
+}
+
+constexpr double kMinimumEditableBpm = 10.0;
+constexpr double kMaximumEditableBpm = 1000.0;
+
+void validateEditableBpm(double bpm, std::string_view path) {
+    if (bpm < kMinimumEditableBpm || bpm > kMaximumEditableBpm)
+        fail(std::string(path), "out_of_range", "tempo must be in [10,1000] BPM");
+}
+
+void validateEditableTimeSignature(std::int64_t numerator, std::int64_t denominator,
+                                   std::string_view path) {
+    if (numerator < 1 || numerator > 255)
+        fail(std::string(path) + ".numerator", "out_of_range", "time-signature numerator must be in [1,255]");
+    if (denominator < 1 || denominator > 256 ||
+        (denominator & (denominator - 1)) != 0)
+        fail(std::string(path) + ".denominator", "out_of_range",
+             "time-signature denominator must be a power of two in [1,256]");
+}
+
+void setAbsoluteClipPosition(Clip& clip, std::uint64_t frame,
+                             const TimelineClock& clock, std::string_view path) {
+    if (clip.absoluteDurationFrames == 0)
+        fail(std::string(path), "invalid_absolute_duration", "absolute-time clips require a positive frame duration");
+    if (clip.absoluteDurationFrames > std::numeric_limits<std::uint64_t>::max() - frame)
+        fail(std::string(path), "absolute_frame_overflow", "absolute clip frame interval overflows uint64");
+    const auto start = clock.time_at_frame(frame);
+    const auto end = clock.time_at_frame(frame + clip.absoluteDurationFrames);
+    if (!start || !end || !(*start < *end))
+        fail(std::string(path), "out_of_range", "absolute clip frame interval cannot be represented on the project timeline");
+    clip.absoluteFrameAnchor = frame;
+    clip.start = *start;
+    clip.length = *end - *start;
+}
+
+std::uint64_t frameAt(const TimelineClock& clock, const MusicalTime& at,
+                      std::string_view path) {
+    try { return clock.frame_at(at); }
+    catch (const std::exception& error) {
+        fail(std::string(path), "out_of_range", error.what());
+    }
 }
 MusicalTime requiredTime(const Json& object, std::initializer_list<std::string_view> keys,
                          std::string_view path) {
@@ -1059,7 +1109,13 @@ void applyOne(Project& p, const Json& op) {
         if (!c.assetId.empty() && std::none_of(p.assets.begin(), p.assets.end(), [&](const Asset& a) { return a.id == c.assetId; })) fail("fields.asset_id", "invalid_reference", "unknown asset ID: " + c.assetId);
     } else if (kind == "clip.move") {
         auto& c = clip(p, text(op, {"clip_id", "clipId"}, "clip_id"));
-        c.start = requiredTime(op, {"start", "to"}, "start");
+        const auto at = requiredTime(op, {"start", "to"}, "start");
+        if (c.timebase == ClipTimebase::absolute) {
+            const TimelineClock clock(p, 0);
+            setAbsoluteClipPosition(c, frameAt(clock, at, "start"), clock, "start");
+        } else {
+            c.start = at;
+        }
         if (hasAny(op, {"track_id", "trackId"})) {
             c.trackId = text(op, {"track_id", "trackId"}, "track_id");
             if (!findTrack(p, c.trackId)) fail("track_id", "invalid_reference", "unknown track ID: " + c.trackId);
@@ -1080,7 +1136,21 @@ void applyOne(Project& p, const Json& op) {
             const auto scope = copyScopeOf(op);
             Clip copy = source;
             copy.id = text(op, {"id", "new_id", "newId"}, "id"); requireFreshId(p, copy.id, "id");
-            copy.start = op.contains("start") ? timeValue(op.at("start"), "start") : source.start + source.length;
+            if (copy.timebase == ClipTimebase::absolute) {
+                const TimelineClock clock(p, 0);
+                std::uint64_t targetFrame = 0;
+                if (op.contains("start")) {
+                    targetFrame = frameAt(clock, timeValue(op.at("start"), "start"), "start");
+                } else {
+                    if (copy.absoluteDurationFrames > std::numeric_limits<std::uint64_t>::max() -
+                                                          copy.absoluteFrameAnchor)
+                        fail("clip_id", "absolute_frame_overflow", "absolute clip frame interval overflows uint64");
+                    targetFrame = copy.absoluteFrameAnchor + copy.absoluteDurationFrames;
+                }
+                setAbsoluteClipPosition(copy, targetFrame, clock, "start");
+            } else {
+                copy.start = op.contains("start") ? timeValue(op.at("start"), "start") : source.start + source.length;
+            }
             if (hasAny(op, {"track_id", "trackId"})) copy.trackId = text(op, {"track_id", "trackId"}, "track_id");
             if (scope == "independent") {
                 if (source.patternId.empty()) fail("scope", "invalid_scope", "independent copy requires a pattern clip");
@@ -1104,11 +1174,19 @@ void applyOne(Project& p, const Json& op) {
             if (scope == "independent" && (!patternIds || !patternIds->is_array() || patternIds->size() != ids->size()))
                 fail("pattern_ids", "invalid_value", "independent repeat requires one stable pattern ID per repeated clip");
             MusicalTime at = source.start;
+            std::optional<TimelineClock> clock;
+            if (source.timebase == ClipTimebase::absolute) {
+                clock.emplace(p, 0);
+                const auto sourceTime = clock->time_at_frame(source.absoluteFrameAnchor);
+                if (!sourceTime) fail("clip_id", "out_of_range", "absolute clip frame anchor cannot be represented on the project timeline");
+                at = *sourceTime;
+            }
             for (std::size_t i = 0; i < ids->size(); ++i) {
                 at = at + spacing;
                 Clip copy = source;
                 copy.id = typed<std::string>((*ids)[i], "ids[" + std::to_string(i) + "]", "string"); requireFreshId(p, copy.id, "ids[" + std::to_string(i) + "]");
-                copy.start = at;
+                if (clock) setAbsoluteClipPosition(copy, frameAt(*clock, at, "spacing"), *clock, "spacing");
+                else copy.start = at;
                 if (scope == "independent") {
                     if (source.patternId.empty()) fail("scope", "invalid_scope", "independent repetition requires a pattern clip");
                     const auto patternId = typed<std::string>((*patternIds)[i], "pattern_ids[" + std::to_string(i) + "]", "string"); requireFreshId(p, patternId, "pattern_ids[" + std::to_string(i) + "]");
@@ -1557,8 +1635,11 @@ void applyOne(Project& p, const Json& op) {
             std::sort(laneIt->points.begin(), laneIt->points.end(), [](const auto& a, const auto& b) { return a.at < b.at; });
         }
     } else if (kind == "tempo.set" || kind == "tempo.point.add" || kind == "tempo.point.update") {
+        rejectUnknownKeys(op, {"op", "at", "bpm", "value"}, "op");
+        if (op.contains("bpm") && op.contains("value"))
+            fail("bpm", "invalid_value", "supply either bpm or value, not both");
         const double bpm = number(op, {"bpm", "value"}, "bpm");
-        if (bpm <= 0.0) fail("bpm", "out_of_range", "tempo must be positive");
+        validateEditableBpm(bpm, "bpm");
         const MusicalTime at = op.contains("at") ? timeValue(op.at("at"), "at") : MusicalTime{};
         auto it = std::find_if(p.tempoMap.begin(), p.tempoMap.end(), [&](const TempoPoint& point) { return point.at == at; });
         if (kind == "tempo.point.add" && it != p.tempoMap.end()) fail("at", "duplicate_point", "tempo point already exists at time");
@@ -1566,10 +1647,43 @@ void applyOne(Project& p, const Json& op) {
         if (it == p.tempoMap.end()) p.tempoMap.push_back({at, bpm, {}}); else it->bpm = bpm;
         std::sort(p.tempoMap.begin(), p.tempoMap.end(), [](const auto& a, const auto& b) { return a.at < b.at; });
     } else if (kind == "tempo.point.remove") {
+        rejectUnknownKeys(op, {"op", "at"}, "op");
         const auto at = requiredTime(op, {"at"}, "at");
         if (at == MusicalTime{}) fail("at", "invalid_value", "the initial tempo point at zero cannot be removed");
         const auto old = p.tempoMap.size(); p.tempoMap.erase(std::remove_if(p.tempoMap.begin(), p.tempoMap.end(), [&](const TempoPoint& point) { return point.at == at; }), p.tempoMap.end());
         if (old == p.tempoMap.size()) fail("at", "invalid_reference", "no tempo point at requested time");
+    } else if (kind == "time_signature.set" || kind == "time_signature.point.add" ||
+               kind == "time_signature.point.update") {
+        rejectUnknownKeys(op, {"op", "at", "numerator", "denominator"}, "op");
+        const auto numerator = integer(op, {"numerator"}, "numerator");
+        const auto denominator = integer(op, {"denominator"}, "denominator");
+        validateEditableTimeSignature(numerator, denominator, "time_signature");
+        const MusicalTime at = op.contains("at") ? timeValue(op.at("at"), "at") : MusicalTime{};
+        auto it = std::find_if(p.timeSignatureMap.begin(), p.timeSignatureMap.end(),
+                               [&](const TimeSignaturePoint& point) { return point.at == at; });
+        if (kind == "time_signature.point.add" && it != p.timeSignatureMap.end())
+            fail("at", "duplicate_point", "time-signature point already exists at time");
+        if (kind == "time_signature.point.update" && it == p.timeSignatureMap.end())
+            fail("at", "invalid_reference", "no time-signature point at requested time");
+        const TimeSignaturePoint value{at, static_cast<std::uint16_t>(numerator),
+                                       static_cast<std::uint16_t>(denominator), {}};
+        if (it == p.timeSignatureMap.end()) p.timeSignatureMap.push_back(value);
+        else {
+            it->numerator = value.numerator;
+            it->denominator = value.denominator;
+        }
+        std::sort(p.timeSignatureMap.begin(), p.timeSignatureMap.end(),
+                  [](const auto& a, const auto& b) { return a.at < b.at; });
+    } else if (kind == "time_signature.point.remove") {
+        rejectUnknownKeys(op, {"op", "at"}, "op");
+        const auto at = requiredTime(op, {"at"}, "at");
+        if (at == MusicalTime{})
+            fail("at", "invalid_value", "the initial time-signature point at zero cannot be removed");
+        const auto old = p.timeSignatureMap.size();
+        p.timeSignatureMap.erase(std::remove_if(p.timeSignatureMap.begin(), p.timeSignatureMap.end(),
+            [&](const TimeSignaturePoint& point) { return point.at == at; }), p.timeSignatureMap.end());
+        if (old == p.timeSignatureMap.size())
+            fail("at", "invalid_reference", "no time-signature point at requested time");
     } else {
         fail("op", "unknown_operation", "unsupported operation: " + kind);
     }

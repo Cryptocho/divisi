@@ -5,6 +5,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <cstddef>
 #include <cstdint>
 #include <span>
 #include <stop_token>
@@ -12,6 +13,8 @@
 #include <vector>
 
 namespace divisi::views {
+inline constexpr std::size_t maximumSpectrumFrames = 8192;
+inline constexpr std::uint64_t maximumSpectrumValues = 8'388'608;
 
 /// Borrowed, worker-thread inputs. The caller selects the tap and channel(s)
 /// before analysis. All frame numbers except Analysis offsets are absolute.

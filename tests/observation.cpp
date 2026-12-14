@@ -496,6 +496,64 @@ TEST_CASE("local-reference-only analyze and compare expose paths while inline re
     }
 }
 
+TEST_CASE("spectral preflight and renderer share the 8192-window and 64 MiB STFT limits") {
+    TemporaryRepository repository;
+    IndependentObservationProvider provider;
+    const Project project = make_demo_project(DemoVariant::dry, false);
+    const ClientContext client = observer("stft-boundary-client");
+
+    Json over = {
+        {"idempotency_key", "stft-over-window-cap"}, {"branch", "main"},
+        {"start_frame", 0}, {"end_frame", 237'569}, {"sample_rate", 8'000},
+        {"signal", {{"kind", "master"}}}, {"views", Json::array({"spectrum"})},
+        {"analysis", {{"fft_size", 256}, {"fft_hop_size", 29}}},
+        {"width", 320}, {"height", 200},
+    };
+    const Json overLimit = provider.submit("analyze", over, project, repository.path(), client);
+    CHECK(overLimit.at("error").at("code") == "RESOURCE_LIMIT"); // ceil(237569 / 29) = 8193.
+
+    Json overMatrix = over;
+    overMatrix["idempotency_key"] = "stft-over-matrix-cap";
+    overMatrix["end_frame"] = 240'000;
+    overMatrix["analysis"] = {{"fft_size", 32'768}, {"fft_hop_size", 469}};
+    const Json matrixRejected = provider.submit(
+        "analyze", overMatrix, project, repository.path(), client);
+    CHECK(matrixRejected.at("error").at("code") == "RESOURCE_LIMIT"); // 512 * 16385 > 8388608.
+
+    Json fourK = over;
+    fourK["idempotency_key"] = "stft-4097-window";
+    fourK["end_frame"] = 237'626;
+    fourK["analysis"] = {{"fft_size", 256}, {"fft_hop_size", 58}};
+    const Json fourKAccepted = provider.submit("analyze", fourK, project, repository.path(), client);
+    REQUIRE(fourKAccepted.value("accepted", false));
+    const Json fourKResult = waitFor(provider, fourKAccepted, project, repository.path(), client,
+                                     std::chrono::seconds{30});
+    CHECK(fourKResult.at("views").at(0).at("coordinate_transform").at("stft").at("retained") == 4097);
+
+    Json sixteenSeconds = fourK;
+    sixteenSeconds["idempotency_key"] = "stft-6000-window-16s";
+    sixteenSeconds["sample_rate"] = 48'000;
+    sixteenSeconds["end_frame"] = 768'000;
+    sixteenSeconds["analysis"] = {{"fft_size", 1024}, {"fft_hop_size", 128}};
+    const Json retained = provider.submit("analyze", sixteenSeconds, project, repository.path(), client);
+    REQUIRE(retained.value("accepted", false));
+    const Json retainedResult = waitFor(provider, retained, project, repository.path(), client,
+                                        std::chrono::seconds{60});
+    CHECK(retainedResult.at("views").at(0).at("coordinate_transform").at("stft").at("retained") == 6000);
+
+    Json phaseOnly = fourK;
+    phaseOnly["idempotency_key"] = "stft-phase-only";
+    phaseOnly["sample_rate"] = 8'000;
+    phaseOnly["end_frame"] = 8'500;
+    phaseOnly["analysis"] = {{"fft_size", 256}, {"fft_hop_size", 1}};
+    phaseOnly["views"] = Json::array({"phase"});
+    const Json phaseAccepted = provider.submit("analyze", phaseOnly, project, repository.path(), client);
+    REQUIRE(phaseAccepted.value("accepted", false));
+    const Json phaseResult = waitFor(provider, phaseAccepted, project, repository.path(), client,
+                                     std::chrono::seconds{30});
+    CHECK(phaseResult.at("views").at(0).at("coordinate_transform").contains("phase"));
+}
+
 TEST_CASE("terminal client revocation cancels owned work and retires artifacts without harming peers") {
     TemporaryRepository repository;
     ObservationProviderOptions options;

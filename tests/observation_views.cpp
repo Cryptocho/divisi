@@ -15,6 +15,7 @@
 #include <string>
 #include <vector>
 
+#include <utility>
 namespace {
 using namespace divisi;
 
@@ -193,6 +194,44 @@ TEST_CASE("Observation views share calibrated STFT axes and distinguish retained
     CHECK(sparse->coordinateTransform.at("stft").at("unmeasured_columns") > 0);
     a->spectrum.frames.front().leftPower.clear();
     CHECK_FALSE(views::render(p, r));
+}
+
+TEST_CASE("Observation spectrum view accepts 8192 STFT frames and rejects the next frame explicitly") {
+    const Project project = score();
+    constexpr std::uint32_t fftSize = 16;
+    constexpr std::uint32_t hopSize = 8;
+    std::vector<Stereo> pcm(65'544);
+    analysis::Analysis analysis;
+    analysis.sampleRate = 48'000;
+    analysis.frameCount = pcm.size();
+    analysis.spectrum.fftSize = fftSize;
+    analysis.spectrum.hopSize = hopSize;
+    for (std::uint32_t bin = 0; bin <= fftSize / 2; ++bin) {
+        analysis.spectrum.frequenciesHz.push_back(
+            static_cast<double>(bin) * analysis.sampleRate / fftSize);
+    }
+    for (std::uint64_t index = 0; index < views::maximumSpectrumFrames; ++index) {
+        analysis::SpectrumFrame frame;
+        frame.centerFrame = index * hopSize;
+        frame.leftPower.resize(fftSize / 2 + 1);
+        frame.rightPower.resize(fftSize / 2 + 1);
+        analysis.spectrum.frames.push_back(std::move(frame));
+    }
+    views::Request request{.view = "spectrum", .width = 320, .height = 200,
+        .sampleRate = analysis.sampleRate, .endFrame = pcm.size(), .signal = "master",
+        .channel = "stereo", .pcm = pcm, .analysis = &analysis};
+    const auto atLimit = views::render(project, request);
+    REQUIRE(atLimit);
+    CHECK(atLimit->coordinateTransform.at("stft").at("retained") == views::maximumSpectrumFrames);
+
+    analysis::SpectrumFrame overflow;
+    overflow.centerFrame = views::maximumSpectrumFrames * hopSize;
+    overflow.leftPower.resize(fftSize / 2 + 1);
+    overflow.rightPower.resize(fftSize / 2 + 1);
+    analysis.spectrum.frames.push_back(std::move(overflow));
+    const auto overLimit = views::render(project, request);
+    REQUIRE_FALSE(overLimit);
+    CHECK(overLimit.error().code == analysis::Error::Code::resource_limit);
 }
 
 TEST_CASE("Observation score views use compiled loops tempo changes and clipped cubic interpolation") {

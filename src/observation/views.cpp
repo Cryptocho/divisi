@@ -322,7 +322,8 @@ void spectrum(Page& p, const Project& project) {
     require(stft.fftSize >= 16 && stft.fftSize <= 32768 && stft.hopSize > 0 &&
             stft.hopSize <= stft.fftSize && bins == stft.fftSize / 2 + 1 && !frames.empty(),
             "spectrum requires retained Hann STFT frames");
-    limit(frames.size() <= 4096 && bins * frames.size() <= 8'388'608);
+    limit(frames.size() <= maximumSpectrumFrames &&
+          bins * frames.size() <= maximumSpectrumValues);
     for (std::size_t k = 0; k < bins; ++k)
         require(stft.frequenciesHz[k] == double(k) * r.sampleRate / stft.fftSize, "inconsistent frequency axis");
     for (std::size_t i = 0; i < frames.size(); ++i) {

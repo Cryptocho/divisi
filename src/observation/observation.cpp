@@ -1500,6 +1500,20 @@ struct IndependentObservationProvider::Impl {
                 return failure("INVALID_PARAMS", "fft_hop_size may not exceed fft_size");
             }
         }
+        if (arrayContains(params, "views", "spectrum") ||
+            arrayContains(params, "views", "spectrogram")) {
+            const Json settings = params.value("analysis", Json::object());
+            const std::uint64_t fftSize = unsignedInteger(settings, "fft_size").value_or(2048);
+            const std::uint64_t fftHop = unsignedInteger(settings, "fft_hop_size").value_or(512);
+            const std::uint64_t frames = 1 + (*end - *start - 1) / fftHop;
+            const std::uint64_t bins = fftSize / 2 + 1;
+            if (frames > views::maximumSpectrumFrames ||
+                bins > views::maximumSpectrumValues ||
+                frames > views::maximumSpectrumValues / bins) {
+                return failure("RESOURCE_LIMIT",
+                    "spectrum views support at most 8192 STFT frames and 8388608 matrix values");
+            }
+        }
         const auto width = unsignedInteger(params, "width").value_or(1280);
         const auto height = unsignedInteger(params, "height").value_or(720);
         if ((params.contains("width") && !unsignedInteger(params, "width")) ||
@@ -2068,8 +2082,10 @@ struct IndependentObservationProvider::Impl {
             const std::uint64_t frames = frameCount == 0 ? 0 :
                 1 + (frameCount - 1) / result.fftHopSize;
             const std::uint64_t bins = static_cast<std::uint64_t>(result.fftSize) / 2 + 1;
-            if (frames > 8192 || frames * bins > (64ULL * 1024ULL * 1024ULL) / (2ULL * sizeof(float))) {
-                throw std::runtime_error("requested spectrum exceeds the bounded observation matrix limit");
+            if (frames > views::maximumSpectrumFrames ||
+                bins > views::maximumSpectrumValues ||
+                frames > views::maximumSpectrumValues / bins) {
+                throw std::runtime_error("requested spectrum exceeds the bounded observation view limit");
             }
             result.maxSpectrumFrames = static_cast<std::size_t>(frames);
         }
@@ -2332,8 +2348,7 @@ struct IndependentObservationProvider::Impl {
         std::optional<analysis::Analysis> analysisResult;
         if (!rendered.scalarPrimary && (wantMetrics || hasViews)) {
             const bool needSpectrum = arrayContains(params, "views", "spectrum") ||
-                                      arrayContains(params, "views", "spectrogram") ||
-                                      arrayContains(params, "views", "phase");
+                                      arrayContains(params, "views", "spectrogram");
             analysisResult = analyzeWindow(job, params, rendered.pcm, sampleRate, needSpectrum);
         }
 
@@ -2467,8 +2482,7 @@ struct IndependentObservationProvider::Impl {
             if (!scalarPrimary && needAnalysis) {
                 const bool needSpectrum = hasViews &&
                     (arrayContains(params, "views", "spectrum") ||
-                     arrayContains(params, "views", "spectrogram") ||
-                     arrayContains(params, "views", "phase"));
+                     arrayContains(params, "views", "spectrogram"));
                 analysisResult = analyzeWindow(job, params, window.pcm, sampleRate, needSpectrum);
             }
 

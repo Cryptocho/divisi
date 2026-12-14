@@ -217,7 +217,7 @@ TEST_CASE("legato voice stack glides between notes and restores held token") {
     parameters.releaseMs = 4.0F;
     synth.setParameters(parameters);
     synth.noteOn(2, 11, 48, 0.7F);
-    std::array<Stereo, 128> block{};
+    std::array<Stereo, 256> block{};
     synth.render(block.data(), 128);
     const float firstEnvelope = synth.inspectVoice(0).envelope;
     const float oldFrequency = synth.inspectVoice(0).frequencyHz;

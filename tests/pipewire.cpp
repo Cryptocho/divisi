@@ -126,7 +126,7 @@ TEST_CASE("PipeWire timing quantiles resolve pressure thresholds at common block
     CHECK(block_budget_fraction_ceil_ns(128U, 48'000U, 3U, 5U) == 1'600'000U);
 
     for (const std::uint32_t frames : {64U, 128U, 256U}) {
-        for (const auto [numerator, denominator] :
+        for (const auto& [numerator, denominator] :
              {std::pair{3U, 5U}, std::pair{4U, 5U}, std::pair{7U, 10U}}) {
             const auto thresholdFloor =
                 block_budget_fraction_floor_ns(frames, 48'000U, numerator, denominator);

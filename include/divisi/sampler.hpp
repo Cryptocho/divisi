@@ -1,6 +1,8 @@
 #pragma once
 
+#include <divisi/model.hpp>
 #include <divisi/types.hpp>
+#include <divisi/effects.hpp>
 
 #include <array>
 #include <cstddef>
@@ -86,8 +88,12 @@ struct SamplerInspection {
 };
 
 /// Allocation-free, fixed-capacity sampler. PCM lifetime is owned by the caller.
-class Sampler final {
+class Sampler final : private EffectFaultStatus {
 public:
+    /// Consume a one-shot DSP fault report; inspect() fault flags remain sticky.
+    [[nodiscard]] EffectFaultCode consume_fault_code() noexcept {
+        return EffectFaultStatus::consume_fault_code();
+    }
     explicit Sampler(const SamplerConfig& config = {}) noexcept;
 
     [[nodiscard]] bool prepare(const SamplerConfig& config) noexcept;
@@ -104,6 +110,9 @@ public:
     void noteOn(std::uint8_t midiChannel, NoteToken token, std::uint8_t midiNote,
                 float velocity, std::uint16_t sliceIndex = 0) noexcept;
     void noteOff(NoteToken token) noexcept;
+    [[nodiscard]] bool set_channel_control(std::uint8_t channel, MidiControlKind kind,
+                                           std::uint8_t controller, std::uint16_t value,
+                                           bool performanceSource) noexcept;
     void noteOff(NoteToken token, std::uint8_t midiChannel) noexcept;
     void setSustainPedal(bool down) noexcept;
     void setSustainPedal(std::uint8_t midiChannel, bool down) noexcept;
@@ -125,6 +134,19 @@ public:
 
 private:
     friend class DrumRack;
+    void clear_channel_controls() noexcept { channelControls_ = {}; }
+    struct ChannelControlState {
+        std::array<std::uint16_t, 128> controllerValues{};
+        std::array<bool, 128> controllerSet{};
+        std::uint16_t pitchBend{8192};
+        float volume{1.0F};
+        float expression{1.0F};
+        float pan{};
+        bool pitchBendSet{};
+        bool volumeSet{};
+        bool expressionSet{};
+        bool panSet{};
+    };
     struct SliceBinding { SampleData data{}; SamplerSlice slice{}; bool valid{}; };
     struct Voice {
         NoteToken token{};
@@ -150,6 +172,7 @@ private:
         bool keyDown{};
         bool sustained{};
         bool oneShot{};
+        bool performanceSource{};
     };
 
     void noteOnRouted(std::uint8_t midiChannel, NoteToken token, std::uint8_t midiNote,
@@ -178,6 +201,7 @@ private:
     std::uint64_t stolenVoices_{};
     float outputPeak_{};
     std::array<bool, kSamplerMidiChannels> sustainPedalDown_{};
+    std::array<std::array<ChannelControlState, kSamplerMidiChannels>, 2> channelControls_{};
     bool nonFiniteOutputSeen_{};
 };
 
@@ -196,7 +220,10 @@ public:
     [[nodiscard]] bool prepare(const SamplerConfig& config) noexcept { return sampler_.prepare(config); }
     /// In sampler mode, exact pad keys win and other keys use the nearest mapped pad.
     /// Drum racks remain exact-key and one-shot behavior is unchanged.
-    void setChromatic(bool enabled) noexcept { chromatic_ = enabled; }
+    void setChromatic(bool enabled) noexcept {
+        if (chromatic_ && !enabled) sampler_.clear_channel_controls();
+        chromatic_ = enabled;
+    }
     [[nodiscard]] bool setPad(const DrumPad& pad, SampleData data, const SamplerSlice& slice) noexcept;
     void clearPad(std::uint8_t midiKey) noexcept;
     [[nodiscard]] bool hasPad(std::uint8_t midiKey) const noexcept;
@@ -225,6 +252,12 @@ public:
         sampler_.allNotesOff(midiChannel, immediate);
     }
     void reset() noexcept { sampler_.reset(); }
+    [[nodiscard]] bool set_channel_control(std::uint8_t channel, MidiControlKind kind,
+                                           std::uint8_t controller, std::uint16_t value,
+                                           bool performanceSource) noexcept {
+        return chromatic_ && sampler_.set_channel_control(
+            channel, kind, controller, value, performanceSource);
+    }
     /// Overwrites chain/lane outputs. Missing routed lane falls back to chain exactly once.
     void render(Stereo* chainOutput, std::span<Stereo*> independentOutputs,
                 std::uint32_t frames) noexcept;
@@ -238,6 +271,9 @@ public:
     void copy_state_from(const DrumRack& other) noexcept;
     [[nodiscard]] std::uint32_t maxVoices() const noexcept { return sampler_.maxVoices(); }
     [[nodiscard]] double sampleRate() const noexcept { return sampler_.sampleRate(); }
+    [[nodiscard]] EffectFaultCode consume_fault_code() noexcept {
+        return sampler_.consume_fault_code();
+    }
 
 private:
     struct PadBinding { DrumPad pad{}; bool valid{}; };

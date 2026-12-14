@@ -4,6 +4,7 @@
 #include <cmath>
 
 namespace divisi {
+constexpr NoteToken kPerformanceTokenBit = 1ULL << 63U;
 namespace {
 [[nodiscard]] std::uint64_t hash64(std::uint64_t x) noexcept {
     x += 0x9E3779B97F4A7C15ULL;
@@ -65,6 +66,7 @@ void Synthesizer::startVoice(Voice& voice, NoteToken token, std::uint8_t midiNot
 
     voice.token = token;
     voice.channel = std::min<std::uint8_t>(channel, 15U);
+    voice.performanceSource = (token & kPerformanceTokenBit) != 0U;
     voice.deterministicSeed = stableSeed;
     voice.explicitSeed = explicitSeed;
     voice.midiNote = std::min<std::uint8_t>(midiNote, 127U);
@@ -369,6 +371,55 @@ void Synthesizer::set_note_expression(NoteToken token, float pitchCents,
             voice.timbre = timbre;
         }
     }
+}
+bool Synthesizer::set_channel_control(std::uint8_t channel, MidiControlKind kind,
+                                      std::uint8_t controller, std::uint16_t value,
+                                      bool performanceSource) noexcept {
+    if (channel >= channelSustain_.size()) return false;
+    ChannelControlState& state =
+        channelControls_[performanceSource ? 1U : 0U][channel];
+    if (kind == MidiControlKind::pitchBend) {
+        if (controller != 0U || value > 16'383U) return false;
+        state.pitchBend = value;
+        state.pitchBendSet = true;
+        return true;
+    }
+    if (kind != MidiControlKind::controlChange || controller >= 128U || value > 127U)
+        return false;
+    if (controller == 121U) {
+        state = ChannelControlState{};
+        return true;
+    }
+    state.controllerValues[controller] = value;
+    state.controllerSet[controller] = true;
+    const float normalized = static_cast<float>(value) / 127.0F;
+    switch (controller) {
+    case 1U:
+        state.macro1 = normalized;
+        state.macro1Set = true;
+        break;
+    case 7U:
+        state.volume = normalized;
+        state.volumeSet = true;
+        break;
+    case 10U:
+        state.pan = value < 64U
+            ? static_cast<float>(static_cast<int>(value) - 64) / 64.0F
+            : static_cast<float>(static_cast<int>(value) - 64) / 63.0F;
+        state.panSet = true;
+        break;
+    case 11U:
+        state.expression = normalized;
+        state.expressionSet = true;
+        break;
+    case 74U:
+        state.timbre = normalized;
+        state.timbreSet = true;
+        break;
+    default:
+        break;
+    }
+    return true;
 }
 
 void Synthesizer::removeMonoNote(std::size_t index) noexcept {

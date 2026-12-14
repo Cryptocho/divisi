@@ -169,6 +169,7 @@ if(BUILD_TESTING)
         tests/synth.cpp
         tests/synth_modulation.cpp
         tests/synth_production.cpp
+        tests/r2_midivoices.cpp
         tests/sampler.cpp
         tests/kit.cpp
         tests/effects.cpp

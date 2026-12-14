@@ -1,6 +1,7 @@
 #pragma once
 
 #include <divisi/effects.hpp>
+#include <divisi/model.hpp>
 #include <divisi/types.hpp>
 
 #include <array>
@@ -212,8 +213,12 @@ struct SynthInspection {
 
 // Fixed-capacity, per-instance polyphonic instrument. All storage is owned by the
 // object; prepare/configuration and rendering perform no dynamic allocation.
-class Synthesizer final {
+class Synthesizer final : private EffectFaultStatus {
 public:
+    /// Consume a one-shot DSP fault report; inspect() fault flags remain sticky.
+    [[nodiscard]] EffectFaultCode consume_fault_code() noexcept {
+        return EffectFaultStatus::consume_fault_code();
+    }
     explicit Synthesizer(const SynthConfig& config = {}) noexcept;
 
     // Reconfigures sample rate/polyphony and deterministically clears runtime state.
@@ -239,6 +244,9 @@ public:
     void allNotesOff(bool immediate = false) noexcept;
     void all_notes_off(std::uint8_t channel, bool immediate = false) noexcept;
     void set_note_expression(NoteToken token, float pitchCents, float pressure, float timbre) noexcept;
+    [[nodiscard]] bool set_channel_control(std::uint8_t channel, MidiControlKind kind,
+                                           std::uint8_t controller, std::uint16_t value,
+                                           bool performanceSource) noexcept;
     void set_sync_context(double bpm, double quarterNotePosition) noexcept;
     void set_macro(std::size_t index, float value) noexcept;
     [[nodiscard]] float modulation_source_value(SynthModSource source, NoteToken token = 0) const noexcept;
@@ -266,9 +274,34 @@ public:
     [[nodiscard]] double sampleRate() const noexcept { return sampleRate_; }
 
 private:
+    struct ChannelControlState {
+        std::array<std::uint16_t, 128> controllerValues{};
+        std::array<bool, 128> controllerSet{};
+        std::uint16_t pitchBend{8192};
+        float volume{1.0F};
+        float expression{1.0F};
+        float pan{};
+        float timbre{};
+        float macro1{};
+        bool pitchBendSet{};
+        bool volumeSet{};
+        bool expressionSet{};
+        bool panSet{};
+        bool timbreSet{};
+        bool macro1Set{};
+        [[nodiscard]] bool has_same_sound_controls(const ChannelControlState& other) const noexcept {
+            return pitchBendSet == other.pitchBendSet && pitchBend == other.pitchBend &&
+                volumeSet == other.volumeSet && volume == other.volume &&
+                expressionSet == other.expressionSet && expression == other.expression &&
+                panSet == other.panSet && pan == other.pan &&
+                timbreSet == other.timbreSet && timbre == other.timbre &&
+                macro1Set == other.macro1Set && macro1 == other.macro1;
+        }
+    };
     struct Voice {
         NoteToken token{};
         std::uint32_t channel{};
+        bool performanceSource{};
         std::uint8_t midiNote{};
         float velocity{};
         std::uint64_t deterministicSeed{};
@@ -344,11 +377,12 @@ private:
     void releaseEnvelope(Voice& voice, bool second) noexcept;
     void updateMonoTop(bool retrigger) noexcept;
     void removeMonoNote(std::size_t index) noexcept;
+    void isolateFaultedVoice(Voice& voice, bool& monoNoteRemoved) noexcept;
     void advanceLfos() noexcept;
     [[nodiscard]] float lfo_output(std::size_t index, float phase) const noexcept;
     [[nodiscard]] float lfo_phase_for(const Voice& voice, std::size_t index, bool perVoice) const noexcept;
     [[nodiscard]] Stereo renderFrame() noexcept;
-    [[nodiscard]] Stereo renderVoice(Voice& voice) noexcept;
+    [[nodiscard]] Stereo renderVoice(Voice& voice, bool& monoNoteRemoved) noexcept;
 
     std::array<Voice, kSynthMaxVoices> voices_{};
     std::array<std::array<float, kSynthMaxUnison>, 2> detuneRatios_{};
@@ -364,6 +398,7 @@ private:
     std::array<MonoNote, 256> monoNotes_{};
     std::size_t monoNoteCount_{};
     std::array<bool, 16> channelSustain_{};
+    std::array<std::array<ChannelControlState, 16>, 2> channelControls_{};
     std::array<float, 2> globalLfoPhase_{};
     std::array<float, 2> globalLfoValue_{0.5F, 0.5F};
     double syncBpm_{120.0};

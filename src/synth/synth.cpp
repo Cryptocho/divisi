@@ -8,6 +8,7 @@ namespace divisi {
 namespace {
 constexpr float kPi = std::numbers::pi_v<float>;
 constexpr float kTwoPi = 2.0F * kPi;
+constexpr NoteToken kPerformanceTokenBit = 1ULL << 63U;
 constexpr float kSemitonesToOctaves = 1.0F / 12.0F;
 constexpr double kMinSampleRate = 8000.0;
 constexpr double kMaxSampleRate = 384000.0;
@@ -134,6 +135,7 @@ void Synthesizer::reset() noexcept {
     monoNotes_.fill(MonoNote{});
     monoNoteCount_ = 0;
     channelSustain_.fill(false);
+    channelControls_ = {};
     globalLfoPhase_.fill(0.0F);
     globalLfoValue_.fill(0.5F);
     syncBpm_ = 120.0;
@@ -142,10 +144,33 @@ void Synthesizer::reset() noexcept {
     outputPeak_ = subPeak_ = 0.0F;
     sustainPedalDown_ = false;
     nonFiniteOutputSeen_ = faulted_ = false;
+    EffectFaultStatus::clear_fault();
 }
 
-Stereo Synthesizer::renderVoice(Voice& voice) noexcept {
+void Synthesizer::isolateFaultedVoice(Voice& voice, bool& monoNoteRemoved) noexcept {
+    if (parameters_.playMode != SynthPlayMode::polyphonic) {
+        for (std::size_t index = 0; index < monoNoteCount_;) {
+            const MonoNote& note = monoNotes_[index];
+            if (note.token == voice.token && note.channel == voice.channel) {
+                removeMonoNote(index);
+                monoNoteRemoved = true;
+            } else {
+                ++index;
+            }
+        }
+    }
+    voice.active = voice.keyDown = voice.sustained = false;
+    voice.stage = voice.stage2 = SynthEnvelopeStage::idle;
+    voice.filter.reset();
+}
+Stereo Synthesizer::renderVoice(Voice& voice, bool& monoNoteRemoved) noexcept {
     if (!voice.active) return {};
+    const ChannelControlState& channelControl =
+        channelControls_[voice.performanceSource ? 1U : 0U][voice.channel];
+    const float pitchBendSemitones = channelControl.pitchBendSet
+        ? (static_cast<float>(static_cast<int>(channelControl.pitchBend) - 8192) /
+           8192.0F) * parameters_.pitchBendRange
+        : 0.0F;
     if (voice.glideSamples != 0) {
         voice.frequencyHz += voice.glideStep;
         if (--voice.glideSamples == 0) voice.frequencyHz = voice.targetFrequencyHz;
@@ -168,8 +193,11 @@ Stereo Synthesizer::renderVoice(Voice& voice) noexcept {
     sources[6] = voice.velocity;
     sources[7] = static_cast<float>(voice.midiNote) / 127.0F;
     sources[8] = voice.pressure;
-    sources[9] = voice.timbre;
-    for (std::size_t i = 0; i < parameters_.macros.size(); ++i) sources[10U + i] = parameters_.macros[i];
+    sources[9] = std::clamp(voice.timbre +
+        (channelControl.timbreSet ? channelControl.timbre : 0.0F), 0.0F, 1.0F);
+    for (std::size_t i = 0; i < parameters_.macros.size(); ++i)
+        sources[10U + i] = i == 0U && channelControl.macro1Set
+            ? channelControl.macro1 : parameters_.macros[i];
 
     auto& contributions = voice.modulationContributions;
     contributions.fill(0.0F);
@@ -189,7 +217,7 @@ Stereo Synthesizer::renderVoice(Voice& voice) noexcept {
         }
     }
     const float pitchSemitones = voice.expressionPitchCents / 100.0F +
-        voice.pitchEnvSemitones * voice.pitchEnv +
+        pitchBendSemitones + voice.pitchEnvSemitones * voice.pitchEnv +
         contributions[static_cast<std::size_t>(SynthModDestination::pitchSemitones)];
     const float pitchRatio = std::exp2(pitchSemitones * kSemitonesToOctaves);
     const float cutoff = std::clamp(parameters_.filterCutoffHz * std::exp2(
@@ -198,6 +226,8 @@ Stereo Synthesizer::renderVoice(Voice& voice) noexcept {
     if (parameters_.filterEnabled) voice.filter.set_cutoff(cutoff);
 
     const float velocityGain = voice.velocity * voice.velocity;
+    const float channelGain = (channelControl.volumeSet ? channelControl.volume : 1.0F) *
+        (channelControl.expressionSet ? channelControl.expression : 1.0F);
     const float envelopeGain = voice.envelope * velocityGain * parameters_.level;
     Stereo banks[2]{};
     const std::array<std::uint8_t, 2> unison{parameters_.unison, parameters_.oscillator2Unison};
@@ -274,7 +304,7 @@ Stereo Synthesizer::renderVoice(Voice& voice) noexcept {
     const float subIncrement = std::clamp(voice.subIncrement * pitchRatio, 0.0F, 0.45F);
     const float subGain = envelopeGain * parameters_.subLevel;
     const float subValue = parameters_.subEnabled ? std::sin(kTwoPi * voice.subPhase) * subGain : 0.0F;
-    const Stereo sub{subValue, subValue};
+    Stereo sub{subValue, subValue};
     voice.subPhase = phaseAdvance(voice.subPhase, subIncrement);
     Stereo filterInput{banks[0].l + banks[1].l, banks[0].r + banks[1].r};
     if (parameters_.subEnabled && !parameters_.subBypassFilter) {
@@ -288,10 +318,22 @@ Stereo Synthesizer::renderVoice(Voice& voice) noexcept {
         output.l += sub.l;
         output.r += sub.r;
     }
+    output.l *= channelGain;
+    output.r *= channelGain;
+    if (channelControl.panSet) {
+        if (channelControl.pan > 0.0F) output.l *= 1.0F - channelControl.pan;
+        else if (channelControl.pan < 0.0F) output.r *= 1.0F + channelControl.pan;
+    }
     if (!std::isfinite(output.l) || !std::isfinite(output.r)) {
         nonFiniteOutputSeen_ = faulted_ = true;
+        flag_fault(EffectFaultCode::non_finite_output);
         output = {};
-        voice.filter.reset();
+        banks[0] = {};
+        banks[1] = {};
+        sub = {};
+        filterInput = {};
+        filtered = {};
+        isolateFaultedVoice(voice, monoNoteRemoved);
     }
     voice.outputPeak = std::max(std::abs(output.l), std::abs(output.r));
     if (tapsEnabled_) {
@@ -302,7 +344,28 @@ Stereo Synthesizer::renderVoice(Voice& voice) noexcept {
         voice.filterOutputTap = filtered;
         voice.voiceOutputTap = output;
     }
-    if (parameters_.filterEnabled && voice.filter.faulted()) faulted_ = true;
+    const EffectFaultCode filterFault = parameters_.filterEnabled
+        ? voice.filter.consume_fault_code() : EffectFaultCode::none;
+    if (filterFault != EffectFaultCode::none) {
+        faulted_ = true;
+        flag_fault(filterFault);
+        output = {};
+        voice.outputPeak = 0.0F;
+        banks[0] = {};
+        banks[1] = {};
+        sub = {};
+        filterInput = {};
+        filtered = {};
+        if (tapsEnabled_) {
+            voice.oscillator1Tap = {};
+            voice.oscillator2Tap = {};
+            voice.subTap = {};
+            voice.filterInputTap = {};
+            voice.filterOutputTap = {};
+            voice.voiceOutputTap = {};
+        }
+        isolateFaultedVoice(voice, monoNoteRemoved);
+    }
     subPeak_ = std::max(subPeak_, std::max(std::abs(sub.l), std::abs(sub.r)));
 
     advanceEnvelope(voice.envelope, voice.attackStep, voice.decayStep, voice.releaseStep,
@@ -318,15 +381,19 @@ Stereo Synthesizer::renderVoice(Voice& voice) noexcept {
 
 Stereo Synthesizer::renderFrame() noexcept {
     Stereo mixed{};
+    bool monoNoteRemoved = false;
     for (std::size_t i = 0; i < maxVoices_; ++i) {
-        const Stereo voice = renderVoice(voices_[i]);
-        mixed.l += voice.l;
-        mixed.r += voice.r;
+        const Stereo voice = renderVoice(voices_[i], monoNoteRemoved);
+        const Stereo next{mixed.l + voice.l, mixed.r + voice.r};
+        if (!std::isfinite(next.l) || !std::isfinite(next.r)) {
+            nonFiniteOutputSeen_ = faulted_ = true;
+            flag_fault(EffectFaultCode::non_finite_output);
+            isolateFaultedVoice(voices_[i], monoNoteRemoved);
+            continue;
+        }
+        mixed = next;
     }
-    if (!std::isfinite(mixed.l) || !std::isfinite(mixed.r)) {
-        nonFiniteOutputSeen_ = faulted_ = true;
-        mixed = {};
-    }
+    if (monoNoteRemoved) updateMonoTop(parameters_.playMode == SynthPlayMode::mono);
     outputPeak_ = std::max(outputPeak_, std::max(std::abs(mixed.l), std::abs(mixed.r)));
     ++renderedFrames_;
     advanceLfos();
@@ -383,8 +450,14 @@ SynthVoiceInfo Synthesizer::inspectVoice(std::size_t index) const noexcept {
     result.token = voice.token;
     result.midiNote = voice.midiNote;
     result.channel = voice.channel;
+    const ChannelControlState& channelControl =
+        channelControls_[voice.performanceSource ? 1U : 0U][voice.channel];
+    const float pitchBendSemitones = channelControl.pitchBendSet
+        ? (static_cast<float>(static_cast<int>(channelControl.pitchBend) - 8192) /
+           8192.0F) * parameters_.pitchBendRange
+        : 0.0F;
     const float pitchSemitones = voice.expressionPitchCents / 100.0F +
-        voice.pitchEnvSemitones * voice.pitchEnv +
+        pitchBendSemitones + voice.pitchEnvSemitones * voice.pitchEnv +
         voice.modulationContributions[static_cast<std::size_t>(SynthModDestination::pitchSemitones)];
     result.frequencyHz = voice.frequencyHz * std::exp2(pitchSemitones * kSemitonesToOctaves);
     result.targetFrequencyHz = voice.targetFrequencyHz;
@@ -393,7 +466,8 @@ SynthVoiceInfo Synthesizer::inspectVoice(std::size_t index) const noexcept {
     result.outputPeak = voice.outputPeak;
     result.phase = voice.phase[0][0];
     result.pressure = voice.pressure;
-    result.timbre = voice.timbre;
+    result.timbre = std::clamp(voice.timbre +
+        (channelControl.timbreSet ? channelControl.timbre : 0.0F), 0.0F, 1.0F);
     result.effectiveCutoffHz = voice.filter.effective_cutoff();
     result.filterInputPeak = std::max(std::abs(voice.filterInputTap.l), std::abs(voice.filterInputTap.r));
     result.filterOutputPeak = std::max(std::abs(voice.filterOutputTap.l), std::abs(voice.filterOutputTap.r));
@@ -432,6 +506,7 @@ void Synthesizer::copy_state_from(const Synthesizer& other) noexcept {
     monoNotes_ = other.monoNotes_;
     monoNoteCount_ = other.monoNoteCount_;
     channelSustain_ = other.channelSustain_;
+    channelControls_ = other.channelControls_;
     globalLfoPhase_ = other.globalLfoPhase_;
     globalLfoValue_ = other.globalLfoValue_;
     syncBpm_ = other.syncBpm_;
@@ -447,6 +522,7 @@ void Synthesizer::copy_state_from(const Synthesizer& other) noexcept {
     sustainPedalDown_ = other.sustainPedalDown_;
     nonFiniteOutputSeen_ = other.nonFiniteOutputSeen_;
     faulted_ = other.faulted_;
+    EffectFaultStatus::clear_fault();
     tapsEnabled_ = other.tapsEnabled_;
 }
 
@@ -455,6 +531,8 @@ bool Synthesizer::can_copy_performance_voices_from(const Synthesizer& source,
                                                    NoteToken tokenValue) const noexcept {
     if ((tokenValue & ~tokenMask) != 0U) return false;
     if (this == &source) return true;
+    const bool copyFullPerformanceBank =
+        tokenMask == kPerformanceTokenBit && tokenValue == kPerformanceTokenBit;
     const auto selected = [tokenMask, tokenValue](const Voice& voice) noexcept {
         return voice.active && (voice.token & tokenMask) == tokenValue;
     };
@@ -487,6 +565,16 @@ bool Synthesizer::can_copy_performance_voices_from(const Synthesizer& source,
          source.parameters_.playMode != SynthPlayMode::polyphonic)) return false;
     if (sourceCount == 0 && parameters_.playMode != SynthPlayMode::polyphonic) return false;
     if (sourceCount > freeCount + replaceCount) return false;
+    for (std::size_t channel = 0; channel < affectedChannels.size(); ++channel) {
+        if (!copyFullPerformanceBank && !affectedChannels[channel]) continue;
+        if (source.channelControls_[1][channel].has_same_sound_controls(
+                channelControls_[1][channel])) continue;
+        for (std::size_t i = 0; i < maxVoices_; ++i) {
+            const Voice& voice = voices_[i];
+            if (voice.active && voice.performanceSource && !selected(voice) &&
+                voice.channel == channel) return false;
+        }
+    }
 
     for (std::size_t channel = 0; channel < affectedChannels.size(); ++channel) {
         if (!affectedChannels[channel]) continue;
@@ -506,6 +594,8 @@ bool Synthesizer::copy_performance_voices_from(const Synthesizer& source,
                                                NoteToken tokenValue) noexcept {
     if (!can_copy_performance_voices_from(source, tokenMask, tokenValue)) return false;
     if (this == &source) return true;
+    const bool copyFullPerformanceBank =
+        tokenMask == kPerformanceTokenBit && tokenValue == kPerformanceTokenBit;
     const auto selected = [tokenMask, tokenValue](const Voice& voice) noexcept {
         return voice.active && (voice.token & tokenMask) == tokenValue;
     };
@@ -563,6 +653,13 @@ bool Synthesizer::copy_performance_voices_from(const Synthesizer& source,
         }
         voices_[targetSlots[destination++]] = migrated;
         newestAge = std::max(newestAge, migrated.age);
+    }
+    if (copyFullPerformanceBank) {
+        channelControls_[1] = source.channelControls_[1];
+    } else {
+        for (std::size_t channel = 0; channel < affectedChannels.size(); ++channel)
+            if (affectedChannels[channel])
+                channelControls_[1][channel] = source.channelControls_[1][channel];
     }
     ageCounter_ = newestAge;
     for (std::size_t channel = 0; channel < affectedChannels.size(); ++channel) {

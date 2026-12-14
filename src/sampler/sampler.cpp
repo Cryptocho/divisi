@@ -6,6 +6,7 @@
 
 namespace divisi {
 namespace {
+constexpr NoteToken kPerformanceTokenBit = 1ULL << 63U;
 constexpr double kMinimumRate = 8'000.0;
 constexpr double kMaximumRate = 384'000.0;
 constexpr double kMaxEnvelopeMs = 60'000.0;
@@ -111,6 +112,47 @@ double Sampler::parameter(SamplerParameter parameterId) const noexcept {
     }
     return 0.0;
 }
+bool Sampler::set_channel_control(std::uint8_t channel, MidiControlKind kind,
+                                  std::uint8_t controller, std::uint16_t value,
+                                  bool performanceSource) noexcept {
+    if (channel >= kSamplerMidiChannels) return false;
+    ChannelControlState& state =
+        channelControls_[performanceSource ? 1U : 0U][channel];
+    if (kind == MidiControlKind::pitchBend) {
+        if (controller != 0U || value > 16'383U) return false;
+        state.pitchBend = value;
+        state.pitchBendSet = true;
+        return true;
+    }
+    if (kind != MidiControlKind::controlChange || controller >= 128U || value > 127U)
+        return false;
+    if (controller == 121U) {
+        state = ChannelControlState{};
+        return true;
+    }
+    state.controllerValues[controller] = value;
+    state.controllerSet[controller] = true;
+    const float normalized = static_cast<float>(value) / 127.0F;
+    switch (controller) {
+    case 7U:
+        state.volume = normalized;
+        state.volumeSet = true;
+        break;
+    case 10U:
+        state.pan = value < 64U
+            ? static_cast<float>(static_cast<int>(value) - 64) / 64.0F
+            : static_cast<float>(static_cast<int>(value) - 64) / 63.0F;
+        state.panSet = true;
+        break;
+    case 11U:
+        state.expression = normalized;
+        state.expressionSet = true;
+        break;
+    default:
+        break;
+    }
+    return true;
+}
 
 void Sampler::noteOn(NoteToken token, std::uint8_t midiNote, float velocity,
                      std::uint16_t sliceIndex) noexcept {
@@ -165,6 +207,7 @@ void Sampler::noteOnRouted(std::uint8_t midiChannel, NoteToken token, std::uint8
     voice.data = binding.data;
     voice.slice = binding.slice;
     voice.oneShot = oneShot;
+    voice.performanceSource = (token & kPerformanceTokenBit) != 0U;
     voice.age = ++ageCounter_;
     voice.chokeGroup = chokeGroup;
     voice.outputIndex = outputIndex;
@@ -282,10 +325,14 @@ void Sampler::reset() noexcept {
     stolenVoices_ = 0;
     outputPeak_ = 0.0F;
     sustainPedalDown_.fill(false);
+    channelControls_ = {};
     nonFiniteOutputSeen_ = false;
+    EffectFaultStatus::clear_fault();
 }
 
 Stereo Sampler::renderVoice(Voice& voice) noexcept {
+    const ChannelControlState& channelControl =
+        channelControls_[voice.performanceSource ? 1U : 0U][voice.midiChannel];
     if (!voice.active) return {};
     const SamplerSlice& slice = voice.slice;
     const std::uint64_t loopStart = slice.loopStartFrame;
@@ -304,6 +351,7 @@ Stereo Sampler::renderVoice(Voice& voice) noexcept {
         voice.active = false;
         voice.stage = SamplerEnvelopeStage::idle;
         nonFiniteOutputSeen_ = true;
+        flag_fault(EffectFaultCode::non_finite_output);
         return {};
     }
 
@@ -316,6 +364,7 @@ Stereo Sampler::renderVoice(Voice& voice) noexcept {
         voice.active = false;
         voice.stage = SamplerEnvelopeStage::idle;
         nonFiniteOutputSeen_ = true;
+        flag_fault(EffectFaultCode::non_finite_output);
         return {};
     }
     const Stereo a = voice.data.samples[first];
@@ -334,20 +383,33 @@ Stereo Sampler::renderVoice(Voice& voice) noexcept {
     }
     const float velocityGain = static_cast<float>(std::pow(voice.velocity,
         static_cast<double>(parameters_.velocitySensitivity)));
+    const float controlGain = (channelControl.volumeSet ? channelControl.volume : 1.0F) *
+        (channelControl.expressionSet ? channelControl.expression : 1.0F);
     const float gain = static_cast<float>(static_cast<double>(parameters_.level) *
         static_cast<double>(slice.gain) * fade * static_cast<double>(velocityGain) *
-        static_cast<double>(voice.envelope));
+        static_cast<double>(voice.envelope) * static_cast<double>(controlGain));
     sample.l *= gain;
     sample.r *= gain;
+    if (channelControl.panSet) {
+        if (channelControl.pan > 0.0F) sample.l *= 1.0F - channelControl.pan;
+        else if (channelControl.pan < 0.0F) sample.r *= 1.0F + channelControl.pan;
+    }
     if (!finite(sample)) {
-        sample = {};
         nonFiniteOutputSeen_ = true;
+        flag_fault(EffectFaultCode::non_finite_output);
+        voice.active = false;
+        voice.stage = SamplerEnvelopeStage::idle;
+        return {};
     }
     voice.peak = std::max(voice.peak, maxMagnitude(sample));
 
+    const double bendSemitones = channelControl.pitchBendSet
+        ? (static_cast<double>(static_cast<int>(channelControl.pitchBend) - 8192) /
+           8192.0) * 2.0
+        : 0.0;
     const double semitones = static_cast<double>(static_cast<int>(voice.midiNote) -
         static_cast<int>(slice.rootKey)) + static_cast<double>(slice.tuningCents) / 100.0 +
-        static_cast<double>(slice.pitchEnvSemitones) * voice.pitchEnvelope;
+        static_cast<double>(slice.pitchEnvSemitones) * voice.pitchEnvelope + bendSemitones;
     const double pitchRatio = std::exp2(std::clamp(semitones / 12.0, -128.0, 128.0));
     const double sourceStep = (static_cast<double>(voice.data.sampleRate) / sampleRate_) * pitchRatio;
     voice.position += sourceStep;
@@ -405,15 +467,18 @@ Stereo Sampler::renderVoice(Voice& voice) noexcept {
 Stereo Sampler::renderFrame() noexcept {
     Stereo result{};
     for (std::uint32_t i = 0; i < maxVoices_; ++i) {
-        if (voices_[i].active) {
-            const Stereo voice = renderVoice(voices_[i]);
-            result.l += voice.l;
-            result.r += voice.r;
+        Voice& voiceState = voices_[i];
+        if (!voiceState.active) continue;
+        const Stereo voice = renderVoice(voiceState);
+        const Stereo next{result.l + voice.l, result.r + voice.r};
+        if (!finite(next)) {
+            nonFiniteOutputSeen_ = true;
+            flag_fault(EffectFaultCode::non_finite_output);
+            voiceState.active = false;
+            voiceState.stage = SamplerEnvelopeStage::idle;
+            continue;
         }
-    }
-    if (!finite(result)) {
-        result = {};
-        nonFiniteOutputSeen_ = true;
+        result = next;
     }
     outputPeak_ = std::max(outputPeak_, maxMagnitude(result));
     ++renderedFrames_;
@@ -444,8 +509,20 @@ void Sampler::renderLanes(Stereo* lanes, std::size_t laneCount,
             const Stereo sample = renderVoice(voice);
             const std::size_t lane = voice.outputIndex < laneCount ? voice.outputIndex : 0;
             if (lane < laneCount) {
-                lanes[lane].l += sample.l;
-                lanes[lane].r += sample.r;
+                if (!finite(lanes[lane])) {
+                    lanes[lane] = {};
+                    nonFiniteOutputSeen_ = true;
+                    flag_fault(EffectFaultCode::non_finite_output);
+                }
+                const Stereo next{lanes[lane].l + sample.l, lanes[lane].r + sample.r};
+                if (!finite(next)) {
+                    nonFiniteOutputSeen_ = true;
+                    flag_fault(EffectFaultCode::non_finite_output);
+                    voice.active = false;
+                    voice.stage = SamplerEnvelopeStage::idle;
+                } else {
+                    lanes[lane] = next;
+                }
             }
         }
         if (lanes != nullptr && laneCount > 0) {
@@ -453,6 +530,7 @@ void Sampler::renderLanes(Stereo* lanes, std::size_t laneCount,
                 if (!finite(lanes[lane])) {
                     lanes[lane] = {};
                     nonFiniteOutputSeen_ = true;
+                    flag_fault(EffectFaultCode::non_finite_output);
                 }
                 outputPeak_ = std::max(outputPeak_, maxMagnitude(lanes[lane]));
             }
@@ -482,17 +560,33 @@ void Sampler::renderRouted(Stereo* chainOutput, std::span<Stereo*> independentOu
                     destination = independentOutputs[laneIndex];
             }
             if (destination == chainOutput) {
-                chain.l += sample.l;
-                chain.r += sample.r;
+                const Stereo next{chain.l + sample.l, chain.r + sample.r};
+                if (!finite(next)) {
+                    nonFiniteOutputSeen_ = true;
+                    flag_fault(EffectFaultCode::non_finite_output);
+                    voice.active = false;
+                    voice.stage = SamplerEnvelopeStage::idle;
+                } else {
+                    chain = next;
+                }
             } else {
-                destination[frame].l += sample.l;
-                destination[frame].r += sample.r;
+                Stereo& lane = destination[frame];
+                const Stereo next{lane.l + sample.l, lane.r + sample.r};
+                if (!finite(next)) {
+                    nonFiniteOutputSeen_ = true;
+                    flag_fault(EffectFaultCode::non_finite_output);
+                    voice.active = false;
+                    voice.stage = SamplerEnvelopeStage::idle;
+                } else {
+                    lane = next;
+                }
             }
         }
         if (chainOutput != nullptr) {
             if (!finite(chain)) {
                 chainOutput[frame] = {};
                 nonFiniteOutputSeen_ = true;
+                flag_fault(EffectFaultCode::non_finite_output);
             } else {
                 chainOutput[frame] = chain;
             }
@@ -503,6 +597,7 @@ void Sampler::renderRouted(Stereo* chainOutput, std::span<Stereo*> independentOu
             if (!finite(lane[frame])) {
                 lane[frame] = {};
                 nonFiniteOutputSeen_ = true;
+                flag_fault(EffectFaultCode::non_finite_output);
             }
             outputPeak_ = std::max(outputPeak_, maxMagnitude(lane[frame]));
         }
@@ -544,7 +639,9 @@ void Sampler::copy_state_from(const Sampler& other) noexcept {
     stolenVoices_ = other.stolenVoices_;
     outputPeak_ = other.outputPeak_;
     sustainPedalDown_ = other.sustainPedalDown_;
+    channelControls_ = other.channelControls_;
     nonFiniteOutputSeen_ = other.nonFiniteOutputSeen_;
+    EffectFaultStatus::clear_fault();
 }
 
 bool DrumRack::setPad(const DrumPad& requested, SampleData data,

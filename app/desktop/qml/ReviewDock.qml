@@ -59,7 +59,10 @@ Flickable {
         }
         access.publishStudioSnapshot(snapshot)
     }
-    onBlindChanged: publishStudioSnapshot()
+    onBlindChanged: {
+        if (blind) pendingHistoryComparison = null
+        publishStudioSnapshot()
+    }
     onReferenceContextChanged: publishStudioSnapshot()
     onReviewRangeChanged: publishStudioSnapshot()
     onTrackChanged: publishStudioSnapshot()
@@ -68,6 +71,29 @@ Flickable {
     signal compareRequested()
     signal editReference(string clipId)
     signal viewportRequested(real start, real scale)
+    property var pendingHistoryComparison: null
+    function compareHistory(branch, beforeRevision, afterRevision) {
+        if (blind || !branch || !beforeRevision || !afterRevision || beforeRevision === afterRevision) return
+        pendingHistoryComparison = {
+            branch:branch, beforeRevision:beforeRevision, afterRevision:afterRevision,
+            epoch:Number(studio.projectEpoch)
+        }
+        comparisonLoader.active = true
+        Qt.callLater(forwardHistoryComparison)
+    }
+    function forwardHistoryComparison() {
+        const request = pendingHistoryComparison
+        if (!request) return
+        if (blind || editor !== 'compare' || request.epoch !== Number(studio.projectEpoch)) {
+            pendingHistoryComparison = null
+            return
+        }
+        const panel = comparisonLoader.item as ComparePanel
+        if (!panel) return
+        pendingHistoryComparison = null
+        if (typeof panel.compareHistory === 'function')
+            panel.compareHistory(request.branch,request.beforeRevision,request.afterRevision)
+    }
 
     contentWidth: Math.max(700,width); contentHeight: Math.max(176,height)
     clip: true; boundsBehavior: Flickable.StopAtBounds
@@ -85,10 +111,12 @@ Flickable {
         function onProjectAboutToBeReplaced() {
             root.studio?.access?.publishStudioSnapshot({})
             root.reviewRange = null
+            root.pendingHistoryComparison = null
         }
         function onProjectEpochChanged() {
             root.studio?.access?.publishStudioSnapshot({})
             root.reviewRange = null
+            root.pendingHistoryComparison = null
             root.publishStudioSnapshot()
         }
         function onProjectChanged() { root.publishStudioSnapshot() }
@@ -110,7 +138,10 @@ Flickable {
         function onLiveChanged() { root.publishStudioSnapshot() }
     }
     Component.onCompleted: publishStudioSnapshot()
-    onEditorChanged: { contentX = 0; contentY = 0 }
+    onEditorChanged: {
+        contentX = 0; contentY = 0
+        if (editor !== 'compare') pendingHistoryComparison = null
+    }
     // Retain analysis and comparison after first use. A workspace change is not
     // a request to discard a pinned render, restart an audition, or reveal it.
     Loader {
@@ -133,6 +164,7 @@ Flickable {
         }
     }
     Loader {
+        id: comparisonLoader
         width: root.contentWidth; height: root.contentHeight
         visible: root.blind || root.editor === 'compare'
         active: false
@@ -141,6 +173,7 @@ Flickable {
             if (root.studio?.review) root.studio.review.setMonitorVisible(visible)
         }
         Component.onCompleted: if (visible) { active = true; root.studio.review.setMonitorVisible(true) }
+        onLoaded: root.forwardHistoryComparison()
         sourceComponent: ComparePanel {
             studio: root.studio; selectedClip: root.instance; densityScale: root.densityScale
             reviewRange: root.reviewRange; mergePreview: root.blind ? null : root.staged

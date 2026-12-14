@@ -112,6 +112,9 @@ public:
     Q_INVOKABLE QString requestTap(const QJsonObject& request);
     Q_INVOKABLE void cancelTap();
     Q_INVOKABLE QString requestComparison(const QJsonObject& request);
+    Q_INVOKABLE QString requestHistoricalComparison(const QJsonObject& options,
+        const QString& branch, const QString& beforeRevision, const QString& afterRevision,
+        const QString& projectPath, qulonglong displayedEpoch);
     Q_INVOKABLE void cancelComparison();
     Q_INVOKABLE void setBlind(bool enabled);
     Q_INVOKABLE void reveal();
@@ -188,6 +191,12 @@ private:
         QJsonArray expectedMembers;
         QJsonObject expectedSignal;
         QString expectedChannel;
+        QString historyBranch;
+        QString historyBeforeRevision;
+        QString historyAfterRevision;
+        QString historyProjectPath;
+        qulonglong historyEpoch{};
+        bool historicalComparison{};
     };
     [[nodiscard]] QString newRequestId() const;
     [[nodiscard]] bool validateAnalysisRequest(QJsonObject& request,
@@ -196,7 +205,11 @@ private:
                                           QString& error) const;
     [[nodiscard]] bool validateComparisonRequest(QJsonObject& request,
                                                  QString& error,
-                                                 PendingRequest& pending) const;
+                                                 PendingRequest& pending,
+                                                 bool historicalPair = false) const;
+    [[nodiscard]] QString submitComparisonRequest(const QJsonObject& input,
+                                                  PendingRequest pending,
+                                                  bool historicalPair);
     [[nodiscard]] static bool validateWindow(const QJsonObject& window,
                                              qint64& startFrame,
                                              qint64& endFrame,
@@ -238,6 +251,11 @@ private:
     QString monitorKind_;
     int comparisonMemberCount_{};
     bool comparisonGroupReady_{};
+    QString comparisonHistoryBranch_;
+    QString comparisonHistoryProjectPath_;
+    QString comparisonHistoryBeforeRevision_;
+    QString comparisonHistoryAfterRevision_;
+    qulonglong comparisonHistoryEpoch_{};
     QString analysisError_;
     QString analysisAuditionError_;
     QString tapError_;
@@ -274,6 +292,8 @@ private:
     bool compareStale_{};
     bool blind_{};
     bool monitorActive_{};
+    bool comparisonHistory_{};
+    bool comparisonHistoryInvalidated_{};
     bool monitorStartPending_{};
     bool monitorStopRequested_{};
     bool monitorGroupStopSent_{};

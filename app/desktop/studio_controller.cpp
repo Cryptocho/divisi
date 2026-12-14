@@ -5825,6 +5825,8 @@ struct StudioController::Worker {
         if ((method == QStringLiteral("history") || method == QStringLiteral("inspect") || method == QStringLiteral("diff")) &&
             !params.contains("branch")) params["branch"] = service.activeBranch;
         if (method == QStringLiteral("history") && !params.contains("limit")) params["limit"] = 100;
+        const bool targetedReverse = method == QStringLiteral("rewind") &&
+            params.contains("reverse_revision");
         const bool mutating = method == QStringLiteral("branch") || method == QStringLiteral("merge") || method == QStringLiteral("rewind");
         if (mutating && !params.contains("idempotency_key")) params["idempotency_key"] = "studio." + uuid().toStdString();
         if (method == QStringLiteral("branch") && !params.contains("from_revision")) params["from_revision"] = service.headRevision;
@@ -5834,7 +5836,8 @@ struct StudioController::Worker {
                 if (branch.name == target) { params["expected_head"] = branch.headRevision; break; }
             }
         }
-        if (method == QStringLiteral("rewind") && !params.contains("target_branch"))
+        if (method == QStringLiteral("rewind") && !params.contains("target_branch") &&
+            !(targetedReverse && params.contains("branch")))
             params["target_branch"] = service.activeBranch;
         try {
             const Json response = rpc(method, params);

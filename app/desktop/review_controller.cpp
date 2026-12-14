@@ -352,6 +352,8 @@ ReviewController::ReviewController(StudioController* studio)
             });
     connect(studio, &StudioController::revisionChanged,
             this, &ReviewController::updateStaleness);
+    connect(studio, &StudioController::projectPathChanged,
+            this, &ReviewController::updateStaleness);
 }
 
 QString ReviewController::newRequestId() const {
@@ -620,7 +622,8 @@ bool ReviewController::validateTapRequest(QJsonObject& request, QString& error) 
 }
 
 bool ReviewController::validateComparisonRequest(QJsonObject& request, QString& error,
-                                                 PendingRequest& pending) const {
+                                                 PendingRequest& pending,
+                                                 bool historicalPair) const {
     static const QSet<QString> allowed{
         QStringLiteral("members"), QStringLiteral("startFrame"),
         QStringLiteral("endFrame"), QStringLiteral("sampleRate"),
@@ -668,6 +671,14 @@ bool ReviewController::validateComparisonRequest(QJsonObject& request, QString& 
         error = QStringLiteral("比较需要原版及一到两个候选");
         return false;
     }
+    if (historicalPair &&
+        (!studio_ || blind_ || members.size() != 2 ||
+         pending.historyEpoch != projectEpoch_ ||
+         pending.historyBranch != studio_->branchName() ||
+         pending.historyProjectPath != studio_->projectPath())) {
+        error = QStringLiteral("历史比较只能使用当前工程与分支中显示的版本记录");
+        return false;
+    }
     QJsonArray wireMembers;
     for (qsizetype index = 0; index < members.size(); ++index) {
         if (!members.at(index).isObject()) {
@@ -685,8 +696,15 @@ bool ReviewController::validateComparisonRequest(QJsonObject& request, QString& 
             error = QStringLiteral("比较成员必须是已提交版本或准确的暂存提案");
             return false;
         }
+        if (historicalPair &&
+            (!committed || branch != pending.historyBranch ||
+             revision != (index == 0 ? pending.historyBeforeRevision
+                                     : pending.historyAfterRevision))) {
+            error = QStringLiteral("历史比较只接受精确的已提交前后版本");
+            return false;
+        }
         if (committed) {
-            if (index == 0 && studio_ &&
+            if (index == 0 && !historicalPair && studio_ &&
                 (branch != studio_->branchName() || revision != studio_->revisionId())) {
                 error = QStringLiteral("原版必须是当前宿主分支与版本");
                 return false;
@@ -961,6 +979,12 @@ QJsonObject ReviewController::publicComparisonProjection(qulonglong epoch,
             projection.insert(QStringLiteral("groupId"), groupId);
         }
     }
+    if (!blind_ && comparisonHistory_) {
+        projection.insert(QStringLiteral("historyPair"), QJsonObject{
+            {QStringLiteral("branch"), comparisonHistoryBranch_},
+            {QStringLiteral("beforeRevision"), comparisonHistoryBeforeRevision_},
+            {QStringLiteral("afterRevision"), comparisonHistoryAfterRevision_}});
+    }
     projection.insert(QStringLiteral("projectEpoch"), static_cast<double>(epoch));
     projection.insert(QStringLiteral("state"), QStringLiteral("completed"));
     projection.insert(QStringLiteral("progress"), 1.0);
@@ -1099,20 +1123,60 @@ void ReviewController::rebuildComparisonVisibility() {
 
 
 void ReviewController::updateStaleness() {
-    const bool projectAvailable = studio_ && !studio_->projectPath().isEmpty();
-    if (!projectAvailable) return;
+    if (!studio_) return;
+    const QString currentPath = studio_->projectPath();
+    const bool projectAvailable = !currentPath.isEmpty();
     const QString currentBranch = studio_->branchName();
     const QString currentRevision = studio_->revisionId();
+    if (pendingComparison_ && pendingComparison_->historicalComparison &&
+        (!projectAvailable || pendingComparison_->historyEpoch != projectEpoch_ ||
+         pendingComparison_->historyBranch != currentBranch ||
+         pendingComparison_->historyProjectPath != currentPath)) {
+        const QString staleRequestId = comparisonRequestId_;
+        comparisonRequestId_.clear();
+        pendingComparison_.reset();
+        compareBusy_ = false;
+        compareProgress_ = 0.0;
+        comparisonGroupReady_ = !comparisonGroupId_.isEmpty();
+        if (!staleRequestId.isEmpty() && hostCallbacks_.cancelComparison)
+            hostCallbacks_.cancelComparison(staleRequestId, projectEpoch_);
+        setCompareError(QStringLiteral("历史比较所属的工程或分支已变化，准备结果已作废。"));
+    }
+    if (!projectAvailable) {
+        if (comparisonHistory_) {
+            comparisonHistoryInvalidated_ = true;
+            compareStale_ = true;
+            if (monitorKind_ == QStringLiteral("comparison") &&
+                monitorGroupId_ == comparisonGroupId_ && (monitorActive_ || monitorStartPending_))
+                stopMonitor();
+            if (!comparisonPrivate_.isEmpty()) rebuildComparisonVisibility();
+            emit comparisonChanged();
+        }
+        return;
+    }
     analysisStale_ = !analysisProvenancePrivate_.isEmpty() &&
         (analysisProvenancePrivate_.value(QStringLiteral("branch")).toString() != currentBranch ||
          analysisProvenancePrivate_.value(QStringLiteral("revision")).toString() != currentRevision);
     const QJsonObject result = providerPayload(comparisonPrivate_);
     const QJsonArray members = result.value(QStringLiteral("members")).toArray();
-    compareStale_ = !members.isEmpty();
+    if (comparisonHistory_) {
+        const bool historyContextMatches = comparisonHistoryEpoch_ == projectEpoch_ &&
+            comparisonHistoryBranch_ == currentBranch &&
+            comparisonHistoryProjectPath_ == studio_->projectPath();
+        if (!historyContextMatches) comparisonHistoryInvalidated_ = true;
+        compareStale_ = comparisonHistoryInvalidated_ || !historyContextMatches;
+        if (compareStale_ && monitorKind_ == QStringLiteral("comparison") &&
+            monitorGroupId_ == comparisonGroupId_ && (monitorActive_ || monitorStartPending_))
+            stopMonitor();
+    } else {
+        compareStale_ = !members.isEmpty();
+        if (!members.isEmpty()) {
+            const QJsonObject original = members.at(0).toObject();
+            compareStale_ = original.value(QStringLiteral("branch")).toString() != currentBranch ||
+                            original.value(QStringLiteral("revision")).toString() != currentRevision;
+        }
+    }
     if (!members.isEmpty()) {
-        const QJsonObject original = members.at(0).toObject();
-        compareStale_ = original.value(QStringLiteral("branch")).toString() != currentBranch ||
-                        original.value(QStringLiteral("revision")).toString() != currentRevision;
         for (const auto& value : members) {
             const QJsonObject member = value.toObject();
             if (!member.value(QStringLiteral("preview")).toBool(false)) continue;
@@ -1250,6 +1314,69 @@ void ReviewController::cancelTap() {
 }
 
 QString ReviewController::requestComparison(const QJsonObject& input) {
+    return submitComparisonRequest(input, PendingRequest{}, false);
+}
+
+QString ReviewController::requestHistoricalComparison(const QJsonObject& options,
+                                                       const QString& branch,
+                                                       const QString& beforeRevision,
+                                                       const QString& afterRevision,
+                                                       const QString& projectPath,
+                                                       qulonglong displayedEpoch) {
+    if (blind_) {
+        setCompareError(QStringLiteral("盲听期间不可准备历史版本比较"));
+        return {};
+    }
+    if (!studio_ || !safeIdentifier(branch) || !safeIdentifier(beforeRevision) ||
+        !safeIdentifier(afterRevision) || beforeRevision == afterRevision ||
+        projectPath.isEmpty() || projectPath != studio_->projectPath() ||
+        displayedEpoch != projectEpoch_ || branch != studio_->branchName()) {
+        setCompareError(QStringLiteral("历史比较所依据的工程或分支已变化，请从当前历史记录重新选择。"));
+        return {};
+    }
+    if (options.contains(QStringLiteral("members"))) {
+        setCompareError(QStringLiteral("历史比较成员必须由 Studio 历史记录确定"));
+        return {};
+    }
+
+    int beforeCount = 0;
+    int afterCount = 0;
+    QJsonObject afterRecord;
+    for (const auto& value : studio_->history()) {
+        const QJsonObject record = value.toObject();
+        const QString revision = record.value(QStringLiteral("revision")).toString();
+        if (revision == beforeRevision) ++beforeCount;
+        if (revision == afterRevision) {
+            ++afterCount;
+            afterRecord = record;
+        }
+    }
+    const QJsonArray parents = afterRecord.value(QStringLiteral("parents")).toArray();
+    if (beforeCount != 1 || afterCount != 1 || parents.isEmpty() ||
+        parents.at(0).toString() != beforeRevision) {
+        setCompareError(QStringLiteral("历史比较仅接受当前显示历史中的已提交事务及其第一父版本"));
+        return {};
+    }
+
+    QJsonObject request = options;
+    request.insert(QStringLiteral("members"), QJsonArray{
+        QJsonObject{{QStringLiteral("branch"), branch},
+                    {QStringLiteral("revision"), beforeRevision}},
+        QJsonObject{{QStringLiteral("branch"), branch},
+                    {QStringLiteral("revision"), afterRevision}}});
+    PendingRequest pending;
+    pending.historicalComparison = true;
+    pending.historyBranch = branch;
+    pending.historyBeforeRevision = beforeRevision;
+    pending.historyAfterRevision = afterRevision;
+    pending.historyProjectPath = projectPath;
+    pending.historyEpoch = displayedEpoch;
+    return submitComparisonRequest(request, std::move(pending), true);
+}
+
+QString ReviewController::submitComparisonRequest(const QJsonObject& input,
+                                                   PendingRequest pending,
+                                                   bool historicalPair) {
     if (monitorActive_ || monitorStartPending_) {
         setCompareError(QStringLiteral("请先停止当前试听再更换比较组"));
         return {};
@@ -1257,8 +1384,7 @@ QString ReviewController::requestComparison(const QJsonObject& input) {
     if (compareBusy_) cancelComparison();
     QJsonObject request = input;
     QString error;
-    PendingRequest pending;
-    if (!validateComparisonRequest(request, error, pending)) {
+    if (!validateComparisonRequest(request, error, pending, historicalPair)) {
         setCompareError(std::move(error));
         return {};
     }
@@ -1307,6 +1433,17 @@ void ReviewController::setBlind(bool enabled) {
 
     const QString analysisCancelId = analysisRequestId_;
     const QString tapCancelId = tapRequestId_;
+    const bool cancelHistoryComparison = pendingComparison_ &&
+        pendingComparison_->historicalComparison;
+    const QString comparisonCancelId = cancelHistoryComparison ? comparisonRequestId_ : QString{};
+    if (cancelHistoryComparison) {
+        comparisonRequestId_.clear();
+        pendingComparison_.reset();
+        compareBusy_ = false;
+        compareProgress_ = 0.0;
+        comparisonGroupReady_ = !comparisonGroupId_.isEmpty();
+        compareErrorPrivate_ = QStringLiteral("历史比较因进入盲听而取消");
+    }
     analysisRequestId_.clear();
     tapRequestId_.clear();
     pendingAnalysis_.reset();
@@ -1367,6 +1504,8 @@ void ReviewController::setBlind(bool enabled) {
         hostCallbacks_.cancelAnalysis(analysisCancelId, projectEpoch_);
     if (!tapCancelId.isEmpty() && hostCallbacks_.cancelTap)
         hostCallbacks_.cancelTap(tapCancelId, projectEpoch_);
+    if (!comparisonCancelId.isEmpty() && hostCallbacks_.cancelComparison)
+        hostCallbacks_.cancelComparison(comparisonCancelId, projectEpoch_);
     if (stopNonComparison) {
         if (!monitorStopRequested_) {
             monitorStatus_ = QStringLiteral("正在停止分析试听");
@@ -1439,6 +1578,11 @@ void ReviewController::auditionSlot(int neutralSlot) {
     }
     if (!comparisonGroupReady_ || comparisonGroupId_.isEmpty()) {
         monitorStatus_ = QStringLiteral("请先准备完整的比较试听组");
+        emit monitorChanged();
+        return;
+    }
+    if (comparisonHistory_ && compareStale_) {
+        monitorStatus_ = QStringLiteral("历史比较所属的工程或分支已变化，无法继续试听");
         emit monitorChanged();
         return;
     }
@@ -1840,6 +1984,18 @@ void ReviewController::deliverComparisonProgress(const QString& requestId, qulon
 void ReviewController::deliverComparisonResult(const QString& requestId, qulonglong epoch,
                                                const QJsonObject& response) {
     if (requestId != comparisonRequestId_ || epoch != projectEpoch_) return;
+    if (pendingComparison_ && pendingComparison_->historicalComparison &&
+        (blind_ || !studio_ || pendingComparison_->historyEpoch != projectEpoch_ ||
+         pendingComparison_->historyBranch != studio_->branchName() ||
+         pendingComparison_->historyProjectPath != studio_->projectPath())) {
+        comparisonRequestId_.clear();
+        pendingComparison_.reset();
+        compareBusy_ = false;
+        compareProgress_ = 0.0;
+        comparisonGroupReady_ = !comparisonGroupId_.isEmpty();
+        setCompareError(QStringLiteral("历史比较所属的工程、分支或模式已变化，结果已作废。"));
+        return;
+    }
     compareBusy_ = false;
     compareProgress_ = 1.0;
     comparisonRequestId_.clear();
@@ -1930,6 +2086,21 @@ void ReviewController::deliverComparisonResult(const QString& requestId, qulongl
         comparisonGroupReady_ = !comparisonGroupId_.isEmpty();
         emit comparisonChanged();
         return;
+    }
+    comparisonHistory_ = pendingComparison_->historicalComparison;
+    comparisonHistoryInvalidated_ = false;
+    if (comparisonHistory_) {
+        comparisonHistoryBranch_ = pendingComparison_->historyBranch;
+        comparisonHistoryProjectPath_ = pendingComparison_->historyProjectPath;
+        comparisonHistoryBeforeRevision_ = pendingComparison_->historyBeforeRevision;
+        comparisonHistoryAfterRevision_ = pendingComparison_->historyAfterRevision;
+        comparisonHistoryEpoch_ = pendingComparison_->historyEpoch;
+    } else {
+        comparisonHistoryBranch_.clear();
+        comparisonHistoryProjectPath_.clear();
+        comparisonHistoryBeforeRevision_.clear();
+        comparisonHistoryAfterRevision_.clear();
+        comparisonHistoryEpoch_ = 0;
     }
     comparisonPrivate_ = cleanMember(result);
     const QString providerJob = providerJobId(response);
@@ -2287,6 +2458,13 @@ void ReviewController::resetForProject(qulonglong nextEpoch) {
     comparison_ = {};
     comparisonPrivate_ = {};
     compareProvenance_ = {};
+    comparisonHistory_ = false;
+    comparisonHistoryInvalidated_ = false;
+    comparisonHistoryBranch_.clear();
+    comparisonHistoryProjectPath_.clear();
+    comparisonHistoryBeforeRevision_.clear();
+    comparisonHistoryAfterRevision_.clear();
+    comparisonHistoryEpoch_ = 0;
     compareError_.clear();
     compareErrorPrivate_.clear();
     previews_ = {};

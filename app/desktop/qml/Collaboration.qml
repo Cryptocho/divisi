@@ -11,10 +11,11 @@ Rectangle {
     signal openAccess()
     signal showProposal()
     signal followRequested(var presenter)
+    signal compareHistoryRequested(string branch, string beforeRevision, string afterRevision)
     required property string followingId
     readonly property var preview: tray.preview
     readonly property var presenters: studio.access.presenters || []
-    readonly property var labels: Labels.create(studio.project,studio.deviceCatalog,changes)
+    readonly property var labels: Labels.create(studio.project,studio.deviceCatalog,changes,historySnapshots)
     function eligible(p) {
         return !!p?.id && p.epoch === studio.projectEpoch && p.branch === studio.branchName
             && p.revision === studio.revisionId && Number.isFinite(p.startQN) && Number.isFinite(p.endQN)
@@ -35,8 +36,21 @@ Rectangle {
     property string error: ''
     property string original: ''
     property bool historical: false
+    property var historyRecord: null
+    property bool historyDetailsExpanded: false
     property var targetHistory: []
-    readonly property bool stale: !!source && (targetHead !== studio.revisionId || targetBranch !== studio.branchName)
+    property var historySnapshots: []
+    property var historySnapshotSelectors: []
+    property int historySnapshotStage: -1
+    property var reverseRecord: null
+    property string reverseBranch: ''
+    property string reverseHead: ''
+    property var reverseEpoch: 0
+    property string reverseProjectPath: ''
+    property var inspectionEpoch: 0
+    property string inspectionPath: ''
+    readonly property bool stale: !!source && (targetHead !== studio.revisionId || targetBranch !== studio.branchName
+        || inspectionEpoch !== studio.projectEpoch || inspectionPath !== studio.projectPath)
     readonly property bool comparing: !!source
     function request(method, params) {
         pending = method
@@ -44,14 +58,15 @@ Rectangle {
         studio.serviceRequest(method, params)
     }
     function refresh() {
+        clearInspection()
         if (!visible || !studio.revisionId) return
-        source = ''; changes = []; selection = []; kept = []; currentChanges = ({})
-        historical = false
         request('branches', {})
     }
     function compare(branch) {
         if (studio.review.blind || !branch?.name || !branch.head_revision) return
         historical = false
+        historyRecord = null; historyDetailsExpanded = false
+        inspectionEpoch = studio.projectEpoch; inspectionPath = studio.projectPath
         targetBranch = studio.branchName
         source = branch.name
         targetHistory = studio.history.map(r => r.revision)
@@ -62,17 +77,68 @@ Rectangle {
         selection = prior.filter(s => s.decision === 'takeCandidate').map(s => stable(s.selector))
         kept = prior.filter(s => s.decision === 'keepCurrent').map(s => stable(s.selector))
         changes = []; currentChanges = ({})
+        historySnapshots = []; historySnapshotSelectors = []; historySnapshotStage = -1
         request('history', {branch:source, limit:1000})
     }
     function inspectRevision(record) {
+        if (!record?.revision || !record.parents?.length) return
         historical = true
+        historyRecord = record
+        historyDetailsExpanded = false
         targetBranch = studio.branchName
+        inspectionEpoch = studio.projectEpoch
+        inspectionPath = studio.projectPath
         changes = []; selection = []; kept = []; currentChanges = ({})
+        historySnapshots = [null,null]; historySnapshotSelectors = []; historySnapshotStage = -1
         source = studio.branchName
         targetHead = studio.revisionId
         sourceHead = record.revision
         ancestor = record.parents[0]
         showDiff(sourceHead,0)
+    }
+    function clearInspection() {
+        source = ''; changes = []; selection = []; kept = []; currentChanges = ({})
+        historical = false; historyRecord = null; historyDetailsExpanded = false; targetHistory = []
+        historySnapshots = []; historySnapshotSelectors = []; historySnapshotStage = -1
+        reverseRecord = null; reverseBranch = ''; reverseHead = ''
+        reverseConfirmation.close()
+    }
+    function loadHistoryContext() {
+        if (!historical || historySnapshotStage >= 0) return
+        historySnapshotSelectors = labels.historySelectors()
+        if (!historySnapshotSelectors.length) return
+        historySnapshots = [null,null]
+        historySnapshotStage = 0
+        request('inspect', {branch:studio.branchName,revision:ancestor,object:'selection',
+                            selectors:historySnapshotSelectors,limit:1000})
+    }
+    function showHistoryComparison() {
+        const record = historyRecord
+        if (!historical || !record?.parents?.length || stale || pending) return
+        compareHistoryRequested(studio.branchName,record.parents[0],record.revision)
+    }
+    function confirmReverse() {
+        if (!reverseRecord || pending) return
+        if (reverseEpoch !== studio.projectEpoch || reverseProjectPath !== studio.projectPath
+                || reverseBranch !== studio.branchName || reverseHead !== studio.revisionId) {
+            error = '工程、分支或当前版本已变化；请刷新历史后重新确认。'
+            return
+        }
+        request('rewind', {
+            target_branch:reverseBranch, expected_head:reverseHead,
+            reverse_revision:reverseRecord.revision,
+            label:'撤回：' + (reverseRecord.label || '历史操作')
+        })
+    }
+    function askReverse(record) {
+        if (!record?.revision || !record.parents?.length || pending) return
+        reverseRecord = record
+        reverseBranch = studio.branchName
+        reverseHead = studio.revisionId
+        reverseEpoch = studio.projectEpoch
+        reverseProjectPath = studio.projectPath
+        error = ''
+        reverseConfirmation.open()
     }
     function showDiff(revision, offset) {
         request('diff', {branch:revision === sourceHead ? source : studio.branchName,
@@ -114,19 +180,33 @@ Rectangle {
     }
     onVisibleChanged: {
         if (visible) refresh()
-        else { createPopup.close(); followMenu.close() }
+        else { createPopup.close(); followMenu.close(); reverseConfirmation.close() }
     }
     Connections {
         target: root.studio
         function onProjectPathChanged() { root.refresh() }
-        function onRevisionChanged() { if (!root.comparing && !root.pending) root.refresh() }
+        function onProjectEpochChanged() { root.refresh() }
+        function onBranchNameChanged() { if (root.historical) root.refresh() }
+        function onRevisionChanged() {
+            if (root.historical && root.pending !== 'rewind') root.refresh()
+            else if (!root.comparing && !root.pending) root.refresh()
+        }
         function onHistoryChanged() {
             if (!root.comparing && root.studio.branches) root.branches = root.studio.branches
         }
         function onServiceError(method, error) {
             if (root.pending !== method) return
-            root.error = error
             root.pending = ''
+            if (method === 'inspect') {
+                const failed = root.historySnapshots.slice()
+                if (root.historySnapshotStage === 0) failed[0] = null
+                failed[root.historySnapshotStage] = null
+                if (root.historySnapshotStage === 0) failed[1] = null
+                root.historySnapshotStage = -1
+                root.historySnapshots = failed
+                return
+            }
+            root.error = error
         }
         function onServiceResult(method, result) {
             if (root.pending !== method) return
@@ -142,6 +222,17 @@ Rectangle {
                 if (!common) { root.error = '当前历史页没有共同祖先，未合并'; return }
                 root.ancestor = common.revision
                 root.showDiff(root.targetHead,0)
+            } else if (method === 'inspect') {
+                if (!root.historical || root.historySnapshotStage < 0) return
+                const rows = Array.isArray(result.data) ? result.data : []
+                const snapshots = root.historySnapshots.slice()
+                snapshots[root.historySnapshotStage] = rows
+                root.historySnapshots = snapshots
+                if (root.historySnapshotStage === 0) {
+                    root.historySnapshotStage = 1
+                    root.request('inspect', {branch:root.studio.branchName,revision:root.sourceHead,
+                        object:'selection',selectors:root.historySnapshotSelectors,limit:1000})
+                } else root.historySnapshotStage = -1
             } else if (method === 'diff') {
                 if (result.base_revision !== root.ancestor) return
                 const current = result.candidate_revision === root.targetHead && root.targetHead !== root.sourceHead
@@ -155,6 +246,10 @@ Rectangle {
                 } else return
                 if (result.has_more && incoming.length) root.showDiff(result.candidate_revision,result.offset + incoming.length)
                 else if (current) root.showDiff(root.sourceHead,0)
+                else if (root.historical) root.loadHistoryContext()
+            } else if (method === 'rewind') {
+                reverseConfirmation.close()
+                root.refresh()
             } else if (method === 'branch' || method === 'merge') root.refresh()
         }
     }
@@ -281,26 +376,39 @@ Rectangle {
             delegate: Item {
                 id: record
                 required property var modelData
-                width: history.width; height: 62
+                width: history.width; height: 64
                 Rectangle { x: 16; height: parent.height; width: 1; color: S.line }
                 Rectangle { x: 13; y: 15; width: 7; height: 7; radius: 4; color: record.modelData.revision === root.studio.revisionId ? S.amber : S.dim }
-                Ink { x: 31; y: 6; height: 24; width: parent.width - 77; text: record.modelData.label || ''; font.pixelSize: 13 }
                 Ink {
-                    x: 31; y: 30; height: 21; width: parent.width - 77; color: S.dim; font.pixelSize: 11
-                    text: (record.modelData.author || '') + '   ' + (record.modelData.revision || '').slice(0,12)
+                    x: 31; y: 6; height: 24; width: parent.width - 110
+                    text: record.modelData.label || '未命名操作'; font.pixelSize: 13
+                    elide: Text.ElideRight
+                }
+                Ink {
+                    x: 31; y: 30; height: 21; width: parent.width - 110
+                    color: S.dim; font.pixelSize: 11; elide: Text.ElideRight
+                    text: (record.modelData.author || '未知作者') + '   ' + (record.modelData.revision || '').slice(0,12)
                 }
                 MouseArea {
-                    width: parent.width - 43; height: parent.height; hoverEnabled: true
+                    objectName: 'history.inspect:' + record.modelData.revision
+                    width: parent.width - 78; height: parent.height; hoverEnabled: true
                     enabled: !!record.modelData.parents?.length && !root.pending
                     cursorShape: Qt.PointingHandCursor
                     onClicked: root.inspectRevision(record.modelData)
                     ToolTip.visible: containsMouse; ToolTip.delay: 600
-                    ToolTip.text: '查看变更    ' + record.modelData.label
+                    ToolTip.text: '查看变更    ' + (record.modelData.label || '未命名操作')
                 }
                 Pad {
                     x: parent.width - 40; y: 14; flat: true; icon: 'branch'; hint: '从此版本创建分支'
                     enabled: !!record.modelData.revision && !root.pending
                     onClicked: root.create(record.modelData.revision)
+                }
+                Pad {
+                    objectName: 'history.reverse:' + record.modelData.revision
+                    x: parent.width - 76; y: 14; flat: true; icon: 'undo'
+                    hint: '定向撤回：' + (record.modelData.label || '历史操作')
+                    enabled: !!record.modelData.parents?.length && !root.pending
+                    onClicked: root.askReverse(record.modelData)
                 }
             }
         }
@@ -310,12 +418,43 @@ Rectangle {
         y: message.y + message.height; height: parent.height - y; width: parent.width
         visible: root.comparing
         Pad { x: 8; flat: true; icon: 'left'; label: '返回'; enabled: !root.pending; onClicked: root.refresh() }
-        Ink { x: 90; width: parent.width - x - 10; height: 28; color: S.lilac; text: root.historical ? '版本变更' : root.source + '  →  ' + root.studio.branchName }
-        Ink { x: 12; y: 32; height: 24; color: S.sub; font.pixelSize: 11; text: (root.historical ? '版本  ' : '候选  ') + root.sourceHead.slice(0,12) + '     基点  ' + root.ancestor.slice(0,12) }
+        Ink {
+            x: 90; width: parent.width - x - 10; height: 28; color: S.lilac
+            text: root.historical ? (root.historyRecord?.label || '历史操作变更')
+                : root.source + '  →  ' + root.studio.branchName
+            elide: Text.ElideRight
+            HoverHandler { id: historyHeadingHover }
+            ToolTip.visible: historyHeadingHover.hovered && truncated; ToolTip.text: text
+        }
+        Ink {
+            x: 12; y: 32; height: 22; width: parent.width - 24; color: S.sub; font.pixelSize: 12
+            text: root.historical
+                ? (root.historyRecord?.author || '未知作者') + '  ·  ' + root.sourceHead.slice(0,12)
+                    + '  ←  ' + root.ancestor.slice(0,12)
+                : '候选  ' + root.sourceHead.slice(0,12) + '     基点  ' + root.ancestor.slice(0,12)
+        }
+        Ink {
+            objectName: 'history.impact'
+            x: 12; y: 56; height: 24; width: root.width - 128
+            visible: root.historical; color: S.lilac; font.pixelSize: 12; elide: Text.ElideRight
+            text: root.labels.summary(root.changes)
+            HoverHandler { id: summaryHover }
+            ToolTip.visible: summaryHover.hovered && truncated; ToolTip.text: text
+        }
+        Pad {
+            objectName: 'history.details'
+            x: root.width - 108; y: 55; width: 96; height: 25
+            visible: root.historical && root.changes.length > 12
+            label: root.historyDetailsExpanded ? '收起逐项' : '展开逐项'; pixels: 11
+            onClicked: root.historyDetailsExpanded = !root.historyDetailsExpanded
+        }
         ListView {
             id: changeList
-            x: 8; width: parent.width - 16; y: 61; height: Math.max(0,parent.height - y - 51)
-            clip: true; spacing: 4; model: root.changes
+            x: 8; width: parent.width - 16; y: root.historical ? 86 : 61
+            height: Math.max(0,parent.height - y - (root.historical ? 90 : 51))
+            clip: true; spacing: 4
+            model: root.historical && root.changes.length > 12 && !root.historyDetailsExpanded
+                ? [] : root.changes
             ScrollBar.vertical: ScrollBar { width: 6 }
             delegate: Rectangle {
                 id: change
@@ -347,7 +486,10 @@ Rectangle {
                 }
                 Ink {
                     x: 10; y: 52; width: parent.width - 20; height: 21; color: S.lilac; font.pixelSize: 12
-                    text: root.labels.describe(change.locator,change.modelData.before) + '  →  ' + root.labels.describe(change.locator,change.modelData.after)
+                    text: root.labels.describe(change.locator,change.modelData.before,
+                        root.historical ? root.historySnapshots[0] : undefined) + '  →  '
+                        + root.labels.describe(change.locator,change.modelData.after,
+                            root.historical ? root.historySnapshots[1] : undefined)
                     HoverHandler { id: detailHover }
                     ToolTip.visible: detailHover.hovered && truncated
                     ToolTip.text: text
@@ -364,6 +506,23 @@ Rectangle {
                 }
             }
             Ink { visible: !root.pending && !root.error && !root.changes.length; anchors.centerIn: parent; text: '没有候选改动'; color: S.dim }
+        }
+        Ink {
+            visible: root.historical && root.changes.length > 12 && !root.historyDetailsExpanded
+            x: 16; y: changeList.y + 16; width: parent.width - 32; height: 72
+            wrapMode: Text.Wrap; color: S.sub; font.pixelSize: 12
+            text: '已折叠此长事务的逐项内容（' + root.changes.length
+                + ' 项）。展开后可查看单个音符、参数及修改前后值。'
+        }
+        Pad {
+            objectName: 'collaboration.compareHistory'
+            visible: root.historical
+            x: 10; y: parent.height - 80; width: parent.width - 20; height: 32
+            label: '固定前后版本并打开对比'; tint: S.lilac
+            hint: '随后在对比面板明确准备与试听，不会跳转或改变主线'
+            enabled: !!root.historyRecord?.parents?.length && !root.pending && !root.stale
+                     && !root.error && !root.studio.review.blind
+            onClicked: root.showHistoryComparison()
         }
         Pad {
             x: 10; y: parent.height - 40; width: parent.width - (root.historical ? 20 : 115); height: 32
@@ -399,5 +558,56 @@ Rectangle {
             onAccepted: createPopup.submit()
         }
         Pad { y: 83; width: parent.width; label: '创建分支'; enabled: !!branchName.text.trim(); onClicked: createPopup.submit() }
+    }
+    DockPopup {
+        id: reverseConfirmation
+        objectName: 'history.reverse.confirmation'
+        x: 9; width: root.width - 18; height: Math.min(258,root.height - 16)
+        y: Math.max(8,(root.height - height) / 2)
+        padding: 12; modal: true; focus: true
+        background: Rectangle { color: S.panel; border.color: S.red; radius: 5 }
+        function submit() { root.confirmReverse() }
+        Ink { height: 24; text: '定向撤回这次操作？'; color: S.ink; font.weight: Font.DemiBold }
+        Ink {
+            objectName: 'history.reverse.author'
+            y: 28; width: parent.width; height: 22; font.pixelSize: 12; color: S.sub
+            text: (root.reverseRecord?.author || '未知作者') + '  ·  ' + (root.reverseRecord?.label || '未命名操作')
+            elide: Text.ElideRight
+        }
+        Ink {
+            objectName: 'history.reverse.target'
+            y: 52; width: parent.width; height: 42; wrapMode: Text.Wrap
+            font.pixelSize: 10; font.family: S.mono; color: S.amber
+            text: '目标修订：' + (root.reverseRecord?.revision || '—')
+        }
+        Ink {
+            y: 96; width: parent.width; height: 23; font.pixelSize: 11; color: S.sub
+            text: '分支 ' + root.reverseBranch + '  ·  当前基点 ' + root.reverseHead.slice(0,12)
+            elide: Text.ElideRight
+        }
+        Ink {
+            y: 120; width: parent.width; height: 42; wrapMode: Text.Wrap
+            color: S.sub; font.pixelSize: 11
+            text: '将以当前版本为基点提交反向事务，保留后续编辑；不删除原历史，也不是普通撤销。'
+        }
+        Ink {
+            visible: !!root.error; y: 162; width: parent.width; height: 34
+            wrapMode: Text.Wrap; color: S.red; font.pixelSize: 11; text: root.error
+        }
+        Pad {
+            objectName: 'history.reverse.cancel'
+            x: 0; y: parent.height - 40; width: (parent.width - 8) / 2; height: 32
+            label: '取消'; enabled: root.pending !== 'rewind'
+            onClicked: { reverseConfirmation.close(); root.reverseRecord = null; root.error = '' }
+        }
+        Pad {
+            objectName: 'history.reverse.confirm'
+            x: (parent.width + 8) / 2; y: parent.height - 40
+            width: (parent.width - 8) / 2; height: 32
+            label: root.pending === 'rewind' ? '正在处理…' : '确认定向撤回'
+            checked: true; solid: true; accent: S.red
+            enabled: !!root.reverseRecord && root.pending !== 'rewind'
+            onClicked: reverseConfirmation.submit()
+        }
     }
 }

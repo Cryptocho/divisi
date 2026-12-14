@@ -73,6 +73,20 @@ Window {
             arrange.pixelsPerQuarter = S.clamp(arrange.width / (p.endQN-p.startQN),4,1024)
         } finally { applyingFocus = false }
     }
+    property var pendingHistoryComparison: null
+    function compareHistory(branch, beforeRevision, afterRevision) {
+        if (blind || !branch || !beforeRevision || !afterRevision || beforeRevision === afterRevision) return
+        const request = {branch:branch, beforeRevision:beforeRevision, afterRevision:afterRevision,
+                         epoch:Number(studio.projectEpoch)}
+        pendingHistoryComparison = request
+        showDock('compare')
+        Qt.callLater(() => {
+            if (pendingHistoryComparison !== request) return
+            pendingHistoryComparison = null
+            if (blind || Number(studio.projectEpoch) !== request.epoch) return
+            reviewPane.compareHistory(request.branch,request.beforeRevision,request.afterRevision)
+        })
+    }
     function setViewport(start,scale) {
         if (blind) return
         stopFollowing()
@@ -85,6 +99,7 @@ Window {
     }
     onBlindChanged: {
         if (!blind) return
+        pendingHistoryComparison = null
         stopFollowing()
         desk.ToolTip.toolTip.hide()
         keymap.close(); displayMenu.close(); confirm.close()
@@ -255,8 +270,8 @@ Window {
     Connections {
         target: win.studio
         function onRevisionChanged() { win.stopFollowing() }
-        function onProjectAboutToBeReplaced() { win.stopFollowing() }
-        function onProjectEpochChanged() { win.stopFollowing() }
+        function onProjectAboutToBeReplaced() { win.stopFollowing(); win.pendingHistoryComparison = null }
+        function onProjectEpochChanged() { win.stopFollowing(); win.pendingHistoryComparison = null }
         function onSelectionChanged() {
             if (win.compose && !win.pattern && win.track) { win.editor = 'rack'; win.workspace = 0 }
         }
@@ -741,6 +756,8 @@ Window {
                 if (!eligible(presenter) || win.blind) return
                 win.stopFollowing(); win.followingId = presenter.id; win.updateFocus()
             }
+            onCompareHistoryRequested: (branch,beforeRevision,afterRevision) =>
+                win.compareHistory(branch,beforeRevision,afterRevision)
             onOpenAccess: win.showDock('access')
             onShowProposal: win.showDock('compare')
             onDismiss: win.collaboration = false

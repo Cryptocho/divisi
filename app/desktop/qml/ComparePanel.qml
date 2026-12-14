@@ -58,9 +58,17 @@ Rectangle {
     property var chosen: []
     property int countOverride: 0
     property var manualRange: null
+    property var historyPair: null
+    readonly property bool historyPinned: !blind && !!historyPair
+    readonly property string historyBeforeRevision: !blind ? historyPair?.members?.[0]?.ref?.revision || '' : ''
+    readonly property string historyAfterRevision: !blind ? historyPair?.members?.[1]?.ref?.revision || '' : ''
+    readonly property var historyResult: !blind ? group.historyPair || null : null
+    readonly property string historyResultBeforeRevision: historyResult?.beforeRevision || ''
+    readonly property string historyResultAfterRevision: historyResult?.afterRevision || ''
+    readonly property bool historyComparisonStale: !!historyResult && !!review?.compareStale
     readonly property var options: blind ? [] : versionOptions()
-    // The next request always uses Studio's current head. Completed slots
-    // below describe only the immutable members returned for that group.
+    // Ordinary comparisons use the active head.
+    // Historical pairs retain their exact committed revisions.
     readonly property var original: options.find(o => o.ref.branch === studio.branchName
                                                   && o.ref.revision === studio.revisionId) || null
     readonly property var mergePair: {
@@ -69,9 +77,13 @@ Rectangle {
         const proposal = options.find(o => o.key === keyFor(mergePreview))
         return proposal ? [original, proposal] : []
     }
-    readonly property int memberCount: countOverride || (options.length >= 3 ? 3 : 2)
-    readonly property var members: blind ? [] : Array.from({length: memberCount},
-        (_, i) => i === 0 ? original : chosen[i - 1] || options[i] || null)
+    readonly property int memberCount: historyPair ? 2 : countOverride || (options.length >= 3 ? 3 : 2)
+    readonly property var members: {
+        if (blind) return []
+        if (historyPair) return historyPair.members
+        return Array.from({length: memberCount},
+            (_, i) => i === 0 ? original : chosen[i - 1] || options[i] || null)
+    }
     readonly property var loopWindow: musicalWindow(studio.loopStartQuarterNotes, studio.loopEndQuarterNotes)
     readonly property var clipWindow: {
         const clip = selectedClip
@@ -97,9 +109,12 @@ Rectangle {
     readonly property string problem: {
         if (blind) return ''
         if (rangeProblem) return rangeProblem
-        if (!original) return '当前分支尚无可用版本。'
+        if (historyPair && (historyPair.epoch !== epoch || historyPair.branch !== studio.branchName
+                || historyPair.projectPath !== studio.projectPath)) return '工程或分支已切换，请从历史记录重新选择版本。'
+        if (!historyPair && !original) return '当前分支尚无可用版本。'
         if (members.length < 2 || members.some(m => !m)) return '至少需要两个不同版本。可从协作栏创建候选分支。'
-        if (members.some(m => !options.some(o => o.key === m.key))) return '分支或暂存已更新，请重新选择版本。'
+        if (!historyPair && members.some(m => !options.some(o => o.key === m.key)))
+            return '分支或暂存已更新，请重新选择版本。'
         if (new Set(members.map(m => m.key)).size !== memberCount) return '所选版本重复，请更换其中一个。'
         return ''
     }
@@ -110,15 +125,17 @@ Rectangle {
         if (range.endFrame - range.startFrame > rate * 30) return '时间窗超过 30 秒，请缩短选区。'
         return ''
     }
-    readonly property bool staleOriginal: ready && !blind && slots.some(s =>
+    readonly property bool staleOriginal: ready && !blind && !historyPair && !historyResult && slots.some(s =>
         s.memberIndex === 0 && (s.branch !== studio.branchName || s.revision !== studio.revisionId))
     readonly property bool changed: ready && !blind && (pinned.startFrame !== range.startFrame
         || pinned.endFrame !== range.endFrame || slots.length !== memberCount
         || slots.some(s => members[s.memberIndex]?.key !== keyFor(s)))
     onReviewRangeChanged: manualRange = null
-    onEpochChanged: { chosen = []; countOverride = 0; manualRange = null; armed = 0; revealedGroup = '' }
+    onEpochChanged: {
+        chosen = []; countOverride = 0; manualRange = null; armed = 0; revealedGroup = ''; historyPair = null
+    }
     onBlindChanged: {
-        if (blind) { armed = 0; revealedGroup = '' }
+        if (blind) { armed = 0; revealedGroup = ''; historyPair = null }
         scroll.contentY = 0
     }
     onReadyChanged: scroll.contentY = 0
@@ -148,6 +165,30 @@ Rectangle {
         for (const h of studio.history || []) add(studio.branchName, h.revision, '历史', h.label)
         return rows
     }
+    function compareHistory(branch, beforeRevision, afterRevision) {
+        if (blind || !branch || !beforeRevision || !afterRevision || beforeRevision === afterRevision) return false
+        const member = (revision, label) => {
+            const ref = {branch, revision}
+            return {key:keyFor(ref), ref, name:label + '   ' + branch,
+                    detail:'固定版本  ' + revision.slice(0,12)}
+        }
+        historyPair = {
+            branch, epoch, projectPath:studio.projectPath,
+            members:[member(beforeRevision,'修改前'),member(afterRevision,'修改后')]
+        }
+        chosen = []
+        countOverride = 2
+        armed = 0
+        revealedGroup = ''
+        scroll.contentY = 0
+        return true
+    }
+    function clearHistoryPair() {
+        historyPair = null
+        chosen = []
+        countOverride = 0
+        armed = 0
+    }
     function musicalWindow(start, end) {
         if (!rate || !bpm || !(start >= 0 && end > start)) return null
         return {startFrame: Math.round(start * 60 * rate / bpm), endFrame: Math.round(end * 60 * rate / bpm)}
@@ -158,13 +199,15 @@ Rectangle {
         rangeSelected(next.startFrame, next.endFrame)
     }
     function prepare(anonymous, merge = false) {
-        if (blind || busy || active || starting || !review || (merge ? rangeProblem : problem)) return
+        if (blind || busy || active || starting || !review || (merge ? rangeProblem : problem)
+                || (merge && historyPair) || (anonymous && historyPair)) return
         const selection = merge ? mergePair : members
-        if (selection.length < 2 || selection.some(m => !m) || selection[0].key !== original?.key) return
+        if (selection.length < 2 || selection.some(m => !m)
+                || (!historyPair && selection[0].key !== original?.key)) return
         const request = {members: selection.map(m => m.ref), startFrame: range.startFrame,
                          endFrame: range.endFrame, sampleRate: rate,
                          signal: {tap: 'master', channel: 'stereo', context: 'mix'}}
-        // Retain selected candidate references, never a previous head for Original.
+        // Ordinary comparisons use the current head; historical pairs use the trusted path below.
         chosen = selection.slice(1)
         countOverride = request.members.length
         armed = 0
@@ -174,7 +217,13 @@ Rectangle {
             if (!review.blind) return
         }
         scroll.contentY = 0
-        review.requestComparison(request)
+        if (historyPair) {
+            const historyOptions = Object.assign({}, request)
+            delete historyOptions.members
+            review.requestHistoricalComparison(historyOptions, historyPair.branch,
+                historyPair.members[0].ref.revision, historyPair.members[1].ref.revision,
+                historyPair.projectPath, historyPair.epoch)
+        } else review.requestComparison(request)
     }
     function select(index) {
         if (!slots[index]?.available) return
@@ -196,7 +245,11 @@ Rectangle {
             headroom: matching ? metrics.remainingHeadroomDb
                       : Number.isFinite(peak) && Number.isFinite(peakCeiling) ? peakCeiling - peak : null,
             confidence: metrics.confidence, latency: metrics.latencyFrames,
-            status: s.preview ? '暂存未提交' : !s.revision ? '缺少版本信息'
+            status: root.historyResult
+                    ? (s.memberIndex === 0
+                        ? '修改前 · 固定历史版本 ' + root.historyResultBeforeRevision.slice(0,12)
+                        : '修改后 · 固定历史版本 ' + root.historyResultAfterRevision.slice(0,12))
+                    : s.preview ? '暂存未提交' : !s.revision ? '缺少版本信息'
                     : s.memberIndex === 0 && staleOriginal ? '上次固定的原版'
                     : current ? (s.revision === studio.revisionId ? '当前版本' : '当前分支的历史版本')
                     : !head || head !== s.revision ? '非分支最新版本' : ''
@@ -206,6 +259,8 @@ Rectangle {
         const neutral = ['A', 'B', 'C'][index]
         if (blind) return neutral
         const s = slots[index]
+        if (historyResult && s)
+            return s.memberIndex === 0 ? '修改前' : '修改后'
         const name = ['原版', 'A', 'B'][s?.memberIndex]
         if (!name) return neutral
         return revealedGroup && revealedGroup === groupId ? neutral + ' → ' + name : name
@@ -226,6 +281,11 @@ Rectangle {
         case 'invalid_input': return '输入信号无效'
         default: return group.matchingReason || '测量不可靠'
         }
+    }
+    Connections {
+        target: root.studio
+        function onBranchNameChanged() { if (root.historyPair) root.clearHistoryPair() }
+        function onProjectPathChanged() { if (root.historyPair) root.clearHistoryPair() }
     }
     Connections {
         target: root.review
@@ -271,19 +331,21 @@ Rectangle {
                 Glyph { icon: 'branch'; tint: S.lilac; anchors.verticalCenter: parent.verticalCenter }
                 Ink {
                     width: setup.width - mode.width - 30; height: 30
-                    text: '对比版本'; font.pixelSize: 16; font.weight: Font.DemiBold
+                    text: root.historyPair ? '历史操作前后对比' : '对比版本'
+                    font.pixelSize: 16; font.weight: Font.DemiBold
                 }
                 Pad {
                     id: mode
-                    objectName: 'compare.toggleThird'
-                    icon: root.memberCount === 3 ? 'minus' : 'plus'
-                    label: root.memberCount === 3 ? '移除 B' : '加入 B'
+                    objectName: root.historyPair ? 'compare.historyExit' : 'compare.toggleThird'
+                    icon: root.historyPair ? 'close' : root.memberCount === 3 ? 'minus' : 'plus'
+                    label: root.historyPair ? '退出' : root.memberCount === 3 ? '移除 B' : '加入 B'
                     enabled: !root.busy
-                    onClicked: root.countOverride = root.memberCount === 3 ? 2 : 3
+                    onClicked: if (root.historyPair) root.clearHistoryPair()
+                               else root.countOverride = root.memberCount === 3 ? 2 : 3
                 }
             }
             Repeater {
-                model: root.blind ? 0 : root.memberCount
+                model: root.blind || root.historyPair ? 0 : root.memberCount
                 delegate: Row {
                     id: source
                     required property int index
@@ -310,9 +372,17 @@ Rectangle {
                     }
                 }
             }
+            Ink {
+                visible: !!root.historyPair; width: setup.width; height: 38
+                wrapMode: Text.Wrap; color: S.lilac; font.pixelSize: 12
+                text: root.historyPair
+                    ? '固定比较  修改前 ' + root.historyPair.members[0].ref.revision.slice(0,12)
+                        + '  →  修改后 ' + root.historyPair.members[1].ref.revision.slice(0,12)
+                    : ''
+            }
             Pad {
                 objectName: 'compare.mergePreview'
-                visible: !root.blind && root.mergePair.length === 2
+                visible: !root.blind && !root.historyPair && root.mergePair.length === 2
                 enabled: visible && !root.rangeProblem && !root.busy && !root.active && !root.starting
                 width: setup.width; height: 34; tint: S.lilac
                 label: '对比合并提案   ·   暂存 / 未提交'
@@ -353,7 +423,9 @@ Rectangle {
                 Pad {
                     objectName: root.busy ? 'compare.cancel' : 'compare.prepare'
                     width: root.busy ? setup.width : (setup.width - 8) / 2; height: 36
-                    label: root.busy ? '取消准备' : root.ready ? '重新准备对比' : '准备对比'
+                    label: root.busy ? '取消准备' : root.historyPair
+                        ? (root.ready ? '重新准备历史对比' : '准备历史对比')
+                        : root.ready ? '重新准备对比' : '准备对比'
                     checked: true; solid: !root.busy; accent: S.lilac
                     enabled: root.busy || (!!root.review && !root.problem && !root.active && !root.starting)
                     onClicked: if (root.busy) root.review.cancelComparison(); else root.prepare(false)
@@ -361,14 +433,16 @@ Rectangle {
                 Pad {
                     objectName: 'compare.prepareBlind'
                     width: (setup.width - 8) / 2; height: 36
-                    visible: !root.busy; label: '准备盲听'; tint: S.lilac
-                    enabled: !!root.review && !root.problem && !root.active && !root.starting
+                    visible: !root.busy && !root.historyPair; label: '准备盲听'; tint: S.lilac
+                    enabled: !!root.review && !root.problem && !root.historyPair && !root.active && !root.starting
                     onClicked: root.prepare(true)
                 }
             }
             Ink {
                 width: setup.width; font.pixelSize: 12; wrapMode: Text.Wrap; color: S.sub
-                text: root.active ? '退出试听后可重新准备。' : '离线准备，不启动播放，也不切换工程分支。'
+                text: root.active ? '退出试听后可重新准备。'
+                    : root.historyPair ? '固定的历史前后版本；准备与试听均需你明确启动，不会更改主线或播放头。'
+                    : '离线准备，不启动播放，也不切换工程分支。'
             }
         }
         Rectangle {
@@ -459,8 +533,10 @@ Rectangle {
                 objectName: 'compare.stale'; width: stage.width; wrapMode: Text.Wrap
                 visible: !root.blind && root.ready && (root.review.compareStale || root.staleOriginal || root.changed)
                 color: S.amber
-                text: root.staleOriginal ? '当前分支或版本已变。下方仍是固定的旧结果，重新准备将使用当前版本作为原版。'
-                      : (root.review?.compareStale ? '版本已更新' : '选择已改变') + '，当前仍为上次固定的结果。'
+                text: root.historyComparisonStale
+                    ? '历史比较所属的工程或分支已变化；下方仍是固定的旧结果，已不可试听。'
+                    : root.staleOriginal ? '当前分支或版本已变。下方仍是固定的旧结果，重新准备将使用当前版本作为原版。'
+                    : (root.review?.compareStale ? '版本已更新' : '选择已改变') + '，当前仍为上次固定的结果。'
             }
             Row {
                 visible: root.ready || root.blind; spacing: 7
@@ -469,7 +545,8 @@ Rectangle {
                     icon: root.active && !root.paused ? 'pause' : 'play'
                     label: root.paused ? '继续' : root.active ? '暂停' : '试听'
                     checked: true; solid: true; height: 34
-                    enabled: root.outputReady && !root.analysisPlaying && !root.starting && !root.busy
+                    enabled: root.outputReady && !root.historyComparisonStale
+                             && !root.analysisPlaying && !root.starting && !root.busy
                              && (root.active || !!root.slots[root.selected]?.available)
                     onClicked: if (root.active) root.review.pauseMonitor(!root.paused)
                                else root.review.auditionSlot(root.selected)

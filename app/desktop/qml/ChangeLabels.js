@@ -23,25 +23,355 @@ function shortId(id) { return (id || '').slice(-10) }
 
 // Newly added objects exist only in the diff, so include them in name lookups
 // without inserting anything into the current project projection.
-function create(project,catalog,changes) {
-    const entities = new Map(), owners = new Map()
+function create(project,catalog,changes,snapshots = []) {
+    const entities = new Map(), owners = new Map(), patternTracks = new Map()
+    const noteParents = new Map(), noteValues = new Map()
     for (const key of ['tracks','devices','patterns','clips','modulations','automation','outputs','assets'])
         for (const item of project[key] || []) entities.set(item.id,item)
+    const name = id => S.title(entities.get(id)?.name) || shortId(id)
+    const rememberClip = clip => {
+        if (!clip?.pattern_id || !clip.track_id) return
+        if (!patternTracks.has(clip.pattern_id)) patternTracks.set(clip.pattern_id,new Set())
+        patternTracks.get(clip.pattern_id).add(clip.track_id)
+    }
+    if (!snapshots.length) for (const clip of project.clips || []) rememberClip(clip)
+    for (const pattern of project.patterns || []) for (const note of pattern.notes || []) {
+        noteParents.set(note.id,pattern.id)
+        noteValues.set(note.id,note)
+    }
+    for (const snapshot of snapshots || []) for (const row of snapshot || []) {
+        const selector = row?.selector, object = row?.object
+        if (!selector || !object) continue
+        entities.set(selector.id,object)
+        if (selector.entity === 'clip') rememberClip(object)
+        else if (selector.entity === 'track') {
+            for (const id of object.device_ids || []) owners.set(id,selector.id)
+        } else if (selector.entity === 'pattern') {
+            for (const note of object.notes || []) {
+                noteParents.set(note.id,selector.id)
+                noteValues.set(note.id,note)
+            }
+        } else if (selector.entity === 'device' && object.track_id) owners.set(selector.id,object.track_id)
+    }
     for (const c of changes) {
-        if (c.selector.field === '$entity') entities.set(c.selector.id,c.after || c.before)
-        if (c.selector.field === 'device_ids') for (const id of c.after || []) owners.set(id,c.selector.id)
+        const s = c.selector
+        if (s.field === '$entity') {
+            entities.set(s.id,c.after || c.before)
+            if (s.entity === 'clip') rememberClip(c.after || c.before)
+            if (s.entity === 'note') {
+                noteParents.set(s.id,s.parent_id)
+                noteValues.set(s.id,c.after || c.before)
+            }
+            if (s.entity === 'track') for (const id of (c.after || c.before)?.device_ids || [])
+                if (!owners.has(id)) owners.set(id,s.id)
+            if (s.entity === 'device') {
+                const device = c.after || c.before
+                if (device?.track_id) owners.set(s.id,device.track_id)
+            }
+        }
+        if (s.entity === 'clip') {
+            rememberClip(c.after)
+            rememberClip(c.before)
+        }
+        if (s.entity === 'note') noteParents.set(s.id,s.parent_id)
+        if (s.field === 'device_ids') for (const id of c.after || []) owners.set(id,s.id)
     }
     for (const t of project.tracks || []) for (const id of t.device_ids || [])
         if (!owners.has(id)) owners.set(id,t.id)
-    const name = id => S.title(entities.get(id)?.name) || shortId(id)
+    for (const device of project.devices || [])
+        if (!owners.has(device.id) && device.track_id) owners.set(device.id,device.track_id)
+    for (const snapshot of snapshots || []) for (const row of snapshot || []) {
+        if (row?.selector?.entity === 'device' && row.object?.track_id && !owners.has(row.selector.id))
+            owners.set(row.selector.id,row.object.track_id)
+    }
+    function trackNames(s) {
+        const ids = new Set()
+        const addDeviceOwner = id => { if (owners.get(id)) ids.add(owners.get(id)) }
+        const pattern = id => {
+            for (const trackId of patternTracks.get(id) || []) ids.add(trackId)
+        }
+        switch (s.entity) {
+        case 'track': ids.add(s.id); break
+        case 'clip': {
+            const clip = entities.get(s.id) || {}
+            if (clip.track_id) ids.add(clip.track_id)
+            break
+        }
+        case 'note':
+        case 'pattern': {
+            const patternId = s.entity === 'note' ? s.parent_id || noteParents.get(s.id) : s.id
+            pattern(patternId)
+            break
+        }
+        case 'device': addDeviceOwner(s.id); break
+        case 'automation': addDeviceOwner(entities.get(s.id)?.target?.device_id); break
+        case 'modulation': {
+            const item = entities.get(s.id) || {}
+            addDeviceOwner(item.source_device_id)
+            addDeviceOwner(item.target?.device_id)
+            break
+        }
+        case 'send': if (s.parent_id) ids.add(s.parent_id); break
+        case 'pad': addDeviceOwner(s.parent_id); break
+        }
+        return [...ids].map(name).filter(Boolean)
+    }
+    function qn(value) {
+        if (value && typeof value === 'object' && Number.isFinite(value.numerator)
+                && Number.isFinite(value.denominator) && value.denominator !== 0) return S.time(value)
+        return Number.isFinite(value) ? value : null
+    }
+    function snapshotItem(change,snapshot) {
+        if (snapshot === null) return null
+        if (snapshot === undefined) return undefined
+        const s = change.selector
+        if (s.entity === 'note') {
+            const patternId = s.parent_id || noteParents.get(s.id)
+            const row = snapshot.find(row => row.selector?.entity === 'pattern'
+                && row.selector.id === patternId)
+            if (!row) return undefined
+            return row.object?.notes?.find(note => note.id === s.id) || null
+        }
+        if (s.entity === 'clip') {
+            const row = snapshot.find(row => row.selector?.entity === 'clip' && row.selector.id === s.id)
+            return row ? row.object || null : undefined
+        }
+        return undefined
+    }
+    function idQN(id) {
+        if (typeof id !== 'string') return null
+        const parts = id.split('/')
+        if (parts.length === 1) return Number.isFinite(Number(parts[0])) ? Number(parts[0]) : null
+        if (parts.length !== 2) return null
+        const numerator = Number(parts[0]), denominator = Number(parts[1])
+        return Number.isFinite(numerator) && Number.isFinite(denominator) && denominator !== 0
+            ? numerator / denominator : null
+    }
+    function snapshotPattern(patternId,snapshot) {
+        if (snapshot === undefined) return entities.get(patternId) || null
+        if (snapshot === null || !Array.isArray(snapshot)) return null
+        const row = snapshot.find(row => row?.selector?.entity === 'pattern'
+            && row.selector.id === patternId)
+        return row?.object || null
+    }
+    function noteIntervals(change,value,snapshot) {
+        if (snapshot === null) return []
+        const s = change.selector
+        const snapshotNote = snapshotItem(change,snapshot)
+        const note = snapshotNote !== undefined ? snapshotNote
+            : value && typeof value === 'object' ? value
+            : snapshot === undefined ? noteValues.get(s.id) : null
+        if (!note || typeof note !== 'object') return []
+        const patternId = s.parent_id || noteParents.get(s.id)
+        if (!patternId) return []
+        const clips = snapshot === undefined ? project.clips || []
+            : Array.isArray(snapshot) && snapshot.length < 1000
+                ? snapshot.filter(row => row?.selector?.entity === 'clip' && row.object)
+                    .map(row => row.object)
+                : null
+        if (!clips || clips.length > 1000) return []
+        const pattern = snapshotPattern(patternId,snapshot)
+        const noteStart = qn(note.start), noteLength = qn(note.length)
+        if (noteStart === null || noteLength === null || !Number.isFinite(noteStart)
+                || !Number.isFinite(noteLength) || noteLength < 0) return []
+        const noteEnd = noteStart + noteLength
+        if (!Number.isFinite(noteEnd)) return []
+        const ranges = []
+        const add = (clipStart,clipLength,offset) => {
+            if (!Number.isFinite(offset) || offset < 0 || offset >= clipLength) return
+            const start = clipStart + offset
+            const end = Math.min(clipStart + clipLength, start + noteLength)
+            if (!Number.isFinite(start) || !Number.isFinite(end)) return
+            if (noteLength === 0 || end > start) ranges.push([start,end])
+        }
+        for (const clip of clips) {
+            if (clip?.pattern_id !== patternId || clip.timebase === 'absolute') continue
+            const clipStart = qn(clip.start), clipLength = qn(clip.length)
+            const sourceOffset = clip.source_offset === undefined || clip.source_offset === null
+                ? 0 : qn(clip.source_offset)
+            if (clipStart === null || clipLength === null || sourceOffset === null ||
+                !Number.isFinite(clipStart) || !Number.isFinite(clipLength) || clipLength <= 0 ||
+                !Number.isFinite(sourceOffset)) continue
+            if (clip.loop === true) {
+                let period = qn(clip.loop_duration)
+                if (!(period > 0)) period = qn(pattern?.loop_duration)
+                if (!(period > 0) || !Number.isFinite(period)) continue
+                let phase = (noteStart - sourceOffset) % period
+                if (phase < 0) phase += period
+                const tolerance = Number.EPSILON
+                    * Math.max(1,Math.abs(clipLength),Math.abs(phase),Math.abs(period)) * 8
+                const lastCycle = Math.floor((clipLength - phase - tolerance) / period)
+                if (lastCycle < 0 || phase >= clipLength - tolerance) continue
+                add(clipStart,clipLength,phase)
+                if (lastCycle > 0) add(clipStart,clipLength,phase + lastCycle * period)
+                continue
+            }
+            const visibleStart = Math.max(0,noteStart - sourceOffset)
+            const visibleEnd = Math.min(clipLength,noteEnd - sourceOffset)
+            if (noteLength === 0) {
+                add(clipStart,clipLength,visibleStart)
+            } else if (visibleEnd > visibleStart) {
+                ranges.push([clipStart + visibleStart,clipStart + visibleEnd])
+            }
+        }
+        return ranges
+    }
+    function interval(change,value,snapshot) {
+        const s = change.selector
+        if (s.interval_start !== undefined && s.interval_end !== undefined) {
+            const start = qn(s.interval_start), end = qn(s.interval_end)
+            return start === null || end === null ? [] : [[start,end]]
+        }
+        if (s.entity === 'tempo_point' || s.entity === 'time_signature_point') {
+            const at = idQN(s.id)
+            return at === null ? [] : [[at,at]]
+        }
+        if (s.entity === 'automation' && (s.field === 'points' || s.field === '$entity')) {
+            const points = Array.isArray(value) ? value : value?.points || []
+            const times = points.map(point => qn(point.at)).filter(at => at !== null)
+            return times.length ? [[Math.min(...times),Math.max(...times)]] : []
+        }
+        if (s.entity === 'note') return noteIntervals(change,value,snapshot)
+        const historicalItem = snapshotItem(change,snapshot)
+        const item = historicalItem !== undefined ? historicalItem
+            : snapshot === undefined ? entities.get(s.id) : null
+        if (s.field === '$entity') {
+            const start = qn(value?.start ?? value?.at)
+            const length = qn(value?.length)
+            return start === null ? [] : [[start,length !== null && length > 0 ? start + length : start]]
+        }
+        if (s.entity === 'clip') {
+            const start = qn(s.field === 'start' ? value : item?.start)
+            const length = qn(s.field === 'length' ? value : item?.length)
+            return start === null ? [] : [[start,length !== null && length > 0 ? start + length : start]]
+        }
+        if (s.field === 'at') {
+            const at = qn(value)
+            return at === null ? [] : [[at,at]]
+        }
+        if (value && typeof value === 'object' && value.at !== undefined) {
+            const at = qn(value.at)
+            return at === null ? [] : [[at,at]]
+        }
+        return []
+    }
+    function impact(change) {
+        const tracks = trackNames(change.selector)
+        const before = (snapshots || [])[0], after = (snapshots || [])[1]
+        const ranges = []
+        for (const [value,snapshot] of [[change.before,before],[change.after,after]])
+            for (const range of interval(change,value,snapshot)) ranges.push({range,snapshot})
+        return {tracks:[...new Set(tracks)],ranges:ranges}
+    }
+    function normalizeMeasure(value) {
+        const nearest = Math.round(value)
+        const tolerance = Number.EPSILON * Math.max(1,Math.abs(value)) * 8
+        return Math.abs(value - nearest) <= tolerance ? nearest : value
+    }
+    function summary(changes) {
+        const tracks = new Set()
+        let firstBar = Infinity, lastBar = -Infinity
+        for (const change of changes) {
+            const item = impact(change)
+            for (const track of item.tracks) tracks.add(track)
+            for (const itemAt of item.ranges) {
+                const [startQN,endQN] = itemAt.range
+                const startMeasure = bar(startQN,itemAt.snapshot)
+                const endMeasure = bar(endQN,itemAt.snapshot)
+                if (startMeasure === null || endMeasure === null ||
+                    !Number.isFinite(startMeasure) || !Number.isFinite(endMeasure)) continue
+                const start = normalizeMeasure(startMeasure)
+                const end = normalizeMeasure(endMeasure)
+                const first = Math.max(1,Math.floor(start))
+                const last = endQN === startQN ? first : Math.max(first,Math.ceil(end) - 1)
+                firstBar = Math.min(firstBar,first)
+                lastBar = Math.max(lastBar,last)
+            }
+        }
+        const globalBaseValues = changes.length > 0 &&
+            changes.every(change => change.selector?.entity === 'device'
+                && change.selector?.field === 'parameters'
+                && change.selector?.interval_start === undefined
+                && change.selector?.interval_end === undefined)
+        const trackList = [...tracks]
+        const trackText = trackList.length
+            ? trackList.slice(0,3).join('、') + (trackList.length > 3 ? ' 等 ' + trackList.length + ' 条轨道' : '')
+            : '轨道位置未标明'
+        if (globalBaseValues)
+            return (trackList.length ? trackText + '  ·  全曲基础值' : '全曲基础值')
+                + '  ·  ' + changes.length + ' 项'
+        const barText = Number.isFinite(firstBar)
+            ? '第 ' + firstBar + (lastBar > firstBar ? '–' + lastBar : '') + ' 小节'
+            : '小节位置未标明'
+        return trackText + '  ·  ' + barText + '  ·  ' + changes.length + ' 项'
+    }
+    function historySelectors() {
+        const patternIds = new Set(), clipIds = new Set(), trackIds = new Set()
+        const meterIds = new Set(), deviceIds = new Set(), automationIds = new Set(), modulationIds = new Set()
+        const timelineEntities = ['note','pattern','clip','automation','tempo_point','time_signature_point']
+        const ownerEntities = ['device','automation','modulation','track','pad','send']
+        const needsTimeline = changes.some(change => timelineEntities.includes(change.selector.entity))
+        const needsOwners = changes.some(change => ownerEntities.includes(change.selector.entity))
+        if (!needsTimeline && !needsOwners) return []
+        if (needsTimeline) for (const point of project.time_signature_map || []) {
+            const at = point.at
+            if (at && Number.isFinite(at.numerator) && Number.isFinite(at.denominator))
+                meterIds.add(at.numerator + '/' + at.denominator)
+        }
+        const addDevice = id => { if (id) deviceIds.add(id) }
+        for (const change of changes) {
+            const s = change.selector
+            if (s.entity === 'note' && s.parent_id) patternIds.add(s.parent_id)
+            if (s.entity === 'pattern') patternIds.add(s.id)
+            if (s.entity === 'clip') {
+                clipIds.add(s.id)
+                for (const clip of [change.before,change.after]) {
+                    if (clip?.pattern_id) patternIds.add(clip.pattern_id)
+                    if (clip?.track_id) trackIds.add(clip.track_id)
+                }
+            }
+            if (s.entity === 'time_signature_point') meterIds.add(s.id)
+            if (s.entity === 'device') addDevice(s.id)
+            if (s.entity === 'track') trackIds.add(s.id)
+            if (s.entity === 'send' && s.parent_id) trackIds.add(s.parent_id)
+            if (s.entity === 'pad') addDevice(s.parent_id)
+            if (s.entity === 'automation') {
+                automationIds.add(s.id)
+                for (const value of [entities.get(s.id),change.before,change.after])
+                    addDevice(value?.target?.device_id)
+            }
+            if (s.entity === 'modulation') {
+                modulationIds.add(s.id)
+                for (const value of [entities.get(s.id),change.before,change.after]) {
+                    addDevice(value?.source_device_id)
+                    addDevice(value?.target?.device_id)
+                }
+            }
+        }
+        for (const clip of project.clips || []) if (patternIds.has(clip.pattern_id)) clipIds.add(clip.id)
+        for (const clip of project.clips || []) if (clipIds.has(clip.id) && clip.track_id) trackIds.add(clip.track_id)
+        if (needsOwners) for (const track of project.tracks || []) trackIds.add(track.id)
+        const selectors = []
+        for (const id of meterIds) selectors.push({entity:'time_signature_point',id:id,field:'$entity'})
+        for (const id of patternIds) selectors.push({entity:'pattern',id:id,field:'$entity'})
+        for (const id of clipIds) selectors.push({entity:'clip',id:id,field:'$entity'})
+        for (const id of trackIds) selectors.push({entity:'track',id:id,field:'$entity'})
+        for (const id of deviceIds) selectors.push({entity:'device',id:id,field:'$entity'})
+        for (const id of automationIds) selectors.push({entity:'automation',id:id,field:'$entity'})
+        for (const id of modulationIds) selectors.push({entity:'modulation',id:id,field:'$entity'})
+        return selectors.slice(0,1000)
+    }
     function device(id) {
         const owner = name(owners.get(id)), kind = entities.get(id)?.kind
         return (owner ? owner + ' / ' : '') + (kind ? S.deviceName(kind) : shortId(id))
     }
     function spec(id,key) { return catalog[entities.get(id)?.kind]?.find(p => p.key === key) }
     function target(a) { return a ? device(a.device_id) + ' · ' + (spec(a.device_id,a.key)?.name || a.key) : '' }
-    function bar(qn) {
-        const meter = project.time_signature_map || []
+    function bar(qn,snapshot) {
+        if (snapshot === null) return null
+        const meter = snapshot === undefined ? (project.time_signature_map || [])
+            : snapshot.filter(row => row.selector?.entity === 'time_signature_point' && row.object)
+                 .map(row => row.object)
         let at = 0, measure = 1, length = 4
         for (const m of meter) {
             const next = S.time(m.at)
@@ -49,7 +379,11 @@ function create(project,catalog,changes) {
             measure += Math.ceil((next-at)/length); at = next
             length = 4*m.numerator/m.denominator
         }
-        return S.fmt(measure+(qn-at)/length,'')
+        return measure+(qn-at)/length
+    }
+    function barLabel(qn,snapshot) {
+        const measure = bar(qn,snapshot)
+        return measure === null ? '小节位置未知' : S.fmt(measure,'')
     }
     function depth(m,v) {
         const unit = ['exponential','octave','octaves'].includes(m?.mapping) ? 'oct' : spec(m?.target?.device_id,m?.target?.key)?.unit
@@ -67,12 +401,13 @@ function create(project,catalog,changes) {
         if (s.entity === 'modulation') return device(item?.source_device_id) + ' → ' + target(item?.target)
         if (s.entity === 'automation') return target(item?.target) || name(s.id)
         if (s.entity === 'clip') return name(item?.track_id) + '   /   ' + name(item?.pattern_id || item?.asset_id)
-        if (s.entity === 'note') return name(s.parent_id) + '   /   ' + shortId(s.id)
+        if (s.entity === 'note') return (trackNames(s).join('、') || name(s.parent_id)) + ' / ' + shortId(s.id)
+        if (s.entity === 'pattern') return trackNames(s).join('、') || name(s.id)
         if (s.entity === 'send') return name(s.parent_id)
         if (s.entity === 'pad') return device(s.parent_id)
         return name(s.id)
     }
-    function describe(s,v) {
+    function describe(s,v,snapshot) {
         if (v === undefined || v === null) return '无'
         const item = entities.get(s.id)
         if (Array.isArray(v)) {
@@ -92,9 +427,9 @@ function create(project,catalog,changes) {
             if (s.field === 'uri') return '音源引用'
             return modes[v] || S.kinds[v] || S.deviceTypes[v] || v
         }
-        if (v.denominator) return s.entity === 'clip' && s.field === 'start' ? '第 ' + bar(S.time(v)) + ' 小节' : beat(v)
+        if (v.denominator) return s.entity === 'clip' && s.field === 'start' ? '第 ' + barLabel(S.time(v),snapshot) + ' 小节' : beat(v)
         if (s.field !== '$entity') {
-            if (v.at) return '第 ' + bar(S.time(v.at)) + ' 小节 · ' + S.fmt(v.value,spec(item?.target?.device_id,item?.target?.key)?.unit)
+            if (v.at) return '第 ' + barLabel(S.time(v.at),snapshot) + ' 小节 · ' + S.fmt(v.value,spec(item?.target?.device_id,item?.target?.key)?.unit)
             if (v.offset) return '偏移 ' + beat(v.offset) + ' · ' + S.fmt(v.value,'')
             return Object.keys(v).length + ' 个属性'
         }
@@ -104,18 +439,19 @@ function create(project,catalog,changes) {
         case 'modulation': return (v.source_port || 'out') + ' · ' + depth(v,v.amount) + (v.bipolar ? ' · 双极' : ' · 单极')
         case 'automation': {
             const points = v.points || []
-            return (modes[v.interpolation] || v.interpolation) + ' · ' + points.length + ' 点' + (points.length ? ' · 第 ' + bar(S.time(points[0].at)) + '–' + bar(S.time(points[points.length-1].at)) + ' 小节' : '')
+            return (modes[v.interpolation] || v.interpolation) + ' · ' + points.length + ' 点' + (points.length ? ' · 第 ' + barLabel(S.time(points[0].at),snapshot) + '–' + barLabel(S.time(points[points.length-1].at),snapshot) + ' 小节' : '')
         }
-        case 'clip': return '第 ' + bar(S.time(v.start)) + ' 小节起 · ' + beat(v.length)
+        case 'clip': return '第 ' + barLabel(S.time(v.start),snapshot) + ' 小节起 · ' + beat(v.length)
         case 'pattern': return (v.notes || []).length + ' 个音符 · ' + beat(v.loop_duration)
         case 'note': return pitch(v.pitch) + ' · 起 ' + beat(v.start) + ' · 长 ' + beat(v.length) + ' · 力度 ' + S.fmt(v.velocity,'%')
         case 'send': return name(v.target_track_id) + ' · ' + (v.pre_fader ? '推子前' : '推子后') + ' · ' + S.fmt(v.gain,'×')
         case 'asset': return v.channels + ' 声道 · ' + S.fmt(v.sample_rate,'Hz') + ' · ' + S.fmt(v.frames/v.sample_rate,'s')
         case 'pad': return (v.name || '鼓垫') + ' · ' + pitch(v.key) + ' · ' + (v.end_frame-v.start_frame) + ' 帧'
-        case 'tempo_point': return '第 ' + bar(S.time(v.at)) + ' 小节 · ' + S.fmt(v.bpm,'BPM')
+        case 'tempo_point': return '第 ' + barLabel(S.time(v.at),snapshot) + ' 小节 · ' + S.fmt(v.bpm,'BPM')
         case 'time_signature_point': return v.numerator + '/' + v.denominator
         default: return v.name || Object.keys(v).length + ' 个属性'
         }
     }
-    return {title:title,subject:subject,describe:describe}
+    return {title:title,subject:subject,describe:describe,impact:impact,summary:summary,
+            historySelectors:historySelectors}
 }

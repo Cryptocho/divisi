@@ -6,6 +6,8 @@
 #include <QQuickWindow>
 #include <QJsonArray>
 #include <QJsonObject>
+#include <QList>
+#include <QPair>
 #include <QSGGeometry>
 #include <QSGGeometryNode>
 #include <QSGNode>
@@ -231,6 +233,117 @@ void setupPianoBoundary(PianoProbe& canvas, const QJsonObject& project) {
     canvas.setProject(project);
     canvas.setClipId(QStringLiteral("clip-midi"));
     canvas.setTopPitch(70);
+}
+
+QJsonObject velocityNote(const QString& id, int startNumerator, int startDenominator,
+                         int pitch, double velocity) {
+    return {{QStringLiteral("id"), id}, {QStringLiteral("start"), timeValue(startNumerator, startDenominator)},
+        {QStringLiteral("length"), timeValue(1)}, {QStringLiteral("pitch"), pitch},
+        {QStringLiteral("velocity"), velocity}};
+}
+
+QJsonObject pianoVelocityProject(const QJsonArray& notes) {
+    return {{QStringLiteral("tracks"), QJsonArray{QJsonObject{
+                {QStringLiteral("id"), QStringLiteral("track-midi")},
+                {QStringLiteral("kind"), QStringLiteral("instrument")}, {QStringLiteral("order"), 0}}}},
+        {QStringLiteral("patterns"), QJsonArray{QJsonObject{{QStringLiteral("id"), QStringLiteral("pattern-a")},
+                {QStringLiteral("loop_duration"), timeValue(4)}, {QStringLiteral("notes"), notes}}}},
+        {QStringLiteral("clips"), QJsonArray{QJsonObject{{QStringLiteral("id"), QStringLiteral("clip-midi")},
+                {QStringLiteral("track_id"), QStringLiteral("track-midi")},
+                {QStringLiteral("pattern_id"), QStringLiteral("pattern-a")},
+                {QStringLiteral("start"), timeValue(0)}, {QStringLiteral("length"), timeValue(4)},
+                {QStringLiteral("loop"), false}}}}};
+}
+
+void testVelocityHitTestingUsesStemAndDisambiguatesChords() {
+    const QJsonObject project = pianoVelocityProject(QJsonArray{
+        velocityNote(QStringLiteral("top-overlap"), 1, 2, 70, 0.9),
+        velocityNote(QStringLiteral("selected-lower"), 1, 1, 60, 0.2)});
+    PianoProbe overlap;
+    setupPianoBoundary(overlap, project);
+    overlap.setIndependentCopy(true);
+    overlap.setSelectedIds({QStringLiteral("selected-lower")});
+    QString targetId;
+    QJsonObject initial;
+    double updatedVelocity = -1.0;
+    QObject::connect(&overlap, &TimelineCanvas::gestureBegan, &overlap,
+        [&](const QString& kind, const QJsonObject& target, const QJsonObject& values) {
+            if (kind != QStringLiteral("note.velocity")) return;
+            targetId = target.value(QStringLiteral("note_id")).toString();
+            initial = values;
+        });
+    QObject::connect(&overlap, &TimelineCanvas::gestureUpdated, &overlap,
+        [&](const QJsonObject& values) { updatedVelocity = values.value(QStringLiteral("velocity")).toDouble(-1.0); });
+    constexpr double laneY = 260.0;
+    check(overlap.press({118.0, laneY}), "velocity stem beneath an overlapping high note was not hittable");
+    check(targetId == QStringLiteral("selected-lower"),
+          "an unrelated top-pitch note hijacked the velocity edit");
+    check(overlap.selectedIds() == QStringList{QStringLiteral("selected-lower")},
+          "velocity hit did not preserve the selected note");
+    check(initial.value(QStringLiteral("scope")).toString() == QStringLiteral("clip") &&
+          initial.value(QStringLiteral("independentCopy")).toBool(),
+          "velocity gesture lost independent-copy scope");
+    check(std::abs(updatedVelocity - (300.0 - laneY) / 64.0) < 1e-9,
+          "velocity drag did not use the pointer's normalized lane value");
+    overlap.release({118.0, laneY});
+
+    PianoProbe selectedChord;
+    setupPianoBoundary(selectedChord, pianoVelocityProject(QJsonArray{
+        velocityNote(QStringLiteral("chord-low"), 1, 1, 60, 0.2),
+        velocityNote(QStringLiteral("chord-high"), 1, 1, 64, 0.8)}));
+    selectedChord.setSelectedIds({QStringLiteral("chord-high")});
+    targetId.clear();
+    QObject::connect(&selectedChord, &TimelineCanvas::gestureBegan, &selectedChord,
+        [&](const QString& kind, const QJsonObject& target, const QJsonObject&) {
+            if (kind == QStringLiteral("note.velocity"))
+                targetId = target.value(QStringLiteral("note_id")).toString();
+        });
+    check(selectedChord.press({118.0, laneY}), "shared chord velocity midpoint was rejected");
+    check(targetId == QStringLiteral("chord-high"),
+          "the selected chord note did not win an overlapping velocity hit");
+    selectedChord.release({118.0, laneY});
+
+    PianoProbe individualChord;
+    setupPianoBoundary(individualChord, pianoVelocityProject(QJsonArray{
+        velocityNote(QStringLiteral("chord-low"), 1, 1, 60, 0.2),
+        velocityNote(QStringLiteral("chord-middle"), 1, 1, 64, 0.5),
+        velocityNote(QStringLiteral("chord-high"), 1, 1, 67, 0.8)}));
+    individualChord.setIndependentCopy(false);
+    const QList<QPair<double, QString>> chordStems{
+        {106.0, QStringLiteral("chord-low")},
+        {118.0, QStringLiteral("chord-middle")},
+        {130.0, QStringLiteral("chord-high")}};
+    bool sharedScope = false;
+    QObject::connect(&individualChord, &TimelineCanvas::gestureBegan, &individualChord,
+        [&](const QString& kind, const QJsonObject& target, const QJsonObject& initialValues) {
+            if (kind != QStringLiteral("note.velocity")) return;
+            targetId = target.value(QStringLiteral("note_id")).toString();
+            sharedScope = initialValues.value(QStringLiteral("scope")).toString() ==
+                QStringLiteral("shared");
+        });
+    for (const auto& [x, expectedId] : chordStems) {
+        targetId.clear();
+        sharedScope = false;
+        check(individualChord.press({x, laneY}), "individual chord velocity stem was not hittable");
+        check(targetId == expectedId,
+              "clicking a chord's distinct velocity stem selected a different note");
+        check(sharedScope, "velocity gesture changed shared-edit scope");
+        check(individualChord.selectedIds() == QStringList{expectedId},
+              "individual chord velocity edit did not select its target note");
+        individualChord.release({x, laneY});
+    }
+    PianoProbe offscreenChord;
+    setupPianoBoundary(offscreenChord, pianoVelocityProject(QJsonArray{
+        velocityNote(QStringLiteral("offscreen-low"), -1, 10, 60, 0.2),
+        velocityNote(QStringLiteral("offscreen-middle"), -1, 10, 64, 0.5),
+        velocityNote(QStringLiteral("offscreen-high"), -1, 10, 67, 0.8)}));
+    QString offscreenGesture;
+    QObject::connect(&offscreenChord, &TimelineCanvas::gestureBegan, &offscreenChord,
+        [&](const QString& kind, const QJsonObject&, const QJsonObject&) { offscreenGesture = kind; });
+    check(offscreenChord.press({68.0, laneY}), "offscreen velocity lane pointer was rejected");
+    check(offscreenGesture.isEmpty() && offscreenChord.selectedIds().isEmpty(),
+          "an offscreen chord onset was clamped into the visible velocity lane");
+    offscreenChord.release({68.0, laneY});
 }
 
 void testPianoNotesAndHitTestsStayInsideContentBounds() {
@@ -478,6 +591,7 @@ int main(int argc, char** argv) {
         testAbsoluteLeftTrimUpdatesProjectAndSourceFrames();
         testSplitIsOneBatchWithAdjacentHalfOpenSourceRanges();
         testAudioDoubleClickUsesAudioScopeAndEmptyProjectClearsSelection();
+        testVelocityHitTestingUsesStemAndDisambiguatesChords();
         testPianoNotesAndHitTestsStayInsideContentBounds();
         testGhostNotesAreOptionalDimAndReadOnly();
         testArrangementRulerLabelsHaveReadableLightInkAtDenseZoom();

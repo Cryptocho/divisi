@@ -38,6 +38,9 @@ constexpr quint32 dirtyLabels = dirtyRulerLabels | dirtyKeyboardLabels;
 constexpr quint32 dirtyAll = dirtyGrid | dirtyContent | dirtyOverlay | dirtyPlayhead | dirtyLabels;
 constexpr double minPixelsPerQuarter = 4.0;
 constexpr double maxPixelsPerQuarter = 1024.0;
+constexpr double velocityHandleSpacing = 12.0;
+constexpr double velocityHandleWidth = 9.0;
+constexpr double velocityHitRadius = 6.5;
 constexpr QColor canvasText{0xff, 0xf5, 0xe8};
 constexpr QColor accent{0xff, 0xbd, 0x63};
 
@@ -54,7 +57,9 @@ struct PatternVisual {
     double loopDuration{};
     QVector<NoteVisual> notes;
     QVector<int> sorted;
+    QVector<int> velocitySorted;
     QVector<double> prefixEnd;
+    double velocityMaxOffset{};
 };
 struct TrackVisual {
     QString id;
@@ -334,6 +339,25 @@ void sortPattern(PatternVisual& pattern) {
         const auto& b = pattern.notes[right];
         return a.start < b.start || (a.start == b.start && a.id < b.id);
     });
+    pattern.velocitySorted = pattern.sorted;
+    pattern.velocityMaxOffset = 0.0;
+    for (int first = 0; first < pattern.velocitySorted.size();) {
+        int last = first + 1;
+        const double onset = pattern.notes[pattern.velocitySorted[first]].start;
+        while (last < pattern.velocitySorted.size() &&
+               pattern.notes[pattern.velocitySorted[last]].start == onset) ++last;
+        if (last - first > 1) {
+            std::stable_sort(pattern.velocitySorted.begin() + first,
+                             pattern.velocitySorted.begin() + last, [&](int left, int right) {
+                const auto& a = pattern.notes[left];
+                const auto& b = pattern.notes[right];
+                return a.pitch < b.pitch || (a.pitch == b.pitch && a.id < b.id);
+            });
+        }
+        pattern.velocityMaxOffset = std::max(pattern.velocityMaxOffset,
+            (last - first - 1) * velocityHandleSpacing);
+        first = last;
+    }
     pattern.prefixEnd.resize(pattern.sorted.size());
     double maxEnd = -std::numeric_limits<double>::infinity();
     for (int i = 0; i < pattern.sorted.size(); ++i) {
@@ -1210,6 +1234,108 @@ int fitPitchToPattern(TimelineCanvas::Private& d, QQuickItem* item) {
     const int top = span <= rows ? high + (rows - span) / 2 : (low + high + rows - 1) / 2;
     return std::clamp(top, rows - 1, 127);
 }
+struct VelocitySlot {
+    int index{};
+    int count{};
+};
+
+VelocitySlot velocitySlot(const PatternVisual& pattern, int noteIndex, int minPitch, int maxPitch) {
+    const auto& note = pattern.notes[noteIndex];
+    const auto first = std::lower_bound(pattern.velocitySorted.cbegin(), pattern.velocitySorted.cend(),
+        note.start, [&](int index, double onset) { return pattern.notes[index].start < onset; });
+    const auto last = std::upper_bound(first, pattern.velocitySorted.cend(), note.start,
+        [&](double onset, int index) { return onset < pattern.notes[index].start; });
+    const auto visibleFirst = std::lower_bound(first, last, minPitch,
+        [&](int index, int pitch) { return pattern.notes[index].pitch < pitch; });
+    const auto visibleLast = std::upper_bound(visibleFirst, last, maxPitch,
+        [&](int pitch, int index) { return pitch < pattern.notes[index].pitch; });
+    const auto target = std::lower_bound(visibleFirst, visibleLast, noteIndex,
+        [&](int left, int right) {
+            const auto& a = pattern.notes[left];
+            const auto& b = pattern.notes[right];
+            return a.pitch < b.pitch || (a.pitch == b.pitch && a.id < b.id);
+        });
+    return {static_cast<int>(std::distance(visibleFirst, target)),
+            static_cast<int>(std::distance(visibleFirst, visibleLast))};
+}
+
+int pianoMinimumPitch(QQuickItem* item, const TimelineCanvas::Private& d) {
+    const double top = std::clamp(d.rulerHeight, 0.0, item->height());
+    const double bottom = std::clamp(item->height() - d.velocityLaneHeight, top, item->height());
+    return std::max(0, static_cast<int>(std::ceil(
+        d.topPitch - (bottom - top) / std::max(1.0, d.noteHeight))));
+}
+
+double velocityBarCenter(QQuickItem* item, const TimelineCanvas::Private& d,
+                         const PatternVisual& pattern, int noteIndex, int minPitch,
+                         double patternOffset, double noteStartDelta = 0.0) {
+    const VelocitySlot slot = velocitySlot(pattern, noteIndex, minPitch, d.topPitch);
+    const double onset = patternOffset + pattern.notes[noteIndex].start + noteStartDelta;
+    const double baseCenter = d.keyboardWidth + (onset - d.visibleStart) * d.pixelsPerQuarter;
+    if (slot.count <= 1) return baseCenter;
+    const double firstCenter = baseCenter - (slot.count - 1) * velocityHandleSpacing * 0.5;
+    const double rightmost = firstCenter + (slot.count - 1) * velocityHandleSpacing;
+    const double minCenter = std::max(0.0, d.keyboardWidth) + velocityHandleWidth * 0.5;
+    const double maxCenter = item->width() - velocityHandleWidth * 0.5;
+    double shift = 0.0;
+    if (baseCenter >= d.keyboardWidth && baseCenter < item->width()) {
+        if (firstCenter < minCenter) shift = minCenter - firstCenter;
+        if (rightmost + shift > maxCenter) shift += maxCenter - (rightmost + shift);
+    }
+    return baseCenter + (slot.index - (slot.count - 1) * 0.5) * velocityHandleSpacing + shift;
+}
+
+int velocityNoteAt(const PatternVisual& pattern, QQuickItem* item, const TimelineCanvas::Private& d,
+                   double x, double patternOffset, int minPitch) {
+    if (d.pixelsPerQuarter <= 0.0 || pattern.velocitySorted.isEmpty()) return -1;
+    const double visibleWidth = std::max(0.0, item->width() - d.keyboardWidth);
+    const double searchRadius = std::min(visibleWidth, velocityHitRadius + pattern.velocityMaxOffset);
+    const double pointerOnset = d.visibleStart + (x - d.keyboardWidth) / d.pixelsPerQuarter - patternOffset;
+    const double timeRadius = searchRadius / d.pixelsPerQuarter;
+    const auto first = std::lower_bound(pattern.velocitySorted.cbegin(), pattern.velocitySorted.cend(),
+        pointerOnset - timeRadius,
+        [&](int index, double onset) { return pattern.notes[index].start < onset; });
+    const auto last = std::upper_bound(first, pattern.velocitySorted.cend(), pointerOnset + timeRadius,
+        [&](double onset, int index) { return onset < pattern.notes[index].start; });
+    int nearest = -1;
+    double nearestDistance = velocityHitRadius;
+    for (auto it = first; it != last; ++it) {
+        const int index = *it;
+        const auto& note = pattern.notes[index];
+        if (note.pitch < minPitch || note.pitch > d.topPitch) continue;
+        const double baseCenter = d.keyboardWidth +
+            (patternOffset + note.start - d.visibleStart) * d.pixelsPerQuarter;
+        if (baseCenter < d.keyboardWidth || baseCenter >= item->width()) continue;
+        const double distance = std::abs(velocityBarCenter(item, d, pattern, index, minPitch,
+                                                            patternOffset) - x);
+        if (distance <= velocityHitRadius && (nearest < 0 || distance < nearestDistance)) {
+            nearest = index;
+            nearestDistance = distance;
+        }
+    }
+    if (nearest < 0) return -1;
+
+    const double selectedOnset = pattern.notes[nearest].start;
+    int selected = -1;
+    double selectedDistance = velocityHitRadius;
+    const auto groupFirst = std::lower_bound(first, last, selectedOnset,
+        [&](int index, double onset) { return pattern.notes[index].start < onset; });
+    const auto groupLast = std::upper_bound(groupFirst, last, selectedOnset,
+        [&](double onset, int index) { return onset < pattern.notes[index].start; });
+    for (auto it = groupFirst; it != groupLast; ++it) {
+        const int index = *it;
+        const auto& note = pattern.notes[index];
+        if (!d.selected.contains(note.id) || note.pitch < minPitch || note.pitch > d.topPitch) continue;
+        const double distance = std::abs(velocityBarCenter(item, d, pattern, index, minPitch,
+                                                            patternOffset) - x);
+        if (distance <= velocityHitRadius && (selected < 0 || distance < selectedDistance)) {
+            selected = index;
+            selectedDistance = distance;
+        }
+    }
+    return selected >= 0 ? selected : nearest;
+}
+
 
 void pianoContent(QVector<Quad>& quads, TimelineCanvas* item, TimelineCanvas::Private& d,
                   const QRectF& bounds) {
@@ -1224,8 +1350,7 @@ void pianoContent(QVector<Quad>& quads, TimelineCanvas* item, TimelineCanvas::Pr
     const double patternOffset = clip->start - clip->sourceOffset;
     const double localStart = d.visibleStart - patternOffset;
     const double localEnd = visibleEnd - patternOffset;
-    const int minPitch = std::max(0, static_cast<int>(std::ceil(
-        d.topPitch - (bottom - d.rulerHeight) / std::max(1.0, d.noteHeight))));
+    const int minPitch = pianoMinimumPitch(item, d);
     if (!d.ghostTrackId.isEmpty())
         appendGhostNotes(quads, item, d, *clip, d.visibleStart, visibleEnd, minPitch, noteBounds);
     const auto first = std::upper_bound(pattern->prefixEnd.cbegin(), pattern->prefixEnd.cend(), localStart);
@@ -1254,10 +1379,16 @@ void pianoContent(QVector<Quad>& quads, TimelineCanvas* item, TimelineCanvas::Pr
             appendLineX(quads, nx + nw - 2.0, ny, height, accent, noteBounds, 2.0);
         }
         const double velocityTop = bottom + d.velocityLaneHeight * (1.0 - velocity);
-        const double velocityX = d.keyboardWidth + (patternOffset + note.start + startDelta - d.visibleStart) * d.pixelsPerQuarter;
-        const double velocityW = std::max(2.0, std::min(6.0, note.length * d.pixelsPerQuarter));
-        appendRect(quads, QRectF(velocityX, velocityTop, velocityW, bottom + d.velocityLaneHeight - velocityTop),
-                   selected ? accent : QColor(0x8f, 0x7c, 0xc1), velocityBounds);
+        const double velocityW = std::max(8.0, std::min(10.0, note.length * d.pixelsPerQuarter));
+        const double markerBaseX = d.keyboardWidth +
+            (patternOffset + note.start + startDelta - d.visibleStart) * d.pixelsPerQuarter;
+        if (markerBaseX >= d.keyboardWidth && markerBaseX < item->width()) {
+            const double velocityCenter = velocityBarCenter(item, d, *pattern, pattern->sorted[position],
+                                                             minPitch, patternOffset, startDelta);
+            appendRect(quads, QRectF(velocityCenter - velocityW * 0.5, velocityTop,
+                                     velocityW, bottom + d.velocityLaneHeight - velocityTop),
+                       selected ? accent : QColor(0x8f, 0x7c, 0xc1), velocityBounds);
+        }
     }
     if (d.drag == TimelineCanvas::Private::Drag::noteCreate) {
         const double noteStart = patternOffset + d.initialStart;
@@ -2353,18 +2484,8 @@ bool PianoRollCanvas::mousePressAt(const QPointF& point, Qt::MouseButton button,
         }
     }
     if (pattern && containsHalfOpen(velocityBounds, point)) {
-        const int pitchForVelocity = pianoPitchAt(*d, d->rulerHeight + d->noteHeight * 0.5);
-        const int velocityIndex = noteAt(*pattern, rawPatternTime, pitchForVelocity);
-        int chosen = velocityIndex;
-        if (chosen < 0) {
-            double bestDistance = std::numeric_limits<double>::max();
-            for (int index = 0; index < pattern->notes.size(); ++index) {
-                const auto& candidate = pattern->notes[index];
-                const double center = d->keyboardWidth + (patternOffset + candidate.start - d->visibleStart) * d->pixelsPerQuarter;
-                const double distance = std::abs(center - point.x());
-                if (distance < bestDistance && distance < 8.0) { chosen = index; bestDistance = distance; }
-            }
-        }
+        const int minPitch = pianoMinimumPitch(this, *d);
+        const int chosen = velocityNoteAt(*pattern, this, *d, point.x(), patternOffset, minPitch);
         if (chosen >= 0) {
             const auto& note = pattern->notes[chosen];
             updateSelection(QStringList{note.id});

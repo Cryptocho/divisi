@@ -2,6 +2,7 @@
 
 #include <QJsonArray>
 #include <QJsonObject>
+#include <QImage>
 #include <QObject>
 #include <QString>
 #include <QThread>
@@ -11,6 +12,10 @@
 
 #include <atomic>
 #include <memory>
+#include <condition_variable>
+#include <mutex>
+#include <optional>
+#include <vector>
 
 #include <functional>
 #include <divisi/gateway.hpp>
@@ -18,6 +23,8 @@
 #include <stop_token>
 
 namespace divisi::desktop {
+class AccessController;
+class ReviewController;
 
 struct LaunchOptions {
     QString projectPath;
@@ -76,6 +83,12 @@ class StudioController final : public QObject {
     Q_PROPERTY(double viewportQuarterNotesPerPixel READ viewportQuarterNotesPerPixel NOTIFY viewportChanged)
     Q_PROPERTY(double viewportVerticalOffset READ viewportVerticalOffset NOTIFY viewportChanged)
 
+    Q_PROPERTY(QObject* review READ review CONSTANT)
+    Q_PROPERTY(QObject* access READ access CONSTANT)
+    Q_PROPERTY(quint64 projectEpoch READ projectEpoch NOTIFY projectEpochChanged)
+    Q_PROPERTY(QJsonObject stagedMerge READ stagedMerge NOTIFY stagedMergeChanged)
+    Q_PROPERTY(bool stagedMergeBusy READ stagedMergeBusy NOTIFY stagedMergeChanged)
+    Q_PROPERTY(QString stagedMergeError READ stagedMergeError NOTIFY stagedMergeChanged)
 public:
     explicit StudioController(LaunchOptions options, QObject* parent = nullptr);
     ~StudioController() override;
@@ -125,6 +138,16 @@ public:
     [[nodiscard]] double viewportStartQuarterNotes() const;
     [[nodiscard]] double viewportQuarterNotesPerPixel() const;
     [[nodiscard]] double viewportVerticalOffset() const;
+    [[nodiscard]] QObject* review() const;
+    [[nodiscard]] QObject* access() const;
+    [[nodiscard]] quint64 projectEpoch() const noexcept {
+        return projectEpoch_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] QJsonObject stagedMerge() const { return stagedMerge_; }
+    [[nodiscard]] bool stagedMergeBusy() const noexcept { return stagedMergeBusy_; }
+    [[nodiscard]] QString stagedMergeError() const { return stagedMergeError_; }
+    void requestReviewImage(const QString& jobId, const QString& artifactId,
+                            std::function<void(QImage, QString)> completion);
 
     Q_INVOKABLE void start();
     Q_INVOKABLE void openProject(const QString& path);
@@ -241,6 +264,12 @@ public:
                                  double quarterNotesPerPixel,
                                  double verticalOffset);
     Q_INVOKABLE void serviceRequest(const QString& method, const QJsonObject& params);
+    Q_INVOKABLE void previewStagedMerge(const QString& targetBranch,
+                                        const QString& expectedHead,
+                                        const QJsonArray& sources);
+    Q_INVOKABLE void commitStagedMerge(const QString& transactionId,
+                                       const QString& expectedHead);
+    Q_INVOKABLE void discardStagedMerge(const QString& transactionId);
     Q_INVOKABLE void setTimelineSelection(const QString& kind,
                                           const QString& clipId,
                                           const QStringList& ids);
@@ -272,10 +301,19 @@ public:
                                 divisi::ClientContext client,
                                 std::stop_token stopToken,
                                 divisi::GatewayCompletion completion);
+    void dispatchGatewayRequest(nlohmann::json request,
+                                divisi::ClientContext client,
+                                quint64 expectedEpoch,
+                                std::stop_token stopToken,
+                                divisi::GatewayCompletion completion);
     void reportHostError(const QString& message);
 
 signals:
     void projectChanged();
+    void projectAboutToBeReplaced(quint64 nextEpoch);
+    void projectEpochChanged();
+    void projectReplaced(quint64 newEpoch, const QString& projectId);
+    void stagedMergeChanged();
     void projectPathChanged();
     void statusChanged();
     void errorChanged();
@@ -308,15 +346,38 @@ signals:
 private:
     struct State;
     struct Worker;
+    struct ReplacementHandshake;
     struct WaveformCache;
     void setStatus(QString text);
     void setError(QString text);
     void applyState(State state);
     void invokeWorker(std::function<void(Worker&)> task);
+    [[nodiscard]] std::optional<QStringList> prepareProjectReplacement(
+        quint64 nextEpoch, bool notifyReview);
+    void cancelPendingProjectReplacementWaiters() noexcept;
+    void applyStagedMergeState(QJsonObject stage, bool busy, QString error);
+    void publishTrustedPreviews(const QJsonArray& previews);
 
     LaunchOptions options_;
     QThread workerThread_;
     Worker* worker_{};
+    ReviewController* review_{};
+    AccessController* access_{};
+    std::atomic<quint64> projectEpoch_{1};
+    std::atomic_bool reviewBlind_{false};
+    std::atomic_bool shuttingDown_{false};
+    std::mutex replacementWaitersMutex_;
+    std::vector<std::weak_ptr<ReplacementHandshake>> replacementWaiters_;
+    divisi::GatewayCapabilities accessCapabilities_{false, false, true, false, false};
+    bool accessCapabilitiesInitialized_{};
+    bool accessObservationsAvailable_{};
+    bool accessMediaChunkAvailable_{};
+    bool accessTapAvailable_{};
+    bool accessCompareAvailable_{};
+    quint64 appliedProjectEpoch_{};
+    QJsonObject stagedMerge_;
+    QString stagedMergeError_;
+    bool stagedMergeBusy_{};
     QTimer livePollTimer_;
     std::atomic_bool livePollPending_{false};
     QString projectName_;

@@ -1,28 +1,137 @@
 #include "studio_controller.hpp"
 #include "timeline/timeline_qml.hpp"
 
-#include <divisi/gateway.hpp>
-
 #ifdef DIVISI_DEV_BRIDGE
 #include "debug/debug_bridge.hpp"
 #endif
 
+// QML receives only an opaque image:// URI. The host resolves it through a
+// short-lived Session-authorized artifact and never exposes paths or bytes.
+#include <QQuickAsyncImageProvider>
+#include <QQuickImageResponse>
+#include <QQuickTextureFactory>
+#include <QPointer>
+#include <QImage>
+#include <QMetaObject>
+#include <QSize>
+#include <QStringList>
+
+#include <atomic>
+
 #include <QCommandLineOption>
 #include <QCommandLineParser>
 #include <QDebug>
-#include <QFile>
 #include <QFileInfo>
 #include <QGuiApplication>
 #include <QIcon>
 #include <QQmlApplicationEngine>
 #include <QQuickWindow>
 #include <QUrl>
+#include <QThread>
 #include <QVariant>
 
 #include <cstdlib>
-#include <filesystem>
 #include <memory>
 #include <utility>
+namespace divisi::desktop {
+class ReviewImageRelay final : public QObject {
+    Q_OBJECT
+public:
+    using QObject::QObject;
+    void deliver(QImage image, QString error) {
+        emit completed(std::move(image), std::move(error));
+    }
+signals:
+    void completed(QImage image, QString error);
+};
+}
+
+namespace {
+
+class ReviewImageResponse final : public QQuickImageResponse {
+public:
+    explicit ReviewImageResponse(std::shared_ptr<divisi::desktop::ReviewImageRelay> relay)
+        : relay_(std::move(relay)) {}
+
+    QQuickTextureFactory* textureFactory() const override {
+        return cancelled_.load(std::memory_order_acquire) || image_.isNull()
+            ? nullptr : QQuickTextureFactory::textureFactoryForImage(image_);
+    }
+    QString errorString() const override {
+        return cancelled_.load(std::memory_order_acquire) ? QString{} : error_;
+    }
+    void cancel() override {
+        cancelled_.store(true, std::memory_order_release);
+        if (QThread::currentThread() == thread()) {
+            complete({}, {});
+        } else {
+            QMetaObject::invokeMethod(this, [this] { complete({}, {}); },
+                                      Qt::QueuedConnection);
+        }
+    }
+
+public:
+    void complete(QImage image, QString error) {
+        if (completed_.exchange(true, std::memory_order_acq_rel)) return;
+        if (cancelled_.load(std::memory_order_acquire)) {
+            image_ = {};
+            error_.clear();
+        } else {
+            image_ = std::move(image);
+            error_ = std::move(error);
+        }
+        emit finished();
+    }
+
+private:
+    std::shared_ptr<divisi::desktop::ReviewImageRelay> relay_;
+    QImage image_;
+    QString error_;
+    std::atomic_bool cancelled_{false};
+    std::atomic_bool completed_{false};
+};
+
+class ReviewImageProvider final : public QQuickAsyncImageProvider {
+public:
+    explicit ReviewImageProvider(divisi::desktop::StudioController* controller)
+        : controller_(controller) {}
+
+    QQuickImageResponse* requestImageResponse(const QString& id,
+                                               const QSize&) override {
+        auto relay = std::shared_ptr<divisi::desktop::ReviewImageRelay>(
+            new divisi::desktop::ReviewImageRelay,
+            [](divisi::desktop::ReviewImageRelay* object) {
+                if (QThread::currentThread() == object->thread()) delete object;
+                else object->deleteLater();
+            });
+        auto* response = new ReviewImageResponse(relay);
+        QObject::connect(relay.get(), &divisi::desktop::ReviewImageRelay::completed,
+                         response, &ReviewImageResponse::complete, Qt::QueuedConnection);
+        const QStringList parts = id.split(QLatin1Char('/'), Qt::SkipEmptyParts);
+        if (parts.size() != 2 || !controller_) {
+            relay->deliver({}, QStringLiteral("图像请求无效"));
+            return response;
+        }
+        const QString jobId = QUrl::fromPercentEncoding(parts.at(0).toUtf8());
+        const QString artifactId = QUrl::fromPercentEncoding(parts.at(1).toUtf8());
+        if (jobId.isEmpty() || artifactId.isEmpty() ||
+            jobId.contains(QLatin1Char('/')) || artifactId.contains(QLatin1Char('/'))) {
+            relay->deliver({}, QStringLiteral("图像请求无效"));
+            return response;
+        }
+        controller_->requestReviewImage(jobId, artifactId,
+            [relay = std::move(relay)](QImage image, QString error) mutable {
+                relay->deliver(std::move(image), std::move(error));
+            });
+        return response;
+    }
+
+private:
+    QPointer<divisi::desktop::StudioController> controller_;
+};
+
+} // namespace
+
 
 int main(int argc, char* argv[]) {
     QGuiApplication app(argc, argv);
@@ -80,48 +189,25 @@ int main(int argc, char* argv[]) {
         options.debugSocketPath = QFileInfo(parser.value(debugSocketOption)).absoluteFilePath();
     }
 #endif
-    const QString gatewayRuntimeDirectory = options.gatewayRuntimeDirectory;
     const QString debugSocketPath = options.debugSocketPath;
 
     divisi::desktop::registerTimelineTypes();
     divisi::desktop::StudioController controller(std::move(options));
     QQmlApplicationEngine engine;
+    engine.addImageProvider(QStringLiteral("divisi-review"),
+                            new ReviewImageProvider(&controller));
     engine.setInitialProperties({{QStringLiteral("studio"), QVariant::fromValue(&controller)}});
     engine.load(QUrl(QStringLiteral("qrc:/app/desktop/qml/Main.qml")));
     if (engine.rootObjects().isEmpty()) {
         qCritical().noquote() << QStringLiteral("无法加载 Divisi 桌面界面资源");
         return EXIT_FAILURE;
     }
-
-    auto gateway = std::make_shared<std::unique_ptr<divisi::LocalGateway>>();
+    controller.start();
 #ifdef DIVISI_DEV_BRIDGE
+    auto* controllerPtr = &controller;
     std::unique_ptr<divisi::desktop::debug::DebugBridge> debugBridge;
 #endif
-    auto* controllerPtr = &controller;
-    const auto startGateway = [controllerPtr, gateway, gatewayRuntimeDirectory] {
-        if (*gateway || gatewayRuntimeDirectory.isEmpty() || controllerPtr->projectPath().isEmpty()) return;
-        try {
-            const QByteArray runtimeBytes = QFile::encodeName(gatewayRuntimeDirectory);
-            divisi::GatewayOptions gatewayOptions;
-            gatewayOptions.runtimeDirectory = std::filesystem::path(
-                std::string(runtimeBytes.constData(), static_cast<std::size_t>(runtimeBytes.size())));
-            gatewayOptions.capabilities = divisi::GatewayCapabilities{true, true, true, true};
-            gatewayOptions.observationsAvailable = true;
-            *gateway = divisi::LocalGateway::start(std::move(gatewayOptions),
-                [controllerPtr](nlohmann::json request, divisi::ClientContext client,
-                                std::stop_token stopToken, divisi::GatewayCompletion completion) {
-                    controllerPtr->dispatchGatewayRequest(std::move(request), std::move(client),
-                                                          std::move(stopToken), std::move(completion));
-                });
-            qInfo().noquote() << QStringLiteral("本地工程网关：%1")
-                .arg(QString::fromStdString((*gateway)->socketPath().string()));
-        } catch (const std::exception& error) {
-            controllerPtr->reportHostError(QStringLiteral("无法启动本地网关：%1").arg(QString::fromUtf8(error.what())));
-        }
-    };
-    QObject::connect(&controller, &divisi::desktop::StudioController::projectChanged,
-                     &app, startGateway);
-    controller.start();
+
 
 
 #ifdef DIVISI_DEV_BRIDGE
@@ -147,6 +233,6 @@ int main(int argc, char* argv[]) {
 #ifdef DIVISI_DEV_BRIDGE
     if (debugBridge) debugBridge->close();
 #endif
-    if (*gateway) (*gateway)->stop();
     return result;
 }
+#include "main.moc"

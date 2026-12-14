@@ -48,6 +48,9 @@ struct ClientContext {
     bool trustedUser{false};
     bool sharedMonitor{false};
     bool audioMediaAllowed{false};
+    bool imageMediaAllowed{false};
+    bool inlineMediaAllowed{false};
+    bool localFileRefsAllowed{false};
     std::set<Permission> permissions;
     std::set<std::string, std::less<>> readableBranches;
     std::set<std::string, std::less<>> writableBranches;

@@ -613,8 +613,74 @@ struct IndependentObservationProvider::Impl {
         for (const auto& path : removed) removeArtifact(path);
         return result;
     }
+    [[nodiscard]] bool modalityAllowed(const ClientContext& client, std::string_view mimeType) const {
+        if (client.trustedUser) return true;
+        if (mimeType == "audio/wav") return client.audioMediaAllowed;
+        if (mimeType == "image/png") return client.imageMediaAllowed;
+        return false;
+    }
 
-    [[nodiscard]] Json jobStatus(const std::shared_ptr<Job>& job) {
+    [[nodiscard]] bool inlineAllowed(const ClientContext& client, std::string_view mimeType) const {
+        return modalityAllowed(client, mimeType) &&
+               (client.trustedUser || client.inlineMediaAllowed);
+    }
+
+    [[nodiscard]] bool localReferenceAllowed(const ClientContext& client,
+                                             std::string_view mimeType) const {
+        return modalityAllowed(client, mimeType) &&
+               (client.trustedUser || client.localFileRefsAllowed);
+    }
+
+    [[nodiscard]] bool deliverable(const ClientContext& client, std::string_view mimeType) const {
+        return inlineAllowed(client, mimeType) || localReferenceAllowed(client, mimeType);
+    }
+
+    void exposeArtifactReferences(const Job& job, Json& value,
+                                  const ClientContext& client) const {
+        if (value.is_array()) {
+            for (auto& item : value) exposeArtifactReferences(job, item, client);
+            return;
+        }
+        if (!value.is_object()) return;
+        if (value.contains("artifact_id") && value.at("artifact_id").is_string()) {
+            const std::string id = value.at("artifact_id").get<std::string>();
+            const auto artifact = std::find_if(job.artifacts.begin(), job.artifacts.end(),
+                [&id](const Artifact& item) { return item.id == id; });
+            if (artifact == job.artifacts.end() || !deliverable(client, artifact->mimeType)) {
+                value.erase("path");
+                value.erase("artifact_id");
+            } else {
+                if (localReferenceAllowed(client, artifact->mimeType)) value["path"] = artifact->path.string();
+                else value.erase("path");
+            }
+        } else {
+            value.erase("path");
+        }
+        for (auto it = value.begin(); it != value.end(); ++it) {
+            exposeArtifactReferences(job, it.value(), client);
+        }
+    }
+
+    [[nodiscard]] Json exposedResult(const Job& job, const ClientContext& client) const {
+        Json result = job.result;
+        exposeArtifactReferences(job, result, client);
+        return result;
+    }
+
+    [[nodiscard]] bool requestedMediaAllowed(std::string_view method, const Json& params,
+                                             const ClientContext& client) const {
+        const bool audio = method == "listen" ||
+            ((method == "analyze" || method == "compare") &&
+             arrayContains(params, "outputs", "audio"));
+        const bool image = method == "observe" ||
+            ((method == "analyze" || method == "compare") &&
+             params.contains("views") && !params.at("views").empty());
+        return (!audio || deliverable(client, "audio/wav")) &&
+               (!image || deliverable(client, "image/png"));
+    }
+
+    [[nodiscard]] Json jobStatus(const std::shared_ptr<Job>& job, const ClientContext& client) {
+
         std::lock_guard lock(mutex);
         Json response{{"job_id", job->id}, {"observation_id", job->id},
                       {"state", stateText(job->state)}, {"progress", job->progress}};
@@ -623,7 +689,7 @@ struct IndependentObservationProvider::Impl {
             response["member_observation_ids"] = job->memberObservationIds;
         }
         response["pressure_limited"] = job->pressureWaitCounted;
-        if (job->state == State::completed) response["result"] = job->result;
+        if (job->state == State::completed) response["result"] = exposedResult(*job, client);
         if (job->state == State::failed) {
             response["error"] = {{"code", job->errorCode}, {"message", job->errorMessage}};
         }
@@ -682,7 +748,10 @@ struct IndependentObservationProvider::Impl {
             const auto found = std::find_if(job->artifacts.begin(), job->artifacts.end(),
                 [&artifactId](const Artifact& item) { return item.id == artifactId; });
             if (found == job->artifacts.end()) return failure("NOT_FOUND", "observation artifact is unavailable");
-            if (!client.trustedUser && !client.audioMediaAllowed) {
+            if (found->mimeType != "audio/wav" && found->mimeType != "image/png") {
+                return failure("UNSUPPORTED_MEDIA", "artifact MIME type is not streamable");
+            }
+            if (!inlineAllowed(client, found->mimeType)) {
                 return failure("FORBIDDEN", "inline media delivery was not negotiated for this client");
             }
             artifact = *found;
@@ -728,7 +797,7 @@ struct IndependentObservationProvider::Impl {
         {
             std::lock_guard lock(mutex);
             available = job->state == State::completed && !job->revoked &&
-                        authorizedJobAccess(*job, client);
+                        authorizedJobAccess(*job, client) && inlineAllowed(client, artifact.mimeType);
         }
         if (!stable || readBytes != count || !available) {
             return failure("ARTIFACT_UNAVAILABLE", "observation artifact is unavailable or changed");
@@ -759,14 +828,14 @@ struct IndependentObservationProvider::Impl {
             Json error;
             auto job = findJob(params, client, snapshot, root, error);
             if (!job) return error;
-            if (statusRequest) return jobStatus(job);
+            if (statusRequest) return jobStatus(job, client);
             if (getRequest) {
                 std::lock_guard lock(mutex);
                 if (job->state != State::completed) {
                     return failure("NOT_READY", "observation artifact is not complete");
                 }
                 return Json{{"job_id", job->id}, {"observation_id", job->id},
-                            {"result", job->result}};
+                            {"result", exposedResult(*job, client)}};
             }
             Project releasedSnapshot;
             std::vector<Project> releasedMembers;
@@ -881,6 +950,9 @@ struct IndependentObservationProvider::Impl {
             }
         } else if (method == "compare") {
             if (auto error = validateCompare(params, snapshots, client.trustedUser); error.has_value()) return *error;
+        }
+        if (!requestedMediaAllowed(method, params, client)) {
+            return failure("FORBIDDEN", "requested media modality or delivery representation was not negotiated");
         }
 
         auto preparedJob = std::make_shared<Job>();

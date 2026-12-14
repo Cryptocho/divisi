@@ -51,6 +51,10 @@ private:
     ClientContext client;
     client.clientId = std::move(id);
     client.permissions.insert(Permission::observe);
+    client.audioMediaAllowed = true;
+    client.imageMediaAllowed = true;
+    client.inlineMediaAllowed = true;
+    client.localFileRefsAllowed = true;
     return client;
 }
 
@@ -313,6 +317,118 @@ TEST_CASE("listen validates signal taps and safe render controls") {
     CHECK(missingKey.at("error").at("code") == "INVALID_PARAMS");
     CHECK(missingKey.at("error").at("message").get<std::string>().find("idempotency_key") !=
           std::string::npos);
+}
+
+TEST_CASE("image and audio chunks require their own negotiated modalities and never leak inline paths") {
+    TemporaryRepository repository;
+    IndependentObservationProvider provider;
+    const Project project = make_demo_project(DemoVariant::dry, false);
+
+    ClientContext imageInline = observer("image-inline-only");
+    imageInline.audioMediaAllowed = false;
+    imageInline.localFileRefsAllowed = false;
+    const Json imageAccepted = provider.submit(
+        "observe", {{"view", "arrangement"}, {"width", 640}, {"height", 360}},
+        project, repository.path(), imageInline);
+    REQUIRE(imageAccepted.value("accepted", false));
+    const Json imageResult = waitFor(provider, imageAccepted, project, repository.path(), imageInline);
+    CHECK_FALSE(imageResult.at("media").contains("path"));
+    REQUIRE(imageResult.at("media").contains("artifact_id"));
+    const auto png = fetchArtifact(provider, imageAccepted, imageResult.at("media"),
+                                   project, repository.path(), imageInline);
+    REQUIRE(png.size() > 8);
+    CHECK(png[0] == 137);
+    CHECK(png[1] == 80);
+
+    ClientContext audioInline = observer("audio-inline-only");
+    audioInline.imageMediaAllowed = false;
+    audioInline.localFileRefsAllowed = false;
+    const Json audioAccepted = provider.submit(
+        "listen", {{"signal", "master"}, {"duration_seconds", 0.05}},
+        project, repository.path(), audioInline);
+    REQUIRE(audioAccepted.value("accepted", false));
+    const Json audioResult = waitFor(provider, audioAccepted, project, repository.path(), audioInline);
+    CHECK_FALSE(audioResult.at("media").contains("path"));
+    REQUIRE(audioResult.at("media").contains("artifact_id"));
+    const auto wav = fetchArtifact(provider, audioAccepted, audioResult.at("media"),
+                                   project, repository.path(), audioInline);
+    REQUIRE(wav.size() > 44);
+    CHECK(std::string(wav.begin(), wav.begin() + 4) == "RIFF");
+
+    ClientContext noRepresentation = observer("no-media-representation");
+    noRepresentation.audioMediaAllowed = false;
+    noRepresentation.imageMediaAllowed = false;
+    noRepresentation.inlineMediaAllowed = false;
+    noRepresentation.localFileRefsAllowed = false;
+    CHECK(provider.submit("listen", Json::object(), project, repository.path(), noRepresentation)
+              .at("error").at("code") == "FORBIDDEN");
+    CHECK(provider.submit("observe", Json::object(), project, repository.path(), noRepresentation)
+              .at("error").at("code") == "FORBIDDEN");
+}
+
+TEST_CASE("local-reference-only analyze and compare expose paths while inline reads stay denied") {
+    TemporaryRepository repository;
+    IndependentObservationProvider provider;
+    Project reference = make_demo_project(DemoVariant::dry, false);
+    reference.revisionId = "reference-only-rev-1";
+    Project candidate = reference;
+    candidate.revisionId = "reference-only-rev-2";
+    ClientContext client = observer("local-reference-only");
+    client.inlineMediaAllowed = false;
+
+    const Json analyzeParams{
+        {"idempotency_key", "local-reference-analyze"},
+        {"branch", "main"}, {"revision", reference.revisionId},
+        {"start_frame", 0}, {"end_frame", 4'800}, {"sample_rate", 48'000},
+        {"signal", {{"kind", "master"}}}, {"outputs", Json::array({"audio"})},
+        {"views", Json::array({"waveform"})}, {"width", 320}, {"height", 200},
+    };
+    const Json analyzeAccepted = provider.submit(
+        "analyze", analyzeParams, reference, repository.path(), client);
+    REQUIRE(analyzeAccepted.value("accepted", false));
+    const Json analyzeResult = waitFor(provider, analyzeAccepted, reference, repository.path(), client);
+    REQUIRE(analyzeResult.at("artifacts").size() == 2);
+    for (const auto& artifact : analyzeResult.at("artifacts")) {
+        CHECK(artifact.contains("artifact_id"));
+        REQUIRE(artifact.contains("path"));
+        CHECK(std::filesystem::is_regular_file(artifact.at("path").get<std::string>()));
+    }
+    CHECK(analyzeResult.at("views").at(0).contains("path"));
+    const auto audio = std::find_if(analyzeResult.at("artifacts").begin(),
+        analyzeResult.at("artifacts").end(), [](const Json& item) {
+            return item.at("mime_type") == "audio/wav";
+        });
+    REQUIRE(audio != analyzeResult.at("artifacts").end());
+    const Json inlineDenied = provider.submit("media.chunk",
+        {{"job_id", analyzeAccepted.at("job_id")}, {"artifact_id", audio->at("artifact_id")},
+         {"offset", 0}, {"max_bytes", 64}},
+        reference, repository.path(), client);
+    CHECK(inlineDenied.at("error").at("code") == "FORBIDDEN");
+
+    const std::array<Project, 2> snapshots{reference, candidate};
+    const Json compareParams{
+        {"idempotency_key", "local-reference-compare"},
+        {"members", Json::array({
+            Json{{"member_id", "reference"}, {"branch", "main"},
+                 {"revision", reference.revisionId}, {"preview", false}, {"committed", true}},
+            Json{{"member_id", "candidate"}, {"branch", "main"},
+                 {"revision", candidate.revisionId}, {"preview", false}, {"committed", true}},
+        })},
+        {"start_frame", 0}, {"end_frame", 4'800}, {"sample_rate", 48'000},
+        {"signal", {{"kind", "master"}}}, {"outputs", Json::array({"audio"})},
+    };
+    const Json compareAccepted = provider.submitGroup(
+        "compare", compareParams, snapshots, repository.path(), client);
+    REQUIRE(compareAccepted.value("accepted", false));
+    const Json compareResult = waitFor(provider, compareAccepted, reference, repository.path(), client);
+    REQUIRE(compareResult.at("members").size() == 2);
+    for (const auto& member : compareResult.at("members")) {
+        REQUIRE(member.at("artifacts").size() == 1);
+        const auto& artifact = member.at("artifacts").at(0);
+        CHECK(artifact.contains("artifact_id"));
+        REQUIRE(artifact.contains("path"));
+        CHECK(std::filesystem::is_regular_file(artifact.at("path").get<std::string>()));
+    }
 }
 
 TEST_CASE("terminal client revocation cancels owned work and retires artifacts without harming peers") {
@@ -606,6 +722,7 @@ TEST_CASE("analyze returns same-window PCM metrics and inspectable pathless WAV/
     project.revisionId = "analysis-candidate";
     ClientContext client = observer("analysis-client");
     client.audioMediaAllowed = true;
+    client.localFileRefsAllowed = false;
     Json params{
         {"idempotency_key", "analysis-submit-01"},
         {"branch", "main"}, {"revision", project.revisionId},

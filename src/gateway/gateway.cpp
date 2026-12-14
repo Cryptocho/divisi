@@ -339,7 +339,10 @@ void sanitizeJsonPaths(Json& value, const GatewayCapabilities& capabilities,
         const auto mimeAlt = value.find("mime");
         const Json* mimeValue = mimeIt != value.end() ? &*mimeIt :
                                 (mimeAlt != value.end() ? &*mimeAlt : nullptr);
-        const std::string mime = mimeValue && mimeValue->is_string() ? mimeValue->get<std::string>() : std::string{};
+        const std::string mime = mimeValue && mimeValue->is_string()
+            ? mimeValue->get<std::string>() : std::string{};
+        const bool conflictingMime = mimeIt != value.end() && mimeAlt != value.end() &&
+            (!mimeIt->is_string() || !mimeAlt->is_string() || *mimeIt != *mimeAlt);
         const bool audio = mime.starts_with("audio/");
         const bool image = mime.starts_with("image/");
         const auto pathIt = value.find("path");
@@ -353,7 +356,8 @@ void sanitizeJsonPaths(Json& value, const GatewayCapabilities& capabilities,
                             artifactId.find_first_of("/\\\r\n") == std::string::npos &&
                             artifactId.find('\0') == std::string::npos;
         }
-        const bool trustedDescriptor = trustedObservationResult && hasArtifactId &&
+        const bool trustedDescriptor = !conflictingMime && trustedObservationResult &&
+                                       hasArtifactId &&
                                        (legacyMediaContext || artifactListContext) && (audio || image);
         const bool allowedPath = hasPath && trustedDescriptor && capabilities.localFileRefs &&
                                  ((audio && capabilities.audio) || (image && capabilities.image));
@@ -411,6 +415,14 @@ void sanitizeJsonPaths(Json& value, const GatewayCapabilities& capabilities,
     } else {
         scrubAbsolutePathText(value);
     }
+}
+GatewayCapabilities deliveryCapabilities(GatewayCapabilities negotiated,
+                                         const ClientContext& client) {
+    negotiated.audio = negotiated.audio && client.audioMediaAllowed;
+    negotiated.image = negotiated.image && client.imageMediaAllowed;
+    negotiated.inlineMedia = negotiated.inlineMedia && client.inlineMediaAllowed;
+    negotiated.localFileRefs = negotiated.localFileRefs && client.localFileRefsAllowed;
+    return negotiated;
 }
 
 void addModalityActivity(Json& result, const GatewayModalityActivity& activity) {
@@ -581,7 +593,10 @@ Json scopeJson(const ClientContext& client) {
             {"readable_branches", std::move(readable)},
             {"writable_branches", std::move(writable)}, {"merge_targets", std::move(mergeTargets)},
             {"shared_monitor", client.sharedMonitor},
-            {"audio_media_allowed", client.audioMediaAllowed}};
+            {"audio_media_allowed", client.audioMediaAllowed},
+            {"image_media_allowed", client.imageMediaAllowed},
+            {"inline_media_allowed", client.inlineMediaAllowed},
+            {"local_file_refs_allowed", client.localFileRefsAllowed}};
 }
 
 bool hasPermission(const ClientContext& client, Permission permission) {
@@ -651,8 +666,9 @@ Json enabledMethods(const ClientContext& client, const GatewayCapabilities& capa
     add("render", render);
     add("execute", execute);
     add("media.chunk", options.mediaChunkAvailable && capabilities.inlineMedia &&
-                       inlineChunkBudget(options) > 0 &&
-                       (capabilities.audio || capabilities.image) && (canObserve || render));
+                       client.inlineMediaAllowed && inlineChunkBudget(options) > 0 &&
+                       (client.audioMediaAllowed || client.imageMediaAllowed) &&
+                       (canObserve || render));
     const bool canTap = options.tapAvailable && client.sharedMonitor && client.audioMediaAllowed;
     add("tap.start", canTap);
     add("tap.poll", canTap);
@@ -1655,11 +1671,11 @@ struct LocalGateway::Impl {
                 reply(rpcError(id, -32601, "media chunk provider is not installed", "METHOD_NOT_AVAILABLE"));
                 return;
             }
-            if (!connection->capabilities.inlineMedia) {
+            if (!connection->client.inlineMediaAllowed) {
                 reply(capabilityMissingError(id, "inline_media"));
                 return;
             }
-            if (!connection->capabilities.audio && !connection->capabilities.image) {
+            if (!connection->client.audioMediaAllowed && !connection->client.imageMediaAllowed) {
                 reply(capabilityMissingError(id, "audio_or_image"));
                 return;
             }
@@ -1752,7 +1768,8 @@ struct LocalGateway::Impl {
             return;
         }
         std::weak_ptr<Connection> weak = connection;
-        const auto capabilities = connection->capabilities;
+        const auto negotiated = connection->capabilities;
+        const auto capabilities = deliveryCapabilities(negotiated, connection->client);
         const auto methodName = state->method;
         const auto chunkBudget = inlineChunkBudget(options);
         const auto registry = jobSources;
@@ -1925,11 +1942,14 @@ struct LocalGateway::Impl {
                 negotiated = negotiatedCapabilities(*params, options.capabilities, &grant->second.scope);
                 context.sharedMonitor = grant->second.scope.sharedMonitor;
                 context.jobAuthority = grant->second.scope.jobAuthority;
-                context.audioMediaAllowed = negotiated.audio && grant->second.scope.media.audio;
                 connection->grantToken = token;
                 connection->hostGrant = true;
                 connection->activityIdentity = grant->second.clientIdentity;
             }
+            context.audioMediaAllowed = negotiated.audio;
+            context.imageMediaAllowed = negotiated.image;
+            context.inlineMediaAllowed = negotiated.inlineMedia;
+            context.localFileRefsAllowed = negotiated.localFileRefs;
             {
                 std::lock_guard lock(connectionsMutex);
                 if (connection->stop.stop_requested() ||

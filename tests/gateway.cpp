@@ -224,6 +224,10 @@ private:
                 result = {
                     {"client_id", task.client.clientId},
                     {"trusted_user", task.client.trustedUser},
+                    {"audio_media_allowed", task.client.audioMediaAllowed},
+                    {"image_media_allowed", task.client.imageMediaAllowed},
+                    {"inline_media_allowed", task.client.inlineMediaAllowed},
+                    {"local_file_refs_allowed", task.client.localFileRefsAllowed},
                     {"permissions", Json::array()},
                     {"readable_branches", Json::array()},
                     {"writable_branches", Json::array()},
@@ -258,6 +262,26 @@ private:
                     return Json{{"job_id", observationId}, {"observation_id", observationId},
                                 {"result", std::move(providerResult)}};
                 };
+                const auto makeMediaObservationResult = [](const std::string& observationId) {
+                    return Json{
+                        {"observation_id", observationId},
+                        {"branch", "main"},
+                        {"revision", "r1"},
+                        {"artifacts", Json::array({
+                            Json{{"artifact_id", observationId + "-audio"},
+                                 {"mime_type", "audio/wav"}, {"bytes", 1234},
+                                 {"path", "/private/jobs/" + observationId + ".wav"}},
+                            Json{{"artifact_id", observationId + "-image"},
+                                 {"mime_type", "image/png"}, {"bytes", 2345},
+                                 {"path", "/private/jobs/" + observationId + ".png"}},
+                            Json{{"artifact_id", "conflicting-mime"},
+                                 {"mime_type", "audio/wav"}, {"mime", "image/png"},
+                                 {"path", "/private/jobs/conflicting-mime.bin"}}
+                        })},
+                        {"metrics", {{"peak", 0.5}, {"rms", 0.2}}},
+                        {"heard", false}
+                    };
+                };
                 if (method == "listen" && params.value("async", false)) {
                     result = {{"accepted", true}, {"job_id", "listen-job"},
                               {"observation_id", "listen-job"}, {"state", "queued"}};
@@ -285,19 +309,30 @@ private:
                 } else if (method == "inspect" && params.value("fake_media", false)) {
                     result["media"] = {{"path", "/client/fake.wav"},
                                        {"artifact_id", "client-shaped-id"},
-                                       {"mime_type", "audio/wav"}};
+                                       {"mime_type", "audio/wav"},
+                                       {"data_base64", "AQID"},
+                                       {"bytes", Json::array({65, 66, 67})}};
                 } else if (method == "media.chunk") {
                     result = {{"job_id", params.value("job_id", std::string{})},
                               {"artifact_id", params.value("artifact_id", std::string{})},
                               {"offset", params.value("offset", std::uint64_t{0})},
                               {"chunk_bytes", 3}, {"total_bytes", 5},
-                              {"mime_type", "audio/wav"}, {"sha256", std::string(64, '0')},
+                              {"mime_type", params.value("artifact_id", std::string{}) ==
+                                  "analysis-media-job-image" ? "image/png" : "audio/wav"},
+                              {"sha256", std::string(64, '0')},
                               {"data_base64", "AQID"}, {"done", false},
                               {"next_offset", params.value("offset", std::uint64_t{0}) + 3}};
                 } else if (method == "analyze") {
-                    result = {{"accepted", true}, {"job_id", "obs-1"},
-                              {"observation_id", "obs-1"}, {"state", "queued"},
+                    const std::string jobId = params.value("media_fixture", false)
+                        ? "analysis-media-job" : "obs-1";
+                    result = {{"accepted", true}, {"job_id", jobId},
+                              {"observation_id", jobId}, {"state", "queued"},
                               {"progress", 0.0}};
+                } else if (method == "compare") {
+                    const std::string jobId = params.value("media_fixture", false)
+                        ? "compare-media-job" : "compare-1";
+                    result = {{"accepted", true}, {"job_id", jobId},
+                              {"observation_id", jobId}, {"state", "queued"}};
                 } else if (method == "render") {
                     result = {{"accepted", true}, {"job_id", "render-1"},
                               {"observation_id", "render-1"}, {"state", "queued"}};
@@ -310,6 +345,11 @@ private:
                         result = makeWrappedObservationResult(observationId);
                         result["state"] = "completed";
                         result["progress"] = 1.0;
+                    } else if (observationId == "analysis-media-job" ||
+                               observationId == "compare-media-job") {
+                        result = {{"job_id", observationId}, {"observation_id", observationId},
+                                  {"state", "completed"}, {"progress", 1.0},
+                                  {"result", makeMediaObservationResult(observationId)}};
                     } else {
                         result = {{"job_id", observationId}, {"observation_id", observationId},
                                   {"state", "queued"}, {"progress", 0.25}};
@@ -318,6 +358,9 @@ private:
                     const auto observationId = params.value("observation_id", std::string{});
                     if (observationId == "listen-job" || observationId == "observe-job") {
                         result = makeWrappedObservationResult(observationId);
+                    } else if (observationId == "analysis-media-job" ||
+                               observationId == "compare-media-job") {
+                        result = makeMediaObservationResult(observationId);
                     } else if (observationId == "render-1") {
                         result = {{"observation_id", observationId},
                                   {"artifacts", Json::array({
@@ -389,7 +432,7 @@ private:
     Json deferredResponse;
 };
 
-GatewayOptions optionsFor(const RuntimeDirectory& directory, std::size_t frameLimit = 1024) {
+GatewayOptions optionsFor(const RuntimeDirectory& directory, std::size_t frameLimit = 4096) {
     GatewayOptions options;
     options.runtimeDirectory = directory.path();
     options.maxFrameBytes = frameLimit;
@@ -429,6 +472,10 @@ TEST_CASE("local gateway negotiates over AF_UNIX and forwards default untrusted 
           hello["result"]["methods"].end());
     CHECK(hello["result"]["method_versions"]["inspect"] == 1);
     CHECK(hello["result"]["scope"]["shared_monitor"] == false);
+    CHECK(hello["result"]["scope"]["audio_media_allowed"] == true);
+    CHECK(hello["result"]["scope"]["image_media_allowed"] == true);
+    CHECK(hello["result"]["scope"]["inline_media_allowed"] == false);
+    CHECK(hello["result"]["scope"]["local_file_refs_allowed"] == true);
     CHECK(hello["result"]["scope"]["trusted_user"] == false);
     CHECK(std::find(hello["result"]["methods"].begin(), hello["result"]["methods"].end(), "gateway.monitor.poll") ==
           hello["result"]["methods"].end());
@@ -439,6 +486,10 @@ TEST_CASE("local gateway negotiates over AF_UNIX and forwards default untrusted 
                  {"params", {{"branch", "main"}}}});
     const auto response = client.receive();
     REQUIRE(response.contains("result"));
+    CHECK(response["result"]["audio_media_allowed"] == true);
+    CHECK(response["result"]["image_media_allowed"] == true);
+    CHECK(response["result"]["inline_media_allowed"] == false);
+    CHECK(response["result"]["local_file_refs_allowed"] == true);
     CHECK(response["result"]["trusted_user"] == false);
     CHECK(response["result"]["readable_branches"] == Json::array({"main"}));
     CHECK(response["result"]["writable_branches"].empty());
@@ -557,6 +608,8 @@ TEST_CASE("inspect metadata and nested RPC errors never hand off media reference
     REQUIRE(inspect.contains("result"));
     CHECK(inspect["result"]["media"]["mime_type"] == "audio/wav");
     CHECK(!inspect["result"]["media"].contains("path"));
+    CHECK(!inspect["result"]["media"].contains("data_base64"));
+    CHECK(!inspect["result"]["media"].contains("bytes"));
     CHECK(inspect.dump().find("/client/fake.wav") == std::string::npos);
     REQUIRE(owner.waitFor(52));
 
@@ -945,6 +998,9 @@ TEST_CASE("host-selected anonymous default scope is clamped and cannot mutate ma
     CHECK(hello["result"]["capabilities"]["inline_media"] == false);
     CHECK(hello["result"]["scope"]["shared_monitor"] == false);
     CHECK(hello["result"]["scope"]["audio_media_allowed"] == false);
+    CHECK(hello["result"]["scope"]["image_media_allowed"] == false);
+    CHECK(hello["result"]["scope"]["inline_media_allowed"] == false);
+    CHECK(hello["result"]["scope"]["local_file_refs_allowed"] == false);
     CHECK(hello["result"]["scope"]["writable_branches"] == Json::array({"candidate-a"}));
     CHECK(hello["result"]["scope"]["merge_targets"].empty());
     for (const auto permission : {"writeMain", "merge", "importAssets", "observe", "render", "execute"}) {
@@ -963,6 +1019,10 @@ TEST_CASE("host-selected anonymous default scope is clamped and cannot mutate ma
     CHECK(std::find(result["result"]["permissions"].begin(), result["result"]["permissions"].end(),
                     "writeMain") == result["result"]["permissions"].end());
     CHECK(result["result"]["writable_branches"] == Json::array({"candidate-a"}));
+    CHECK(result["result"]["audio_media_allowed"] == false);
+    CHECK(result["result"]["image_media_allowed"] == false);
+    CHECK(result["result"]["inline_media_allowed"] == false);
+    CHECK(result["result"]["local_file_refs_allowed"] == false);
     CHECK(owner.waitFor(3));
     server->stop();
 }
@@ -1367,6 +1427,211 @@ TEST_CASE("listen and observe job result wrappers preserve only the authorized m
 }
 
 
+TEST_CASE("gateway binds analyze and compare job media to each negotiated modality and transport") {
+    RuntimeDirectory runtime;
+    OwnerQueue owner;
+    auto gatewayOptions = optionsFor(runtime, 1024 * 1024);
+    gatewayOptions.observationsAvailable = true;
+    gatewayOptions.analyzeAvailable = true;
+    gatewayOptions.compareAvailable = true;
+    gatewayOptions.mediaChunkAvailable = true;
+    gatewayOptions.capabilities.inlineMedia = true;
+    auto server = LocalGateway::start(std::move(gatewayOptions), owner.handler());
+
+    const auto issue = [&](std::string identity, bool audio, bool image,
+                           bool localRefs, bool inlineMedia) {
+        GatewayScope scope;
+        scope.permissions = {Permission::readProject, Permission::observe};
+        scope.readableBranches = {"main"};
+        scope.media = {audio, image, true, localRefs, inlineMedia};
+        return server->issueGrant(std::move(identity), std::move(scope));
+    };
+    const auto audioGrant = issue("job-audio-only", true, false, true, false);
+    const auto imageGrant = issue("job-image-only", false, true, true, false);
+    const auto inlineGrant = issue("job-inline-audio", true, false, false, true);
+    const auto inlineImageGrant = issue("job-inline-image", false, true, false, true);
+
+    SocketClient audioClient(server->socketPath());
+    SocketClient imageClient(server->socketPath());
+    SocketClient inlineClient(server->socketPath());
+    SocketClient inlineImageClient(server->socketPath());
+    audioClient.send(handshake(audioGrant.clientIdentity, audioGrant.token));
+    imageClient.send(handshake(imageGrant.clientIdentity, imageGrant.token));
+    inlineClient.send(handshake(inlineGrant.clientIdentity, inlineGrant.token, true));
+    inlineImageClient.send(handshake(inlineImageGrant.clientIdentity,
+                                     inlineImageGrant.token, true));
+    const auto audioHello = audioClient.receive();
+    const auto imageHello = imageClient.receive();
+    const auto inlineHello = inlineClient.receive();
+    const auto inlineImageHello = inlineImageClient.receive();
+    REQUIRE(audioHello.contains("result"));
+    REQUIRE(imageHello.contains("result"));
+    REQUIRE(inlineHello.contains("result"));
+    REQUIRE(inlineImageHello.contains("result"));
+    CHECK(audioHello["result"]["capabilities"]["audio"] == true);
+    CHECK(audioHello["result"]["capabilities"]["image"] == false);
+    CHECK(audioHello["result"]["capabilities"]["local_file_refs"] == true);
+    CHECK(audioHello["result"]["capabilities"]["inline_media"] == false);
+    CHECK(imageHello["result"]["capabilities"]["audio"] == false);
+    CHECK(imageHello["result"]["capabilities"]["image"] == true);
+    CHECK(inlineHello["result"]["capabilities"]["local_file_refs"] == false);
+    CHECK(inlineHello["result"]["capabilities"]["inline_media"] == true);
+    CHECK(inlineImageHello["result"]["capabilities"]["audio"] == false);
+    CHECK(inlineImageHello["result"]["capabilities"]["image"] == true);
+    CHECK(inlineImageHello["result"]["capabilities"]["local_file_refs"] == false);
+    CHECK(inlineImageHello["result"]["capabilities"]["inline_media"] == true);
+    const auto checkHandshakeScope = [&](const Json& hello, bool audio, bool image,
+                                         bool inlineMedia, bool localRefs) {
+        CHECK(hello["result"]["scope"]["audio_media_allowed"] == audio);
+        CHECK(hello["result"]["scope"]["image_media_allowed"] == image);
+        CHECK(hello["result"]["scope"]["inline_media_allowed"] == inlineMedia);
+        CHECK(hello["result"]["scope"]["local_file_refs_allowed"] == localRefs);
+    };
+    checkHandshakeScope(audioHello, true, false, false, true);
+    checkHandshakeScope(imageHello, false, true, false, true);
+    checkHandshakeScope(inlineHello, true, false, true, false);
+    checkHandshakeScope(inlineImageHello, false, true, true, false);
+    CHECK(std::find(inlineImageHello["result"]["methods"].begin(),
+                    inlineImageHello["result"]["methods"].end(), "media.chunk") !=
+          inlineImageHello["result"]["methods"].end());
+    CHECK(std::find(inlineHello["result"]["methods"].begin(),
+                    inlineHello["result"]["methods"].end(), "media.chunk") !=
+          inlineHello["result"]["methods"].end());
+
+    const auto checkContext = [&](SocketClient& client, std::int64_t id,
+                                  bool audio, bool image, bool inlineMedia, bool localRefs) {
+        client.send({{"jsonrpc", "2.0"}, {"id", id}, {"method", "inspect"},
+                     {"params", {{"branch", "main"}}}});
+        const auto response = client.receive();
+        REQUIRE(response.contains("result"));
+        CHECK(response["result"]["audio_media_allowed"] == audio);
+        CHECK(response["result"]["image_media_allowed"] == image);
+        CHECK(response["result"]["inline_media_allowed"] == inlineMedia);
+        CHECK(response["result"]["local_file_refs_allowed"] == localRefs);
+        REQUIRE(owner.waitFor(id));
+    };
+    checkContext(audioClient, 81, true, false, false, true);
+    checkContext(imageClient, 82, false, true, false, true);
+    checkContext(inlineClient, 83, true, false, true, false);
+    checkContext(inlineImageClient, 101, false, true, true, false);
+
+    const auto submit = [&](SocketClient& client, std::int64_t id,
+                            std::string_view method, std::string_view expectedJob) {
+        client.send({{"jsonrpc", "2.0"}, {"id", id}, {"method", std::string(method)},
+                     {"params", {{"media_fixture", true}, {"branch", "main"},
+                                 {"revision", "r1"}}}});
+        const auto response = client.receive();
+        REQUIRE(response.contains("result"));
+        CHECK(response["result"]["accepted"] == true);
+        CHECK(response["result"]["observation_id"] == std::string(expectedJob));
+        REQUIRE(owner.waitFor(id));
+    };
+    submit(audioClient, 84, "analyze", "analysis-media-job");
+    submit(imageClient, 85, "analyze", "analysis-media-job");
+    submit(inlineClient, 86, "analyze", "analysis-media-job");
+    submit(inlineImageClient, 102, "analyze", "analysis-media-job");
+
+    const auto checkArtifacts = [&](const Json& body, bool allowAudio, bool allowImage) {
+        REQUIRE(body.contains("artifacts"));
+        const auto& artifacts = body["artifacts"];
+        REQUIRE(artifacts.is_array());
+        const auto artifactFor = [&](std::string_view mime) -> const Json* {
+            const auto found = std::find_if(artifacts.begin(), artifacts.end(),
+                [&](const Json& item) {
+                    return item.is_object() && item.value("mime_type", std::string{}) == mime;
+                });
+            return found == artifacts.end() ? nullptr : &*found;
+        };
+        const auto* audio = artifactFor("audio/wav");
+        const auto* image = artifactFor("image/png");
+        REQUIRE(audio != nullptr);
+        REQUIRE(image != nullptr);
+        CHECK(audio->contains("path") == allowAudio);
+        CHECK(image->contains("path") == allowImage);
+        CHECK(!audio->contains("data_base64"));
+        CHECK(!image->contains("data_base64"));
+        CHECK(body.dump().find("/private/jobs/conflicting-mime.bin") == std::string::npos);
+    };
+    const auto getAnalysis = [&](SocketClient& client, std::int64_t statusId,
+                                 std::int64_t getId, bool allowAudio, bool allowImage) {
+        client.send({{"jsonrpc", "2.0"}, {"id", statusId}, {"method", "observation.status"},
+                     {"params", {{"observation_id", "analysis-media-job"}}}});
+        const auto status = client.receive();
+        REQUIRE(status.contains("result"));
+        CHECK(status["result"]["state"] == "completed");
+        checkArtifacts(status["result"]["result"], allowAudio, allowImage);
+        REQUIRE(owner.waitFor(statusId));
+        client.send({{"jsonrpc", "2.0"}, {"id", getId}, {"method", "observation.get"},
+                     {"params", {{"observation_id", "analysis-media-job"}}}});
+        const auto result = client.receive();
+        REQUIRE(result.contains("result"));
+        checkArtifacts(result["result"], allowAudio, allowImage);
+        REQUIRE(owner.waitFor(getId));
+        return result;
+    };
+    const auto audioResult = getAnalysis(audioClient, 87, 88, true, false);
+    const auto imageResult = getAnalysis(imageClient, 89, 90, false, true);
+    const auto inlineResult = getAnalysis(inlineClient, 91, 92, false, false);
+    CHECK(audioResult["result"]["modality_activity"]["audio"] == "local_reference_provided");
+    CHECK(imageResult["result"]["modality_activity"]["image"] == "local_reference_provided");
+    CHECK(inlineResult["result"]["modality_activity"]["audio"] == "generated_not_delivered");
+    CHECK(inlineResult.dump().find("/private/jobs/analysis-media-job.wav") == std::string::npos);
+
+    submit(imageClient, 93, "compare", "compare-media-job");
+    imageClient.send({{"jsonrpc", "2.0"}, {"id", 94}, {"method", "observation.status"},
+                      {"params", {{"observation_id", "compare-media-job"}}}});
+    const auto compareStatus = imageClient.receive();
+    REQUIRE(compareStatus.contains("result"));
+    CHECK(compareStatus["result"]["state"] == "completed");
+    checkArtifacts(compareStatus["result"]["result"], false, true);
+    REQUIRE(owner.waitFor(94));
+    imageClient.send({{"jsonrpc", "2.0"}, {"id", 95}, {"method", "observation.get"},
+                      {"params", {{"observation_id", "compare-media-job"}}}});
+    const auto compareResult = imageClient.receive();
+    REQUIRE(compareResult.contains("result"));
+    checkArtifacts(compareResult["result"], false, true);
+    CHECK(compareResult["result"]["modality_activity"]["image"] == "local_reference_provided");
+    REQUIRE(owner.waitFor(95));
+
+    inlineClient.send({{"jsonrpc", "2.0"}, {"id", 96}, {"method", "media.chunk"},
+                       {"params", {{"job_id", "analysis-media-job"},
+                                   {"artifact_id", "analysis-media-job-audio"},
+                                   {"offset", 0}, {"max_bytes", 3}}}});
+    const auto audioChunk = inlineClient.receive();
+    REQUIRE(audioChunk.contains("result"));
+    CHECK(audioChunk["result"]["data_base64"] == "AQID");
+    CHECK(audioChunk["result"]["mime_type"] == "audio/wav");
+    REQUIRE(owner.waitFor(96));
+
+    inlineClient.send({{"jsonrpc", "2.0"}, {"id", 98}, {"method", "media.chunk"},
+                       {"params", {{"job_id", "analysis-media-job"},
+                                   {"artifact_id", "analysis-media-job-image"},
+                                   {"offset", 0}, {"max_bytes", 3}}}});
+    const auto forbiddenImageChunk = inlineClient.receive();
+    CHECK(forbiddenImageChunk["error"]["data"]["capability"] == "image");
+    REQUIRE(owner.waitFor(98));
+
+    inlineImageClient.send({{"jsonrpc", "2.0"}, {"id", 99}, {"method", "media.chunk"},
+                            {"params", {{"job_id", "analysis-media-job"},
+                                        {"artifact_id", "analysis-media-job-image"},
+                                        {"offset", 0}, {"max_bytes", 3}}}});
+    const auto imageChunk = inlineImageClient.receive();
+    REQUIRE(imageChunk.contains("result"));
+    CHECK(imageChunk["result"]["data_base64"] == "AQID");
+    CHECK(imageChunk["result"]["mime_type"] == "image/png");
+    REQUIRE(owner.waitFor(99));
+
+    inlineImageClient.send({{"jsonrpc", "2.0"}, {"id", 100}, {"method", "media.chunk"},
+                            {"params", {{"job_id", "analysis-media-job"},
+                                        {"artifact_id", "analysis-media-job-audio"},
+                                        {"offset", 0}, {"max_bytes", 3}}}});
+    const auto forbiddenAudioChunk = inlineImageClient.receive();
+    CHECK(forbiddenAudioChunk["error"]["data"]["capability"] == "audio");
+    REQUIRE(owner.waitFor(100));
+    server->stop();
+}
+
+
 TEST_CASE("focus and live tap methods require the explicit shared-monitor audio grant") {
     RuntimeDirectory runtime;
     OwnerQueue owner;
@@ -1591,11 +1856,11 @@ TEST_CASE("request-ID cancellation and stop do not wait for an enqueued host req
 TEST_CASE("local gateway rejects oversized unterminated frames") {
     RuntimeDirectory runtime;
     OwnerQueue owner;
-    auto server = LocalGateway::start(optionsFor(runtime, 1024), owner.handler());
+    auto server = LocalGateway::start(optionsFor(runtime, 4096), owner.handler());
     SocketClient client(server->socketPath());
     client.send(handshake("frame-limit"));
     REQUIRE(client.receive().contains("result"));
-    client.sendBytes(std::string(1025, 'x'));
+    client.sendBytes(std::string(4097, 'x'));
     CHECK(client.waitForEof());
     server->stop();
 }

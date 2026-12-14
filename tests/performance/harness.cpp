@@ -727,6 +727,8 @@ divisi::ClientContext observerClient(std::string id) {
     divisi::ClientContext client;
     client.clientId = std::move(id);
     client.permissions.insert(divisi::Permission::observe);
+    client.audioMediaAllowed = true;
+    client.localFileRefsAllowed = true;
     return client;
 }
 

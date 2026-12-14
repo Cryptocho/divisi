@@ -173,6 +173,10 @@ struct ScopedObservationProvider final : divisi::ObservationProvider {
             params.value("job_id", std::string{}));
         if (requestedJob != jobId || client.clientId != owner ||
             snapshot.id != projectId || projectRoot.lexically_normal() != root.lexically_normal()) {
+            if (method == "media.chunk") {
+                return {{"error", {{"code", "NOT_FOUND"},
+                                   {"message", "missing /private/root/asset.wav bytes=secret"}}}};
+            }
             return {{"code", "NOT_FOUND"}};
         }
         if (method == "observation.status") return {{"job_id", jobId}, {"state", "completed"}};
@@ -1813,6 +1817,8 @@ TEST_CASE("observation job controls require the job owner, not a repeated branch
     owner.clientId = "observer-owner";
     owner.permissions = {divisi::Permission::readProject, divisi::Permission::observe};
     owner.readableBranches = {"main"};
+    owner.audioMediaAllowed = true;
+    owner.inlineMediaAllowed = true;
     const auto submitted = rpc(*session, "listen", {{"branch", "main"}}, owner, "observation-submit");
     REQUIRE(submitted.contains("result"));
     const auto jobId = submitted.at("result").at("observation_id").get<std::string>();
@@ -1839,6 +1845,8 @@ TEST_CASE("observation job controls require the job owner, not a repeated branch
     divisi::ClientContext other;
     other.clientId = "other-observer";
     other.permissions = {divisi::Permission::observe};
+    other.audioMediaAllowed = true;
+    other.inlineMediaAllowed = true;
     const auto foreign = rpc(*session, "observation.status", {{"observation_id", jobId}},
                              other, "observation-foreign");
     REQUIRE(foreign.contains("result"));
@@ -1846,8 +1854,8 @@ TEST_CASE("observation job controls require the job owner, not a repeated branch
     const auto foreignChunk = rpc(*session, "media.chunk", {
         {"job_id", jobId}, {"artifact_id", "artifact-test"}, {"offset", 0}, {"max_bytes", 1024},
     }, other, "observation-media-foreign");
-    REQUIRE(foreignChunk.contains("result"));
-    CHECK(foreignChunk.at("result").at("code") == "NOT_FOUND");
+    CHECK(errorCode(foreignChunk) == "NOT_FOUND");
+    CHECK(foreignChunk.dump().find("/private/root/asset.wav") == std::string::npos);
 }
 
 TEST_CASE("P2 audio clip import preserves source frames, clones history/assets, and undoes once") {
@@ -2811,6 +2819,56 @@ TEST_CASE("Session idempotency bounds replay memory and rejects expired keys wit
         {"idempotency_key", "bounded-key-after-eviction"},
     }, user, "bounded-next-mutation");
     CHECK(nextMutation.contains("result"));
+}
+
+TEST_CASE("Session media dispatch permits structured metrics but requires negotiated delivery") {
+    ScratchRepository scratch("session-media-grants");
+    auto provider = std::make_shared<RecordingObservationProvider>();
+    auto options = testOptions();
+    options.observations = provider;
+    auto session = divisi::Session::createDemo(scratch.root, options);
+    divisi::ClientContext reader;
+    reader.clientId = "media-reader";
+    reader.permissions = {divisi::Permission::readProject, divisi::Permission::observe};
+    reader.readableBranches = {"main"};
+    const auto base = session->state(divisi::ClientContext::trustedStudio()).headRevision;
+
+    const auto metrics = rpc(*session, "analyze", {
+        {"branch", "main"}, {"revision", base}, {"idempotency_key", "media-metrics-only"},
+        {"outputs", Json::array({"metrics"})}, {"start_frame", 0}, {"end_frame", 4'800},
+        {"sample_rate", 48'000}, {"signal", {{"kind", "master"}}},
+    }, reader, "media-structured-metrics");
+    CHECK(metrics.contains("result"));
+    CHECK(provider->submitCount == 1);
+
+    const auto audioDenied = rpc(*session, "listen", {
+        {"branch", "main"}, {"revision", base}, {"signal", {{"kind", "master"}}},
+        {"start_frame", 0}, {"duration_frames", 4'800},
+    }, reader, "media-audio-denied");
+    CHECK(errorCode(audioDenied) == "PERMISSION_DENIED");
+    reader.imageMediaAllowed = true;
+    const auto imageRepresentationDenied = rpc(*session, "observe", {
+        {"branch", "main"}, {"revision", base}, {"view", "arrangement"},
+    }, reader, "media-image-denied");
+    CHECK(errorCode(imageRepresentationDenied) == "PERMISSION_DENIED");
+    reader.audioMediaAllowed = true;
+    const auto inlineDenied = rpc(*session, "media.chunk", {
+        {"job_id", "recorded-job"}, {"artifact_id", "artifact-1"},
+        {"offset", 0}, {"max_bytes", 128},
+    }, reader, "media-inline-denied");
+    CHECK(errorCode(inlineDenied) == "PERMISSION_DENIED");
+    CHECK(provider->submitCount == 1);
+
+    reader.inlineMediaAllowed = true;
+    const auto imageAllowed = rpc(*session, "observe", {
+        {"branch", "main"}, {"revision", base}, {"view", "arrangement"},
+    }, reader, "media-image-allowed");
+    CHECK(imageAllowed.contains("result"));
+    const auto chunkAllowed = rpc(*session, "media.chunk", {
+        {"job_id", "recorded-job"}, {"artifact_id", "artifact-1"},
+        {"offset", 0}, {"max_bytes", 128},
+    }, reader, "media-inline-allowed");
+    CHECK(chunkAllowed.contains("result"));
 }
 
 TEST_CASE("Session gesture end publishes durable changes before transient handoff release") {

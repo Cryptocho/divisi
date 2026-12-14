@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """QHD production acceptance using real QML input, private PipeWire, and the Python SDK.
 
-Run only after Main signals that the joined desktop binary is ready. The optional
-phase flag always starts a fresh private desktop and replays only the visible-UI
-prerequisites for that target phase; it never restores or mutates UI/model state.
+Build the target desktop first (`cmake --build --preset desktop-dev`), then run in
+the isolated desktop harness. Optional phases start a fresh private desktop and
+replay only their visible-UI prerequisites; they never restore or mutate UI state.
 """
 from __future__ import annotations
 
@@ -56,6 +56,7 @@ PHASES: dict[str, tuple[str, ...]] = {
     "routing": ("new", "synth-track", "routing"),
     "automation": ("new", "synth-track", "automation"),
     "audio": ("new", "audio"),
+    "audio-timebase": ("new", "audio-timebase"),
     "midi": ("new", "synth-track", "midi"),
     "save": ("new", "kit", "synth-track", "audio", "midi", "save"),
     # Focused lifecycle probes stay separate from the normal real-PipeWire smoke
@@ -63,8 +64,9 @@ PHASES: dict[str, tuple[str, ...]] = {
     "record-stopped": ("new", "synth-track", "record-stopped"),
     "take-switch": ("new", "synth-track", "take-switch"),
     "take-disconnect": ("new", "synth-track", "take-disconnect"),
-    # Deferred until the next integrated build; the current binary predates these QML IDs.
     "keyboard-audition": ("new", "kit", "synth-track", "keyboard-audition"),
+    "saved-working-branch": ("saved-working-branch",),
+    "analysis-audition-handoff": ("analysis-audition-handoff",),
 }
 
 # The shell wrapper owns the same private D-Bus/PipeWire runtime for both the
@@ -286,7 +288,7 @@ class ProductionHarness(Harness):
 
     def start_desktop(self) -> None:
         require(BINARY.is_file() and os.access(BINARY, os.X_OK),
-                f"集成桌面尚未就绪：{BINARY}（仅在 Main 明确确认 joinafter build ready 后运行）")
+                f"集成桌面尚未就绪：{BINARY}（先运行 cmake --build --preset desktop-dev，再在隔离桌面执行）")
         self.private.mkdir(mode=0o700)
         home = self.private / "home"
         xdg = self.private / "xdg"
@@ -435,12 +437,37 @@ class ProductionHarness(Harness):
             and item.get("enabled") is True else None))
         self.click(action_name)
 
-    def confirm_new_project(self, previous_project_id: str) -> dict[str, Any]:
-        initial_engine = self.dbg("stats").get("engine", {})
+    def confirm_new_project(self, previous_project_id: str, *,
+                            previous_branch: str = "main",
+                            previous_summary_branch: str | None = None,
+                            require_previous_summary_revision: bool = True,
+                            evidence_prefix: str = "new") -> dict[str, Any]:
+        prior_stats = self.dbg("stats")
+        previous_project_stats = prior_stats.get("controller", {}).get("project", {})
+        previous_revision = str(previous_project_stats.get("revisionId", ""))
+        require(previous_revision and previous_project_stats.get("loading") is False and
+                previous_project_stats.get("branchName") == previous_branch,
+                f"DebugBridge lacks the loaded pre-New {previous_branch!r} branch revision: "
+                f"{previous_project_stats!r}")
+        summary_branch = previous_summary_branch or previous_branch
+        previous_summary = self.sdk_summary(self.client, branch=summary_branch)
+        require(previous_summary.get("id") == previous_project_id and
+                (not require_previous_summary_revision or
+                 previous_summary.get("revision") == previous_revision),
+                f"pre-New SDK summary and DebugBridge identity disagree: "
+                f"summary_branch={summary_branch!r}, sdk={previous_summary!r}, "
+                f"active_branch={previous_branch!r}, debug={previous_project_stats!r}")
+        old_client = self.client
+        require(old_client is not None and old_client.client_id and old_client.session_id,
+                "New project action began without an authenticated old SDK session")
+        old_client_id, old_session_id = old_client.client_id, old_client.session_id
+        require(not getattr(old_client, "grant", None),
+                "refusing to carry a project-scoped grant into the New project seam")
+        initial_engine = prior_stats.get("engine", {})
         self.new_graph_adoptions_before = int(
             initial_engine.get("counters", {}).get("graph_adoptions", 0))
         self.trigger_project_action("new")
-        tree = self.read_tree(name="new-confirm-tree.json", max_depth=16)
+        tree = self.read_tree(name=f"{evidence_prefix}-confirm-tree.json", max_depth=16)
         nodes = [node for node in tree_nodes(tree)
                  if "PopupItem" in str(node.get("type", "")) and node.get("visible") is True]
         screen_width, screen_height = (int(part) for part in self.xvfb_screen.split("x")[:2])
@@ -468,28 +495,76 @@ class ProductionHarness(Harness):
         require(buttons,
                 f"新建确认 Popup 底部右侧没有可区分的真实 Pad；请保留截图/树，避免误点：{popup!r}")
         button, button_box = max(buttons, key=lambda item: item[1]["x"] + item[1]["width"] / 2)
-        self.capture("new-01-confirm-popup-before-continue")
+        self.capture(f"{evidence_prefix}-01-confirm-popup-before-continue")
         click_record = {
             "popup": {"type": popup.get("type"), "bounds": popup_box},
             "unnamed_button": {"type": button.get("type"), "bounds": button_box},
             "selector": "rightmost enabled 34–120px Pad/MouseArea in lower half of measured centered confirmation Popup",
-            "tree_file": str(self.out / "new-confirm-tree.json"),
+            "tree_file": str(self.out / f"{evidence_prefix}-confirm-tree.json"),
         }
         self.click_window(button_box["x"] + button_box["width"] / 2,
                           button_box["y"] + button_box["height"] / 2,
-                          evidence="new-project-confirm-continue")
+                          evidence=f"{evidence_prefix}-confirm-continue")
+        self.capture(f"{evidence_prefix}-01-confirm-popup-after-continue")
 
-        def changed() -> bool:
-            require(self.client is not None, "Python SDK 未连接")
-            return self.sdk_summary(self.client, branch="main").get("id") != previous_project_id
-        self.wait_for("New Project confirmation created a different project through the GUI", changed, timeout=35)
-        summary, project, evidence = self.snapshot("new-master-only")
+        latest_debug_state: dict[str, Any] = {}
+
+        def changed() -> dict[str, Any] | None:
+            stats = self.dbg("stats")
+            project_stats = stats.get("controller", {}).get("project", {})
+            engine_stats = stats.get("engine", {})
+            revision = str(project_stats.get("revisionId", ""))
+            latest_debug_state.clear()
+            latest_debug_state.update({
+                "controller_project": project_stats,
+                "engine_active_revision": engine_stats.get("active_revision"),
+            })
+            if revision and revision != previous_revision and \
+                    project_stats.get("loading") is False and \
+                    engine_stats.get("active_revision") == revision:
+                return {
+                    "revision": revision,
+                    "project": project_stats,
+                    "engine_active_revision": engine_stats.get("active_revision"),
+                }
+            return None
+
+        try:
+            observed_project = self.wait_for(
+                "GUI New publishes a loaded DebugBridge project revision adopted by the engine",
+                changed, timeout=35)
+        except Exception as error:
+            self.record("new_project_debugbridge_revision_wait_failure", {
+                "error": str(error), "previous_project_id": previous_project_id,
+                "previous_revision": previous_revision,
+                "last_debug_state": latest_debug_state,
+            })
+            self.capture(f"{evidence_prefix}-post-click-stats-wait-failure")
+            raise
+        new_project_revision = str(observed_project["revision"])
+        self.record("new_project_observed_in_debugbridge_stats", {
+            "old_project_id": previous_project_id,
+            "previous_revision": previous_revision,
+            "new_project_revision": new_project_revision,
+            "project": observed_project["project"],
+            "engine_active_revision": observed_project["engine_active_revision"],
+        })
+        self.reconnect_gateway_after_project_replacement(
+            action="new", previous_project_id=previous_project_id,
+            previous_revision=previous_revision,
+            old_client_id=old_client_id, old_session_id=old_session_id,
+            expected_project_id=None, expected_revision=new_project_revision,
+            require_project_id_change=True,
+            project_stats=observed_project["project"],
+            previous_branch=previous_branch, expected_branch="main")
+        summary, project, evidence = self.snapshot(f"{evidence_prefix}-master-only")
         tracks = project.get("tracks", [])
         require(len(tracks) == 1 and tracks[0].get("kind") == "master",
                 f"新建工程并非仅含 Master 轨道：{[(t.get('id'), t.get('kind')) for t in tracks]!r}")
         for key in ("devices", "patterns", "clips", "assets", "automation", "modulations"):
             require(not project.get(key), f"Master-only 新工程意外包含 {key}: {len(project.get(key, []))}")
         self.record("gui_new_master_only_project", {
+            "evidence_prefix": evidence_prefix,
             **click_record,
             "old_project_id": previous_project_id,
             "new_project_id": project.get("id"),
@@ -497,8 +572,120 @@ class ProductionHarness(Harness):
             "counts": project_counts(project),
             "snapshot": evidence["snapshot"],
         })
-        self.capture("new-02-master-only-project")
+        self.capture(f"{evidence_prefix}-02-master-only-project")
         return project
+
+    def reconnect_gateway_after_project_replacement(
+            self, *, action: str, previous_project_id: str, previous_revision: str,
+            old_client_id: str, old_session_id: str,
+            expected_project_id: str | None, expected_revision: str | None,
+            require_project_id_change: bool, project_stats: dict[str, Any],
+            previous_branch: str = "main", expected_branch: str = "main") -> dict[str, Any]:
+        from divisi.sdk import DivisiClient, DivisiError
+
+        old_client = self.client
+        require(old_client is not None and old_client_id and old_session_id,
+                f"{action}: project replacement began without the pre-action SDK identity")
+        require(not getattr(old_client, "grant", None),
+                f"{action}: refusing to reuse an old access grant across project replacement")
+        try:
+            old_summary = self.sdk_summary(old_client, branch="main")
+            old_connection = {
+                "rejected": False, "project_id": old_summary.get("id"),
+                "revision": old_summary.get("revision"),
+            }
+        except (OSError, DivisiError) as error:
+            old_connection = {
+                "rejected": True, "error_type": type(error).__name__,
+                "error_code": getattr(error, "code", ""),
+            }
+        require(old_connection["rejected"] is True,
+                f"{action}: old Gateway session remained readable after project replacement: "
+                f"{old_connection!r}")
+        socket_path = self.gateway_socket.resolve()
+        private_root = self.private.resolve()
+        require(socket_path.is_relative_to(private_root),
+                f"refusing to reconnect to a Gateway socket outside this run's private tree: {socket_path}")
+        old_client.close()
+        self.client = None
+
+        identity = f"workflow-production-{action}-" + str(self.evidence.get("run_id", "run"))
+        deadline = time.monotonic() + 45
+        last_error: BaseException | None = None
+        fresh_client = None
+        fresh_summary = None
+        while time.monotonic() < deadline:
+            if self.proc is not None and self.proc.poll() is not None:
+                raise RuntimeError(
+                    f"desktop exited while the private legacy --socket Gateway restarted; see {self.log_path}")
+            if not socket_path.is_socket():
+                time.sleep(0.12)
+                continue
+            candidate = DivisiClient(
+                str(socket_path), client_identity=identity,
+                capabilities={"audio": True, "image": True}, timeout=10)
+            try:
+                candidate.connect()
+                summary = self.sdk_summary(candidate, branch=expected_branch)
+                summary_id = str(summary.get("id", ""))
+                summary_revision = str(summary.get("revision", ""))
+                id_matches = expected_project_id is None or summary_id == expected_project_id
+                if require_project_id_change:
+                    id_matches = id_matches and summary_id != previous_project_id
+                revision_matches = (expected_revision is None or
+                                    summary_revision == expected_revision)
+                if id_matches and revision_matches:
+                    fresh_client, fresh_summary = candidate, summary
+                    break
+                last_error = RuntimeError(
+                    f"fresh private socket reports id/revision {summary_id!r}/{summary_revision!r}; "
+                    f"action={action!r}, expected_branch={expected_branch!r}, "
+                    f"expected_id={expected_project_id!r}, expected_revision={expected_revision!r}, "
+                    f"old_branch={previous_branch!r}, old_id={previous_project_id!r}")
+            except (OSError, DivisiError) as error:
+                last_error = error
+            candidate.close()
+            time.sleep(0.12)
+        require(fresh_client is not None and fresh_summary is not None,
+                f"fresh no-grant legacy --socket session after {action} could not read the "
+                f"UI-selected project within 45s: socket={socket_path}, "
+                f"ui_project={project_stats!r}, old_connection={old_connection!r}, "
+                f"last={last_error!r}")
+        require(fresh_client.session_id and fresh_client.session_id != old_session_id,
+                f"{action}: project replacement reused the old Gateway session identity")
+        self.client = fresh_client
+        self.record("fresh_legacy_socket_sdk_session_after_" + action, {
+            "private_socket": str(socket_path),
+            "socket_within_this_run_private_tree": True,
+            "old_client_closed": True,
+            "old_client_id_present": bool(old_client_id),
+            "stale_probe_branch": "main",
+            "old_session_invalidated_by_host": old_connection,
+            "fresh_client_identity": identity,
+            "fresh_client_id_present": bool(fresh_client.client_id),
+            "fresh_session_distinct": fresh_client.session_id != old_session_id,
+            "grant_reused": False,
+            "action": action,
+            "previous_branch": previous_branch,
+            "expected_branch": expected_branch,
+            "previous_project_id": previous_project_id,
+            "previous_revision": previous_revision,
+            "expected_project_id": expected_project_id,
+            "expected_revision": expected_revision,
+            "fresh_sdk_branch": expected_branch,
+            "fresh_sdk_project_id": fresh_summary.get("id"),
+            "fresh_sdk_revision": fresh_summary.get("revision"),
+            "ui_project": project_stats,
+        })
+        require((expected_project_id is None or
+                 str(fresh_summary.get("id", "")) == expected_project_id) and
+                (not require_project_id_change or
+                 str(fresh_summary.get("id", "")) != previous_project_id) and
+                (expected_revision is None or
+                 str(fresh_summary.get("revision", "")) == expected_revision),
+                f"fresh legacy --socket client did not read the exact UI-selected project after "
+                f"{action}: ui={project_stats!r}, sdk={fresh_summary!r}")
+        return fresh_summary
 
     def verify_demo_loop_memory(self) -> None:
         initial = self.transport()
@@ -617,9 +804,17 @@ class ProductionHarness(Harness):
         require(self.loop_demo_copy_summary is not None,
                 "普通 Open 回归缺少真实 GUI 保存的 demo 副本")
         demo_id = str(self.loop_demo_copy_summary.get("id", ""))
-        require(demo_id and demo_id != expected_project_id,
-                f"普通 Open 应切换到另一工程身份：new={expected_project_id!r}, demo={demo_id!r}")
+        demo_revision = str(self.loop_demo_copy_summary.get("revision", ""))
+        require(demo_id and demo_revision and demo_id != expected_project_id,
+                f"普通 Open 应切换到另一已保存工程 head："
+                f"new={expected_project_id!r}/{expected_revision!r}, "
+                f"demo={demo_id!r}/{demo_revision!r}")
         open_graph_baseline = int(self.dbg("stats").get("engine", {}).get("counters", {}).get("graph_adoptions", 0))
+        old_client = self.client
+        require(old_client is not None and old_client.client_id and old_client.session_id and
+                not getattr(old_client, "grant", None),
+                "普通 Open began without the fresh, no-grant New-project session")
+        old_client_id, old_session_id = old_client.client_id, old_client.session_id
         self.trigger_project_action("open")
         self.wait_for("ordinary Open path field visible for a different saved project", lambda: (
             item if (item := self.dbg("bounds", objectName="source.path")).get("visible") is True
@@ -631,22 +826,39 @@ class ProductionHarness(Harness):
                 f"普通 Open 的不同工程路径输入错误：{typed_open!r}")
         self.click("source.submit")
 
+        latest_open_state: dict[str, Any] = {}
+
         def different_project_adopted() -> dict[str, Any] | None:
-            current_summary = self.sdk_summary(self.client, branch="main")
             debug = self.dbg("stats")
             controller = debug.get("controller", {})
             host_project = controller.get("project", {})
             engine = debug.get("engine", {})
             counters = engine.get("counters", {})
-            if (current_summary.get("id") == demo_id and host_project.get("loading") is False and
+            latest_open_state.clear()
+            latest_open_state.update({"controller": controller, "engine": engine})
+            if (host_project.get("loading") is False and
                     engine.get("graph_compiling") is False and not engine.get("graph_error") and
-                    engine.get("active_revision") == current_summary.get("revision") == host_project.get("revisionId") and
+                    engine.get("active_revision") == demo_revision == host_project.get("revisionId") and
                     int(counters.get("graph_adoptions", 0)) > open_graph_baseline):
-                return {"summary": current_summary, "controller": controller, "engine": engine}
+                return {"controller": controller, "engine": engine}
             return None
 
-        opened = self.wait_for("ordinary Open switched to and adopted the other saved project",
-                               different_project_adopted, timeout=45)
+        opened_state = self.wait_for("ordinary Open switched to and adopted the other saved project",
+                                     different_project_adopted, timeout=45)
+        actual_ui_path = self.current_project_path_via_open_dialog()
+        require(actual_ui_path == self.loop_demo_copy_path.resolve(),
+                f"普通 Open 未采用确切的 saved demo path：typed={typed_open.get('text')!r}, "
+                f"current_ui_path={str(actual_ui_path)!r}")
+        self.reconnect_gateway_after_project_replacement(
+            action="open-demo-copy", previous_project_id=expected_project_id,
+            previous_revision=expected_revision, old_client_id=old_client_id,
+            old_session_id=old_session_id, expected_project_id=demo_id,
+            expected_revision=demo_revision, require_project_id_change=True,
+            project_stats=opened_state["controller"].get("project", {}))
+        opened_summary = self.sdk_summary(self.client, branch="main")
+        require(opened_summary.get("id") == demo_id and opened_summary.get("revision") == demo_revision,
+                f"fresh SDK session after ordinary Open disagrees with saved demo head: {opened_summary!r}")
+        opened = {"summary": opened_summary, **opened_state}
 
         def opened_at_bar_one() -> dict[str, Any] | None:
             state = self.transport()
@@ -1266,10 +1478,13 @@ class ProductionHarness(Harness):
         self.capture("audio-03-audio-editor-open")
         return props
 
-    def trim_audio_waveform(self, imported: dict[str, Any]) -> None:
+    def trim_audio_waveform(self, imported: dict[str, Any], *,
+                            undo_after: bool = True,
+                            editor_open: bool = False) -> dict[str, Any] | None:
         project = imported["project"]
         clip = imported["clip"]
-        self.open_audio_editor(project, clip)
+        if not editor_open:
+            self.open_audio_editor(project, clip)
         waveform_name = "audio.sourceWaveform"
         wave_item = self.wait_for("真实音频源波形控件可见", lambda: (
             item if (item := self.dbg("bounds", objectName=waveform_name)).get("visible") is True
@@ -1286,7 +1501,7 @@ class ProductionHarness(Harness):
         require(frames == self.fixture_frames and int(wave_values["sourceSampleRate"]) == 44_100 and
                 width > 20 and height > 20 and delta_x > 1 and start_x + delta_x < width - 1,
                 f"音频波形的帧/像素映射不可用于真实拖动：{wave_values!r}, bounds={wave_item!r}")
-        before = self.snapshot("audio-trim-before")[1]
+        before_summary, before, before_meta = self.snapshot("audio-trim-before")
         original_clip = next(item for item in before.get("clips", []) if item.get("id") == clip.get("id"))
         drag_from = {"objectName": waveform_name, "x": start_x + 3, "y": height / 2}
         drag_to = {"objectName": waveform_name, "x": start_x + 3 + delta_x, "y": height / 2}
@@ -1308,6 +1523,27 @@ class ProductionHarness(Harness):
         require(int(trimmed.get("source_end_frame", 0)) == int(original_clip.get("source_end_frame", self.fixture_frames)),
                 f"裁切不应改变源出点：before={original_clip!r}, after={trimmed!r}")
         self.capture("audio-04-waveform-trim-committed")
+        if not undo_after:
+            result = {
+                "project_before": before, "clip_before": original_clip,
+                "project_after_trim": trimmed_project, "clip_after_trim": trimmed,
+                "revision_before": before_meta.get("revision"),
+                "revision_after_trim": trimmed_meta.get("revision"),
+                "waveform": wave_values, "preview": preview,
+                "drag": {"from": drag_from, "to": drag_to},
+            }
+            self.record("gui_waveform_source_cut_preserved_for_timebase", {
+                "clip_id": clip.get("id"),
+                "source_start_before": original_clip.get("source_start_frame"),
+                "source_start_after_trim": trimmed.get("source_start_frame"),
+                "source_end_before": original_clip.get("source_end_frame"),
+                "source_end_after_trim": trimmed.get("source_end_frame"),
+                "revision_before": result["revision_before"],
+                "revision_after_trim": result["revision_after_trim"],
+                "waveform_preview": preview, "drag": result["drag"],
+            })
+            return result
+
         self.click("edit.undo")
 
         def undone() -> bool:
@@ -1349,6 +1585,832 @@ class ProductionHarness(Harness):
         })
         self.trim_audio_waveform(audio)
 
+    def audio_timebase(self) -> None:
+        require(self.client is not None, "Python SDK 未连接")
+        fixture = self.create_wave_fixture()
+
+        def tempo_points(project: dict[str, Any]) -> list[tuple[float, float]]:
+            points = sorted(
+                ((qn(item.get("at")), float(item.get("bpm", 120.0)))
+                 for item in project.get("tempo_map", [])),
+                key=lambda item: item[0])
+            if not points:
+                return [(0.0, 120.0)]
+            if points[0][0] > 1e-10:
+                points.insert(0, (0.0, points[0][1]))
+            return points
+
+        def bpm_at(project: dict[str, Any], position: float = 0.0) -> float:
+            current = tempo_points(project)[0][1]
+            for at, bpm in tempo_points(project):
+                if at > position + 1e-10:
+                    break
+                current = bpm
+            return current
+
+        def seconds_at_qn(project: dict[str, Any], position: float) -> float:
+            target = max(0.0, float(position))
+            points = tempo_points(project)
+            cursor, seconds, bpm = 0.0, 0.0, points[0][1]
+            for next_at, next_bpm in points[1:]:
+                if next_at <= cursor + 1e-10:
+                    bpm = next_bpm
+                    continue
+                boundary = min(target, next_at)
+                seconds += max(0.0, boundary - cursor) * 60.0 / bpm
+                if target <= next_at + 1e-10:
+                    return seconds
+                cursor, bpm = next_at, next_bpm
+            return seconds + max(0.0, target - cursor) * 60.0 / bpm
+
+        def frame_at_qn(project: dict[str, Any], position: float) -> int:
+            rate = int(project.get("sample_rate", 0))
+            require(rate > 0, f"工程采样率无效：{rate!r}")
+            return math.floor(seconds_at_qn(project, position) * rate + 0.5)
+
+        def qn_at_frame(project: dict[str, Any], frame: int) -> float:
+            rate = int(project.get("sample_rate", 0))
+            require(rate > 0 and frame >= 0, f"无效工程帧位置：frame={frame}, rate={rate}")
+            remaining = frame / rate
+            elapsed, cursor = 0.0, 0.0
+            points = tempo_points(project)
+            bpm = points[0][1]
+            for next_at, next_bpm in points[1:]:
+                if next_at <= cursor + 1e-10:
+                    bpm = next_bpm
+                    continue
+                span_seconds = (next_at - cursor) * 60.0 / bpm
+                if remaining <= elapsed + span_seconds + 1e-12:
+                    return cursor + max(0.0, remaining - elapsed) * bpm / 60.0
+                elapsed += span_seconds
+                cursor, bpm = next_at, next_bpm
+            return cursor + max(0.0, remaining - elapsed) * bpm / 60.0
+
+        def clip_by_id(project: dict[str, Any], clip_id: str) -> dict[str, Any] | None:
+            return next((item for item in project.get("clips", [])
+                         if item.get("id") == clip_id), None)
+
+        def clip_interval(project: dict[str, Any], clip: dict[str, Any]) -> dict[str, Any]:
+            if clip.get("timebase") == "absolute":
+                start_frame = int(clip.get("absolute_frame_anchor", 0))
+                duration_frames = int(clip.get("absolute_duration_frames", 0))
+                require(duration_frames > 0,
+                        f"绝对定位音频片段缺少有效帧长：{clip!r}")
+                end_frame = start_frame + duration_frames
+                start_qn = qn_at_frame(project, start_frame)
+                end_qn = qn_at_frame(project, end_frame)
+            else:
+                start_qn = qn(clip.get("start"))
+                end_qn = start_qn + qn(clip.get("length"))
+                start_frame = frame_at_qn(project, start_qn)
+                end_frame = frame_at_qn(project, end_qn)
+                duration_frames = end_frame - start_frame
+            require(start_frame >= 0 and end_frame > start_frame,
+                    f"音频片段项目区间无效：{clip!r}")
+            return {
+                "timebase": clip.get("timebase"),
+                "start_qn": start_qn, "end_qn": end_qn,
+                "start_frame": start_frame, "end_frame": end_frame,
+                "duration_frames": end_frame - start_frame,
+            }
+
+        def editor_state() -> dict[str, Any]:
+            return {
+                "editor": self.read(
+                    "editor.audio", "clipStartQn", "clipLengthQn",
+                    "sourceStart", "sourceEnd", "sourceRate", "projectRate",
+                    "totalFrames", "validSource", "validAudioTrack",
+                    "operationPending"),
+                "musical_button": self.read("audio.timebase.musical", "checked", "enabled"),
+                "absolute_button": self.read("audio.timebase.absolute", "checked", "enabled"),
+                "musical_bounds": self.dbg("bounds", objectName="audio.timebase.musical"),
+                "absolute_bounds": self.dbg("bounds", objectName="audio.timebase.absolute"),
+                "waveform_selection": self.read(
+                    "audio.sourceWaveform", "selectionStartFrame", "selectionEndFrame"),
+                "source_start_entry": self.read(
+                    "audio.sourceStartFrame", "value", "display"),
+                "source_end_entry": self.read(
+                    "audio.sourceEndFrame", "value", "display"),
+            }
+
+        def wait_editor_mode(expected: str, project: dict[str, Any],
+                            clip: dict[str, Any], label: str) -> dict[str, Any]:
+            interval = clip_interval(project, clip)
+
+            def ready() -> dict[str, Any] | None:
+                state = editor_state()
+                root = state["editor"]
+                if clip.get("timebase") != expected or root.get("operationPending") is not False:
+                    return None
+                if state["musical_button"].get("checked") is not (expected == "musical"):
+                    return None
+                if state["absolute_button"].get("checked") is not (expected == "absolute"):
+                    return None
+                start_qn = float(root.get("clipStartQn", float("nan")))
+                length_qn = float(root.get("clipLengthQn", float("nan")))
+                if not math.isfinite(start_qn) or not math.isfinite(length_qn) or length_qn <= 0:
+                    return None
+                if abs(frame_at_qn(project, start_qn) - interval["start_frame"]) > 1:
+                    return None
+                if abs(frame_at_qn(project, start_qn + length_qn) - interval["end_frame"]) > 1:
+                    return None
+                if state["musical_bounds"].get("visible") is not True or \
+                        state["absolute_bounds"].get("visible") is not True:
+                    return None
+                return state
+
+            return self.wait_for(
+                f"{label}: AudioEditor displays {expected} mode and current frame interval",
+                ready, timeout=30)
+
+        def assert_editor_state(expected: str, project: dict[str, Any],
+                                clip: dict[str, Any], source_start: int,
+                                source_end: int, label: str) -> dict[str, Any]:
+            state = wait_editor_mode(expected, project, clip, label)
+            root = state["editor"]
+            interval = clip_interval(project, clip)
+            require(root.get("validSource") is True and root.get("validAudioTrack") is True,
+                    f"{label}: editor lost the selected ordinary audio source/track: {root!r}")
+            require(int(root.get("sourceRate", 0)) == 44_100 and
+                    int(root.get("projectRate", 0)) == 48_000 and
+                    int(root.get("totalFrames", 0)) == self.fixture_frames,
+                    f"{label}: displayed 44.1k→48k source contract changed: {root!r}")
+            require(int(clip.get("source_start_frame", -1)) == source_start and
+                    int(clip.get("source_end_frame", -1)) == source_end and
+                    abs(float(root.get("sourceStart", -1)) - source_start) < 1e-9 and
+                    abs(float(root.get("sourceEnd", -1)) - source_end) < 1e-9,
+                    f"{label}: model or AudioEditor source selection changed: "
+                    f"clip={clip!r}, root={root!r}")
+            start_entry = state["source_start_entry"]
+            end_entry = state["source_end_entry"]
+            require(int(float(start_entry.get("value", -1))) == source_start and
+                    int(float(end_entry.get("value", -1))) == source_end and
+                    str(source_start) in str(start_entry.get("display", "")) and
+                    str(source_end) in str(end_entry.get("display", "")),
+                    f"{label}: displayed source-frame selection does not match the clip: "
+                    f"start={start_entry!r}, end={end_entry!r}")
+            waveform = state["waveform_selection"]
+            require(abs(float(waveform.get("selectionStartFrame", -1)) - source_start) <= 0.5 and
+                    abs(float(waveform.get("selectionEndFrame", -1)) - source_end) <= 0.5,
+                    f"{label}: waveform selection does not show the committed source cut: {waveform!r}")
+            require(state["musical_button"].get("enabled") is True and
+                    state["absolute_button"].get("enabled") is True and
+                    float(state["musical_bounds"].get("width", 0)) > 0 and
+                    float(state["absolute_bounds"].get("width", 0)) > 0,
+                    f"{label}: public timebase buttons are not both reachable: {state!r}")
+            start_display = float(root["clipStartQn"])
+            end_display = start_display + float(root["clipLengthQn"])
+            start_display_frame = frame_at_qn(project, start_display)
+            end_display_frame = frame_at_qn(project, end_display)
+            require(abs(start_display_frame - interval["start_frame"]) <= 1 and
+                    abs(end_display_frame - interval["end_frame"]) <= 1,
+                    f"{label}: displayed clip start/end differs from the current model by >1 frame: "
+                    f"display=({start_display},{end_display}), interval={interval!r}, root={root!r}")
+            if expected == "musical":
+                require(abs(start_display - qn(clip.get("start"))) <= 1e-9 and
+                        abs(end_display - qn(clip.get("start")) - qn(clip.get("length"))) <= 1e-9,
+                        f"{label}: musical mode does not display its beat-locked start/end: "
+                        f"clip={clip!r}, root={root!r}")
+            return {
+                **state, "model_interval": interval,
+                "display_start_qn": start_display, "display_end_qn": end_display,
+                "display_start_frame": start_display_frame,
+                "display_end_frame": end_display_frame,
+            }
+
+        def open_audio_clip_ui(project: dict[str, Any], clip: dict[str, Any],
+                              label: str) -> dict[str, Any]:
+            track_id = str(clip.get("track_id", ""))
+            track = next((item for item in project.get("tracks", [])
+                          if item.get("id") == track_id), None)
+            require(track is not None and track.get("kind") == "audio",
+                    f"{label}: fixture clip is not on an ordinary audio track: {track!r}")
+            self.click("workspace.arrange")
+            row_name = "track:" + track_id
+            row = self.wait_for(f"{label}: audio track row visible", lambda: (
+                item if (item := self.dbg("bounds", objectName=row_name)).get("visible") is True
+                and item.get("enabled") is True else None))
+            row_width, row_height = float(row.get("width", 0)), float(row.get("height", 0))
+            require(row_width > 0 and row_height > 0,
+                    f"{label}: audio track row has invalid bounds: {row!r}")
+            self.click(row_name, x=min(19.0, row_width * 0.06), y=row_height / 2)
+            track_selected = self.wait_for(f"{label}: audio track selected by real row click", lambda: (
+                item if (item := self.read(row_name, "current")).get("current") is True else None))
+            timeline = self.wait_for(f"{label}: arrangement timeline visible", lambda: (
+                item if (item := self.dbg("bounds", objectName="timeline.arrange")).get("visible") is True
+                else None))
+            view = self.read("timeline.arrange", "visibleStartQuarterNotes", "pixelsPerQuarter",
+                             "rowHeight", "headerHeight", "scrollY")
+            interval = clip_interval(project, clip)
+            start_qn, end_qn = interval["start_qn"], interval["end_qn"]
+            tracks = sorted(project.get("tracks", []),
+                            key=lambda item: (item.get("order", 0), item.get("id", "")))
+            row_index = next((index for index, item in enumerate(tracks)
+                              if item.get("id") == track_id), None)
+            require(row_index is not None, f"{label}: audio track is absent from the timeline")
+            x = ((start_qn + end_qn) / 2 -
+                 float(view["visibleStartQuarterNotes"])) * float(view["pixelsPerQuarter"])
+            y = (float(view["headerHeight"]) + row_index * float(view["rowHeight"]) -
+                 float(view["scrollY"]) + float(view["rowHeight"]) / 2)
+            bounds_value = timeline.get("bounds", {})
+            require(0 <= x < float(bounds_value.get("width", 0)) and
+                    0 <= y < float(bounds_value.get("height", 0)),
+                    f"{label}: audio clip is outside the real timeline viewport: "
+                    f"x={x}, y={y}, bounds={bounds_value!r}, interval={interval!r}")
+            self.dbg("doubleClick", objectName="timeline.arrange", x=x, y=y)
+            editor_bounds = self.wait_for(f"{label}: real double-click opens AudioEditor", lambda: (
+                item if (item := self.dbg("bounds", objectName="editor.audio")).get("visible") is True
+                else None))
+            selected = self.wait_for(f"{label}: real click selects the audio clip", lambda: (
+                item if str(clip.get("id")) in
+                (item := self.read("timeline.arrange", "selectedIds")).get("selectedIds", []) else None))
+            props = self.read("editor.audio", "validSource", "validAudioTrack", "isReference",
+                              "assetId", "sourceRate", "projectRate", "totalFrames",
+                              "clipStartQn", "clipLengthQn")
+            require(props.get("validSource") is True and props.get("validAudioTrack") is True and
+                    props.get("isReference") is False and props.get("assetId") == clip.get("asset_id"),
+                    f"{label}: selected AudioEditor does not show this ordinary audio clip: {props!r}")
+            result = {
+                "clip_id": clip.get("id"), "track_id": track_id, "track_selection": track_selected,
+                "selected_clip": selected, "timeline_transform": view,
+                "timeline_bounds": bounds_value, "double_click_local": {"x": x, "y": y},
+                "editor_bounds": editor_bounds.get("bounds"), "editor": props,
+            }
+            self.record("gui_audio_timebase_selected_clip_" + label, result)
+            self.capture("audio-timebase-" + label + "-selected")
+            return result
+
+        def seek_playhead(target_qn: float) -> dict[str, Any]:
+            current = self.transport()
+            if current.get("playing"):
+                self.click("transport.stop")
+                current = self.wait_for("audio timebase setup stops transport", lambda: (
+                    value if (value := self.transport()).get("playing") is False else None))
+            self.click("workspace.arrange")
+            timeline = self.wait_for("timeline available to set nonzero audio insertion position", lambda: (
+                item if (item := self.dbg("bounds", objectName="timeline.arrange")).get("visible") is True
+                else None))
+            view = self.read("timeline.arrange", "visibleStartQuarterNotes", "pixelsPerQuarter",
+                             "headerHeight", "snapQuarterNotes")
+            x = (target_qn - float(view["visibleStartQuarterNotes"])) * float(view["pixelsPerQuarter"])
+            y = float(view["headerHeight"]) / 2
+            box = timeline.get("bounds", {})
+            require(target_qn > 0 and 0 <= x < float(box.get("width", 0)) and
+                    0 <= y < float(box.get("height", 0)) and
+                    abs(target_qn / float(view["snapQuarterNotes"]) -
+                        round(target_qn / float(view["snapQuarterNotes"]))) < 1e-9,
+                    f"非零音频导入位置不在可见吸附网格：target={target_qn}, view={view!r}, bounds={box!r}")
+            self.click("timeline.arrange", x=x, y=y)
+            positioned = self.wait_for("real QHD timeline header click seeks nonzero playhead", lambda: (
+                value if abs(float((value := self.transport()).get("playheadQuarterNotes", -1)) -
+                             target_qn) < 1e-9 and value.get("playing") is False else None))
+            result = {
+                "target_qn": target_qn, "transport": positioned, "timeline_transform": view,
+                "timeline_bounds": box, "click_local": {"x": x, "y": y},
+            }
+            self.record("gui_seek_nonzero_position_for_audio_import", result)
+            return result
+
+        def set_bpm(target: float, label: str) -> dict[str, Any]:
+            before_summary, before_project, _ = self.snapshot("audio-timebase-" + label + "-bpm-before")
+            before_bpm = bpm_at(before_project)
+            if abs(before_bpm - target) < 1e-9:
+                return {"target_bpm": target, "before_bpm": before_bpm,
+                        "after_bpm": before_bpm, "changed": False,
+                        "revision": before_summary.get("revision")}
+            require(20 <= target <= 400, f"test BPM outside supported range: {target}")
+            control = self.wait_for("visible transport BPM Entry for real tempo change", lambda: (
+                item if (item := self.dbg("bounds", objectName="transport.bpm")).get("visible") is True
+                and item.get("enabled") is True else None))
+            self.dbg("doubleClick", objectName="transport.bpm")
+            self.wait_for("real double-click opens transport BPM TextInput", lambda: (
+                state if (state := self.read("transport.bpm", "editing")).get("editing") is True else None))
+            self.dbg("key", objectName="transport.bpm.input", key="A", modifiers=["ctrl"])
+            self.dbg("key", objectName="transport.bpm.input", text=f"{target:g}")
+            self.dbg("key", objectName="transport.bpm.input", key="Enter")
+
+            def committed() -> dict[str, Any] | None:
+                current_summary = self.sdk_summary(self.client, branch="main")
+                current_project = self.read_project()
+                if abs(bpm_at(current_project) - target) < 1e-9 and \
+                        current_summary.get("revision") != before_summary.get("revision"):
+                    return {"summary": current_summary, "project": current_project}
+                return None
+
+            after = self.wait_for(f"{label}: public BPM Entry commits tempo.set through real UI",
+                                  committed, timeout=25)
+            after_summary, after_project, after_meta = self.snapshot(
+                "audio-timebase-" + label + "-bpm-after")
+            display = self.read("transport.bpm", "value", "display", "editing")
+            require(abs(float(display.get("value", "nan")) - target) < 1e-9 and
+                    abs(float(display.get("display", "nan")) - target) < 1e-9,
+                    f"{label}: displayed BPM did not follow the committed tempo: {display!r}")
+            result = {
+                "target_bpm": target, "before_bpm": before_bpm,
+                "after_bpm": bpm_at(after_project), "changed": True,
+                "entry": control, "display": display,
+                "revision_before": before_summary.get("revision"),
+                "revision_after": after_summary.get("revision"),
+                "project": after_project, "snapshot": after_meta["snapshot"],
+            }
+            self.record("gui_tempo_change_for_audio_timebase_" + label, result)
+            return result
+
+        def require_source_range(clip: dict[str, Any], expected: tuple[int, int],
+                                 label: str) -> None:
+            actual = (int(clip.get("source_start_frame", -1)),
+                      int(clip.get("source_end_frame", -1)))
+            require(actual == expected,
+                    f"{label}: timebase/BPM action changed the native source cut: "
+                    f"expected={expected!r}, actual={actual!r}, clip={clip!r}")
+
+        def require_same_frame_interval(before: dict[str, Any], after: dict[str, Any],
+                                        label: str) -> None:
+            require(abs(int(before["start_frame"]) - int(after["start_frame"])) <= 1 and
+                    abs(int(before["end_frame"]) - int(after["end_frame"])) <= 1,
+                    f"{label}: mode switch failed to preserve current project-frame interval "
+                    f"within one frame: before={before!r}, after={after!r}")
+
+        def switch_mode(target: str, label: str) -> dict[str, Any]:
+            before_summary, before_project, before_meta = self.snapshot(
+                "audio-timebase-" + label + "-before")
+            before_clip = clip_by_id(before_project, clip_id)
+            require(before_clip is not None, f"{label}: selected clip disappeared before toggle")
+            require(before_clip.get("timebase") != target,
+                    f"{label}: requested mode {target} is already active; no toggle would occur")
+            before_interval = clip_interval(before_project, before_clip)
+            source_range = (int(before_clip.get("source_start_frame", -1)),
+                            int(before_clip.get("source_end_frame", -1)))
+            name = "audio.timebase." + target
+            button = self.wait_for(f"{label}: public {target} timebase Pad visible/enabled", lambda: (
+                item if (item := self.dbg("bounds", objectName=name)).get("visible") is True
+                and item.get("enabled") is True else None))
+            require(float(button.get("width", 0)) > 0 and float(button.get("height", 0)) > 0,
+                    f"{label}: timebase Pad has zero bounds: {button!r}")
+            self.click(name)
+
+            def committed() -> dict[str, Any] | None:
+                summary = self.sdk_summary(self.client, branch="main")
+                project = self.read_project()
+                clip = clip_by_id(project, clip_id)
+                if clip and clip.get("timebase") == target and \
+                        summary.get("revision") != before_summary.get("revision"):
+                    return {"summary": summary, "project": project, "clip": clip}
+                return None
+
+            committed_state = self.wait_for(
+                f"{label}: real timebase Pad dispatches a new clip.update revision",
+                committed, timeout=25)
+            after_summary, after_project, after_meta = self.snapshot(
+                "audio-timebase-" + label + "-after")
+            after_clip = clip_by_id(after_project, clip_id)
+            require(after_clip is not None, f"{label}: clip missing after timebase toggle")
+            after_interval = clip_interval(after_project, after_clip)
+            require_same_frame_interval(before_interval, after_interval, label)
+            require_source_range(after_clip, source_range, label)
+            ui = assert_editor_state(target, after_project, after_clip,
+                                     *source_range, label=label)
+            result = {
+                "target": target, "button_bounds": button.get("bounds"),
+                "revision_before": before_summary.get("revision"),
+                "revision_after": after_summary.get("revision"),
+                "revision_locked_before": before_meta.get("revision"),
+                "revision_after_snapshot": after_meta.get("revision"),
+                "before_clip": before_clip, "after_clip": after_clip,
+                "before_interval": before_interval, "after_interval": after_interval,
+                "source_range": source_range, "displayed_selection": ui,
+                "transaction": "one real Pad click; one committed clip.update revision",
+            }
+            self.record("gui_audio_timebase_switch_" + label, result)
+            self.capture("audio-timebase-" + label)
+            return {
+                "before_summary": before_summary, "before_project": before_project,
+                "before_clip": before_clip, "before_interval": before_interval,
+                "after_summary": after_summary, "after_project": after_project,
+                "after_clip": after_clip, "after_interval": after_interval,
+                "source_range": source_range, "ui": ui,
+            }
+
+        initial_summary, initial_project, _ = self.snapshot("audio-timebase-new-project")
+        require(int(initial_project.get("sample_rate", 0)) == 48_000,
+                f"audio-timebase regression requires a 48k project: {initial_project.get('sample_rate')!r}")
+        if abs(bpm_at(initial_project) - 120.0) > 1e-9:
+            set_bpm(120.0, "fixture-setup-120")
+        initial_project = self.read_project()
+        require(abs(bpm_at(initial_project) - 120.0) < 1e-9,
+                f"audio-timebase fixture requires the 120 BPM baseline: {initial_project.get('tempo_map')!r}")
+        playhead = seek_playhead(4.0)
+        imported = self.import_fixture("audio", label="timebase-audio")
+        project, clip, track, asset = (imported["project"], imported["clip"],
+                                       imported["track"], imported["asset"])
+        require(fixture["sha256"] == str(asset.get("content_hash", "")).lower() and
+                int(asset.get("sample_rate", 0)) == 44_100 and
+                int(asset.get("frames", 0)) == self.fixture_frames and
+                int(project.get("sample_rate", 0)) == 48_000 and track.get("kind") == "audio",
+                f"audio-timebase fixture is not the expected ordinary 44.1k→48k clip: "
+                f"fixture={fixture!r}, asset={asset!r}, track={track!r}, "
+                f"sample_rate={project.get('sample_rate')!r}")
+        clip_id = str(clip.get("id", ""))
+        initial_interval = clip_interval(project, clip)
+        require(clip.get("timebase") == "absolute" and
+                int(clip.get("source_start_frame", -1)) == 0 and
+                int(clip.get("source_end_frame", -1)) == self.fixture_frames and
+                initial_interval["start_frame"] > 0 and
+                abs(initial_interval["start_frame"] - frame_at_qn(project, 4.0)) <= 1,
+                f"ordinary UI import did not create an absolute audio clip at nonzero QN 4: "
+                f"clip={clip!r}, interval={initial_interval!r}, playhead={playhead!r}")
+        self.record("audio_timebase_nonzero_absolute_import", {
+            "fixture": fixture, "project_rate": project.get("sample_rate"),
+            "source_rate": asset.get("sample_rate"), "asset_frames": asset.get("frames"),
+            "track_id": track.get("id"), "track_kind": track.get("kind"),
+            "clip_id": clip_id, "playhead": playhead,
+            "clip": clip, "interval": initial_interval,
+            "revision": imported.get("revision"),
+        })
+        open_audio_clip_ui(project, clip, "initial")
+        assert_editor_state("absolute", project, clip, 0, self.fixture_frames,
+                            "initial imported selection")
+
+        trim = self.trim_audio_waveform(imported, undo_after=False, editor_open=True)
+        require(trim is not None, "audio-timebase source trim fixture did not return its committed state")
+        trimmed_project = trim["project_after_trim"]
+        trimmed_clip = trim["clip_after_trim"]
+        source_start = int(trimmed_clip.get("source_start_frame", 0))
+        source_end = int(trimmed_clip.get("source_end_frame", 0))
+        require(0 < source_start < source_end == self.fixture_frames,
+                f"real waveform trim must retain a nonzero source cut and original end: {trimmed_clip!r}")
+        source_range = (source_start, source_end)
+        trimmed_interval = clip_interval(trimmed_project, trimmed_clip)
+        expected_trim_duration = math.floor(
+            (source_end - source_start) * 48_000 / 44_100 + 0.5)
+        require(abs(trimmed_interval["duration_frames"] - expected_trim_duration) <= 1,
+                f"absolute trim duration is not the source interval at native playback rate: "
+                f"clip={trimmed_clip!r}, interval={trimmed_interval!r}, "
+                f"expected_frames={expected_trim_duration}")
+        trimmed_ui = assert_editor_state("absolute", trimmed_project, trimmed_clip,
+                                         source_start, source_end, "committed waveform trim")
+        self.record("audio_timebase_trimmed_source_selection", {
+            "clip_id": clip_id, "source_range": source_range,
+            "source_rate": 44_100, "project_rate": 48_000,
+            "native_duration_seconds": (source_end - source_start) / 44_100,
+            "absolute_duration_frames": trimmed_interval["duration_frames"],
+            "displayed_selection": trimmed_ui,
+            "trim_revision": trim["revision_after_trim"],
+            "trim_drag": trim["drag"], "waveform_preview": trim["preview"],
+        })
+        self.capture("audio-timebase-01-absolute-trimmed")
+
+        undo_before_summary, undo_before_project, _ = self.snapshot(
+            "audio-timebase-single-undo-before")
+        undo_before_clip = clip_by_id(undo_before_project, clip_id)
+        require(undo_before_clip is not None and undo_before_clip.get("timebase") == "absolute",
+                f"single-Undo probe must begin with the trimmed absolute clip: {undo_before_clip!r}")
+        undo_before_digest = project_content_digest(undo_before_project)
+        undo_probe = switch_mode("musical", "single-toggle-undo-probe")
+        self.click("edit.undo")
+
+        def undo_restored() -> dict[str, Any] | None:
+            summary = self.sdk_summary(self.client, branch="main")
+            current = self.read_project()
+            current_clip = clip_by_id(current, clip_id)
+            if current_clip and current_clip.get("timebase") == "absolute" and \
+                    summary.get("revision") != undo_probe["after_summary"].get("revision") and \
+                    project_content_digest(current) == undo_before_digest:
+                return {"summary": summary, "project": current, "clip": current_clip}
+            return None
+
+        self.wait_for("one GUI Undo restores exactly the pre-toggle audio clip content",
+                      undo_restored, timeout=25)
+        undo_summary, undo_project, undo_meta = self.snapshot("audio-timebase-single-undo-after")
+        undo_clip = clip_by_id(undo_project, clip_id)
+        require(undo_clip is not None and undo_project.get("parent_revision_id") ==
+                undo_probe["after_project"].get("revision_id") and
+                undo_summary.get("revision") != undo_probe["after_summary"].get("revision") and
+                project_content_digest(undo_project) == undo_before_digest,
+                f"one Undo was not one append-only transaction restoring the pre-toggle content: "
+                f"before={undo_before_summary!r}, toggled={undo_probe['after_project'].get('revision_id')!r}, "
+                f"undo={undo_project.get('revision_id')!r}/{undo_project.get('parent_revision_id')!r}")
+        require_source_range(undo_clip, source_range, "single toggle Undo")
+        undo_ui = assert_editor_state("absolute", undo_project, undo_clip,
+                                      *source_range, label="single toggle Undo")
+        self.record("gui_audio_timebase_single_toggle_undo", {
+            "revision_before_toggle": undo_before_summary.get("revision"),
+            "revision_after_toggle": undo_probe["after_summary"].get("revision"),
+            "revision_after_one_undo": undo_summary.get("revision"),
+            "undo_parent_revision": undo_project.get("parent_revision_id"),
+            "content_digest_before": undo_before_digest,
+            "content_digest_after_undo": project_content_digest(undo_project),
+            "one_undo_restored_exact_content": True,
+            "source_range": source_range, "displayed_selection": undo_ui,
+            "snapshot": undo_meta["snapshot"],
+        })
+        self.capture("audio-timebase-02-single-undo-restored")
+
+        to_musical = switch_mode("musical", "absolute-to-musical")
+        musical_project = to_musical["after_project"]
+        musical_clip = to_musical["after_clip"]
+        musical_start = qn(musical_clip.get("start"))
+        musical_end = musical_start + qn(musical_clip.get("length"))
+        musical_interval_at_120 = clip_interval(musical_project, musical_clip)
+        require(abs(musical_start - 4.0) <= 1e-9 and
+                abs(musical_interval_at_120["start_frame"] -
+                    trimmed_interval["start_frame"]) <= 1 and
+                abs(musical_interval_at_120["end_frame"] -
+                    trimmed_interval["end_frame"]) <= 1,
+                f"absolute→musical conversion failed to preserve the current QN/frame interval: "
+                f"clip={musical_clip!r}, interval={musical_interval_at_120!r}")
+        bpm_90 = set_bpm(90.0, "musical-lock")
+        musical_90_project, musical_90_clip = bpm_90["project"], clip_by_id(
+            bpm_90["project"], clip_id)
+        require(musical_90_clip is not None and musical_90_clip.get("timebase") == "musical",
+                f"BPM change changed the musical clip's mode: {musical_90_clip!r}")
+        musical_interval_at_90 = clip_interval(musical_90_project, musical_90_clip)
+        require(abs(qn(musical_90_clip.get("start")) - musical_start) <= 1e-9 and
+                abs(qn(musical_90_clip.get("length")) - (musical_end - musical_start)) <= 1e-9 and
+                abs(musical_interval_at_90["start_frame"] -
+                    musical_interval_at_120["start_frame"]) > 1 and
+                abs(musical_interval_at_90["end_frame"] -
+                    musical_interval_at_120["end_frame"]) > 1,
+                f"musical mode must preserve beat endpoints but move project frames with BPM: "
+                f"120={musical_interval_at_120!r}, 90={musical_interval_at_90!r}, "
+                f"clip={musical_90_clip!r}")
+        require_source_range(musical_90_clip, source_range, "musical BPM change")
+        musical_90_ui = assert_editor_state("musical", musical_90_project, musical_90_clip,
+                                            *source_range, label="musical mode at 90 BPM")
+        self.record("audio_timebase_musical_beats_locked_across_bpm", {
+            "bpm_change": bpm_90, "beat_start_qn": musical_start,
+            "beat_end_qn": musical_end,
+            "interval_at_120": musical_interval_at_120,
+            "interval_at_90": musical_interval_at_90,
+            "source_range_preserved": source_range,
+            "displayed_selection": musical_90_ui,
+        })
+        self.capture("audio-timebase-03-musical-90-bpm")
+
+        to_absolute = switch_mode("absolute", "musical-to-absolute-at-90")
+        absolute_90_project = to_absolute["after_project"]
+        absolute_90_clip = to_absolute["after_clip"]
+        absolute_90_interval = clip_interval(absolute_90_project, absolute_90_clip)
+        require(abs(int(absolute_90_clip.get("absolute_frame_anchor", -1)) -
+                    musical_interval_at_90["start_frame"]) <= 1 and
+                abs(int(absolute_90_clip.get("absolute_frame_anchor", -1)) +
+                    int(absolute_90_clip.get("absolute_duration_frames", 0)) -
+                    musical_interval_at_90["end_frame"]) <= 1,
+                f"musical→absolute conversion did not lock its current frame endpoints: "
+                f"clip={absolute_90_clip!r}, interval={absolute_90_interval!r}")
+        locked_anchor = int(absolute_90_clip["absolute_frame_anchor"])
+        locked_duration = int(absolute_90_clip["absolute_duration_frames"])
+        bpm_120 = set_bpm(120.0, "absolute-lock")
+        absolute_120_project = bpm_120["project"]
+        absolute_120_clip = clip_by_id(absolute_120_project, clip_id)
+        require(absolute_120_clip is not None and
+                absolute_120_clip.get("timebase") == "absolute" and
+                int(absolute_120_clip.get("absolute_frame_anchor", -1)) == locked_anchor and
+                int(absolute_120_clip.get("absolute_duration_frames", -1)) == locked_duration,
+                f"absolute mode must retain exact project frame anchor/duration after BPM change: "
+                f"before={absolute_90_clip!r}, after={absolute_120_clip!r}")
+        absolute_120_interval = clip_interval(absolute_120_project, absolute_120_clip)
+        require_same_frame_interval(absolute_90_interval, absolute_120_interval,
+                                    "absolute mode BPM 90→120")
+        require(abs(absolute_120_interval["start_qn"] -
+                    absolute_90_interval["start_qn"]) > 1e-6,
+                f"absolute frames remained locked but the displayed beat position did not move: "
+                f"before={absolute_90_interval!r}, after={absolute_120_interval!r}")
+        require_source_range(absolute_120_clip, source_range, "absolute BPM change")
+        absolute_120_ui = assert_editor_state("absolute", absolute_120_project,
+                                              absolute_120_clip, *source_range,
+                                              label="absolute mode at 120 BPM")
+        self.record("audio_timebase_project_frames_locked_across_bpm", {
+            "bpm_change": bpm_120, "locked_anchor_frame": locked_anchor,
+            "locked_duration_frames": locked_duration,
+            "interval_at_90": absolute_90_interval,
+            "interval_at_120": absolute_120_interval,
+            "source_range_preserved": source_range,
+            "displayed_selection": absolute_120_ui,
+        })
+        self.capture("audio-timebase-04-absolute-120-bpm")
+
+        def session_identity() -> tuple[str, str]:
+            client = self.client
+            require(client is not None and client.client_id and client.session_id,
+                    "project Save As/Open began without an authenticated old SDK session")
+            return client.client_id, client.session_id
+
+        def ui_project_ready(expected_revision: str | None = None, *,
+                             require_engine_active: bool = True) -> dict[str, Any] | None:
+            stats = self.dbg("stats")
+            project_stats = stats.get("controller", {}).get("project", {})
+            engine_stats = stats.get("engine", {})
+            revision = str(project_stats.get("revisionId", ""))
+            if project_stats.get("loading") is not False or not revision:
+                return None
+            if require_engine_active and engine_stats.get("active_revision") != revision:
+                return None
+            if expected_revision is not None and revision != expected_revision:
+                return None
+            return {
+                "project": project_stats,
+                "engine_active_revision": engine_stats.get("active_revision"),
+            }
+
+
+        target = self.saved_project_path
+        require(not target.exists() or
+                (target.is_dir() and not any(target.iterdir())),
+                f"Save As target exists and is not an empty private directory: {target}")
+        before_save_summary, before_save_project, before_save_meta = self.snapshot(
+            "audio-timebase-before-save-as")
+        save_old_client_id, save_old_session_id = session_identity()
+        require(before_save_summary.get("id") == initial_summary.get("id") and
+                before_save_summary.get("revision") == absolute_120_project.get("revision_id"),
+                f"Save As fixture head changed before the UI path action: "
+                f"before={before_save_summary!r}, project={absolute_120_project.get('revision_id')!r}")
+        self.trigger_project_action("saveAs")
+        self.wait_for("audio-timebase Save As path field visible", lambda: (
+            item if (item := self.dbg("bounds", objectName="source.path")).get("visible") is True
+            else None))
+        self.dbg("key", objectName="source.path", key="A", modifiers=["ctrl"])
+        self.dbg("key", objectName="source.path", text=str(target))
+        typed_save = self.read("source.path", "text")
+        require(typed_save.get("text") == str(target),
+                f"audio-timebase Save As used the wrong real path: {typed_save!r}")
+        self.click("source.submit")
+        self.capture("audio-timebase-save-as-submitted")
+        latest_save_state: dict[str, Any] = {}
+
+        def save_as_ready() -> dict[str, Any] | None:
+            stats = self.dbg("stats")
+            project_stats = stats.get("controller", {}).get("project", {})
+            engine_stats = stats.get("engine", {})
+            latest_save_state.clear()
+            latest_save_state.update({
+                "target_is_dir": target.is_dir(),
+                "manifest_exists": (target / "project.json").is_file(),
+                "asset_exists": (target / "assets" / fixture["sha256"]).is_file(),
+                "project": project_stats,
+                "engine_active_revision": engine_stats.get("active_revision"),
+            })
+            if not latest_save_state["target_is_dir"] or \
+                    not latest_save_state["manifest_exists"] or \
+                    not latest_save_state["asset_exists"]:
+                return None
+            return ui_project_ready(require_engine_active=False)
+
+        try:
+            save_ui_state = self.wait_for(
+                "real Save As wrote the exact target and DebugBridge reports a loaded project",
+                save_as_ready, timeout=45)
+        except Exception as error:
+            self.record("audio_timebase_save_as_wait_diagnostics", {
+                "error": str(error), "typed_path": typed_save.get("text"),
+                "target": str(target), "last_state": latest_save_state,
+            })
+            self.capture("audio-timebase-save-as-wait-failure")
+            raise
+        saved_ui_path = self.current_project_path_via_open_dialog()
+        require(saved_ui_path == target.resolve(),
+                f"Save As did not set the exact current GUI project path: {saved_ui_path!s} != {target.resolve()!s}")
+        saved_manifest = json.loads((target / "project.json").read_text(encoding="utf-8"))
+        saved_manifest_id = str(saved_manifest.get("projectId", ""))
+        require(saved_manifest_id, f"Save As manifest omitted projectId: {saved_manifest!r}")
+
+        self.record("gui_audio_timebase_save_as_path_committed", {
+            "typed_path": typed_save.get("text"), "current_ui_path": str(saved_ui_path),
+            "target_directory": str(target), "manifest_project_id": saved_manifest_id,
+            "project": save_ui_state["project"],
+            "engine_active_revision": save_ui_state["engine_active_revision"],
+            "project_manifest": str(target / "project.json"),
+            "copied_asset": str(target / "assets" / fixture["sha256"]),
+        })
+        self.capture("audio-timebase-05-save-as-path-committed")
+        self.reconnect_gateway_after_project_replacement(
+            action="save-as", previous_project_id=str(before_save_summary.get("id", "")),
+            previous_revision=str(before_save_summary.get("revision", "")),
+            old_client_id=save_old_client_id, old_session_id=save_old_session_id,
+            expected_project_id=saved_manifest_id,
+            expected_revision=str(save_ui_state["project"].get("revisionId", "")),
+            require_project_id_change=False, project_stats=save_ui_state["project"])
+
+        saved_summary, saved_project, saved_meta = self.snapshot("audio-timebase-save-as")
+        saved_clip = clip_by_id(saved_project, clip_id)
+        require(saved_clip is not None and saved_clip.get("timebase") == "absolute" and
+                int(saved_project.get("sample_rate", 0)) == 48_000 and
+                fixture["sha256"] in {
+                    str(item.get("content_hash", "")).lower()
+                    for item in saved_project.get("assets", [])},
+                f"audio-timebase Save As did not preserve the target project/clip/asset: "
+                f"project={saved_project!r}, clip={saved_clip!r}")
+        require_source_range(saved_clip, source_range, "Save As clone")
+        self.capture("audio-timebase-06-save-as-snapshot")
+
+        # Open the saved clone from a different, clean GUI project so that the
+        # subsequent Open is a real replacement, even when its head is identical.
+        spacer_project = self.confirm_new_project(
+            str(saved_project.get("id", "")), evidence_prefix="audio-timebase-spacer")
+        spacer_summary = self.sdk_summary(self.client, branch="main")
+        require(spacer_project.get("id") != saved_project.get("id") and
+                spacer_summary.get("id") == spacer_project.get("id"),
+                f"Open spacer is not a distinct fresh project: "
+                f"spacer={spacer_project.get('id')!r}, saved={saved_project.get('id')!r}")
+        open_old_client_id, open_old_session_id = session_identity()
+        self.record("audio_timebase_clean_spacer_before_open", {
+            "spacer_project_id": spacer_project.get("id"),
+            "spacer_revision": spacer_summary.get("revision"),
+            "saved_project_id": saved_project.get("id"),
+            "saved_revision": saved_summary.get("revision"),
+            "saved_path": str(target),
+        })
+        self.trigger_project_action("open")
+        self.wait_for("audio-timebase Open Project path field visible", lambda: (
+            item if (item := self.dbg("bounds", objectName="source.path")).get("visible") is True
+            else None))
+        self.dbg("key", objectName="source.path", key="A", modifiers=["ctrl"])
+        self.dbg("key", objectName="source.path", text=str(target))
+        typed_open = self.read("source.path", "text")
+        require(typed_open.get("text") == str(target),
+                f"audio-timebase Open used a path other than the exact Save As target: {typed_open!r}")
+        self.click("source.submit")
+        open_ui_state = self.wait_for(
+            "real Open loaded the exact Save As head in the fresh spacer context",
+            lambda: ui_project_ready(str(saved_summary.get("revision", "")),
+                                     require_engine_active=False), timeout=45)
+        opened_ui_path = self.current_project_path_via_open_dialog()
+        require(opened_ui_path == target.resolve(),
+                f"Open did not load the exact Save As GUI path: {opened_ui_path!s} != {target.resolve()!s}")
+        reopened_manifest = json.loads((target / "project.json").read_text(encoding="utf-8"))
+        require(str(reopened_manifest.get("projectId", "")) == str(saved_project.get("id", "")),
+                f"Open target manifest identity differs from saved project: "
+                f"manifest={reopened_manifest!r}, summary={saved_project.get('id')!r}")
+
+        self.record("gui_audio_timebase_open_exact_path", {
+            "typed_path": typed_open.get("text"), "current_ui_path": str(opened_ui_path),
+            "target_directory": str(target),
+            "manifest_project_id": reopened_manifest.get("projectId"),
+            "project": open_ui_state["project"],
+            "engine_active_revision": open_ui_state["engine_active_revision"],
+            "saved_revision": saved_summary.get("revision"),
+            "spacer_project_id": spacer_project.get("id"),
+        })
+
+        self.reconnect_gateway_after_project_replacement(
+            action="open-clone", previous_project_id=str(spacer_project.get("id", "")),
+            previous_revision=str(spacer_summary.get("revision", "")),
+            old_client_id=open_old_client_id, old_session_id=open_old_session_id,
+            expected_project_id=str(saved_project.get("id", "")),
+            expected_revision=str(saved_summary.get("revision", "")),
+            require_project_id_change=True, project_stats=open_ui_state["project"])
+
+        reopened_summary, reopened_project, reopened_meta = self.snapshot(
+            "audio-timebase-reopened")
+        reopened_clip = clip_by_id(reopened_project, clip_id)
+        require(reopened_clip is not None and
+                reopened_clip.get("timebase") == "absolute" and
+                int(reopened_clip.get("absolute_frame_anchor", -1)) == locked_anchor and
+                int(reopened_clip.get("absolute_duration_frames", -1)) == locked_duration and
+                int(reopened_clip.get("source_start_frame", -1)) == source_start and
+                int(reopened_clip.get("source_end_frame", -1)) == source_end and
+                int(reopened_project.get("sample_rate", 0)) == 48_000 and
+                abs(bpm_at(reopened_project) - 120.0) < 1e-9,
+                f"Save As/reopen lost exact timebase/source/tempo fields: "
+                f"clip={reopened_clip!r}, project_rate={reopened_project.get('sample_rate')!r}, "
+                f"tempo={reopened_project.get('tempo_map')!r}")
+        reopened_asset = next(item for item in reopened_project.get("assets", [])
+                              if str(item.get("content_hash", "")).lower() == fixture["sha256"])
+        require(int(reopened_asset.get("sample_rate", 0)) == 44_100 and
+                int(reopened_asset.get("frames", 0)) == self.fixture_frames and
+                project_content_digest(saved_project) == project_content_digest(reopened_project),
+                f"Save As/reopen changed source metadata or project content: "
+                f"asset={reopened_asset!r}, saved={project_content_digest(saved_project)}, "
+                f"reopened={project_content_digest(reopened_project)}")
+        open_audio_clip_ui(reopened_project, reopened_clip, "reopened")
+        reopened_ui = assert_editor_state("absolute", reopened_project, reopened_clip,
+                                          source_start, source_end,
+                                          "exact saved project reopened")
+        final_transport = self.transport()
+        require(final_transport.get("playing") is False,
+                f"audio-timebase regression must not start transport: {final_transport!r}")
+        self.record("gui_audio_timebase_save_as_reopen_exact_positions", {
+            "target_directory": str(target), "target_exists": target.is_dir(),
+            "files": sorted(path.name for path in target.iterdir()),
+            "save_as_path_typed_in_ui": typed_save.get("text"),
+            "open_path_typed_in_ui": typed_open.get("text"),
+            "project_id": reopened_project.get("id"),
+            "clip_id": clip_id, "asset_hash": fixture["sha256"],
+            "sample_rate_project": reopened_project.get("sample_rate"),
+            "sample_rate_source": reopened_asset.get("sample_rate"),
+            "timebase": reopened_clip.get("timebase"),
+            "source_range": [source_start, source_end],
+            "absolute_anchor_frame": locked_anchor,
+            "absolute_duration_frames": locked_duration,
+            "interval": clip_interval(reopened_project, reopened_clip),
+            "displayed_selection": reopened_ui,
+            "revision_before_save_as": before_save_meta.get("revision"),
+            "revision_after_save_as": saved_meta.get("revision"),
+            "revision_after_reopen": reopened_meta.get("revision"),
+            "bpm_120_revision": bpm_120.get("after_bpm"),
+            "transport": final_transport,
+        })
+        self.capture("audio-timebase-07-reopened-selection")
     def start_midi_sender(self) -> None:
         require(self.midi_sender.is_file() and os.access(self.midi_sender, os.X_OK),
                 f"私有 PipeWire MIDI sender 尚未构建/不可执行：{self.midi_sender}; 请只构建目标 tests/pipewire/midi_sender.cpp 对应的 divisi-midi-sender")
@@ -1479,10 +2541,25 @@ class ProductionHarness(Harness):
                 f"PerformancePanel 未暴露可检查的 MIDI Take 状态：{values!r}")
         return states
 
-    def save_as_copy_via_gui(self, target: Path) -> dict[str, Any]:
+    def save_as_copy_via_gui(self, target: Path, *, previous_path: Path | None = None) -> dict[str, Any]:
         if target.exists():
             require(target.is_dir() and not any(target.iterdir()),
                     f"拒绝覆盖已有 Save As 目标：{target}")
+        require(target.resolve().is_relative_to(self.private.resolve()),
+                f"refusing to Save As outside this run's private tree: {target}")
+        previous_ui_path = (previous_path.expanduser().resolve(strict=True) if previous_path is not None
+                            else self.current_project_path_via_open_dialog())
+        require(previous_ui_path.is_relative_to(self.private.resolve()) and
+                (previous_ui_path / "project.json").is_file() and
+                previous_ui_path != target.resolve(),
+                f"Save As requires a distinct existing private source path: "
+                f"source={previous_ui_path}, target={target.resolve()}")
+        status_before_save = str(self.read("status.message", "text").get("text", ""))
+        before_summary = self.sdk_summary(self.client, branch="main")
+        before_revision = str(before_summary.get("revision", ""))
+        old_client_id, old_session_id = self.client.client_id, self.client.session_id
+        require(old_client_id and old_session_id,
+                "Save As began without an authenticated pre-action SDK session")
         self.trigger_project_action("saveAs")
         self.wait_for("take-target Save As real path field visible", lambda: (
             item if (item := self.dbg("bounds", objectName="source.path")).get("visible") is True
@@ -1492,10 +2569,103 @@ class ProductionHarness(Harness):
         typed = self.read("source.path", "text")
         require(typed.get("text") == str(target), f"Take target Save As path input differs: {typed!r}")
         self.click("source.submit")
-        require(self.client is not None, "Python SDK 未连接")
-        summary = self.wait_for("GUI Save As completed and switched to its cloned project", lambda: (
-            value if target.is_dir() and any(target.iterdir()) and
-            (value := self.sdk_summary(self.client, branch="main")).get("id") else None), timeout=45)
+
+        def saved_files_ready() -> bool:
+            return (target.is_dir() and (target / "project.json").is_file() and
+                    any((target / "objects").glob("*.json")))
+
+        self.wait_for("GUI Save As writes a complete private project bundle",
+                      saved_files_ready, timeout=45)
+        path_observations: list[dict[str, Any]] = []
+
+        def read_save_as_root() -> tuple[Path, str]:
+            ui_path = self.current_project_path_via_open_dialog()
+            status = str(self.read("status.message", "text").get("text", ""))
+            stats = self.dbg("stats")
+            path_observations.append({
+                "path": str(ui_path), "status_message": status, "frame": stats.get("frame"),
+            })
+            return ui_path, status
+
+        def fail_save_as_root_presentation(reason: str, path: Path, status: str) -> None:
+            stats = self.dbg("stats")
+            self.record("gui_save_as_root_presentation_failure", {
+                "reason": reason, "typed_target": typed.get("text"),
+                "target_path": str(target.resolve()), "previous_path": str(previous_ui_path),
+                "last_actual_path": str(path), "last_status_message": status,
+                "status_before_save_as": status_before_save,
+                "path_observations": path_observations,
+                "target_bundle_complete": saved_files_ready(),
+                "controller_project": stats.get("controller", {}).get("project", {}),
+                "engine_active_branch": stats.get("engine", {}).get("active_branch"),
+                "engine_active_revision": stats.get("engine", {}).get("active_revision"),
+            })
+            raise AssertionError(
+                f"GUI Save As root presentation did not reach its exact target: {reason}; "
+                f"typed={typed.get('text')!r}, previous={str(previous_ui_path)!r}, "
+                f"last_path={str(path)!r}, status={status!r}")
+
+        actual_ui_path, status_message = read_save_as_root()
+        if actual_ui_path != target.resolve():
+            if actual_ui_path != previous_ui_path:
+                fail_save_as_root_presentation(
+                    "Open dialog showed an unexpected project root", actual_ui_path, status_message)
+            error_markers = ("另存为失败", "另存为已取消", "试听仍在淡出", "工程操作失败")
+            if any(error in status_message for error in error_markers):
+                fail_save_as_root_presentation(
+                    "Studio reported a Save As error while the source root remained current",
+                    actual_ui_path, status_message)
+            last_path, last_status = actual_ui_path, status_message
+
+            def target_root_presented() -> dict[str, Any] | None:
+                nonlocal last_path, last_status
+                last_path, last_status = read_save_as_root()
+                if any(error in last_status for error in error_markers):
+                    fail_save_as_root_presentation(
+                        "Studio reported a Save As error before presenting the target root",
+                        last_path, last_status)
+                if last_path == target.resolve():
+                    return {"path": last_path, "status": last_status}
+                if last_path != previous_ui_path:
+                    fail_save_as_root_presentation(
+                        "Open dialog showed an unexpected project root while waiting for Save As",
+                        last_path, last_status)
+                return None
+
+            try:
+                presentation = self.wait_for(
+                    "dismissed and reopened Open dialog presents the completed Save As target path",
+                    target_root_presented, timeout=45)
+            except TimeoutError as error:
+                fail_save_as_root_presentation(
+                    f"target path was not presented within the bounded Save As window: {error}",
+                    last_path, last_status)
+            actual_ui_path = presentation["path"]
+            status_message = str(presentation["status"])
+        manifest = json.loads((target / "project.json").read_text(encoding="utf-8"))
+        expected_project_id = str(manifest.get("projectId", ""))
+        require(expected_project_id, f"Save As target project manifest omitted projectId: {manifest!r}")
+        ui_stats = self.dbg("stats")
+        project_stats = ui_stats.get("controller", {}).get("project", {})
+        summary = self.reconnect_gateway_after_project_replacement(
+            action="save-as", previous_project_id=str(before_summary.get("id", "")),
+            previous_revision=before_revision,
+            old_client_id=old_client_id, old_session_id=old_session_id,
+            expected_project_id=expected_project_id, expected_revision=None,
+            require_project_id_change=False, project_stats=project_stats,
+            previous_branch="main", expected_branch="main")
+        require(summary.get("id") == expected_project_id,
+                f"fresh Save As SDK session disagrees with the exact GUI-selected manifest identity: "
+                f"manifest={manifest!r}, summary={summary!r}")
+        self.record("gui_save_as_copy_path_and_fresh_session", {
+            "typed_path": typed.get("text"), "current_ui_path": str(actual_ui_path),
+            "previous_ui_path": str(previous_ui_path),
+            "path_observations_after_save_as": path_observations,
+            "save_as_status_message": status_message,
+            "fresh_sdk_summary_branch": "main", "fresh_sdk_summary": summary,
+            "target_project_id": expected_project_id, "saved_revision": summary.get("revision"),
+            "manifest": manifest, "old_revision": before_revision,
+        })
         return summary
 
     def current_project_path_via_open_dialog(self) -> Path:
@@ -1585,9 +2755,25 @@ class ProductionHarness(Harness):
         require(source_project.get("revision_id") == source_summary.get("revision"),
                 f"Frozen source project revision does not match the captured main head: {source_summary!r}")
         original_path = original_path.resolve()
+        copy_path = copy_path.resolve()
         require(original_path.is_dir() and (original_path / "project.json").is_file() and
                 original_path.is_relative_to(self.private.resolve()),
                 f"Refusing to reopen anything but this run's exact private original project: {original_path}")
+        require(copy_path.is_dir() and (copy_path / "project.json").is_file() and
+                copy_path.is_relative_to(self.private.resolve()) and copy_path != original_path,
+                f"Take recovery requires the distinct exact private Save As clone: {copy_path}")
+        current_ui_path = self.current_project_path_via_open_dialog()
+        require(current_ui_path == copy_path,
+                f"Before original-root reopen, GUI was not on the expected Save As clone: "
+                f"expected={copy_path}, observed={current_ui_path}")
+        old_client = self.client
+        previous_summary = self.sdk_summary(old_client, branch="main")
+        require(old_client.client_id and old_client.session_id and
+                not getattr(old_client, "grant", None),
+                "original-root reopen began without a fresh, no-grant Save As SDK session")
+        old_client_id, old_session_id = old_client.client_id, old_client.session_id
+        previous_project_id = str(previous_summary.get("id", ""))
+        previous_revision = str(previous_summary.get("revision", ""))
         self.trigger_project_action("open")
         self.wait_for("Open Project field visible to restore the exact original root", lambda: (
             item if (item := self.dbg("bounds", objectName="source.path")).get("visible") is True
@@ -1599,23 +2785,25 @@ class ProductionHarness(Harness):
                 f"Original-root Open path field differs from the captured path: {typed!r}")
         self.click("source.submit")
 
+        latest_open_state: dict[str, Any] = {}
+
         def original_head_active() -> dict[str, Any] | None:
-            summary = self.sdk_summary(self.client, branch="main")
             debug = self.dbg("stats")
             controller = debug.get("controller", {})
             host_project = controller.get("project", {})
             engine = debug.get("engine", {})
-            if (summary.get("id") == source_summary.get("id") and
-                    summary.get("revision") == source_summary.get("revision") and
-                    host_project.get("loading") is False and
+            latest_open_state.clear()
+            latest_open_state.update({"controller": controller, "engine": engine})
+            if (host_project.get("loading") is False and
                     engine.get("graph_compiling") is False and not engine.get("graph_error") and
-                    engine.get("active_revision") == source_summary.get("revision") and
-                    engine.get("active_branch") == host_project.get("branchName")):
-                return {"summary": summary, "controller": controller, "engine": engine}
+                    engine.get("active_revision") == source_summary.get("revision") ==
+                    host_project.get("revisionId") and
+                    engine.get("active_branch") == host_project.get("branchName") == "main"):
+                return {"controller": controller, "engine": engine}
             return None
 
-        reopened = self.wait_for("original path reopened at the Take's frozen main head", original_head_active,
-                                 timeout=40)
+        opened_state = self.wait_for("original path has loaded and adopted the Take's frozen main head",
+                                     original_head_active, timeout=40)
         observed_original_path = None
         for _ in range(8):
             observed_original_path = self.current_project_path_via_open_dialog()
@@ -1624,13 +2812,24 @@ class ProductionHarness(Harness):
             time.sleep(0.25)
         require(observed_original_path == original_path,
                 f"GUI reopened a different project root: wanted {original_path}, got {observed_original_path}")
-        opened_summary = reopened["summary"]
+        self.reconnect_gateway_after_project_replacement(
+            action="take-original-reopen", previous_project_id=previous_project_id,
+            previous_revision=previous_revision, old_client_id=old_client_id,
+            old_session_id=old_session_id, expected_project_id=str(source_summary.get("id", "")),
+            expected_revision=str(source_summary.get("revision", "")),
+            require_project_id_change=False,
+            project_stats=opened_state["controller"].get("project", {}))
+        opened_summary = self.sdk_summary(self.client, branch="main")
+        reopened = {"summary": opened_summary, **opened_state}
+        require(opened_summary.get("id") == source_summary.get("id") and
+                opened_summary.get("revision") == source_summary.get("revision"),
+                f"Exact original fresh session did not restore matching branch/head: "
+                f"source={source_summary!r}, opened={opened_summary!r}")
         source_branch = str(source_summary.get("branch", source_summary.get("branch_name", "main")))
         opened_branch = str(opened_summary.get("branch", opened_summary.get("branch_name", "main")))
-        require(source_branch == opened_branch == "main" and
-                opened_summary.get("id") == source_summary.get("id") and
-                opened_summary.get("revision") == source_summary.get("revision"),
-                f"Exact original reopen did not restore matching branch/head: source={source_summary!r}, opened={opened_summary!r}")
+        require(source_branch == opened_branch == "main",
+                f"Exact original reopen did not restore the main branch: "
+                f"source={source_summary!r}, opened={opened_summary!r}")
 
         before_accept = self.read_project()
         before_accept_digest = project_digest(before_accept)
@@ -2639,6 +3838,1085 @@ class ProductionHarness(Harness):
         })
         self.capture("keyboard-audition-04-no-timeline-advance")
 
+    def live_branch_state(self, branch: str, revision: str) -> dict[str, Any] | None:
+        stats = self.dbg("stats")
+        project = stats.get("controller", {}).get("project", {})
+        engine = stats.get("engine", {})
+        if (project.get("loading") is False and
+                project.get("branchName") == branch and project.get("revisionId") == revision and
+                engine.get("active_branch") == branch and engine.get("active_revision") == revision and
+                engine.get("graph_compiling") is False and not engine.get("graph_error")):
+            return {"project": project, "engine": engine}
+        return None
+
+    def cli_branch_snapshot(self, project_path: Path, branch: str, *, label: str,
+                            expected_revision: str | None = None) -> dict[str, Any]:
+        root = project_path.expanduser()
+        require(not root.is_symlink(),
+                f"refusing standalone CLI access through a symlinked project root: {root}")
+        root = root.resolve(strict=True)
+        require(root.is_dir() and (root / "project.json").is_file() and
+                root.is_relative_to(self.private.resolve()),
+                f"refusing standalone CLI snapshot outside this run's private project root: {root}")
+        cli_value = os.environ.get("DIVISI_WORKFLOW_CLI_BINARY", "")
+        cli = Path(cli_value).expanduser() if cli_value else BINARY.with_name("divisi-cli")
+        require(not cli_value or Path(cli_value).expanduser().is_absolute(),
+                "DIVISI_WORKFLOW_CLI_BINARY must be an absolute path")
+        cli = cli.resolve()
+        require(cli.is_file() and os.access(cli, os.X_OK),
+                f"standalone divisi-cli is unavailable for immutable branch evidence: {cli}")
+        env = os.environ.copy()
+        private_removals = {
+            "GIT_PAT", "GIT_CREDENTIALS", "GIT_CREDENTIALS_FILE", "CREDENTIALS",
+            "CREDENTIALS_FILE", "GITHUB_TOKEN", "GH_TOKEN", "GITLAB_TOKEN",
+            "AZURE_DEVOPS_EXT_PAT", "GIT_ASKPASS", "SSH_ASKPASS", "GIT_CONFIG_COUNT",
+            "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM",
+        }
+        for key in tuple(env):
+            if key in private_removals or key.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")):
+                env.pop(key, None)
+        env.update({
+            "HOME": str(self.private / "home"), "TMPDIR": str(self.private),
+            "XDG_CONFIG_HOME": str(self.private / "xdg" / "config"),
+            "XDG_DATA_HOME": str(self.private / "xdg" / "data"),
+            "XDG_CACHE_HOME": str(self.private / "xdg" / "cache"),
+            "XDG_STATE_HOME": str(self.private / "xdg" / "state"),
+        })
+        for key in ("DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS",
+                    "PIPEWIRE_REMOTE", "PIPEWIRE_CORE", "PIPEWIRE_CONFIG_DIR",
+                    "PIPEWIRE_CONFIG_PREFIX", "PIPEWIRE_CONFIG_NAME", "DIVISI_SOCKET",
+                    "DIVISI_PRIVATE_BUS", "DIVISI_PRIVATE_ROOT", "DIVISI_PRIVATE_PIPEWIRE",
+                    "DIVISI_PRIVATE_MIDI"):
+            env.pop(key, None)
+        command = [str(cli), "snapshot", "--project", str(root), "--branch", branch]
+        completed = subprocess.run(command, cwd=ROOT, env=env, text=True, encoding="utf-8",
+                                   capture_output=True, timeout=120, check=False)
+        require(completed.returncode == 0,
+                f"read-only divisi-cli snapshot failed for {branch!r} in {root}: "
+                f"exit={completed.returncode}, stderr={completed.stderr[-2000:]!r}")
+        try:
+            project = json.loads(completed.stdout)
+        except json.JSONDecodeError as error:
+            raise AssertionError(
+                f"read-only divisi-cli snapshot was not one JSON document: {error}") from error
+        require(isinstance(project, dict) and isinstance(project.get("revision_id"), str) and
+                project.get("revision_id"),
+                f"read-only divisi-cli snapshot omitted revision_id: {project!r}")
+        if expected_revision is not None:
+            require(project.get("revision_id") == expected_revision,
+                    f"read-only CLI branch head changed: expected={expected_revision!r}, "
+                    f"observed={project.get('revision_id')!r}")
+        safe_label = "".join(char if char.isalnum() or char in "_-" else "_"
+                             for char in label)
+        artifact = self.write_json("inspect-cli-" + safe_label + ".json", project)
+        self.record("standalone_cli_private_branch_snapshot:" + label, {
+            "project_root": str(root), "branch": branch,
+            "revision": project.get("revision_id"), "project_id": project.get("id"),
+            "artifact": artifact, "command": command,
+            "read_only": True, "credential_environment_removed": True,
+        })
+        return project
+
+    def assert_private_branch_unavailable(self, branch: str, *, label: str) -> None:
+        require(self.client is not None and not getattr(self.client, "grant", None),
+                f"{label}: fresh no-grant anonymous SDK session is unavailable")
+        from divisi.sdk import DivisiError
+
+        branch_rows = self.client.branches().get("branches", [])
+        visible = next((item for item in branch_rows if item.get("name") == branch), None)
+        require(visible is None,
+                f"{label}: fresh anonymous SDK unexpectedly lists the old private branch: {visible!r}")
+        try:
+            self.client.inspect(branch=branch, object="summary")
+        except DivisiError as error:
+            require(error.code == "PERMISSION_DENIED",
+                    f"{label}: private branch should be denied, not {error.code!r}: {error.as_dict()!r}")
+            denied = error.as_dict()
+        else:
+            raise AssertionError(f"{label}: fresh anonymous SDK read the private branch {branch!r}")
+        self.record("fresh_anonymous_session_private_branch_denied:" + label, {
+            "branch": branch, "visible_branch_entry": visible,
+            "listed_branches": [item.get("name") for item in branch_rows],
+            "denial": denied, "grant_reused": False,
+        })
+
+    def delivery_branch_context(self, branch: str, revision: str, project_path: Path,
+                                screenshot_name: str) -> dict[str, Any]:
+        self.click("dock.delivery")
+        panel = self.wait_for("DeliveryPanel visibly mounted for the active Studio branch", lambda: (
+            item if (item := self.dbg("bounds", objectName="delivery.panel")).get("visible") is True
+            and item.get("width", 0) > 0 and item.get("height", 0) > 0 else None), timeout=15)
+        active = self.wait_for("delivery context uses the live branch/head", lambda: (
+            state if (state := self.live_branch_state(branch, revision)) is not None else None), timeout=30)
+        state = self.read("delivery.panel", "visible", "sampleRate", "rangeMode", "exportName", "packScope")
+        branch_snapshot = self.cli_branch_snapshot(
+            project_path, branch, label=screenshot_name, expected_revision=revision)
+        require(state.get("visible") is True,
+                f"DeliveryPanel did not remain visible for branch context: {state!r}")
+        screenshot = self.capture(screenshot_name)
+        result = {
+            "branch": branch, "revision": revision,
+            "standalone_cli_branch_snapshot": {
+                "project_id": branch_snapshot.get("id"),
+                "revision": branch_snapshot.get("revision_id"),
+                "parameter_cutoff": next((item.get("parameters", {}).get("cutoff")
+                                          for item in branch_snapshot.get("devices", [])
+                                          if item.get("id") == "demo.chord_bus.filter"), None),
+            },
+            "panel": state, "panel_bounds": panel.get("bounds"), "studio": active["project"],
+            "active_graph": {"branch": active["engine"].get("active_branch"),
+                             "revision": active["engine"].get("active_revision")},
+            "header_visual_evidence": screenshot,
+            "header_machine_readback": False,
+            "header_note": "DeliveryPanel's branch/revision Ink has no objectName; retained real GUI screenshot, no OCR; active Studio branch/head and read-only CLI branch snapshot were checked.",
+        }
+        self.record("delivery_panel_visible_for_active_branch", result)
+        return result
+
+    def run_gui_branch_delivery_export(self, project_path: Path, branch: str, revision: str,
+                                       project_id: str, project_sample_rate: int) -> dict[str, Any]:
+        require(not project_path.is_symlink(),
+                f"refusing GUI branch export through a symlinked project path: {project_path}")
+        root = project_path.resolve(strict=True)
+        require(root.is_relative_to(self.private.resolve()) and (root / "project.json").is_file(),
+                f"refusing GUI branch export evidence outside the exact private project: {root}")
+        live_before = self.live_branch_state(branch, revision)
+        require(live_before is not None,
+                f"GUI export must begin on the exact reopened Live branch/head: {branch!r}/{revision!r}")
+        panel_bounds = self.wait_for("DeliveryPanel controls visible for a bounded branch export", lambda: (
+            item if (item := self.dbg("bounds", objectName="delivery.panel")).get("visible") is True
+            and item.get("width", 0) > 0 and item.get("height", 0) > 0 else None), timeout=15)
+        panel = self.read("delivery.panel", "sampleRate", "endFrameText", "rangeMode")
+
+        panel_rect = panel_bounds.get("bounds")
+        require(isinstance(panel_rect, dict) and
+                all(key in panel_rect for key in ("x", "y", "width", "height")),
+                f"DeliveryPanel bounds did not provide a viewport for real export controls: "
+                f"{panel_bounds!r}")
+
+        def control_in_panel(name: str) -> dict[str, Any] | None:
+            item = self.dbg("bounds", objectName=name)
+            rect = item.get("bounds")
+            if item.get("visible") is not True or not isinstance(rect, dict):
+                return None
+            try:
+                inside = (
+                    float(rect["x"]) >= float(panel_rect["x"]) and
+                    float(rect["y"]) >= float(panel_rect["y"]) and
+                    float(rect["x"]) + float(rect["width"]) <=
+                    float(panel_rect["x"]) + float(panel_rect["width"]) and
+                    float(rect["y"]) + float(rect["height"]) <=
+                    float(panel_rect["y"]) + float(panel_rect["height"]))
+            except (KeyError, TypeError, ValueError):
+                return None
+            return item if inside else None
+
+        def record_export_unavailable(control: str) -> dict[str, Any]:
+            cli_snapshot = self.cli_branch_snapshot(
+                root, branch, label="gui-export-control-unavailable-" + control,
+                expected_revision=revision)
+            screenshot = self.capture("working-branch-08-delivery-export-unavailable")
+            evidence = {
+                "status": "not_practical",
+                "reason": "named real export control is not fully visible inside the DeliveryPanel viewport; "
+                          "DebugBridge has no mouse-wheel operation, so no off-screen control was activated",
+                "control": control, "delivery_panel_bounds": panel_rect,
+                "active_graph": live_before,
+                "standalone_cli_private_branch_snapshot": {
+                    "project_id": cli_snapshot.get("id"),
+                    "revision": cli_snapshot.get("revision_id"),
+                    "parameter_cutoff": self.parameter_value(
+                        cli_snapshot, "demo.chord_bus.filter", "cutoff"),
+                },
+                "screenshot": screenshot, "fallback": "read-only local divisi-cli --branch snapshot",
+            }
+            self.record("saved_working_branch_gui_export_not_practical", evidence)
+            return evidence
+
+        if control_in_panel("delivery.range.frames") is None:
+            return record_export_unavailable("delivery.range.frames")
+        sample_rate = int(panel.get("sampleRate", 0))
+        project_end = int(str(panel.get("endFrameText", "0")))
+        require(8000 <= sample_rate <= 384000 and sample_rate == project_sample_rate and
+                project_end > 0,
+                f"DeliveryPanel has no bounded project-rate range for a small export: "
+                f"expected_rate={project_sample_rate}, panel={panel!r}")
+        end_frame = min(project_end, sample_rate * 4)
+        require(end_frame > 0, f"invalid small export end frame: {end_frame}")
+
+        output_parent = self.private / "home" / "Documents" / "workflow-branch-delivery"
+        output_parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        output_name = "working-branch-" + self.run_id
+        destination = output_parent / output_name
+        require(not destination.exists(),
+                f"refusing to overwrite existing private delivery export: {destination}")
+
+        self.click("delivery.range.frames")
+        for control in ("delivery.startFrame", "delivery.endFrame",
+                        "delivery.outputParent", "delivery.outputName"):
+            if control_in_panel(control) is None:
+                return record_export_unavailable(control)
+        self.edit_entry("delivery.startFrame", "0")
+        self.edit_entry("delivery.endFrame", str(end_frame))
+        self.edit_entry("delivery.outputParent", str(output_parent))
+        self.edit_entry("delivery.outputName", output_name)
+        configured = self.read("delivery.panel", "rangeMode", "startFrameText",
+                               "endFrameText", "sampleRate", "validRange",
+                               "exportMasterMix", "outputParent", "exportName")
+        require(configured.get("rangeMode") == "frames" and
+                str(configured.get("startFrameText")) == "0" and
+                str(configured.get("endFrameText")) == str(end_frame) and
+                configured.get("sampleRate") == sample_rate and
+                configured.get("validRange") is True and
+                configured.get("exportMasterMix") is True and
+                configured.get("outputParent") == str(output_parent) and
+                configured.get("exportName") == output_name,
+                f"real DeliveryPanel settings did not read back as requested: {configured!r}")
+        start_button = control_in_panel("delivery.startExport")
+        if start_button is None:
+            return record_export_unavailable("delivery.startExport")
+        require(start_button.get("enabled") is True,
+                f"real DeliveryPanel export button is visible but disabled for validated settings: "
+                f"{self.dbg('bounds', objectName='delivery.startExport')!r}, "
+                f"settings={configured!r}")
+        self.click("delivery.startExport")
+
+        def export_finished() -> dict[str, Any] | None:
+            status = self.read("delivery.status", "text")
+            error = self.read("delivery.error", "text")
+            status_text = str(status.get("text", ""))
+            error_text = str(error.get("text", ""))
+            manifest_path = destination / "manifest.json"
+            if error_text or status_text == "导出完成。":
+                return {"status": status_text, "error": error_text,
+                        "manifest_exists": manifest_path.is_file()}
+            return None
+
+        completed = self.wait_for("actual private GUI export finishes", export_finished,
+                                  timeout=180)
+        require(completed["status"] == "导出完成。" and not completed["error"] and
+                completed["manifest_exists"] and destination.is_dir(),
+                f"GUI branch export did not complete successfully: {completed!r}, "
+                f"destination={destination}")
+        manifest_path = destination / "manifest.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        require(manifest.get("project_id") == project_id and
+                manifest.get("revision_id") == revision and
+                manifest.get("start_frame") == 0 and
+                manifest.get("end_frame") == end_frame and
+                manifest.get("sample_rate") == sample_rate,
+                f"GUI export manifest is not pinned to the reopened branch/head and requested range: "
+                f"manifest={manifest!r}, branch={branch!r}, revision={revision!r}")
+        mix = next((item for item in manifest.get("artifacts", [])
+                    if item.get("kind") == "stereo_mix"), None)
+        require(isinstance(mix, dict) and float(mix.get("peak", 0)) > 0 and
+                float(mix.get("rms", 0)) > 0,
+                f"GUI export omitted a nonzero stereo master mix: {manifest.get('artifacts')!r}")
+        mix_name = Path(str(mix.get("file_name", "")))
+        require(mix_name.name == str(mix.get("file_name", "")) and mix_name.name,
+                f"GUI export mix file name is not a safe child path: {mix!r}")
+        mix_path = destination / mix_name
+        require(mix_path.is_file() and mix_path.stat().st_size > 44,
+                f"GUI export stereo mix artifact is missing or empty: {mix!r}")
+        wav_bytes = mix_path.read_bytes()
+        require(wav_bytes[:4] == b"RIFF" and wav_bytes[8:12] == b"WAVE",
+                f"GUI export mix is not a RIFF/WAVE file: {mix_path}")
+        format_chunk: bytes | None = None
+        audio_chunk: bytes | None = None
+        offset = 12
+        while offset + 8 <= len(wav_bytes):
+            chunk_id = wav_bytes[offset:offset + 4]
+            chunk_size = struct.unpack_from("<I", wav_bytes, offset + 4)[0]
+            start, end = offset + 8, offset + 8 + chunk_size
+            require(end <= len(wav_bytes),
+                    f"GUI export WAV has a truncated {chunk_id!r} chunk: {mix_path}")
+            if chunk_id == b"fmt ":
+                format_chunk = wav_bytes[start:end]
+            elif chunk_id == b"data":
+                audio_chunk = wav_bytes[start:end]
+            offset = end + (chunk_size & 1)
+        require(format_chunk is not None and len(format_chunk) >= 16 and audio_chunk is not None,
+                f"GUI export WAV omitted its format or audio data chunk: {mix_path}")
+        format_code, channels, wav_rate, _, block_align, bits = struct.unpack_from(
+            "<HHIIHH", format_chunk, 0)
+        if format_code == 0xFFFE and len(format_chunk) >= 40:
+            format_code = struct.unpack_from("<I", format_chunk, 24)[0]
+        require(block_align > 0 and len(audio_chunk) % block_align == 0,
+                f"GUI export WAV block alignment is invalid: "
+                f"format={format_code}/{bits}, block_align={block_align}")
+        if format_code == 3 and bits == 32:
+            nonzero_samples = any(
+                math.isfinite(sample[0]) and sample[0] != 0.0
+                for sample in struct.iter_unpack("<f", audio_chunk))
+        elif format_code == 1 and bits == 8:
+            nonzero_samples = any(sample != 0x80 for sample in audio_chunk)
+        elif format_code == 1 and bits == 16:
+            nonzero_samples = any(sample[0] != 0
+                                  for sample in struct.iter_unpack("<h", audio_chunk))
+        elif format_code == 1 and bits == 24:
+            nonzero_samples = any(audio_chunk)
+        elif format_code == 1 and bits == 32:
+            nonzero_samples = any(sample[0] != 0
+                                  for sample in struct.iter_unpack("<i", audio_chunk))
+        else:
+            raise AssertionError(
+                f"GUI export WAV uses an unsupported encoding for sample verification: "
+                f"format={format_code}, bits={bits}, manifest={manifest.get('wavEncoding')!r}")
+        wave_state = {
+            "format_code": format_code, "channels": channels, "sample_rate": wav_rate,
+            "bits_per_sample": bits, "frames": len(audio_chunk) // block_align,
+            "nonzero_samples": nonzero_samples,
+        }
+        require(wave_state["channels"] == 2 and
+                wave_state["sample_rate"] == sample_rate and
+                wave_state["frames"] == end_frame and wave_state["nonzero_samples"],
+                f"GUI export's stereo mix WAV did not contain nonzero rendered samples: "
+                f"manifest_artifact={mix!r}, wav={wave_state!r}")
+        screenshot = self.capture("working-branch-08-delivery-export")
+        status_bounds = self.dbg("bounds", objectName="status.message")
+        status_message_state = self.read("status.message", "text")
+        status_message = str(status_message_state.get("text", ""))
+        require(status_bounds.get("visible") is True and status_bounds.get("width", 0) > 0 and
+                "client cannot read the requested branch or revision" not in status_message,
+                f"anonymous private-branch denial leaked into the visible Studio status.message after GUI export: "
+                f"bounds={status_bounds!r}, text={status_message!r}")
+        result = {
+            "branch": branch, "revision": revision, "project_id": project_id,
+            "project_root": str(root), "active_graph_before_export": live_before,
+            "project_sample_rate": project_sample_rate, "delivery_sample_rate": sample_rate,
+            "delivery_panel_bounds": panel_bounds.get("bounds"),
+            "start_button_bounds": start_button.get("bounds"),
+            "output_directory": str(destination), "manifest_path": str(manifest_path),
+            "manifest": manifest, "stereo_mix_artifact": mix,
+            "wav": wave_state, "screenshot": screenshot,
+            "human_status_message": status_message,
+            "human_status_bounds": status_bounds.get("bounds"),
+            "anonymous_branch_denial_not_echoed": True,
+            "export_status": completed["status"],
+            "command": "real DeliveryPanel GUI export; no CLI mutation or synthetic UI state",
+        }
+        self.record("saved_working_branch_gui_export_nonzero_mix", result)
+        return result
+
+    def saved_working_branch(self) -> None:
+        require(self.client is not None, "Python SDK 未连接")
+        client = self.client
+        main_summary = self.sdk_summary(client, branch="main")
+        main_revision = str(main_summary.get("revision", ""))
+        main_project = self.sdk_project(client, branch="main", revision=main_revision)
+        require(main_revision and main_project.get("id") == main_summary.get("id"),
+                f"addressed SDK did not read the demo main head: {main_summary!r}")
+        source_path = self.current_project_path_via_open_dialog()
+        source_manifest_path = source_path / "project.json"
+        source_manifest_before = source_manifest_path.read_bytes()
+        source_manifest = json.loads(source_manifest_before)
+        require(str(source_manifest.get("projectId", "")) == str(main_summary.get("id", "")),
+                f"GUI source root and addressed SDK main project identities differ: "
+                f"path={source_path}, manifest={source_manifest!r}, summary={main_summary!r}")
+        source_manifest_sha = hashlib.sha256(source_manifest_before).hexdigest()
+        main_digest = project_digest(main_project)
+        branch_name = "workflow-working-" + str(self.evidence.get("run_id", "run")).replace("-", "")[-12:]
+        addressed_identity = str(client.client_identity)
+        require(addressed_identity, "addressed SDK client identity is empty")
+        branch_result = client.branch(
+            branch_name, from_revision=main_revision, private=True,
+            idempotency_key="workflow-working-branch-" + str(self.evidence.get("run_id", "run")))
+        require(str(branch_result.get("head_revision", "")) == main_revision,
+                f"private working branch was not created at the exact main head: {branch_result!r}")
+        initial_branch_project = self.sdk_project(client, branch=branch_name)
+        require(project_digest(initial_branch_project) == main_digest,
+                "private working branch initial snapshot differs from demo main")
+        branch_rows = client.branches().get("branches", [])
+        branch_row = next((item for item in branch_rows if item.get("name") == branch_name), None)
+        require(branch_row is not None and branch_row.get("head_revision") == main_revision,
+                f"addressed SDK branch list does not contain the private base branch: {branch_rows!r}")
+        device_id = "demo.chord_bus.filter"
+        device = next((item for item in main_project.get("devices", [])
+                       if item.get("id") == device_id), None)
+        require(device is not None, f"demo main project lacks the addressed cutoff device {device_id!r}")
+        track = find_owner(main_project, device_id)
+        original_cutoff = self.parameter_value(main_project, device_id, "cutoff")
+        edited_cutoff = original_cutoff + 1000.0 if original_cutoff <= 19000.0 else original_cutoff - 1000.0
+        require(edited_cutoff != original_cutoff and 0.0 < edited_cutoff <= 20000.0,
+                f"demo cutoff does not admit a safe private branch edit: {original_cutoff!r}")
+        self.record("sdk_private_working_branch_created_from_demo_main", {
+            "sdk_client_identity": addressed_identity,
+            "sdk_client_id": client.client_id, "sdk_session_id": client.session_id,
+            "sdk_scope": client.scope, "source_path": str(source_path),
+            "source_project_id": main_summary.get("id"), "main_revision": main_revision,
+            "main_project_digest": main_digest, "branch": branch_name,
+            "branch_response": branch_result, "branch_list_entry": branch_row,
+            "branch_initial_digest": project_digest(initial_branch_project),
+            "source_manifest_sha256": source_manifest_sha,
+            "device_id": device_id, "track_id": track.get("id"),
+            "cutoff_before": original_cutoff, "cutoff_target": edited_cutoff,
+        })
+
+        self.click("sidebar.collaboration")
+        self.wait_for("Collaboration branch refresh control visible", lambda: (
+            item if (item := self.dbg("bounds", objectName="branch.refresh")).get("visible") is True
+            and item.get("enabled") is True else None), timeout=15)
+        self.click("branch.refresh")
+        switch_name = "branch.switch:" + branch_name
+        switch_bounds = self.wait_for("private SDK branch appears in Studio's visible branch list", lambda: (
+            item if (item := self.dbg("bounds", objectName=switch_name)).get("visible") is True
+            and item.get("enabled") is True else None), timeout=20)
+        self.capture("working-branch-01-private-branch-visible")
+        self.click(switch_name)
+        selected = self.wait_for("Studio adopted the private working branch at its base head", lambda: (
+            state if (state := self.live_branch_state(branch_name, main_revision)) is not None else None),
+            timeout=40)
+        self.record("gui_studio_selected_private_working_branch", {
+            "branch": branch_name, "base_revision": main_revision,
+            "switch_control": switch_bounds.get("bounds"), "adopted": selected,
+        })
+        if self.read("sidebar.collaboration", "checked").get("checked") is True:
+            self.click("sidebar.collaboration")
+
+        self.click("workspace.arrange")
+        track_name = "track:" + str(track.get("id", ""))
+        row = self.wait_for("demo chord bus row visible for a real Studio parameter edit", lambda: (
+            item if (item := self.dbg("bounds", objectName=track_name)).get("visible") is True
+            and item.get("width", 0) > 0 and item.get("height", 0) > 0 else None), timeout=15)
+        self.click(track_name, x=min(19.0, float(row.get("width", 0)) * 0.06),
+                   y=float(row.get("height", 0)) / 2)
+        selected_track = self.wait_for("working branch owner track selected by real row click", lambda: (
+            value if (value := self.read(track_name, "current")).get("current") is True else None))
+        self.click("workspace.rack")
+        chain_name = "chain.device:" + device_id
+        self.wait_for("working branch filter is selectable in Rack", lambda: (
+            item if (item := self.dbg("bounds", objectName=chain_name)).get("visible") is True
+            and item.get("enabled") is True else None), timeout=15)
+        self.click(chain_name)
+        cutoff_entry = "dialValue:" + device_id + "/cutoff"
+        self.wait_for("working branch filter Cutoff entry is visible", lambda: (
+            item if (item := self.dbg("bounds", objectName=cutoff_entry)).get("visible") is True
+            and item.get("enabled") is True else None), timeout=15)
+        self.capture("working-branch-02-before-gui-edit")
+        self.edit_entry(cutoff_entry, str(edited_cutoff))
+
+        def edited_branch_live() -> dict[str, Any] | None:
+            summary = self.sdk_summary(client, branch=branch_name)
+            revision = str(summary.get("revision", ""))
+            if not revision or revision == main_revision:
+                return None
+            project = self.sdk_project(client, branch=branch_name, revision=revision)
+            if not math.isclose(self.parameter_value(project, device_id, "cutoff"),
+                                edited_cutoff, abs_tol=1e-9):
+                return None
+            live = self.live_branch_state(branch_name, revision)
+            return {"summary": summary, "project": project, "live": live} if live else None
+
+        edited = self.wait_for("real Studio Cutoff edit commits and becomes the active branch graph",
+                               edited_branch_live, timeout=35)
+        working_head = str(edited["summary"].get("revision", ""))
+        main_after_edit = self.sdk_summary(client, branch="main")
+        main_project_after_edit = self.sdk_project(client, branch="main",
+                                                    revision=str(main_after_edit.get("revision", "")))
+        require(main_after_edit.get("revision") == main_revision and
+                project_digest(main_project_after_edit) == main_digest,
+                f"Studio branch edit changed or promoted the source main head: "
+                f"before={main_summary!r}, after={main_after_edit!r}")
+        edited_rows = client.branches().get("branches", [])
+        edited_branch_row = next((item for item in edited_rows if item.get("name") == branch_name), None)
+        require(edited_branch_row is not None and edited_branch_row.get("head_revision") == working_head,
+                f"working branch list head differs from the actual committed UI edit: {edited_branch_row!r}")
+        self.record("gui_working_branch_edit_isolated_from_main", {
+            "branch": branch_name, "base_revision": main_revision, "working_revision": working_head,
+            "device_id": device_id, "track_selection": selected_track,
+            "cutoff_before": original_cutoff, "cutoff_after": self.parameter_value(
+                edited["project"], device_id, "cutoff"),
+            "main_revision_after_edit": main_after_edit.get("revision"),
+            "main_project_digest_before": main_digest,
+            "main_project_digest_after": project_digest(main_project_after_edit),
+            "active_graph": edited["live"], "branch_list_entry": edited_branch_row,
+        })
+        self.capture("working-branch-03-ui-edit-committed")
+        source_cli_branch = self.cli_branch_snapshot(
+            source_path, branch_name, label="source-branch-after-ui-edit",
+            expected_revision=working_head)
+        source_cli_main = self.cli_branch_snapshot(
+            source_path, "main", label="source-main-before-save-as",
+            expected_revision=main_revision)
+        require(source_cli_branch.get("id") == main_summary.get("id") and
+                source_cli_main.get("id") == main_summary.get("id") and
+                self.parameter_value(source_cli_branch, device_id, "cutoff") == edited_cutoff,
+                f"read-only source CLI branch/main identity or GUI-committed cutoff differs: "
+                f"branch={source_cli_branch!r}, main={source_cli_main!r}")
+        delivery_before_save = self.delivery_branch_context(
+            branch_name, working_head, source_path,
+            "working-branch-04-delivery-before-save-as")
+
+        target = self.private / "home" / "Documents" / "workflow-working-branch.divisi"
+        require(not target.exists(), f"refusing to overwrite the working-branch Save As target: {target}")
+        saved_summary = self.save_as_copy_via_gui(target, previous_path=source_path)
+        require(saved_summary.get("id") == main_summary.get("id") and
+                saved_summary.get("revision") == main_revision,
+                f"Save As did not retain the exact project identity/main head on the fresh main-only SDK session: "
+                f"expected={main_summary.get('id')!r}/{main_revision!r}, got={saved_summary!r}")
+        saved_state = self.wait_for("Save As keeps the working branch and head adopted by Live", lambda: (
+            state if (state := self.live_branch_state(branch_name, working_head)) is not None else None),
+            timeout=30)
+        saved_main_summary = self.sdk_summary(self.client, branch="main")
+        saved_main_project = self.sdk_project(self.client, branch="main", revision=main_revision)
+        saved_manifest = json.loads((target / "project.json").read_text(encoding="utf-8"))
+        saved_cli_branch = self.cli_branch_snapshot(
+            target, branch_name, label="clone-private-branch-after-save-as",
+            expected_revision=working_head)
+        saved_cli_main = self.cli_branch_snapshot(
+            target, "main", label="clone-main-after-save-as", expected_revision=main_revision)
+        saved_cutoff = self.parameter_value(saved_cli_branch, device_id, "cutoff")
+        require(saved_cli_branch.get("id") == saved_summary.get("id") and
+                saved_cli_main.get("id") == saved_summary.get("id") and
+                saved_cutoff == edited_cutoff and
+                saved_manifest.get("projectId") == saved_summary.get("id") and
+                saved_main_summary.get("revision") == main_revision and
+                project_digest(saved_main_project) == main_digest and
+                project_content_digest(saved_cli_main) == project_content_digest(source_cli_main) and
+                project_content_digest(saved_cli_branch) == project_content_digest(source_cli_branch) and
+                source_manifest_path.read_bytes() == source_manifest_before and
+                source_path != target.resolve(),
+                f"GUI Save As did not preserve the exact source/main and private branch while leaving source untouched: "
+                f"saved={saved_summary!r}, main={saved_main_summary!r}, "
+                f"source={source_path}, target={target}, manifest={saved_manifest!r}, "
+                f"source_cli_branch={source_cli_branch!r}, saved_cli_branch={saved_cli_branch!r}")
+        branch_after_save = {
+            "name": branch_name, "head_revision": saved_cli_branch.get("revision_id"),
+            "project_id": saved_cli_branch.get("id"), "cutoff": saved_cutoff,
+        }
+        self.assert_private_branch_unavailable(branch_name, label="after-save-as")
+        delivery_after_save = self.delivery_branch_context(
+            branch_name, working_head, target,
+            "working-branch-05-delivery-after-save-as")
+
+        spacer = self.confirm_new_project(
+            str(saved_summary.get("id", "")), previous_branch=branch_name,
+            previous_summary_branch="main", require_previous_summary_revision=False,
+            evidence_prefix="working-branch-spacer")
+        spacer_summary = self.sdk_summary(self.client, branch="main")
+        require(spacer_summary.get("id") == spacer.get("id") and
+                spacer_summary.get("id") != saved_summary.get("id"),
+                f"working-branch Open spacer is not a distinct New root: "
+                f"spacer={spacer_summary!r}, saved={saved_summary!r}")
+        old_client = self.client
+        require(old_client is not None and old_client.client_id and old_client.session_id and
+                not getattr(old_client, "grant", None),
+                "working-branch Open began without a fresh, no-grant New-project session")
+        old_client_id, old_session_id = old_client.client_id, old_client.session_id
+        self.trigger_project_action("open")
+        self.wait_for("working-branch Open path field visible", lambda: (
+            item if (item := self.dbg("bounds", objectName="source.path")).get("visible") is True
+            and item.get("enabled") is True else None), timeout=15)
+        self.dbg("key", objectName="source.path", key="A", modifiers=["ctrl"])
+        self.dbg("key", objectName="source.path", text=str(target))
+        typed_open = self.read("source.path", "text")
+        require(typed_open.get("text") == str(target),
+                f"working-branch Open did not type the exact private clone path: {typed_open!r}")
+        self.click("source.submit")
+        opened_state = self.wait_for("Open restores the exact saved working branch and active Live graph", lambda: (
+            state if (state := self.live_branch_state(branch_name, working_head)) is not None else None),
+            timeout=45)
+        actual_open_path = self.current_project_path_via_open_dialog()
+        require(actual_open_path == target.resolve(),
+                f"working-branch Open selected a different GUI project path: "
+                f"typed={typed_open.get('text')!r}, current={str(actual_open_path)!r}")
+        self.reconnect_gateway_after_project_replacement(
+            action="open-working-branch-clone",
+            previous_project_id=str(spacer_summary.get("id", "")),
+            previous_revision=str(spacer_summary.get("revision", "")),
+            old_client_id=old_client_id, old_session_id=old_session_id,
+            expected_project_id=str(saved_manifest.get("projectId", "")),
+            expected_revision=main_revision, require_project_id_change=True,
+            project_stats=opened_state["project"],
+            previous_branch="main", expected_branch="main")
+        opened_summary = self.sdk_summary(self.client, branch="main")
+        opened_main_project = self.sdk_project(self.client, branch="main", revision=main_revision)
+        opened_cli_branch = self.cli_branch_snapshot(
+            target, branch_name, label="clone-private-branch-after-open",
+            expected_revision=working_head)
+        opened_cli_main = self.cli_branch_snapshot(
+            target, "main", label="clone-main-after-open", expected_revision=main_revision)
+        opened_cutoff = self.parameter_value(opened_cli_branch, device_id, "cutoff")
+        require(opened_summary.get("id") == saved_summary.get("id") and
+                opened_summary.get("revision") == main_revision and
+                opened_cli_main.get("id") == saved_summary.get("id") and
+                opened_cli_branch.get("id") == saved_summary.get("id") and
+                opened_cli_branch.get("revision_id") == working_head and
+                opened_cutoff == edited_cutoff and
+                project_content_digest(opened_cli_branch) == project_content_digest(source_cli_branch) and
+                opened_cli_main.get("revision_id") == main_revision and
+                project_content_digest(opened_cli_main) == project_content_digest(source_cli_main) and
+                project_digest(opened_main_project) == main_digest and
+                source_manifest_path.read_bytes() == source_manifest_before,
+                f"New/Open clone did not restore the exact saved working branch without promoting or "
+                f"overwriting main: sdk_main={opened_summary!r}, cli_branch={opened_cli_branch!r}, "
+                f"cli_main={opened_cli_main!r}, source={source_path}")
+        self.assert_private_branch_unavailable(branch_name, label="after-open")
+        reopened_snapshot = self.write_json("inspect-working-branch-reopened.json", opened_cli_branch)
+        delivery_after_open = self.delivery_branch_context(
+            branch_name, working_head, target, "working-branch-06-delivery-after-open")
+        gui_delivery_export = self.run_gui_branch_delivery_export(
+            target, branch_name, working_head, str(saved_summary.get("id", "")),
+            int(opened_cli_branch.get("sample_rate", 0)))
+        post_export_state = self.wait_for("GUI export leaves the reopened working branch/head active", lambda: (
+            state if (state := self.live_branch_state(branch_name, working_head)) is not None else None),
+            timeout=30)
+        self.record("saved_working_branch_new_open_restores_branch_and_active_graph", {
+            "source_path": str(source_path), "saved_clone_path": str(actual_open_path),
+            "source_manifest_sha256_before": source_manifest_sha,
+            "source_manifest_unchanged": True,
+            "branch": branch_name, "branch_base_revision": main_revision,
+            "branch_head_after_ui_edit": working_head,
+            "branch_head_after_save_as": branch_after_save.get("head_revision"),
+            "branch_head_after_open": opened_cli_branch.get("revision_id"),
+            "project_id": opened_summary.get("id"), "main_revision_stable": main_revision,
+            "working_cutoff": opened_cutoff,
+            "active_graph_after_open": opened_state,
+            "active_graph_after_save_as": saved_state,
+            "active_graph_after_export": post_export_state,
+            "fresh_sdk_main_summary": opened_summary,
+            "source_cli_branch_revision": source_cli_branch.get("revision_id"),
+            "saved_cli_branch_revision": saved_cli_branch.get("revision_id"),
+            "reopened_cli_branch_revision": opened_cli_branch.get("revision_id"),
+            "cli_branch_content_digest_matches_source": True,
+            "reopened_branch_snapshot": reopened_snapshot,
+            "delivery_before_save_as": delivery_before_save,
+            "delivery_after_save_as": delivery_after_save,
+            "delivery_after_open": delivery_after_open,
+            "gui_delivery_export": gui_delivery_export,
+            "typed_open_path": typed_open.get("text"),
+            "current_ui_path_after_open": str(actual_open_path),
+        })
+        self.capture("working-branch-07-new-open-restored-branch")
+
+    def analysis_audition_handoff(self) -> None:
+        require(self.client is not None, "Python SDK 未连接")
+        before_summary = self.sdk_summary(self.client, branch="main")
+        before_project = self.sdk_project(self.client, branch="main",
+                                          revision=str(before_summary.get("revision", "")))
+        before_id = str(before_summary.get("id", ""))
+        before_revision = str(before_summary.get("revision", ""))
+        before_project_digest = project_digest(before_project)
+        require(before_id and before_revision,
+                f"analysis audition did not start from an addressed demo main head: {before_summary!r}")
+        initial_debug = self.dbg("stats")
+        initial_controller_project = initial_debug.get("controller", {}).get("project", {})
+        initial_engine = initial_debug.get("engine", {})
+        require(initial_controller_project.get("branchName") == "main" and
+                initial_controller_project.get("revisionId") == before_revision and
+                initial_controller_project.get("loading") is False and
+                initial_engine.get("active_branch") == "main" and
+                initial_engine.get("active_revision") == before_revision,
+                f"analysis must start on the addressed, adopted main head: "
+                f"controller={initial_controller_project!r}, engine={initial_engine!r}")
+        self.click("workspace.analyze")
+        self.wait_for("master AnalysisPanel mounted", lambda: (
+            item if (item := self.dbg("bounds", objectName="analysis.panel")).get("visible") is True
+            and item.get("width", 0) > 0 and item.get("height", 0) > 0 else None), timeout=20)
+        if self.transport().get("playing") is True:
+            self.click("transport.play")
+            self.wait_for("pause demo timeline before offline analysis", lambda: (
+                state if (state := self.transport()).get("playing") is False else None), timeout=10)
+        transport_before = self.transport()
+        master_source = self.read("analysis.panel", "signalKind", "signalPoint", "context",
+                                  "complete", "busy", "problem")
+        require(master_source.get("signalKind") == "master" and
+                master_source.get("signalPoint") == "master" and
+                master_source.get("context") == "mix" and
+                master_source.get("complete") is False and master_source.get("busy") is False and
+                not master_source.get("problem"),
+                f"AnalysisPanel did not start on a ready master mix source: {master_source!r}")
+        self.record("analysis_audition_master_source_ready", {
+            "source": master_source, "branch": "main", "revision": before_revision,
+            "project_digest": before_project_digest,
+            "transport_before": transport_before,
+        })
+        self.click("analysis.run")
+
+        def analysis_state() -> dict[str, Any]:
+            panel = self.read("analysis.panel", "complete", "busy", "problem", "hasAudio",
+                              "stale", "changed", "signalKind", "signalPoint", "context")
+            status = self.read("analysis.status", "text")
+            return {"panel": panel, "status": str(status.get("text", ""))}
+
+        def analysis_complete() -> dict[str, Any] | None:
+            state = analysis_state()
+            panel = state["panel"]
+            return state if panel.get("complete") is True and panel.get("busy") is False else None
+
+        observation = self.wait_for("master stereo offline analysis has a complete audio result",
+                                   analysis_complete, timeout=180)
+        observation_panel = observation["panel"]
+        analysis_status = str(observation["status"])
+        completed_debug = self.dbg("stats")
+        completed_controller_project = completed_debug.get("controller", {}).get("project", {})
+        completed_engine = completed_debug.get("engine", {})
+        require(observation_panel.get("hasAudio") is True and
+                observation_panel.get("stale") is False and
+                observation_panel.get("changed") is False and
+                not observation_panel.get("problem") and
+                observation_panel.get("signalKind") == "master" and
+                observation_panel.get("signalPoint") == "master" and
+                observation_panel.get("context") == "mix" and
+                "已完成" in analysis_status and "master" in analysis_status and
+                "stereo" in analysis_status and
+                completed_controller_project.get("branchName") == "main" and
+                completed_controller_project.get("revisionId") == before_revision and
+                completed_controller_project.get("loading") is False and
+                completed_engine.get("active_branch") == "main" and
+                completed_engine.get("active_revision") == before_revision,
+                f"completed AnalysisPanel is not the current master/stereo observation at the fixed main head: "
+                f"panel={observation_panel!r}, status={analysis_status!r}, "
+                f"controller={completed_controller_project!r}, engine={completed_engine!r}")
+
+        readouts_button = self.wait_for("analysis readouts control visible for scalar measurements", lambda: (
+            item if (item := self.dbg("bounds", objectName="analysis.readouts")).get("visible") is True
+            and item.get("enabled") is True else None), timeout=15)
+        if self.read("analysis.readouts", "checked").get("checked") is not True:
+            self.click("analysis.readouts")
+        self.wait_for("analysis scalar measurement tab is mounted", lambda: (
+            item if (item := self.dbg("bounds", objectName="analysis.measurements")).get("visible") is True
+            and item.get("enabled") is True else None), timeout=15)
+        if self.read("analysis.measurements", "checked").get("checked") is not True:
+            self.click("analysis.measurements")
+        self.wait_for("master Analysis loudness and true-peak scalar readouts visible", lambda: (
+            item if (item := self.dbg("bounds", objectName="analysis.loudness")).get("visible") is True
+            and item.get("width", 0) > 0 and
+            (peak := self.dbg("bounds", objectName="analysis.truePeak")).get("visible") is True
+            and peak.get("width", 0) > 0 else None), timeout=15)
+        loudness_reading = str(self.read("analysis.loudness", "reading").get("reading", ""))
+        true_peak_reading = str(self.read("analysis.truePeak", "reading").get("reading", ""))
+        try:
+            loudness_value = float(loudness_reading.replace("−", "-"))
+            true_peak_value = float(true_peak_reading.replace("−", "-"))
+        except (TypeError, ValueError) as error:
+            raise AssertionError(
+                f"master Analysis did not expose numeric loudness/true-peak scalar readouts: "
+                f"LUFS={loudness_reading!r}, dBTP={true_peak_reading!r}") from error
+        require(math.isfinite(loudness_value) and math.isfinite(true_peak_value),
+                f"master Analysis scalar readouts are not finite: "
+                f"LUFS={loudness_reading!r}, dBTP={true_peak_reading!r}")
+
+        self.click("analysis.provenance")
+
+        def observation_id_reading() -> dict[str, Any] | None:
+            item = self.dbg("bounds", objectName="analysis.observationId")
+            if item.get("visible") is not True or item.get("width", 0) <= 0:
+                return None
+            reading = self.read("analysis.observationId", "reading")
+            value = str(reading.get("reading", "")).strip()
+            return reading if value and value != "—" else None
+
+        observation_readout = self.wait_for(
+            "Analysis provenance tab exposes its real scalar observation ID",
+            observation_id_reading, timeout=15)
+        observation_id = str(observation_readout.get("reading", "")).strip()
+        final_analysis_state = analysis_state()
+        require(observation_id and final_analysis_state["panel"].get("complete") is True and
+                final_analysis_state["panel"].get("hasAudio") is True and
+                final_analysis_state["panel"].get("stale") is False and
+                final_analysis_state["panel"].get("changed") is False and
+                self.transport().get("playing") is False and
+                self.transport().get("playheadQuarterNotes") ==
+                transport_before.get("playheadQuarterNotes"),
+                f"master stereo analysis provenance/audio/current-head or paused timeline check failed: "
+                f"observation_id={observation_id!r}, analysis={final_analysis_state!r}, "
+                f"transport={self.transport()!r}")
+        self.record("analysis_audition_master_stereo_observation_complete", {
+            "branch": "main", "revision": before_revision, "observation_id": observation_id,
+            "signal_point": observation_panel.get("signalPoint"), "channel": "stereo",
+            "audio_available": observation_panel.get("hasAudio"),
+            "analysis_status": analysis_status,
+            "loudness_lufs_reading": loudness_reading, "true_peak_dbtp_reading": true_peak_reading,
+            "loudness_lufs": loudness_value, "true_peak_dbtp": true_peak_value,
+            "controller_project_before": initial_controller_project,
+            "engine_before": {"branch": initial_engine.get("active_branch"),
+                              "revision": initial_engine.get("active_revision")},
+            "controller_project_after": completed_controller_project,
+            "engine_after": {"branch": completed_engine.get("active_branch"),
+                             "revision": completed_engine.get("active_revision")},
+            "project_digest": before_project_digest,
+            "transport_before": transport_before, "transport_after_analysis": self.transport(),
+            "panel": observation_panel, "final_panel": final_analysis_state["panel"],
+            "readouts_button_bounds": readouts_button.get("bounds"),
+            "provenance_reading": observation_readout,
+        })
+        self.capture("analysis-audition-01-complete-master-stereo")
+
+        self.wait_for("analysis audition action is visible and enabled", lambda: (
+            item if (item := self.dbg("bounds", objectName="analysis.audition")).get("visible") is True
+            and item.get("enabled") is True else None), timeout=15)
+        self.click("analysis.audition")
+        self.wait_for("analysis audition exit control appears with timeline Play gated", lambda: (
+            state if (state := self.read("monitor.exit", "visible")).get("visible") is True and
+            self.read("transport.play", "enabled").get("enabled") is False else None), timeout=30)
+        self.click("workspace.studio")
+        self.wait_for("ComparePanel mounted for a real workspace transition while audition stays active", lambda: (
+            item if (item := self.dbg("bounds", objectName="compare.panel")).get("visible") is True
+            and item.get("width", 0) > 0 else None), timeout=20)
+        expected_monitor_member = "main  " + before_revision[:10]
+        last_monitor_snapshot: dict[str, Any] = {}
+
+        def monitor_snapshot() -> dict[str, Any] | None:
+            status = self.read("monitor.status", "text", "revision", "member")
+            exit_state = self.read("monitor.exit", "visible")
+            play_state = self.read("transport.play", "enabled")
+            stats = self.dbg("stats")
+            controller = stats.get("controller", {})
+            project = controller.get("project", {})
+            meters = controller.get("meters", {})
+            engine = stats.get("engine", {})
+            try:
+                peak_left = float(meters["masterPeakLeft"])
+                peak_right = float(meters["masterPeakRight"])
+            except (KeyError, TypeError, ValueError):
+                last_monitor_snapshot.clear()
+                last_monitor_snapshot.update({
+                    "status": status, "exit": exit_state, "play": play_state,
+                    "controller_project": project, "raw_meter_values": meters,
+                    "engine_active_branch": engine.get("active_branch"),
+                    "engine_active_revision": engine.get("active_revision"),
+                    "transport": self.transport(),
+                    "meter_error": "DebugBridge stats omitted finite masterPeakLeft/masterPeakRight",
+                })
+                return None
+            snapshot = {
+                "status": status, "exit": exit_state, "play": play_state,
+                "controller_project": project,
+                "meters": {"masterPeakLeft": peak_left, "masterPeakRight": peak_right},
+                "engine_active_branch": engine.get("active_branch"),
+                "engine_active_revision": engine.get("active_revision"),
+                "transport": self.transport(),
+            }
+            last_monitor_snapshot.clear()
+            last_monitor_snapshot.update(snapshot)
+            return snapshot
+
+        def audible_monitor_state() -> dict[str, Any] | None:
+            snapshot = monitor_snapshot()
+            if snapshot is None:
+                return None
+            status = snapshot["status"]
+            text = str(status.get("text", ""))
+            project = snapshot["controller_project"]
+            meters = snapshot["meters"]
+            transport = snapshot["transport"]
+            if (status.get("revision") == before_revision and
+                    status.get("member") == expected_monitor_member and
+                    expected_monitor_member in text and text.startswith("试听") and
+                    "等待输出" not in text and "切换中" not in text and
+                    snapshot["exit"].get("visible") is True and
+                    snapshot["play"].get("enabled") is False and
+                    project.get("branchName") == "main" and
+                    project.get("revisionId") == before_revision and
+                    project.get("loading") is False and
+                    snapshot.get("engine_active_branch") == "main" and
+                    snapshot.get("engine_active_revision") == before_revision and
+                    transport.get("playing") is False and
+                    transport.get("playheadQuarterNotes") ==
+                    transport_before.get("playheadQuarterNotes") and
+                    max(meters["masterPeakLeft"], meters["masterPeakRight"]) > 0.0):
+                return snapshot
+            return None
+
+        def wait_for_stable_audible_monitor(label: str) -> dict[str, Any]:
+            samples: list[dict[str, Any]] = []
+
+            def stable() -> dict[str, Any] | None:
+                current = audible_monitor_state()
+                if current is None:
+                    samples.clear()
+                    return None
+                samples.append(current)
+                if len(samples) >= 2:
+                    return {"samples": samples[-2:], "latest": current,
+                            "branch": "main", "revision": before_revision,
+                            "expected_member": expected_monitor_member}
+                return None
+
+            try:
+                return self.wait_for(label, stable, timeout=30)
+            except Exception as error:
+                self.record("analysis_monitor_audible_wait_failure", {
+                    "error": str(error), "last_observation": last_monitor_snapshot,
+                    "expected_member": expected_monitor_member,
+                    "fixed_head": before_revision,
+                })
+                raise
+
+        active_audition = wait_for_stable_audible_monitor(
+            "analysis monitor has a stable pinned status and nonzero master meter while timeline stays stopped")
+        play_gated = self.read("transport.play", "enabled")
+        require(play_gated.get("enabled") is False and self.transport().get("playing") is False and
+                self.transport().get("playheadQuarterNotes") == transport_before.get("playheadQuarterNotes"),
+                f"analysis audition must be independent and gate timeline Play: "
+                f"monitor={active_audition!r}, play={play_gated!r}, transport={self.transport()!r}")
+        self.click("workspace.analyze")
+        self.wait_for("AnalysisPanel remains active after a real Compare → Analysis view change", lambda: (
+            item if (item := self.dbg("bounds", objectName="analysis.panel")).get("visible") is True else None),
+            timeout=15)
+        require(self.read("monitor.exit", "visible").get("visible") is True and
+                self.read("analysis.audition", "checked").get("checked") is True,
+                "analysis audition did not survive the Analysis → Compare → Analysis view change")
+        self.record("analysis_audition_independent_output_nonzero_and_play_gated", {
+            "active_monitor": active_audition,
+            "audible_monitor_status": active_audition["latest"]["status"],
+            "expected_monitor_member": expected_monitor_member,
+            "raw_meter_snapshot": active_audition["latest"]["meters"],
+            "controller_project": active_audition["latest"]["controller_project"],
+            "transport_play": play_gated, "transport": self.transport(),
+            "view_change": ["analysis", "compare", "analysis"], "monitor_exit_visible": True,
+        })
+        self.capture("analysis-audition-02-independent-output-active")
+
+        self.click("monitor.exit")
+
+        zero_meter_samples: list[dict[str, Any]] = []
+
+        def audition_stopped() -> dict[str, Any] | None:
+            snapshot = monitor_snapshot()
+            if snapshot is None:
+                zero_meter_samples.clear()
+                return None
+            status_text = str(snapshot["status"].get("text", ""))
+            transport = snapshot["transport"]
+            meters = snapshot["meters"]
+            silent = max(abs(meters["masterPeakLeft"]), abs(meters["masterPeakRight"])) <= 1e-6
+            if (snapshot["exit"].get("visible") is False and
+                    snapshot["play"].get("enabled") is True and
+                    self.read("analysis.audition", "checked").get("checked") is False and
+                    not status_text.startswith("试听") and silent and
+                    snapshot["controller_project"].get("branchName") == "main" and
+                    snapshot["controller_project"].get("revisionId") == before_revision and
+                    snapshot.get("engine_active_branch") == "main" and
+                    snapshot.get("engine_active_revision") == before_revision and
+                    transport.get("playing") is False and
+                    transport.get("playheadQuarterNotes") ==
+                    transport_before.get("playheadQuarterNotes")):
+                zero_meter_samples.append(snapshot)
+                if len(zero_meter_samples) >= 2:
+                    return {"zero_meter_samples": zero_meter_samples[-2:],
+                            "latest": snapshot, "status_text": status_text}
+            else:
+                zero_meter_samples.clear()
+            return None
+
+        stopped_monitor = self.wait_for(
+            "explicit Exit stops independent output, returns master meters to zero, and re-enables Play",
+            audition_stopped, timeout=30)
+        require(self.read("analysis.audition", "checked").get("checked") is False,
+                f"AnalysisPanel audition button stayed checked after explicit stop: "
+                f"{self.read('analysis.audition', 'checked')!r}")
+        self.record("analysis_audition_explicit_stop_silences_output_and_allows_play", stopped_monitor)
+        self.capture("analysis-audition-03-explicit-exit-silent")
+
+        self.click("analysis.audition")
+        self.wait_for("analysis audition restarted from its saved observation", lambda: (
+            state if (state := self.read("monitor.exit", "visible")).get("visible") is True else None),
+            timeout=30)
+        self.click("workspace.studio")
+        self.wait_for("ComparePanel visible again for restarted monitor status and meter", lambda: (
+            item if (item := self.dbg("bounds", objectName="compare.panel")).get("visible") is True
+            and item.get("width", 0) > 0 else None), timeout=20)
+        restarted = wait_for_stable_audible_monitor(
+            "restarted analysis audition has a stable pinned status and nonzero master meter")
+        restarted_monitor_status = restarted["latest"]["status"]
+        self.click("workspace.analyze")
+        self.wait_for("Analysis workspace restored while audition remains active", lambda: (
+            item if (item := self.dbg("bounds", objectName="analysis.panel")).get("visible") is True else None),
+            timeout=15)
+        require(self.read("monitor.exit", "visible").get("visible") is True and
+                self.read("analysis.audition", "checked").get("checked") is True and
+                self.transport().get("playing") is False,
+                "analysis audition was not still active immediately before GUI New")
+        pre_new_audible = wait_for_stable_audible_monitor(
+            "restarted audition remains pinned and audible immediately before GUI New")
+        self.capture("analysis-audition-04-active-before-new")
+        pre_new_summary = self.sdk_summary(self.client, branch="main")
+        pre_new_project = self.sdk_project(
+            self.client, branch="main", revision=str(pre_new_summary.get("revision", "")))
+        require(pre_new_summary.get("id") == before_id and
+                pre_new_summary.get("revision") == before_revision and
+                project_digest(pre_new_project) == before_project_digest,
+                f"analysis observation/audition changed the demo project before New: "
+                f"before={before_summary!r}, pre-New={pre_new_summary!r}")
+        previous_summary = pre_new_summary
+        new_project = self.confirm_new_project(str(previous_summary.get("id", "")),
+                                              previous_branch="main",
+                                              evidence_prefix="analysis-audition-new")
+        new_summary = self.sdk_summary(self.client, branch="main")
+        new_live = self.wait_for("new master-only root remains the active Live graph", lambda: (
+            state if (state := self.live_branch_state(
+                "main", str(new_summary.get("revision", "")))) is not None else None), timeout=30)
+        monitor_exit_after_new = self.read("monitor.exit", "visible", "enabled")
+        play_after_new = self.read("transport.play", "visible", "enabled")
+        analysis_after_new = self.read("analysis.panel", "busy", "hasAudio", "complete")
+        require(new_project.get("id") == new_summary.get("id") and
+                new_summary.get("id") != previous_summary.get("id") and
+                monitor_exit_after_new.get("visible") is False and
+                play_after_new.get("visible") is True and play_after_new.get("enabled") is True and
+                self.transport().get("playing") is False,
+                f"GUI New left a sticky monitor exit or gated Play: "
+                f"new={new_summary!r}, monitor={monitor_exit_after_new!r}, "
+                f"play={play_after_new!r}, transport={self.transport()!r}")
+        self.click("transport.play")
+        play_started = self.wait_for("new master-only project can start its real Live transport", lambda: (
+            state if (state := self.transport()).get("playing") is True else None), timeout=15)
+        time.sleep(0.2)
+        play_progress = self.transport()
+        require(play_progress.get("playing") is True and
+                float(play_progress.get("playheadQuarterNotes", 0)) >
+                float(play_started.get("playheadQuarterNotes", 0)) and
+                new_live["engine"].get("active_revision") == new_summary.get("revision"),
+                f"new project did not actually play on its adopted graph: "
+                f"start={play_started!r}, progress={play_progress!r}, active={new_live!r}")
+        self.click("transport.play")
+        self.wait_for("pause new project after proving the restored Play control", lambda: (
+            state if (state := self.transport()).get("playing") is False else None), timeout=10)
+        self.record("analysis_audition_new_clears_monitor_and_new_root_plays", {
+            "previous_project_id": previous_summary.get("id"),
+            "new_project_id": new_summary.get("id"), "new_revision": new_summary.get("revision"),
+            "new_master_only_project": project_counts(new_project), "active_graph": new_live,
+            "project_digest_before_analysis": before_project_digest,
+            "project_digest_pre_new": project_digest(pre_new_project),
+            "project_unchanged_before_new": True,
+            "restarted_audition_before_new": restarted,
+            "restarted_monitor_status": restarted_monitor_status,
+            "expected_monitor_member": expected_monitor_member,
+            "pre_new_audible_monitor": pre_new_audible,
+            "monitor_exit_after_new": monitor_exit_after_new, "play_after_new": play_after_new,
+            "analysis_panel_after_new": analysis_after_new,
+            "play_started": play_started, "play_progress": play_progress,
+        })
+        self.capture("analysis-audition-05-new-project-play-proved")
+
+    def close_lifecycle_desktop_gracefully(self) -> None:
+        from no_agent import app_process_for, request_native_window_close
+
+        require(self.proc is not None and self.proc.poll() is None,
+                "lifecycle phase cannot request native close after the desktop already exited")
+        apps = app_process_for(BINARY, self.debug_socket)
+        require(len(apps) == 1,
+                f"expected exactly this run's desktop process for native close, found {apps!r}")
+        app_pid = int(apps[0]["pid"])
+        request = request_native_window_close(app_pid)
+        try:
+            exit_code = self.proc.wait(timeout=15)
+        except subprocess.TimeoutExpired as error:
+            raise TimeoutError(
+                f"native window close did not exit the isolated desktop within 15s; see {self.log_path}") from error
+        require(exit_code == 0,
+                f"native window close of lifecycle phase returned {exit_code}, not 0; see {self.log_path}")
+        deadline = time.monotonic() + 5
+        while self.debug_socket.exists() and time.monotonic() < deadline:
+            time.sleep(0.1)
+        require(not self.debug_socket.exists(),
+                f"DebugBridge socket remained after bounded native window close: {self.debug_socket}")
+        self.record("lifecycle_phase_native_window_close_exit_zero", {
+            "app_pid": app_pid, "close_request": request, "process_exit_code": exit_code,
+            "debug_socket_removed": True, "gateway_socket_exists_after_close": self.gateway_socket.exists(),
+        })
+
     def save_as_and_reopen(self) -> None:
         require(self.fixture_hash, "Save/reopen 需要先运行音频素材导入阶段")
         _, before, before_meta = self.snapshot("save-before")
@@ -2649,52 +4927,70 @@ class ProductionHarness(Harness):
         if target.exists():
             require(target.is_dir(), f"保存目标已存在且不是目录，拒绝覆盖：{target}")
             require(not any(target.iterdir()), f"保存目标目录非空，拒绝覆盖：{target}")
-        self.trigger_project_action("saveAs")
-        self.wait_for("Save As real path field visible", lambda: (
-            item if (item := self.dbg("bounds", objectName="source.path")).get("visible") is True else None))
-        self.dbg("key", objectName="source.path", key="A", modifiers=["ctrl"])
-        self.dbg("key", objectName="source.path", text=str(target))
-        typed = self.read("source.path", "text")
-        require(typed.get("text") == str(target), f"Save As GUI 路径输入错误：{typed!r}")
-        self.click("source.submit")
 
-        def saved() -> bool:
-            if not target.is_dir():
-                return False
-            try:
-                current = self.read_project()
-                current_hashes = {str(asset.get("content_hash", "")).lower()
-                                  for asset in current.get("assets", [])}
-                return current.get("id") and self.fixture_hash in current_hashes
-            except Exception:
-                return False
-
-        self.wait_for("真实 GUI Save As 切换到可读取的副本，目标包含 44.1kHz asset", saved, timeout=45)
-        saved_project = self.snapshot("save-as-copy")[1]
+        saved_summary = self.save_as_copy_via_gui(target)
+        saved_summary, saved_project, saved_meta = self.snapshot("save-as-copy")
+        hashes_saved = sorted(str(asset.get("content_hash", "")).lower()
+                              for asset in saved_project.get("assets", []))
+        require(self.fixture_hash in hashes_saved and
+                any(track.get("kind") == "reference" for track in saved_project.get("tracks", [])),
+                f"GUI Save As 副本缺少引用轨道或 44.1kHz WAV：{project_counts(saved_project)!r}")
+        require(hashes_saved == hashes_before,
+                f"Save As 后素材 hash 集合改变：before={hashes_before!r}, saved={hashes_saved!r}")
         self.capture("save-01-save-as-copy")
-        # Reopen the private saved project through the same visible project menu
-        # and SourceActions path field; never call a host method or Gateway path API.
+
+        spacer_project = self.confirm_new_project(str(saved_project.get("id", "")),
+                                                 evidence_prefix="save-spacer")
+        spacer_summary = self.sdk_summary(self.client, branch="main")
+        require(spacer_summary.get("id") == spacer_project.get("id") and
+                spacer_summary.get("id") != saved_project.get("id"),
+                f"Open saved copy 的 New spacer identity 不成立："
+                f"spacer={spacer_summary!r}, saved={saved_summary!r}")
+        old_client = self.client
+        require(old_client is not None and old_client.client_id and old_client.session_id and
+                not getattr(old_client, "grant", None),
+                "Open saved copy began without a fresh, no-grant spacer SDK session")
+        old_client_id, old_session_id = old_client.client_id, old_client.session_id
         self.trigger_project_action("open")
         self.wait_for("Open Project path field visible", lambda: (
-            item if (item := self.dbg("bounds", objectName="source.path")).get("visible") is True else None))
+            item if (item := self.dbg("bounds", objectName="source.path")).get("visible") is True
+            and item.get("enabled") is True else None))
         self.dbg("key", objectName="source.path", key="A", modifiers=["ctrl"])
         self.dbg("key", objectName="source.path", text=str(target))
         typed_open = self.read("source.path", "text")
         require(typed_open.get("text") == str(target), f"Open GUI 路径输入错误：{typed_open!r}")
         self.click("source.submit")
 
-        def reopened() -> bool:
-            try:
-                current = self.read_project()
-                hashes = {str(asset.get("content_hash", "")).lower()
-                          for asset in current.get("assets", [])}
-                kinds = {track.get("kind") for track in current.get("tracks", [])}
-                return (current.get("id") == saved_project.get("id") and self.fixture_hash in hashes
-                        and "reference" in kinds)
-            except Exception:
-                return False
+        latest_open_state: dict[str, Any] = {}
 
-        self.wait_for("真实 GUI 重新打开 Save As 工程，SDK 校验引用与资产 hash", reopened, timeout=45)
+        def reopened_debugbridge() -> dict[str, Any] | None:
+            stats = self.dbg("stats")
+            project_stats = stats.get("controller", {}).get("project", {})
+            engine_stats = stats.get("engine", {})
+            latest_open_state.clear()
+            latest_open_state.update({"project": project_stats, "engine": engine_stats})
+            revision = str(project_stats.get("revisionId", ""))
+            if (project_stats.get("loading") is False and
+                    revision == saved_summary.get("revision") and
+                    engine_stats.get("active_revision") == revision and
+                    engine_stats.get("graph_compiling") is False and
+                    not engine_stats.get("graph_error")):
+                return {"project": project_stats, "engine": engine_stats}
+            return None
+
+        opened = self.wait_for("Open loads and adopts the exact saved project head",
+                               reopened_debugbridge, timeout=45)
+        actual_ui_path = self.current_project_path_via_open_dialog()
+        require(actual_ui_path == target.resolve(),
+                f"Open did not load the exact saved path: typed={typed_open.get('text')!r}, "
+                f"current_ui_path={str(actual_ui_path)!r}")
+        self.reconnect_gateway_after_project_replacement(
+            action="open-saved-copy", previous_project_id=str(spacer_summary.get("id", "")),
+            previous_revision=str(spacer_summary.get("revision", "")),
+            old_client_id=old_client_id, old_session_id=old_session_id,
+            expected_project_id=str(saved_project.get("id", "")),
+            expected_revision=str(saved_summary.get("revision", "")),
+            require_project_id_change=True, project_stats=opened["project"])
         summary, reopened_project, reopened_meta = self.snapshot("reopened-project")
         hashes_after = sorted(str(asset.get("content_hash", "")).lower()
                               for asset in reopened_project.get("assets", []))
@@ -2702,16 +4998,25 @@ class ProductionHarness(Harness):
                 f"Save As/open 后素材 hash 集合改变：before={hashes_before!r}, after={hashes_after!r}")
         require(project_counts(reopened_project) == project_counts(saved_project),
                 f"Save As/open 后工程对象数量改变：saved={project_counts(saved_project)!r}, reopened={project_counts(reopened_project)!r}")
+        require(reopened_project.get("id") == saved_project.get("id") and
+                summary.get("revision") == saved_summary.get("revision"),
+                f"Open 后工程 identity/head 与 saved copy 不同："
+                f"saved={saved_summary!r}, reopened={summary!r}")
         self.record("gui_save_as_and_reopen_assets_verified", {
-            "target_directory": str(target), "target_exists": target.is_dir(),
+            "target_directory": str(target), "typed_open_path": typed_open.get("text"),
+            "current_ui_path_after_open": str(actual_ui_path), "target_exists": target.is_dir(),
             "files": sorted(path.name for path in target.iterdir()),
             "project_id": reopened_project.get("id"), "project_revision": summary.get("revision"),
             "revision_before_save_as": before_meta.get("revision"),
+            "revision_after_save_as": saved_meta.get("revision"),
             "revision_after_reopen": reopened_meta.get("revision"),
             "asset_hashes_before": hashes_before, "asset_hashes_after": hashes_after,
             "counts_after_reopen": project_counts(reopened_project),
             "reference_track_ids": [t.get("id") for t in reopened_project.get("tracks", [])
                                     if t.get("kind") == "reference"],
+            "saved_copy_path_verified": True,
+            "fresh_epoch_session_after_open": True,
+            "debugbridge_open_state": opened,
         })
         self.capture("save-02-project-reopened")
 
@@ -2743,6 +5048,8 @@ class ProductionHarness(Harness):
                     self.automation()
                 elif phase == "audio":
                     self.audio_and_reference()
+                elif phase == "audio-timebase":
+                    self.audio_timebase()
                 elif phase == "midi":
                     self.run_midi_take()
                 elif phase == "record-stopped":
@@ -2755,6 +5062,10 @@ class ProductionHarness(Harness):
                     self.keyboard_audition()
                 elif phase == "save":
                     self.save_as_and_reopen()
+                elif phase == "saved-working-branch":
+                    self.saved_working_branch()
+                elif phase == "analysis-audition-handoff":
+                    self.analysis_audition_handoff()
                 else:
                     raise AssertionError(f"unknown internal phase {phase}")
                 self.record("phase_pass", {"phase": phase})
@@ -2763,6 +5074,9 @@ class ProductionHarness(Harness):
                                                "traceback": traceback.format_exc()})
                 self.gap("phase:" + phase, error)
                 raise
+        if self.evidence.get("requested_phase") in {
+                "saved-working-branch", "analysis-audition-handoff"}:
+            self.close_lifecycle_desktop_gracefully()
 
     def install_and_trim_kit(self) -> None:
         before_summary, before, _ = self.snapshot("kit-before")
@@ -2873,7 +5187,7 @@ class ProductionHarness(Harness):
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="在 QHD Xvfb + 私有 PipeWire 中对集成桌面与 Python SDK 运行真实 UI 验收；仅在 Main 确认 joined binary ready 后运行。",
+        description="在 QHD Xvfb + 私有 PipeWire 中对已构建的集成桌面与 Python SDK 运行真实 UI 验收；先运行 cmake --build --preset desktop-dev，再在隔离桌面执行。",
         epilog=(
             "phases replay only their visible prerequisites in a fresh isolated session.\n"
             "Manual persistent desktop/debug access remains available via:\n"

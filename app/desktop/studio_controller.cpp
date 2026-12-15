@@ -11,6 +11,7 @@
 #include <divisi/live.hpp>
 #include <divisi/pipewire.hpp>
 #include <divisi/model.hpp>
+#include <divisi/external.hpp>
 #include <divisi/synth.hpp>
 #include <divisi/midi.hpp>
 #include <divisi/take.hpp>
@@ -132,6 +133,7 @@ QJsonObject emptyLiveGraphStatus() {
         {QStringLiteral("requested_project_id"), QString{}},
         {QStringLiteral("requested_branch"), QString{}},
         {QStringLiteral("requested_revision"), QString{}},
+        {QStringLiteral("error"), QString{}},
         {QStringLiteral("delay_compensation_frames"), 0},
         {QStringLiteral("rendering_original_sources"), false},
         {QStringLiteral("sample_rate"), 0},
@@ -821,6 +823,8 @@ struct StudioController::State {
     QString branchName;
     QString revisionId;
     QJsonObject project;
+    QJsonObject externalRecoveryStatus;
+    bool readOnlyRecovery{};
     QString suggestedTrackId;
     QString suggestedClipId;
     bool resetSelection{false};
@@ -1079,6 +1083,8 @@ struct StudioController::Worker {
     std::uint64_t rpcId{1};
     QString lastError;
     QJsonObject cachedProject;
+    QJsonObject cachedExternalRecoveryStatus;
+    bool cachedReadOnlyRecovery{};
     QJsonArray cachedHistory;
     QJsonArray cachedBranches;
     QString cachedBranch;
@@ -1431,6 +1437,63 @@ struct StudioController::Worker {
         if (error.error != QJsonParseError::NoError || !document.isObject())
             throw std::runtime_error("Session 返回的工程快照不是有效 JSON 对象");
         return document.object();
+    }
+
+    [[nodiscard]] QJsonObject externalRecoveryStatusFor(
+        const divisi::Project& snapshot) const {
+        const divisi::ExternalDependencyInspection inspection =
+            divisi::inspectExternalDependencies(snapshot);
+        QJsonArray devices;
+        for (const divisi::ExternalDeviceImpact& impact : inspection.devices) {
+            QJsonArray tracks;
+            for (const std::string& id : impact.trackIds)
+                tracks.append(qString(id));
+            QJsonArray bindingTracks;
+            for (const std::string& id : impact.currentFreezeBindingTrackIds)
+                bindingTracks.append(qString(id));
+            QJsonArray frozenTracks;
+            for (const std::string& id : impact.currentFrozenTrackIds)
+                frozenTracks.append(qString(id));
+            QJsonObject item{
+                {QStringLiteral("device_id"), qString(impact.deviceId)},
+                {QStringLiteral("track_ids"), tracks},
+                {QStringLiteral("current_freeze_binding_track_ids"), bindingTracks},
+                {QStringLiteral("current_frozen_track_ids"), frozenTracks},
+                {QStringLiteral("unresolved"), impact.unresolved},
+            };
+            if (const divisi::Device* device = divisi::findDevice(snapshot, impact.deviceId);
+                device && device->external) {
+                const QJsonObject binding =
+                    toQJsonObject(divisi::externalBindingToJson(*device->external));
+                item.insert(QStringLiteral("format"), binding.value(QStringLiteral("format")));
+                item.insert(QStringLiteral("class_id"), binding.value(QStringLiteral("class_id")));
+                item.insert(QStringLiteral("version"), binding.value(QStringLiteral("version")));
+                item.insert(QStringLiteral("state_hash"), binding.value(QStringLiteral("state_hash")));
+                item.insert(QStringLiteral("fallback_policy"), binding.value(QStringLiteral("fallback_policy")));
+            }
+            devices.append(item);
+        }
+        QJsonArray tracks;
+        for (const divisi::ExternalTrackImpact& impact : inspection.tracks) {
+            QJsonArray deviceIds;
+            for (const std::string& id : impact.externalDeviceIds)
+                deviceIds.append(qString(id));
+            tracks.append(QJsonObject{
+                {QStringLiteral("track_id"), qString(impact.trackId)},
+                {QStringLiteral("external_device_ids"), deviceIds},
+                {QStringLiteral("freeze_binding_current"), impact.freezeBindingCurrent},
+                {QStringLiteral("current_freeze_eligible"), impact.currentFreezeEligible},
+                {QStringLiteral("freeze_reason"), qString(impact.freezeReason)},
+            });
+        }
+        const bool unresolved = inspection.hasUnresolvedDevices();
+        return {
+            {QStringLiteral("available"), true},
+            {QStringLiteral("read_only"), unresolved},
+            {QStringLiteral("has_unresolved_external_devices"), unresolved},
+            {QStringLiteral("devices"), devices},
+            {QStringLiteral("tracks"), tracks},
+        };
     }
 
     const divisi::TimelineClock* clockForProject(const QJsonObject& project,
@@ -1982,6 +2045,7 @@ struct StudioController::Worker {
                 {QStringLiteral("requested_project_id"), qString(graph.requestedProjectId)},
                 {QStringLiteral("requested_branch"), qString(graph.requestedBranch)},
                 {QStringLiteral("requested_revision"), qString(graph.requestedRevision)},
+                {QStringLiteral("error"), qString(graph.error)},
                 {QStringLiteral("delay_compensation_frames"),
                     static_cast<qint64>(graph.delayCompensationFrames)},
                 {QStringLiteral("rendering_original_sources"), graph.renderingOriginalSources},
@@ -4082,6 +4146,44 @@ struct StudioController::Worker {
             cachedBranch != service.activeBranch || cachedRevision != service.headRevision;
         if (refresh) {
             cachedProject = currentProject();
+            const QJsonArray cachedDevices =
+                cachedProject.value(QStringLiteral("devices")).toArray();
+            const bool hasExternalDevice = std::any_of(
+                cachedDevices.begin(), cachedDevices.end(), [](const QJsonValue& value) {
+                    return value.toObject().value(QStringLiteral("kind")).toString() ==
+                        QStringLiteral("external");
+                });
+            cachedExternalRecoveryStatus = {};
+            cachedReadOnlyRecovery = false;
+            if (hasExternalDevice) {
+                try {
+                    const divisi::Project semanticSnapshot =
+                        session->snapshot(client, service.activeBranch, service.headRevision);
+                    cachedExternalRecoveryStatus = externalRecoveryStatusFor(semanticSnapshot);
+                    cachedReadOnlyRecovery =
+                        cachedExternalRecoveryStatus.value(QStringLiteral("read_only")).toBool(false);
+                } catch (const std::exception& error) {
+                    cachedReadOnlyRecovery = true;
+                    cachedExternalRecoveryStatus = {
+                        {QStringLiteral("available"), false},
+                        {QStringLiteral("read_only"), true},
+                        {QStringLiteral("has_unresolved_external_devices"), true},
+                        {QStringLiteral("devices"), QJsonArray{}},
+                        {QStringLiteral("tracks"), QJsonArray{}},
+                        {QStringLiteral("error"), QString::fromUtf8(error.what())},
+                    };
+                } catch (...) {
+                    cachedReadOnlyRecovery = true;
+                    cachedExternalRecoveryStatus = {
+                        {QStringLiteral("available"), false},
+                        {QStringLiteral("read_only"), true},
+                        {QStringLiteral("has_unresolved_external_devices"), true},
+                        {QStringLiteral("devices"), QJsonArray{}},
+                        {QStringLiteral("tracks"), QJsonArray{}},
+                        {QStringLiteral("error"), QStringLiteral("missing-device snapshot inspection failed")},
+                    };
+                }
+            }
             cachedBranch = qString(service.activeBranch);
             cachedRevision = qString(service.headRevision);
             cachedCanUndo = session->canUndo(client, service.activeBranch);
@@ -4113,6 +4215,8 @@ struct StudioController::Worker {
         }
         state.assetStatuses = assetStatuses;
         state.project = cachedProject;
+        state.externalRecoveryStatus = cachedExternalRecoveryStatus;
+        state.readOnlyRecovery = cachedReadOnlyRecovery;
         const QString jsonName = state.project.value(QStringLiteral("name")).toString();
         if (!jsonName.isEmpty()) state.projectName = jsonName;
         state.canUndo = cachedCanUndo;
@@ -8696,6 +8800,7 @@ void StudioController::openProject(const QString& path) {
 }
 
 void StudioController::saveProject() {
+    if (rejectReadOnlyRecoveryEdit()) return;
     setStatus(QStringLiteral("正在检查工程保存状态…"));
     invokeWorker([](Worker& worker) { worker.save(); });
 }
@@ -8735,6 +8840,7 @@ void StudioController::importAudioClip(const QString& sourcePath, const QString&
                                        const QString& expectedHead, const QString& trackId,
                                        double startQuarterNotes, quint64 sourceStartFrame,
                                        quint64 sourceEndFrame, bool referenceTrack) {
+    if (rejectReadOnlyRecoveryEdit()) return;
     invokeWorker([sourcePath, branch, expectedHead, trackId, startQuarterNotes,
                   sourceStartFrame, sourceEndFrame, referenceTrack](Worker& worker) {
         worker.importAudioClip(sourcePath, branch, expectedHead, trackId, startQuarterNotes,
@@ -8747,6 +8853,7 @@ void StudioController::importSamplerPad(const QString& sourcePath, const QString
                                         int key, int rootKey, quint64 sourceStartFrame,
                                         quint64 sourceEndFrame, double gain,
                                         const QString& chokeGroup, const QString& label) {
+    if (rejectReadOnlyRecoveryEdit()) return;
     invokeWorker([sourcePath, branch, expectedHead, deviceId, trackId, deviceKind,
                   key, rootKey, sourceStartFrame, sourceEndFrame, gain, chokeGroup, label](Worker& worker) {
         worker.importSamplerPad(sourcePath, branch, expectedHead, deviceId, trackId, deviceKind,
@@ -8761,6 +8868,7 @@ void StudioController::importWavetableAsset(const QString& sourcePath, const QSt
 void StudioController::importWavetableAsset(const QString& sourcePath, const QString& branch,
                                             const QString& expectedHead, const QString& deviceId,
                                             int assetIndex) {
+    if (rejectReadOnlyRecoveryEdit()) return;
     invokeWorker([sourcePath, branch, expectedHead, deviceId, assetIndex](Worker& worker) {
         worker.importWavetableAsset(sourcePath, branch, expectedHead, deviceId, assetIndex);
     });
@@ -8777,6 +8885,7 @@ void StudioController::instantiateBuiltInKit(const QString& kitId, const QString
 void StudioController::instantiateBuiltInKit(const QString& kitId, const QString& branch,
                                              const QString& expectedHead, const QString& trackId,
                                              quint64 seed) {
+    if (rejectReadOnlyRecoveryEdit()) return;
     invokeWorker([kitId, branch, expectedHead, trackId, seed](Worker& worker) {
         worker.instantiateBuiltInKit(kitId, branch, expectedHead, trackId, seed);
     });
@@ -8784,6 +8893,7 @@ void StudioController::instantiateBuiltInKit(const QString& kitId, const QString
 void StudioController::relinkAssetSource(const QString& assetId, const QString& sourcePath,
                                          const QString& expectedSha256, const QString& branch,
                                          const QString& expectedHead) {
+    if (rejectReadOnlyRecoveryEdit()) return;
     invokeWorker([assetId, sourcePath, expectedSha256, branch, expectedHead](Worker& worker) {
         worker.relinkAssetSource(assetId, sourcePath, expectedSha256, branch, expectedHead);
     });
@@ -8791,6 +8901,7 @@ void StudioController::relinkAssetSource(const QString& assetId, const QString& 
 void StudioController::replaceAsset(const QString& assetId, const QString& sourcePath,
                                     bool confirmed, const QString& branch,
                                     const QString& expectedHead) {
+    if (rejectReadOnlyRecoveryEdit()) return;
     invokeWorker([assetId, sourcePath, confirmed, branch, expectedHead](Worker& worker) {
         worker.replaceAsset(assetId, sourcePath, confirmed, branch, expectedHead);
     });
@@ -8806,16 +8917,20 @@ QString StudioController::newEntityId(const QString& prefix) const {
     return generatedId(safePrefix);
 }
 void StudioController::startMidiTake(const QString& trackId) {
+    if (rejectReadOnlyRecoveryEdit()) return;
     invokeWorker([trackId](Worker& worker) { worker.startMidiTake(trackId); });
 }
 void StudioController::stopMidiTake() { invokeWorker([](Worker& worker) { worker.stopMidiTake(); }); }
 void StudioController::acceptTake(const QString& takeId) {
+    if (rejectReadOnlyRecoveryEdit()) return;
     invokeWorker([takeId](Worker& worker) { worker.acceptTake(takeId); });
 }
 void StudioController::retryTake(const QString& takeId) {
+    if (rejectReadOnlyRecoveryEdit()) return;
     invokeWorker([takeId](Worker& worker) { worker.retryTake(takeId); });
 }
 void StudioController::discardTake(const QString& takeId) {
+    if (rejectReadOnlyRecoveryEdit()) return;
     invokeWorker([takeId](Worker& worker) { worker.discardTake(takeId); });
 }
 void StudioController::refreshMidiInputDevices() {
@@ -8833,26 +8948,33 @@ void StudioController::selectAudioOutputDevice(const QString& deviceId) {
     invokeWorker([deviceId](Worker& worker) { worker.selectAudioOutputDevice(deviceId); });
 }
 void StudioController::audioRecordingAction(const QString& action, const QJsonObject& options) {
+    if (action != QStringLiteral("stop") && rejectReadOnlyRecoveryEdit()) return;
     invokeWorker([action, options](Worker& worker) {
         worker.dispatchAudioWorkspaceAction(
             true, QStringLiteral("recording.") + action, options);
     });
 }
 void StudioController::audioBakeAction(const QString& action, const QJsonObject& options) {
+    if (rejectReadOnlyRecoveryEdit()) return;
     invokeWorker([action, options](Worker& worker) {
         worker.dispatchAudioWorkspaceAction(
             false, QStringLiteral("bake.") + action, options);
     });
 }
 void StudioController::trackFreezeAction(const QString& action, const QJsonObject& options) {
+    if (rejectReadOnlyRecoveryEdit()) return;
     invokeWorker([action, options](Worker& worker) {
         worker.dispatchTrackFreezeAction(action, options);
     });
 }
 void StudioController::armMidiTake(const QString& trackId) {
+    if (rejectReadOnlyRecoveryEdit()) return;
     invokeWorker([trackId](Worker& worker) { worker.armMidiTrack(trackId); });
 }
-void StudioController::beginMidiTake() { invokeWorker([](Worker& worker) { worker.beginMidiTake(); }); }
+void StudioController::beginMidiTake() {
+    if (rejectReadOnlyRecoveryEdit()) return;
+    invokeWorker([](Worker& worker) { worker.beginMidiTake(); });
+}
 void StudioController::endMidiTake() { invokeWorker([](Worker& worker) { worker.endMidiTake(); }); }
 void StudioController::setMidiMonitorEnabled(bool enabled) {
     invokeWorker([enabled](Worker& worker) { worker.setMidiMonitorEnabled(enabled); });
@@ -8861,11 +8983,13 @@ void StudioController::setMetronomeEnabled(bool enabled) {
     invokeWorker([enabled](Worker& worker) { worker.setMetronomeEnabled(enabled); });
 }
 void StudioController::auditionMidiNote(const QString& trackId, int pitch, int velocity, bool pressed) {
+    if (pressed && readOnlyRecovery_ && rejectReadOnlyRecoveryEdit()) return;
     invokeWorker([trackId, pitch, velocity, pressed](Worker& worker) {
         worker.auditionMidiNote(trackId, pitch, velocity, pressed);
     });
 }
 void StudioController::keyboardMidiNote(int pitch, int velocity, bool pressed) {
+    if (pressed && readOnlyRecovery_ && rejectReadOnlyRecoveryEdit()) return;
     invokeWorker([pitch, velocity, pressed](Worker& worker) {
         worker.keyboardMidiNote(pitch, velocity, pressed);
     });
@@ -8875,6 +8999,7 @@ void StudioController::releaseKeyboardMidiNotes() {
 }
 void StudioController::dispatchBatch(const QJsonArray& operations, const QString& label,
                                     const QString& expectedHead, const QString& branch) {
+    if (rejectReadOnlyRecoveryEdit()) return;
     invokeWorker([operations, label, expectedHead, branch](Worker& worker) {
         worker.dispatchBatch(operations, label, expectedHead, branch);
     });
@@ -8906,6 +9031,34 @@ void StudioController::requestAssetWaveformPeaks(const QString& assetId,
 
 
 void StudioController::play() {
+    if (readOnlyRecovery_) {
+        bool frozenEligible = externalRecoveryStatus_.value(QStringLiteral("available")).toBool(false);
+        const QJsonArray devices = externalRecoveryStatus_.value(QStringLiteral("devices")).toArray();
+        for (const QJsonValue value : devices) {
+            const QJsonObject device = value.toObject();
+            const QJsonArray tracks = device.value(QStringLiteral("track_ids")).toArray();
+            const QJsonArray frozen = device.value(QStringLiteral("current_frozen_track_ids")).toArray();
+            for (const QJsonValue track : tracks) {
+                const bool found = std::any_of(frozen.begin(), frozen.end(), [&](const QJsonValue& id) {
+                    return id.toString() == track.toString();
+                });
+                if (!found) frozenEligible = false;
+            }
+        }
+        const bool currentGraph =
+            !liveGraphStatus_.value(QStringLiteral("compiling")).toBool() &&
+            liveGraphStatus_.value(QStringLiteral("error")).toString().isEmpty() &&
+            !liveGraphStatus_.value(QStringLiteral("rendering_original_sources")).toBool() &&
+            liveGraphStatus_.value(QStringLiteral("active_project_id")).toString() ==
+                project_.value(QStringLiteral("id")).toString() &&
+            liveGraphStatus_.value(QStringLiteral("active_branch")).toString() == branchName_ &&
+            liveGraphStatus_.value(QStringLiteral("active_revision")).toString() == revisionId_;
+        if (!frozenEligible || !currentGraph) {
+            setError(QStringLiteral("缺失外部设备：当前修订没有可安全播放的已验证冻结图；旧实时图已拒绝重播。"));
+            setStatus(QStringLiteral("只允许检查、导出预检与另存为。"));
+            return;
+        }
+    }
     invokeWorker([](Worker& worker) {
         worker.setTransport([](divisi::LiveRuntime& live) { return live.play(); }, QStringLiteral("播放"));
     });
@@ -8985,6 +9138,7 @@ void StudioController::setViewport(double start, double scale, double verticalOf
 }
 
 void StudioController::serviceRequest(const QString& method, const QJsonObject& params) {
+    if (rejectReadOnlyRecoveryEdit()) return;
     invokeWorker([method, params](Worker& worker) { worker.runServiceRequest(method, params); });
 }
 void StudioController::previewStagedMerge(const QString& targetBranch,
@@ -9009,6 +9163,7 @@ void StudioController::previewStagedMerge(const QString& targetBranch,
 
 void StudioController::commitStagedMerge(const QString& transactionId,
                                           const QString& expectedHead) {
+    if (rejectReadOnlyRecoveryEdit()) return;
     const quint64 requestEpoch = projectEpoch();
     applyStagedMergeState(stagedMerge_, true, {});
     invokeWorker([transactionId, expectedHead, requestEpoch](Worker& worker) {
@@ -9141,31 +9296,45 @@ void StudioController::setTimelineSelection(const QString& kind, const QString& 
 }
 
 void StudioController::deleteTimelineSelection(const QString& kind, const QString& clipId, const QStringList& ids) {
+    if (rejectReadOnlyRecoveryEdit()) return;
     invokeWorker([kind, clipId, ids](Worker& worker) { worker.deleteTimelineSelection(kind, clipId, ids); });
 }
 void StudioController::duplicateTimelineSelection(const QString& kind, const QString& clipId, const QStringList& ids) {
+    if (rejectReadOnlyRecoveryEdit()) return;
     invokeWorker([kind, clipId, ids](Worker& worker) { worker.duplicateTimelineSelection(kind, clipId, ids); });
 }
 void StudioController::dispatchOperation(const QString& operation, const QJsonObject& args) {
+    if (rejectReadOnlyRecoveryEdit()) return;
     invokeWorker([operation, args](Worker& worker) { worker.dispatchOperation(operation, args); });
 }
 void StudioController::beginEditGesture(const QString& kind, const QJsonObject& target, const QJsonObject& initial) {
+    if (rejectReadOnlyRecoveryEdit()) return;
     invokeWorker([kind, target, initial](Worker& worker) { worker.beginEditGesture(kind, target, initial); });
 }
 void StudioController::updateEditGesture(const QJsonObject& values) {
+    if (rejectReadOnlyRecoveryEdit()) return;
     invokeWorker([values](Worker& worker) { worker.updateEditGesture(values); });
 }
-void StudioController::endEditGesture() { invokeWorker([](Worker& worker) { worker.endEditGesture(); }); }
+void StudioController::endEditGesture() {
+    if (rejectReadOnlyRecoveryEdit()) return;
+    invokeWorker([](Worker& worker) { worker.endEditGesture(); });
+}
 void StudioController::cancelEditGesture() { invokeWorker([](Worker& worker) { worker.cancelEditGesture(); }); }
 void StudioController::beginParameterGesture(const QString& deviceId, const QString& key, double value) {
+    if (rejectReadOnlyRecoveryEdit()) return;
     invokeWorker([deviceId, key, value](Worker& worker) { worker.beginParameterGesture(deviceId, key, value); });
 }
 void StudioController::previewParameterGesture(double value) {
+    if (rejectReadOnlyRecoveryEdit()) return;
     invokeWorker([value](Worker& worker) { worker.previewParameterGesture(value); });
 }
-void StudioController::endParameterGesture() { invokeWorker([](Worker& worker) { worker.finishParameterGesture(true); }); }
+void StudioController::endParameterGesture() {
+    if (rejectReadOnlyRecoveryEdit()) return;
+    invokeWorker([](Worker& worker) { worker.finishParameterGesture(true); });
+}
 void StudioController::cancelParameterGesture() { invokeWorker([](Worker& worker) { worker.finishParameterGesture(false); }); }
 void StudioController::setAutomationWriteArmed(bool armed, const QString& target) {
+    if (armed && rejectReadOnlyRecoveryEdit()) return;
     const QString nextTarget = armed ? target : QString{};
     if (automationWriteArmed_ == armed && automationWriteTarget_ == nextTarget) return;
     automationWriteArmed_ = armed;
@@ -9283,6 +9452,12 @@ void StudioController::setError(QString text) {
     errorText_ = std::move(text);
     emit errorChanged();
 }
+bool StudioController::rejectReadOnlyRecoveryEdit() {
+    if (!readOnlyRecovery_) return false;
+    setError(QStringLiteral("当前工程含未解析的外部设备，处于只读恢复状态；此编辑未执行。请检查缺失状态或另存为。"));
+    setStatus(QStringLiteral("只允许检查、有效冻结音频预检与另存为。"));
+    return true;
+}
 
 void StudioController::applyState(State state) {
     if (state.projectEpoch < projectEpoch()) return;
@@ -9327,6 +9502,8 @@ void StudioController::applyState(State state) {
     branchName_ = std::move(state.branchName);
     revisionId_ = std::move(state.revisionId);
     project_ = std::move(state.project);
+    externalRecoveryStatus_ = std::move(state.externalRecoveryStatus);
+    readOnlyRecovery_ = state.readOnlyRecovery;
     if (projectChanged && musicTime_) musicTime_->setProject(project_);
     loading_ = state.loading;
     dirty_ = state.dirty;

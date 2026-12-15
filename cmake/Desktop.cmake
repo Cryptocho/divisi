@@ -140,6 +140,26 @@ if(BUILD_TESTING)
     add_test(NAME desktop.display_profiles.unit COMMAND divisi-tests-display-profiles
         "${PROJECT_SOURCE_DIR}/app/desktop/qml/DisplayProfiles.js")
     set_tests_properties(desktop.display_profiles.unit PROPERTIES LABELS "desktop;unit" TIMEOUT 15)
+    if(DIVISI_DEV_BRIDGE)
+        add_executable(divisi-p5-fixture-cli tests/p5_fixture_cli.cpp)
+        target_link_libraries(divisi-p5-fixture-cli PRIVATE divisi::journal divisi::media)
+        divisi_target_options(divisi-p5-fixture-cli)
+        add_test(NAME p5.missing.gui COMMAND "${CMAKE_COMMAND}" -E env
+            --unset=GIT_PAT --unset=DISPLAY --unset=WAYLAND_DISPLAY --unset=XAUTHORITY
+            --unset=PIPEWIRE_REMOTE --unset=PIPEWIRE_RUNTIME_DIR
+            "PYTHONNOUSERSITE=1" "PYTHONDONTWRITEBYTECODE=1"
+            "DIVISI_WORKFLOW_BINARY=$<TARGET_FILE:divisi>"
+            "DIVISI_WORKFLOW_RUNTIME_DIR=${CMAKE_CURRENT_BINARY_DIR}/Testing/p5-missing/runtime"
+            "${PROJECT_SOURCE_DIR}/.venv/bin/python"
+            "${PROJECT_SOURCE_DIR}/tests/workflow/p5_missing.py"
+            --binary "$<TARGET_FILE:divisi>"
+            --fixture-cli "$<TARGET_FILE:divisi-p5-fixture-cli>")
+        set_tests_properties(p5.missing.gui PROPERTIES
+            LABELS "desktop;headless;isolated;p5;missing-device"
+            TIMEOUT 300
+            RUN_SERIAL TRUE
+            WORKING_DIRECTORY "${PROJECT_BINARY_DIR}")
+    endif()
 endif()
 
 if(DIVISI_DEV_BRIDGE)

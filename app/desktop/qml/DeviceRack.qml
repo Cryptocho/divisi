@@ -17,8 +17,40 @@ Rectangle {
     readonly property bool dedicated: S.instrument(device?.kind) || ['lfo', 'mastering'].includes(device?.kind)
     readonly property bool collapsible: dedicated && width < 1020
     readonly property bool sourceFrozen: !!track?.pre_fader_freeze
+    readonly property bool missingExternal: device?.kind === 'external'
+    readonly property var externalBinding: missingExternal ? (device?.external || ({})) : ({})
+    readonly property bool externalFrozenFallbackAllowed:
+        externalBinding.fallback_policy === 'frozen_only'
+    readonly property var externalTrackImpact:
+        (studio.externalRecoveryStatus?.tracks || []).find(item => item.track_id === track?.id) || ({})
+    readonly property var externalParameters: externalBinding.parameters || []
+    readonly property var externalParameterRows: externalParameters.map(p => ({
+        key:p.key, name:p.name || p.key, minimum:p.minimum, maximum:p.maximum,
+        value:device?.parameters?.[p.key] ?? p.default_value, unit:p.unit || '',
+        defaultValue:p.default_value, automatable:!!p.automatable
+    }))
+    readonly property string externalStateHash: String(externalBinding.state_hash || '')
+    readonly property string externalStateStatus:
+        String(studio.delivery?.pluginStateStatuses?.[externalStateHash] || '')
+    readonly property string externalStateLabel: {
+        if (!externalStateHash) return '没有保存的原生状态'
+        if (externalStateStatus === 'available') return '原生状态已保留并通过 SHA-256 校验'
+        if (externalStateStatus === 'missing') return '状态哈希仍在工程中，但状态数据缺失'
+        if (externalStateStatus === 'corrupt') return '状态数据校验失败；原有引用未修改'
+        return '正在检查保存的原生状态…'
+    }
+    readonly property string externalFreezeLabel: {
+        if (!externalFrozenFallbackAllowed)
+            return '工程策略为“拒绝冻结回退”；此设备不可用于离线导出'
+        if (!sourceFrozen)
+            return '没有冻结绑定；缺失设备轨道不可离线导出'
+        if (externalTrackImpact.freeze_binding_current)
+            return '冻结依赖与资产元数据当前；导出仍须校验 PCM 字节'
+        return '冻结绑定无效或过期：' +
+            String(externalTrackImpact.freeze_reason || '尚未通过依赖校验')
+    }
     property bool showInspector: false
-    readonly property var specs: (studio.deviceCatalog[device?.kind] || [])
+    readonly property var specs: missingExternal ? [] : (studio.deviceCatalog[device?.kind] || [])
         .filter(p => !p.read_only && !p.readOnly &&
             !(device?.kind === 'limiter' && p.key === 'lookahead_frames'))
         .map(p => sourceFrozen ? Object.assign({}, p, {
@@ -91,6 +123,11 @@ Rectangle {
         const idx = specs.findIndex(p => p.key === key)
         if (idx >= 0) selectedParam = idx
     }
+    function inspectExternalState() {
+        if (externalStateHash && studio.delivery &&
+            typeof studio.delivery.inspectPluginState === 'function')
+            studio.delivery.inspectPluginState(externalStateHash)
+    }
     function fraction(value) {
         if (!spec || !Number.isFinite(value) || spec.max <= spec.min) return 0
         if (activeDial) return activeDial.fractionOf(value)
@@ -136,7 +173,10 @@ Rectangle {
         oldDevice = device?.id || ''
         selectedParam = 0; showInspector = false
         if (dials) dials.contentX = 0
+        inspectExternalState()
     }
+    onExternalStateHashChanged: inspectExternalState()
+    Component.onCompleted: inspectExternalState()
     onSourceFrozenChanged: {
         if (sourceFrozen && activeDial?.dragging) activeDial.finish(true)
         disarmFrozenSourceWrite()
@@ -151,6 +191,7 @@ Rectangle {
             if (dials) dials.contentX = 0
             if (root.studio.automationWriteArmed)
                 root.studio.setAutomationWriteArmed(false, '')
+            root.inspectExternalState()
         }
         function onProjectChanged() { root.disarmFrozenSourceWrite() }
     }
@@ -159,11 +200,12 @@ Rectangle {
         width: root.chainWidth; height: parent.height; heading: root.heading
         studio: root.studio; track: root.track; devices: root.devices; device: root.device
         accent: root.trackColor; densityScale: root.densityScale
-        enabled: !root.sourceFrozen
+        missingDevice: root.missingExternal; frozenSource: root.sourceFrozen
+        readOnlyRecovery: root.studio.readOnlyRecovery
         onChoose: id => root.choose(id)
         onAddKind: kind => root.addKind(kind)
         onRequestRemoval: (id,kind) => root.requestRemoval(id,kind)
-        presetsAvailable: !!root.spec
+        presetsAvailable: !!root.spec && !root.missingExternal && !root.studio.readOnlyRecovery
         onShowPresets: shelf.open()
         onRouting: root.openEditor('routing')
     }
@@ -171,22 +213,99 @@ Rectangle {
         id: shelf
         studio: root.studio; device: root.device
         accent: root.trackColor; densityScale: root.densityScale
-        enabled: !root.sourceFrozen
+        enabled: !root.sourceFrozen && !root.missingExternal && !root.studio.readOnlyRecovery
     }
     Ink {
         visible: !root.track
-        anchors.centerIn: parent; color: S.sub; text: '选择轨道以编辑设备'
+        anchors.centerIn: parent; color: S.sub; text: '选择轨道以检查设备'
     }
     Pad {
         visible: !root.device && !!root.track
-        enabled: !root.sourceFrozen
+        enabled: !root.sourceFrozen && !root.studio.readOnlyRecovery
         anchors.centerIn: parent; icon: 'plus'; label: '添加设备'
         onClicked: chain.openCatalog()
     }
+    Rectangle {
+        id: missingInspector
+        objectName: 'device.missingInspector'
+        visible: root.missingExternal
+        x: chain.width + 1; width: Math.max(0,parent.width - x); height: parent.height
+        color: S.panel; clip: true
+        Column {
+            x: 12; y: 6; width: Math.max(0,parent.width - 24); spacing: 2
+            Row {
+                width: parent.width; height: 22; spacing: 8
+                Ink { text: '缺失插件'; color: S.red; font.pixelSize: 13; font.weight: Font.DemiBold }
+                Ink {
+                    text: '仅检查 · 不会加载、执行或自动替换'
+                    color: S.sub; font.pixelSize: 11
+                }
+            }
+            Ink {
+                objectName: 'device.missingIdentity'
+                width: parent.width; height: 30; wrapMode: Text.Wrap
+                text: [String(root.externalBinding.format || '未知格式').toUpperCase(),
+                       String(root.externalBinding.class_id || '未知插件 ID'),
+                       '版本 ' + String(root.externalBinding.version || '未知')].join('   ·   ')
+                color: S.ink; font.pixelSize: 11
+            }
+            Ink {
+                objectName: 'device.missingState'
+                width: parent.width; height: 19; elide: Text.ElideRight
+                text: root.externalStateLabel +
+                    (root.externalStateHash ? '   ·   ' + root.externalStateHash.slice(0,12) : '')
+                color: root.externalStateStatus === 'available' ? S.mint
+                    : root.externalStateStatus === 'corrupt' ? S.red : S.sub
+                font.pixelSize: 11
+            }
+            Ink {
+                objectName: 'device.missingFreeze'
+                width: parent.width; height: 19; elide: Text.ElideRight
+                text: root.externalFreezeLabel
+                color: root.sourceFrozen ? S.amber : S.sub; font.pixelSize: 11
+            }
+            Rectangle { width: parent.width; height: 1; color: S.line }
+            Flickable {
+                width: parent.width; height: Math.max(0, missingInspector.height - y - 6)
+                clip: true; contentHeight: parameterColumn.implicitHeight
+                Column {
+                    id: parameterColumn
+                    width: parent.width; spacing: 1
+                    Repeater {
+                        model: root.externalParameterRows
+                        delegate: Row {
+                            id: parameterRow
+                            required property var modelData
+                            objectName: 'device.missingParameter:' + modelData.key
+                            width: parameterColumn.width; height: 20; spacing: 8
+                            Ink {
+                                width: Math.min(132,parent.width * 0.32); height: parent.height
+                                text: parameterRow.modelData.name; color: S.sub; font.pixelSize: 11; elide: Text.ElideRight
+                            }
+                            Ink {
+                                objectName: 'device.missingParameterValue:' + parameterRow.modelData.key
+                                width: Math.max(0,parent.width - Math.min(132,parent.width * 0.32) - 8)
+                                height: parent.height; color: S.ink; numeric: true; font.pixelSize: 11
+                                text: S.fmt(Number(parameterRow.modelData.value), parameterRow.modelData.unit) +
+                                    '   [' + S.fmt(Number(parameterRow.modelData.minimum), parameterRow.modelData.unit) +
+                                    ' … ' + S.fmt(Number(parameterRow.modelData.maximum), parameterRow.modelData.unit) + ']'
+                                elide: Text.ElideRight
+                            }
+                        }
+                    }
+                    Ink {
+                        visible: root.externalParameterRows.length === 0
+                        width: parent.width; height: 20; color: S.dim; font.pixelSize: 11
+                        text: '无稳定参数描述；工程中保留的参数值不会被修改。'
+                    }
+                }
+            }
+        }
+    }
     Item {
         id: editor
-        visible: !!root.device
-        enabled: !root.sourceFrozen
+        visible: !!root.device && !root.missingExternal
+        enabled: !root.sourceFrozen && !root.studio.readOnlyRecovery
         x: chain.width + 1; width: parent.width - x - (modulation.visible ? root.modWidth + 1 : 0)
         readonly property bool stacked: height >= 398 && (plot.visible || envelope.visible)
         height: parent.height
@@ -363,7 +482,7 @@ Rectangle {
         id: modulation
         visible: !!root.spec && !['modular', 'mastering'].includes(root.device?.kind) &&
             (!root.collapsible || root.showInspector)
-        enabled: !root.sourceFrozen
+        enabled: !root.sourceFrozen && !root.studio.readOnlyRecovery
         anchors.right: parent.right
         width: root.modWidth; height: parent.height
         color: '#1d2127'

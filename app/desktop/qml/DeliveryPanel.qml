@@ -18,6 +18,19 @@ Rectangle {
     property string lastOperationContextKey: ""
     readonly property bool operationContextCurrent: lastOperationContextKey === projectContextKey
     readonly property var currentResult: operationContextCurrent && delivery ? delivery.result : ({})
+    readonly property string externalConsentContextKey: JSON.stringify([
+        String(studio.project?.id || ""), Number(studio.projectEpoch || 0),
+        String(studio.projectPath || ""), String(studio.branchName || ""),
+        String(studio.revisionId || ""), Number(sampleRate), String(endFrameText),
+        !!exportDryStems
+    ])
+    property bool externalFrozenConsent: false
+    property string externalFrozenConsentContextKey: ""
+    property string externalReadinessContextKey: ""
+    readonly property var externalReadiness: delivery?.externalSourceReadiness || ({})
+    readonly property var externalDependencyDevices: studio.externalRecoveryStatus?.devices || []
+    readonly property bool hasUnresolvedExternalDevices:
+        !!studio.externalRecoveryStatus?.has_unresolved_external_devices
     property int sampleRate: Number(studio?.project?.sample_rate || 0)
     property bool sampleRateCustomized: false
     property string rangeMode: "project"
@@ -122,7 +135,61 @@ Rectangle {
         return "帧区间 [" + info.startFrame + ", " + info.endFrame + ")  ·  " + info.frameCount +
                " 帧  ·  小节 " + info.startBar + "–" + info.endBar + "  ·  " + sampleRate + " Hz"
     }
+    function refreshExternalReadiness(force) {
+        if (!delivery || !visible || !hasUnresolvedExternalDevices || !validRange) return
+        if (force) {
+            externalFrozenConsent = false
+            externalFrozenConsentContextKey = ''
+        }
+        externalReadinessContextKey = externalConsentContextKey
+        delivery.inspectExternalFrozenSources(endFrameText, sampleRate, exportDryStems, !!force)
+    }
     readonly property bool validRange: rangeInfo().valid
+    readonly property bool externalReadinessCurrent:
+        externalReadinessContextKey === externalConsentContextKey &&
+        !!externalReadiness.available && !externalReadiness.pending &&
+        String(externalReadiness.branch || '') === String(studio.branchName || '') &&
+        String(externalReadiness.revision_id || '') === String(studio.revisionId || '') &&
+        Number(externalReadiness.sample_rate) === Number(sampleRate) &&
+        String(externalReadiness.exclusive_end_frame || '') === String(endFrameText) &&
+        !!externalReadiness.force_original_sources === !!exportDryStems
+    readonly property bool canUseFrozenExternalSources:
+        hasUnresolvedExternalDevices && !exportDryStems && validRange &&
+        externalReadinessCurrent && !!externalReadiness.ready
+    readonly property bool externalFrozenConsentCurrent:
+        externalFrozenConsent && externalFrozenConsentContextKey === externalConsentContextKey &&
+        canUseFrozenExternalSources
+    function externalDependencySummary() {
+        return externalDependencyDevices.map(device => {
+            const tracks = (device.track_ids || []).map(id =>
+                S.byId(studio.project?.tracks || [], id)?.name || id)
+            const identity = [String(device.format || '插件').toUpperCase(),
+                             String(device.class_id || device.device_id || '未知插件'),
+                             '版本 ' + String(device.version || '未知')].join(' · ')
+            const policy = device.fallback_policy === 'refuse' ? ' · 策略：拒绝冻结回退' : ''
+            return (tracks.length ? tracks.join('、') : '未绑定轨道') + '  /  ' + identity + policy
+        }).join('\n')
+    }
+    function externalReadinessMessage() {
+        if (!hasUnresolvedExternalDevices) return ''
+        if (!validRange) return '请先修正导出帧区间。'
+        if (!externalReadinessCurrent) return '默认拒绝导出。先校验当前工程修订的冻结音频；校验不等于授权。'
+        if (externalReadiness.ready)
+            return '冻结音频已通过内容校验与离线图编译；仍需逐次明确勾选。'
+        const reason = String(externalReadiness.reason || '')
+        if (exportDryStems || reason.includes('original-source'))
+            return '当前干声/范围需要原插件源；缺失插件不会执行，请取消该选项或修复源。'
+        if (reason.includes('frozen-only fallback'))
+            return '插件策略拒绝冻结回退；此选项不可用，请取消或在可用环境恢复源。'
+        if (reason.includes('no current validated freeze') ||
+            reason.includes('freeze dependencies have changed'))
+            return '至少一条受影响轨没有当前有效冻结绑定；先修复依赖或取消导出。'
+        if (reason.includes('could not validate frozen project PCM'))
+            return '冻结音频缺失或 SHA-256 校验失败；请检查工程素材。'
+        if (reason.includes('did not compile') || reason.includes('graph'))
+            return '冻结音频图与当前工程不兼容；请取消或重新冻结。'
+        return '冻结音频预检未通过；请取消导出并检查工程状态。'
+    }
     readonly property bool loopRangeAvailable: Number(studio.loopEndQuarterNotes) > Number(studio.loopStartQuarterNotes) &&
                                                Number(studio.loopStartQuarterNotes) >= 0
     function loopRangeLabel() {
@@ -159,7 +226,17 @@ Rectangle {
         if (retained.length === 0) allTracksSelected = true
     }
     onAvailableTracksChanged: reconcileSelectedTracks()
-    onSampleRateChanged: if (!quietFramesCustomized && sampleRate > 0) quietFramesText = String(sampleRate)
+    onSampleRateChanged: {
+        if (!quietFramesCustomized && sampleRate > 0) quietFramesText = String(sampleRate)
+        if (visible) Qt.callLater(() => root.refreshExternalReadiness(false))
+    }
+    onEndFrameTextChanged: if (visible) Qt.callLater(() => root.refreshExternalReadiness(false))
+    onExportDryStemsChanged: if (visible) Qt.callLater(() => root.refreshExternalReadiness(false))
+    onExternalConsentContextKeyChanged: {
+        externalFrozenConsent = false
+        externalFrozenConsentContextKey = ''
+        if (visible) Qt.callLater(() => root.refreshExternalReadiness(false))
+    }
     function localPath(url) {
         const encoded = url.toString()
         return encoded.startsWith("file://") ? decodeURIComponent(encoded.slice(7)) : ""
@@ -183,6 +260,7 @@ Rectangle {
     function runExport() {
         if (!delivery || !destinationPath() || !validRange) return
         lastOperationContextKey = projectContextKey
+        const useFrozenSources = externalFrozenConsentCurrent
         delivery.startExport({
             startFrame: startFrameText,
             endFrame: endFrameText,
@@ -199,8 +277,12 @@ Rectangle {
             tailFrames: tailMode === "threshold" ? minimumTailText : fixedTailText,
             thresholdDb: Number(thresholdDbText),
             quietFrames: quietFramesText,
-            maxTailFrames: maxTailText
+            maxTailFrames: maxTailText,
+            useFrozenExternalSources: useFrozenSources,
+            externalConsentRequestKey: useFrozenSources ? String(externalReadiness.request_key || '') : ''
         })
+        externalFrozenConsent = false
+        externalFrozenConsentContextKey = ''
     }
     function choosePackScope(scope) {
         if (delivery && delivery.busy) return
@@ -359,6 +441,9 @@ Rectangle {
         tailMode = "none"; fixedTailText = "0"; minimumTailText = "0"
         thresholdDbText = "-80"; quietFramesCustomized = false; quietFramesText = String(sampleRate); maxTailText = "0"
         allTracksSelected = true; selectedTrackIds = []
+        externalFrozenConsent = false
+        externalFrozenConsentContextKey = ''
+        externalReadinessContextKey = ''
         updateSuggestedRange()
         if (visible && delivery && !delivery.busy && !delivery.packAssetsBusy)
             packInventoryScanTimer.restart()
@@ -369,6 +454,7 @@ Rectangle {
         updateSuggestedRange()
         if (studio.loopEnabled && loopRangeAvailable) useLoopRange()
         if (visible) refreshPackAssets()
+        if (visible) refreshExternalReadiness(false)
     }
     onProjectContextKeyChanged: {
         if (!observedProjectContextKey) {
@@ -388,12 +474,15 @@ Rectangle {
             restoreOpenDialog.close()
             allowMissingAssets = false
             confirmNonPortable = false
+            externalFrozenConsent = false
+            externalFrozenConsentContextKey = ''
             restoreAllowMissingAssets = false
         } else if (packInventoryDirty) {
             packInventoryAutoRefreshPending = true
             if (delivery && !delivery.busy && !delivery.packAssetsBusy)
                 packInventoryScanTimer.restart()
         }
+        if (visible) Qt.callLater(() => root.refreshExternalReadiness(false))
     }
     Timer {
         id: packInventoryScanTimer
@@ -629,6 +718,68 @@ Rectangle {
                                                    (root.availableTracks.length > 0 && (root.allTracksSelected || root.selectedTrackIds.length > 0))
                                     checked: root[modelData.key]
                                     onToggled: checked => root[modelData.key] = checked
+                                }
+                            }
+                        }
+                        Rectangle {
+                            objectName: "delivery.externalRecovery"
+                            visible: root.hasUnresolvedExternalDevices
+                            Layout.fillWidth: true
+                            implicitHeight: externalRecoveryLayout.implicitHeight + 12 * root.densityScale
+                            radius: 5 * root.densityScale
+                            color: S.recess
+                            border.color: root.canUseFrozenExternalSources ? S.mint : S.line
+                            ColumnLayout {
+                                id: externalRecoveryLayout
+                                anchors.fill: parent
+                                anchors.margins: 6 * root.densityScale
+                                spacing: 4 * root.densityScale
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    Ink {
+                                        text: "缺失插件 · 默认拒绝导出"
+                                        color: S.red; font.pixelSize: 12; font.weight: Font.DemiBold
+                                    }
+                                    Item { Layout.fillWidth: true }
+                                    Pad {
+                                        objectName: "delivery.externalFrozenRefresh"
+                                        label: "校验冻结音频"
+                                        pixels: 11; Layout.preferredHeight: 25 * root.densityScale
+                                        enabled: root.delivery && !root.delivery.busy && root.validRange
+                                        hint: "只校验当前修订的冻结 PCM 与离线图，不加载插件、不授予导出同意"
+                                        onClicked: root.refreshExternalReadiness(true)
+                                    }
+                                }
+                                Ink {
+                                    objectName: "delivery.externalDependencies"
+                                    Layout.fillWidth: true
+                                    text: root.externalDependencySummary()
+                                    color: S.sub; font.pixelSize: 11; wrapMode: Text.Wrap
+                                }
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    Ink {
+                                        objectName: "delivery.externalReadinessStatus"
+                                        Layout.fillWidth: true
+                                        text: root.externalReadinessMessage()
+                                        color: root.canUseFrozenExternalSources ? S.mint : S.sub
+                                        font.pixelSize: 11; wrapMode: Text.Wrap
+                                    }
+                                    Pad {
+                                        objectName: "delivery.externalFrozenConsent"
+                                        label: root.externalFrozenConsentCurrent ? "本次已同意" : "仅用已验证冻结轨"
+                                        checked: root.externalFrozenConsentCurrent
+                                        enabled: root.canUseFrozenExternalSources
+                                        solid: checked; accent: S.amber; pixels: 11
+                                        Layout.preferredHeight: 27 * root.densityScale
+                                        hint: enabled ? "仅对此工程修订与当前导出范围生效；提交后立即重置" :
+                                            "冻结源未通过完整 PCM/图验证，或所选选项需要原设备源"
+                                        onClicked: {
+                                            root.externalFrozenConsent = !root.externalFrozenConsentCurrent
+                                            root.externalFrozenConsentContextKey =
+                                                root.externalFrozenConsent ? root.externalConsentContextKey : ''
+                                        }
+                                    }
                                 }
                             }
                         }

@@ -14,6 +14,24 @@ Window {
     readonly property bool audioRecordingActive: !!audioRecordingState.active
     readonly property var pendingAudioTakes: Array.isArray(audioRecordingState.takes) ? audioRecordingState.takes : []
     readonly property bool audioRecordingAttention: audioRecordingActive || pendingAudioTakes.length > 0
+    readonly property bool readOnlyRecovery: !!studio.readOnlyRecovery
+    readonly property string recoveryMessage: {
+        if (!readOnlyRecovery) return ''
+        const devices = studio.externalRecoveryStatus?.devices || []
+        const summary = devices.map(device => {
+            const names = (device.track_ids || []).map(id =>
+                S.byId(studio.project?.tracks || [], id)?.name || id)
+            return (names.length ? names.join('、') : '未绑定轨道') + ' · ' +
+                String(device.format || '插件').toUpperCase() + ' · ' +
+                String(device.class_id || device.device_id || '未知插件') +
+                ' v' + String(device.version || '未知')
+        }).join('；')
+        const graphError = String(studio.liveGraphStatus?.error || '')
+        return '只读恢复：发现 ' + devices.length +
+            ' 个缺失外部插件；不会加载或执行。可在设备链检查并另存为。' +
+            (summary ? '  ' + summary : '') +
+            (graphError ? '  实时图已隔离：' + graphError : '')
+    }
     readonly property string algorithmProblem: {
         const raw = blind ? '' : studio.errorText || ''
         if (!raw.startsWith('unsupported_device_algorithm_version:')) return ''
@@ -44,7 +62,7 @@ Window {
     readonly property string patternId: clip?.pattern_id || ''
     onPatternIdChanged: independent = false
     readonly property bool typing: !!activeFocusItem && 'inputMethodComposing' in activeFocusItem
-    readonly property bool shortcuts: !typing && !blind && !keymap.blockShortcuts && !confirm.visible
+    readonly property bool shortcuts: !typing && !blind && !readOnlyRecovery && !keymap.blockShortcuts && !confirm.visible
         && !sources.modal && !displayMenu.visible && !production.keyboardActive
     readonly property bool reviewEditor: ['analysis','compare','access'].includes(editor)
     readonly property bool extendedDock: reviewEditor || ['audio','recording','routing','automation','performance','delivery'].includes(editor)
@@ -260,7 +278,7 @@ Window {
         confirm.ask(label + '？', () => studio.dispatchBatch([operation],label,head,branch))
     }
     function trigger(action) {
-        if (blind) return
+        if (blind || (readOnlyRecovery && !['open','saveAs','delivery'].includes(action))) return
         if (action === 'shortcuts') { keymap.open(); return }
         if (action === 'save' && studio.projectPath) studio.saveProject()
         else if (action === 'new') confirm.ask('新建空白工程？', () => studio.newProject())
@@ -324,6 +342,7 @@ Window {
         id: transport
         visible: !win.blind; shortcutsModel: keymap; monitoring: win.monitoring
         unsupportedAlgorithm: !!win.algorithmProblem
+        readOnlyRecovery: win.readOnlyRecovery
         studio: win.studio; width: parent.width; height: win.top
         onFileAction: action => win.trigger(action)
     }
@@ -355,15 +374,16 @@ Window {
             }
             Separator {}
             Pad { icon: 'pointer'; hint: win.hint('选择','tool.select'); checked: win.tool === 'select'; flat: true; onClicked: win.tool = 'select' }
-            Pad { icon: 'pen'; hint: win.hint('绘制','tool.draw'); checked: win.tool === 'draw'; flat: true; onClicked: win.tool = 'draw' }
-            Pad { icon: 'snap'; hint: win.hint('吸附网格','tool.snap'); checked: win.magnet; flat: true; onClicked: win.magnet = !win.magnet }
+            Pad { icon: 'pen'; hint: win.hint('绘制','tool.draw'); checked: win.tool === 'draw'; flat: true; enabled: !win.readOnlyRecovery; onClicked: win.tool = 'draw' }
+            Pad { icon: 'snap'; hint: win.hint('吸附网格','tool.snap'); checked: win.magnet; flat: true; enabled: !win.readOnlyRecovery; onClicked: win.magnet = !win.magnet }
             Pad {
                 label: '1/' + win.grid; width: 54; hint: '切换网格精度'; pixels: 12
+                enabled: !win.readOnlyRecovery
                 onClicked: { win.grid = win.grid === 64 ? 1 : win.grid * 2; win.magnet = true }
             }
             Separator { visible: desk.width >= 875 }
-            Pad { icon: 'copy'; visible: desk.width >= 875; flat: true; enabled: win.hasSelection; hint: win.hint('复制所选','edit.duplicate'); onClicked: win.duplicate() }
-            Pad { icon: 'delete'; visible: desk.width >= 875; flat: true; enabled: win.hasSelection; hint: win.hint('删除所选','edit.delete'); onClicked: win.remove() }
+            Pad { icon: 'copy'; visible: desk.width >= 875; flat: true; enabled: win.hasSelection && !win.readOnlyRecovery; hint: win.hint('复制所选','edit.duplicate'); onClicked: win.duplicate() }
+            Pad { icon: 'delete'; visible: desk.width >= 875; flat: true; enabled: win.hasSelection && !win.readOnlyRecovery; hint: win.hint('删除所选','edit.delete'); onClicked: win.remove() }
             Separator {}
             Pad { icon: 'minus'; flat: true; hint: '缩小时间线'; onClicked: win.zoom(0.8) }
             Pad { icon: 'plus'; flat: true; hint: '放大时间线'; onClicked: win.zoom(1.25) }
@@ -530,6 +550,7 @@ Window {
                 id: library
                 width: visible ? S.clamp(Math.round(desk.width * 0.14), 180, 310) : 0
                 height: parent.height; visible: win.browser
+                enabled: !win.readOnlyRecovery
                 studio: win.studio; tracks: win.tracks; trackColors: win.colors; track: win.track
                 actions: sources
                 shortcutsModel: keymap
@@ -542,6 +563,7 @@ Window {
                 x: library.width + (library.visible ? 2 : 0)
                 width: S.clamp(Math.round(desk.width * 0.155), 205, 278); height: parent.height
                 studio: win.studio; tracks: win.tracks; trackColors: win.colors
+                readOnlyRecovery: win.readOnlyRecovery
                 scrollY: arrange.scrollY / win.textScale
                 rowHeight: win.rowSize; headerHeight: Math.round(34 * win.densityScale)
                 onScroll: value => win.scrollTo(value)
@@ -560,6 +582,7 @@ Window {
                     transformOrigin: Item.TopLeft; scale: 1 / win.textScale
                     width: parent.width * win.textScale; height: parent.height * win.textScale
                     studio: win.studio; textScale: win.textScale; densityScale: win.densityScale
+                    enabled: !win.readOnlyRecovery
                     rowHeight: win.rowSize * win.textScale
                     headerHeight: headers.headerHeight * win.textScale
                     trackColors: win.colors
@@ -666,13 +689,14 @@ Window {
                         visible: win.track?.kind === 'instrument' && !win.collapsed && !win.extendedDock
                         icon: 'plus'; label: '新乐句'; hint: '在播放头处新建四小节 MIDI 乐句'
                         objectName: 'pattern.new'
+                        enabled: !win.readOnlyRecovery
                         onClicked: sources.newPhrase(win.track.id)
                     }
                     Pad {
                         visible: win.compose; checked: win.independent; icon: win.independent ? 'copy' : 'link'
                         label: win.independent ? '仅改此处' : '共享乐句'
                         objectName: 'pattern.scope'
-                        enabled: !!win.pattern
+                        enabled: !!win.pattern && !win.readOnlyRecovery
                         hint: '切换音符编辑范围'
                         onClicked: {
                             win.independent = !win.independent
@@ -700,7 +724,9 @@ Window {
                 }
                 ProductionDock {
                     id: production
-                    visible: win.extendedDock && !win.reviewEditor; enabled: visible && !win.collapsed && !win.blind
+                    visible: win.extendedDock && !win.reviewEditor
+                    enabled: visible && !win.collapsed && !win.blind &&
+                        (!win.readOnlyRecovery || win.editor === 'delivery')
                     anchors.fill: parent
                     studio: win.studio; track: win.track; device: rack.device; instance: win.clip
                     accent: win.accent; densityScale: win.densityScale; editor: win.editor; parameterKey: rack.spec?.key || ''
@@ -716,6 +742,7 @@ Window {
                     width: piano.x - 1; height: parent.height
                     studio: win.studio; instance: win.clip; pattern: win.pattern; accent: win.accent
                     selectedIds: piano.selectedIds; independent: win.independent; densityScale: win.densityScale
+                    enabled: !win.readOnlyRecovery
                     onChooseNote: (id, at) => {
                         win.pianoTarget = true
                         piano.setSelection([id])
@@ -740,6 +767,7 @@ Window {
                     x: timeline.x - keyboardWidth / win.textScale
                     width: arrange.width + keyboardWidth; height: parent.height * win.textScale
                     visible: win.editor === 'piano' && !!win.pattern
+                    enabled: !win.readOnlyRecovery
                     onVisibleChanged: if (visible && arrange) {
                         visibleStartQuarterNotes = arrange.visibleStartQuarterNotes
                         pixelsPerQuarter = arrange.pixelsPerQuarter
@@ -752,11 +780,13 @@ Window {
                 Pad {
                     anchors.centerIn: parent; visible: win.compose && !win.pattern
                     icon: 'plus'; label: win.track?.kind === 'instrument' ? '在播放位置新建乐句' : '新建合成器乐句'
+                    enabled: !win.readOnlyRecovery
                     onClicked: sources.newPhrase(win.track?.id || '')
                 }
                 Mixer {
                     x: lower.paired ? lower.rackWidth + 2 : 0
                     width: parent.width - x; height: parent.height; visible: win.editor === 'mix' || lower.paired
+                    enabled: visible && !win.readOnlyRecovery
                     densityScale: win.densityScale
                     studio: win.studio; tracks: win.tracks; trackColors: win.colors
                     onRoute: id => win.showDock('routing',id)
@@ -813,8 +843,10 @@ Window {
         Ink {
             objectName: 'status.message'
             x: 12; width: parent.width - details.width - 42; height: parent.height
-            text: win.blind ? '盲听  ·  仅揭晓后显示版本信息' : win.algorithmProblem || win.studio.errorText || win.studio.statusText
-            color: !win.blind && win.studio.errorText ? S.red : S.sub; font.pixelSize: 11
+            text: win.blind ? '盲听  ·  仅揭晓后显示版本信息' :
+                win.readOnlyRecovery ? win.recoveryMessage :
+                win.algorithmProblem || win.studio.errorText || win.studio.statusText
+            color: !win.blind && (win.readOnlyRecovery || win.studio.errorText) ? S.red : S.sub; font.pixelSize: 11
             HoverHandler { id: statusHover }
             ToolTip.visible: !win.blind && !win.algorithmProblem && statusHover.hovered && truncated
             ToolTip.text: text

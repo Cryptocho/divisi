@@ -26,6 +26,8 @@ class DeliveryController final : public QObject {
     Q_PROPERTY(QString errorText READ errorText NOTIFY changed)
     Q_PROPERTY(QString pinnedRevision READ pinnedRevision NOTIFY changed)
     Q_PROPERTY(QJsonObject result READ result NOTIFY changed)
+    Q_PROPERTY(QJsonObject externalSourceReadiness READ externalSourceReadiness NOTIFY changed)
+    Q_PROPERTY(QJsonObject pluginStateStatuses READ pluginStateStatuses NOTIFY changed)
     Q_PROPERTY(bool packAssetsBusy READ packAssetsBusy NOTIFY changed)
     Q_PROPERTY(QString packAssetsError READ packAssetsError NOTIFY changed)
     Q_PROPERTY(QString packAssetsScope READ packAssetsScope NOTIFY changed)
@@ -44,6 +46,8 @@ public:
     [[nodiscard]] QString errorText() const { return errorText_; }
     [[nodiscard]] QString pinnedRevision() const { return pinnedRevision_; }
     [[nodiscard]] QJsonObject result() const { return result_; }
+    [[nodiscard]] QJsonObject externalSourceReadiness() const { return externalSourceReadiness_; }
+    [[nodiscard]] QJsonObject pluginStateStatuses() const { return pluginStateStatuses_; }
     [[nodiscard]] bool packAssetsBusy() const noexcept { return packAssetsBusy_; }
     [[nodiscard]] QString packAssetsError() const { return packAssetsError_; }
     [[nodiscard]] QString packAssetsScope() const { return packAssetsScope_; }
@@ -51,6 +55,11 @@ public:
     [[nodiscard]] QJsonArray packAssets() const { return packAssets_; }
     [[nodiscard]] QJsonArray packAssetsBranches() const { return packAssetsBranches_; }
 
+    Q_INVOKABLE void inspectExternalFrozenSources(const QString& exclusiveEndFrame,
+                                                  int sampleRate,
+                                                  bool forceOriginalSources,
+                                                  bool force = false);
+    Q_INVOKABLE void inspectPluginState(const QString& sha256);
     Q_INVOKABLE void startExport(const QJsonObject& options);
     Q_INVOKABLE void createPack(const QString& destination,
                                 bool includeHistory,
@@ -110,6 +119,11 @@ private:
     QString packAssetsRevision_;
     QJsonArray packAssets_;
     QJsonArray packAssetsBranches_;
+    void completeExternalSourceReadiness(quint64 requestId, const Pin& pin,
+                                         QJsonObject result);
+    QJsonObject externalSourceReadiness_;
+    QJsonObject pluginStateStatuses_;
+    quint64 externalReadinessRequestId_{};
 };
 
 } // namespace divisi::desktop

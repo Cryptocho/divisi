@@ -2,8 +2,21 @@
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-binary="$root/build/desktop-dev/divisi"
-manual="$root/build/workflow/manual"
+binary="${DIVISI_WORKFLOW_BINARY:-$root/build/desktop-dev/divisi}"
+runtime_override="${DIVISI_WORKFLOW_RUNTIME_DIR:-}"
+manual="${runtime_override:-$root/build/workflow/manual}"
+
+launch_args=("$@")
+use_demo=1
+for arg in "${launch_args[@]}"; do
+    if [[ "$arg" == "--project" || "$arg" == "-p" || "$arg" == --project=* ]]; then
+        use_demo=0
+        break
+    fi
+done
+if (( use_demo )); then
+    launch_args=(--demo "${launch_args[@]}")
+fi
 
 if [[ ! -x "$binary" ]]; then
     printf 'integrated desktop binary is not executable: %s\n' "$binary" >&2
@@ -16,16 +29,48 @@ if [[ ! "$screen" =~ ^[0-9]+x[0-9]+x(16|24|32)$ ]]; then
     printf 'invalid DIVISI_WORKFLOW_XVFB_SCREEN: %s (expected WIDTHxHEIGHTx16|24|32)\n' "$screen" >&2
     exit 2
 fi
-mkdir -p "$manual" "$manual/home" "$manual/xdg/config" "$manual/xdg/data" \
-    "$manual/xdg/cache" "$manual/xdg/state" "$manual/gateway-runtime"
-chmod 700 "$manual" "$manual/home" "$manual/xdg" "$manual/xdg/config" \
-    "$manual/xdg/data" "$manual/xdg/cache" "$manual/xdg/state" \
-    "$manual/gateway-runtime"
+if [[ -n "$runtime_override" ]]; then
+    if [[ -L "$manual" || ! -d "$manual" || ! -O "$manual" ||
+          "$(stat -c '%a' -- "$manual")" != "700" ]]; then
+        printf 'DIVISI_WORKFLOW_RUNTIME_DIR must be an existing owned mode-0700 real directory\n' >&2
+        exit 2
+    fi
+else
+    for path in "$root/build" "$root/build/workflow" "$manual"; do
+        if [[ -L "$path" || ( -e "$path" && ( ! -d "$path" || ! -O "$path" ) ) ]]; then
+            printf 'refusing unsafe manual desktop directory: %s\n' "$path" >&2
+            exit 2
+        fi
+    done
+    mkdir -p -- "$manual"
+    chmod 700 -- "$manual"
+fi
 
-unset DISPLAY WAYLAND_DISPLAY XAUTHORITY QT_QUICK_BACKEND
+safe_private_directory() {
+    local path="$1"
+    if [[ -L "$path" ]]; then
+        printf 'refusing symlink in private desktop runtime: %s\n' "$path" >&2
+        exit 2
+    fi
+    if [[ -e "$path" ]]; then
+        if [[ ! -d "$path" || ! -O "$path" ]]; then
+            printf 'refusing unsafe private desktop directory: %s\n' "$path" >&2
+            exit 2
+        fi
+    else
+        mkdir -- "$path"
+        chmod 700 -- "$path"
+    fi
+}
+for path in "$manual/home" "$manual/xdg" "$manual/xdg/config" "$manual/xdg/data" \
+            "$manual/xdg/cache" "$manual/xdg/state" "$manual/gateway-runtime"; do
+    safe_private_directory "$path"
+done
+
+unset DISPLAY WAYLAND_DISPLAY XAUTHORITY QT_QUICK_BACKEND GIT_PAT
 unset DIVISI_PRIVATE_BUS DIVISI_PRIVATE_ROOT DIVISI_PRIVATE_PIPEWIRE
 export QT_QPA_PLATFORM=xcb
-export QT_SCALE_FACTOR=1
+export QT_SCALE_FACTOR="${DIVISI_WORKFLOW_QT_SCALE_FACTOR:-1}"
 export QSG_RHI_BACKEND=opengl
 export LIBGL_ALWAYS_SOFTWARE=1
 export DIVISI_DEV_BRIDGE=1
@@ -56,5 +101,5 @@ trap cleanup_sockets EXIT
         "XDG_CACHE_HOME=$manual/xdg/cache" \
         "XDG_STATE_HOME=$manual/xdg/state" \
     xvfb-run -a -s "-screen 0 $screen" \
-    "$binary" --demo --socket "$manual/gateway-runtime" \
-    --debug-socket "$manual/debug.sock" "$@"
+    "$binary" --socket "$manual/gateway-runtime" \
+        --debug-socket "$manual/debug.sock" "${launch_args[@]}"

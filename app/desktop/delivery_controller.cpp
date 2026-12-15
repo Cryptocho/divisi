@@ -514,6 +514,188 @@ DeliveryController::Pin DeliveryController::pinCurrentProject() const {
     pin.valid = !pin.root.isEmpty() && !pin.branch.isEmpty() && !pin.revision.isEmpty() && !studio_->loading();
     return pin;
 }
+void DeliveryController::completeExternalSourceReadiness(
+    quint64 requestId, const Pin& pin, QJsonObject result) {
+    if (requestId != externalReadinessRequestId_ || !studio_ ||
+        normalizedRoot(studio_->projectPath()) != pin.root ||
+        studio_->branchName() != pin.branch || studio_->revisionId() != pin.revision)
+        return;
+    externalSourceReadiness_ = std::move(result);
+    emit changed();
+}
+
+void DeliveryController::inspectExternalFrozenSources(
+    const QString& exclusiveEndFrame, int sampleRate,
+    bool forceOriginalSources, bool force) {
+    const Pin pin = pinCurrentProject();
+    if (!pin.valid) {
+        ++externalReadinessRequestId_;
+        externalSourceReadiness_ = {
+            {QStringLiteral("available"), false},
+            {QStringLiteral("pending"), false},
+            {QStringLiteral("ready"), false},
+            {QStringLiteral("has_unresolved_external_devices"), false},
+            {QStringLiteral("reason"), QStringLiteral("请先打开并提交工程。")},
+        };
+        emit changed();
+        return;
+    }
+    const QString requestKey = QStringList{
+        pin.root, pin.branch, pin.revision, QString::number(sampleRate),
+        exclusiveEndFrame, forceOriginalSources ? QStringLiteral("original") : QStringLiteral("frozen")}.join(QLatin1Char('\n'));
+    if (!force && externalSourceReadiness_.value(QStringLiteral("request_key")).toString() == requestKey &&
+        (externalSourceReadiness_.value(QStringLiteral("pending")).toBool() ||
+         externalSourceReadiness_.value(QStringLiteral("available")).toBool()))
+        return;
+
+    ++externalReadinessRequestId_;
+    const quint64 requestId = externalReadinessRequestId_;
+    std::optional<std::uint64_t> exclusiveEnd;
+    try {
+        if (!exclusiveEndFrame.isEmpty())
+            exclusiveEnd = parseFrame(QJsonValue(exclusiveEndFrame), "exclusiveEndFrame");
+    } catch (const std::exception& exception) {
+        externalSourceReadiness_ = {
+            {QStringLiteral("available"), true},
+            {QStringLiteral("pending"), false},
+            {QStringLiteral("ready"), false},
+            {QStringLiteral("request_key"), requestKey},
+            {QStringLiteral("revision_id"), pin.revision},
+            {QStringLiteral("reason"), QStringLiteral("帧区间无效：%1").arg(QString::fromUtf8(exception.what()))},
+        };
+        emit changed();
+        return;
+    }
+    externalSourceReadiness_ = {
+        {QStringLiteral("available"), true},
+        {QStringLiteral("pending"), true},
+        {QStringLiteral("ready"), false},
+        {QStringLiteral("has_unresolved_external_devices"), false},
+        {QStringLiteral("affected_device_ids"), QJsonArray{}},
+        {QStringLiteral("affected_track_ids"), QJsonArray{}},
+        {QStringLiteral("request_key"), requestKey},
+        {QStringLiteral("project_root"), pin.root},
+        {QStringLiteral("branch"), pin.branch},
+        {QStringLiteral("revision_id"), pin.revision},
+        {QStringLiteral("sample_rate"), sampleRate},
+        {QStringLiteral("force_original_sources"), forceOriginalSources},
+        {QStringLiteral("exclusive_end_frame"), exclusiveEndFrame},
+        {QStringLiteral("reason"), QStringLiteral("正在校验冻结音频与离线图…")},
+    };
+    emit changed();
+
+    const std::weak_ptr<SharedState> weakState(shared_);
+    const QString root = pin.root;
+    deliveryPool().start(QRunnable::create(
+        [weakState, requestId, pin, root, requestKey, sampleRate, exclusiveEnd, exclusiveEndFrame,
+         forceOriginalSources]() mutable {
+            QJsonObject result{
+                {QStringLiteral("available"), true},
+                {QStringLiteral("pending"), false},
+                {QStringLiteral("ready"), false},
+                {QStringLiteral("has_unresolved_external_devices"), false},
+                {QStringLiteral("affected_device_ids"), QJsonArray{}},
+                {QStringLiteral("affected_track_ids"), QJsonArray{}},
+                {QStringLiteral("request_key"), requestKey},
+                {QStringLiteral("project_root"), root},
+                {QStringLiteral("branch"), pin.branch},
+                {QStringLiteral("revision_id"), pin.revision},
+                {QStringLiteral("sample_rate"), sampleRate},
+                {QStringLiteral("force_original_sources"), forceOriginalSources},
+                {QStringLiteral("exclusive_end_frame"), exclusiveEndFrame},
+                {QStringLiteral("reason"), QString{}},
+            };
+            try {
+                SnapshotReader reader = SnapshotReader::open(fsPath(root));
+                if (!reader.isOpen())
+                    throw std::runtime_error("read-only Journal snapshot could not be opened");
+                const Project project = reader.loadRevision(utf8(pin.revision));
+                if (project.revisionId != utf8(pin.revision))
+                    throw std::runtime_error("Journal returned a different revision than the pinned Studio revision");
+                const ExportExternalSourceReadiness readiness =
+                    inspect_external_frozen_source_readiness(
+                        project, fsPath(root), static_cast<std::uint32_t>(sampleRate),
+                        0xD1A1515EEDULL, exclusiveEnd, forceOriginalSources);
+                QJsonArray devices;
+                for (const std::string& id : readiness.affectedDeviceIds)
+                    devices.append(qString(id));
+                QJsonArray tracks;
+                for (const std::string& id : readiness.affectedTrackIds)
+                    tracks.append(qString(id));
+                result.insert(QStringLiteral("ready"), readiness.ready);
+                result.insert(QStringLiteral("has_unresolved_external_devices"),
+                              readiness.hasUnresolvedExternalDevices);
+                result.insert(QStringLiteral("affected_device_ids"), devices);
+                result.insert(QStringLiteral("affected_track_ids"), tracks);
+                result.insert(QStringLiteral("reason"), qString(readiness.reason));
+            } catch (const std::exception& exception) {
+                result.insert(QStringLiteral("reason"),
+                              QStringLiteral("冻结音频预检失败：%1").arg(QString::fromUtf8(exception.what())));
+            } catch (...) {
+                result.insert(QStringLiteral("reason"), QStringLiteral("冻结音频预检失败。"));
+            }
+            QCoreApplication* application = QCoreApplication::instance();
+            if (!application) return;
+            QMetaObject::invokeMethod(application, [weakState, requestId, pin, result = std::move(result)]() mutable {
+                const auto state = weakState.lock();
+                if (!state) return;
+                DeliveryController* target = state->target.data();
+                if (target)
+                    target->completeExternalSourceReadiness(requestId, pin, std::move(result));
+            }, Qt::QueuedConnection);
+        }));
+}
+
+void DeliveryController::inspectPluginState(const QString& requestedHash) {
+    const QString hash = requestedHash.trimmed().toLower();
+    if (hash.isEmpty()) return;
+    if (!validHash(hash.toStdString())) {
+        pluginStateStatuses_.insert(hash, QStringLiteral("corrupt"));
+        emit changed();
+        return;
+    }
+    const QJsonValue existing = pluginStateStatuses_.value(hash);
+    if (existing.toString() == QStringLiteral("checking") ||
+        existing.toString() == QStringLiteral("available") ||
+        existing.toString() == QStringLiteral("missing") ||
+        existing.toString() == QStringLiteral("corrupt"))
+        return;
+    const Pin pin = pinCurrentProject();
+    if (!pin.valid) return;
+    pluginStateStatuses_.insert(hash, QStringLiteral("checking"));
+    emit changed();
+
+    const std::weak_ptr<SharedState> weakState(shared_);
+    const QString root = pin.root;
+    deliveryPool().start(QRunnable::create([weakState, root, hash] {
+        QString status = QStringLiteral("corrupt");
+        try {
+            SnapshotReader reader = SnapshotReader::open(fsPath(root));
+            if (!reader.isOpen())
+                throw std::runtime_error("read-only Journal snapshot could not be opened");
+            const PluginStateRead value = reader.readPluginState(hash.toStdString());
+            switch (value.status) {
+            case PluginStateStatus::available: status = QStringLiteral("available"); break;
+            case PluginStateStatus::missing: status = QStringLiteral("missing"); break;
+            case PluginStateStatus::corrupt: status = QStringLiteral("corrupt"); break;
+            }
+        } catch (...) {
+            status = QStringLiteral("corrupt");
+        }
+        QCoreApplication* application = QCoreApplication::instance();
+        if (!application) return;
+        QMetaObject::invokeMethod(application, [weakState, root, hash, status] {
+            const auto state = weakState.lock();
+            if (!state) return;
+            DeliveryController* target = state->target.data();
+            if (!target || !target->studio_ ||
+                normalizedRoot(target->studio_->projectPath()) != root)
+                return;
+            target->pluginStateStatuses_.insert(hash, status);
+            emit target->changed();
+        }, Qt::QueuedConnection);
+    }));
+}
 
 bool DeliveryController::beginJob(const Pin& pin, bool canCancel, quint64& generation) {
     if (!pin.valid) {
@@ -624,6 +806,9 @@ void DeliveryController::updateProgress(quint64 generation, const QString& root,
 void DeliveryController::projectRootChanged() {
     if (busy_) shared_->stopSource.request_stop();
     ++shared_->generation;
+    ++externalReadinessRequestId_;
+    externalSourceReadiness_ = {};
+    pluginStateStatuses_ = {};
     busy_ = false;
     cancellable_ = false;
     packAssetsBusy_ = false;
@@ -639,10 +824,16 @@ void DeliveryController::projectRootChanged() {
     statusText_ = QStringLiteral("工程已切换；旧任务反馈已清除。渲染已请求停止，Journal 后台工作不支持中断。");
     emit changed();
 }
-
 void DeliveryController::projectRevisionChanged() {
-    if (!studio_ || packAssetsRevision_.isEmpty() ||
-        studio_->revisionId() == packAssetsRevision_) return;
+    if (!studio_) return;
+    const bool hadReadiness = !externalSourceReadiness_.isEmpty();
+    ++externalReadinessRequestId_;
+    externalSourceReadiness_ = {};
+    if (packAssetsRevision_.isEmpty() || studio_->revisionId() == packAssetsRevision_) {
+        if (hadReadiness) emit changed();
+        return;
+    }
+
     if (packAssetsBusy_) {
         shared_->stopSource.request_stop();
         packAssetsError_ = QStringLiteral("工程修订已变化；正在停止旧素材清单扫描。");
@@ -726,13 +917,43 @@ void DeliveryController::cancel() {
 
 void DeliveryController::startExport(const QJsonObject& options) {
     const Pin pin = pinCurrentProject();
+    const bool useFrozenExternalSources =
+        options.value(QStringLiteral("useFrozenExternalSources")).toBool(false);
+    if (useFrozenExternalSources) {
+        const QString endFrame = options.value(QStringLiteral("endFrame")).toString();
+        const int sampleRate = options.value(QStringLiteral("sampleRate")).toInt(0);
+        const QJsonObject readiness = externalSourceReadiness_;
+        const bool currentConsent =
+            readiness.value(QStringLiteral("available")).toBool(false) &&
+            !readiness.value(QStringLiteral("pending")).toBool(true) &&
+            readiness.value(QStringLiteral("ready")).toBool(false) &&
+            readiness.value(QStringLiteral("has_unresolved_external_devices")).toBool(false) &&
+            readiness.value(QStringLiteral("project_root")).toString() == pin.root &&
+            readiness.value(QStringLiteral("branch")).toString() == pin.branch &&
+            readiness.value(QStringLiteral("revision_id")).toString() == pin.revision &&
+            readiness.value(QStringLiteral("sample_rate")).toInt(-1) == sampleRate &&
+            readiness.value(QStringLiteral("exclusive_end_frame")).toString() == endFrame &&
+            readiness.value(QStringLiteral("force_original_sources")).toBool(false) ==
+                options.value(QStringLiteral("dryStems")).toBool(false) &&
+            readiness.value(QStringLiteral("request_key")).toString() ==
+                options.value(QStringLiteral("externalConsentRequestKey")).toString();
+        if (!currentConsent) {
+            errorText_ = QStringLiteral("冻结音频确认已过期或与当前修订/导出范围不符；请重新校验后再次确认。");
+            statusText_ = QStringLiteral("未开始导出；当前确认已作废。");
+            emit changed();
+            return;
+        }
+        ++externalReadinessRequestId_;
+        externalSourceReadiness_ = {};
+        emit changed();
+    }
     quint64 generation = 0;
     if (!beginJob(pin, true, generation)) return;
     const QString root = pin.root;
     const std::weak_ptr<SharedState> weakState(shared_);
     const std::stop_token stopToken = shared_->stopSource.get_token();
     deliveryPool().start(QRunnable::create(
-        [weakState, generation, pin, root, options, stopToken]() mutable {
+        [weakState, generation, pin, root, options, stopToken, useFrozenExternalSources]() mutable {
             QString error;
             QString status = QStringLiteral("导出完成。");
             QJsonObject result;
@@ -745,6 +966,7 @@ void DeliveryController::startExport(const QJsonObject& options) {
                 plan.sampleRate = static_cast<std::uint32_t>(rate);
                 plan.destination = fsPath(options.value(QStringLiteral("destination")).toString());
                 plan.stereoMix = options.value(QStringLiteral("stereoMix")).toBool(true);
+                plan.useFrozenExternalSources = useFrozenExternalSources;
                 plan.midi = options.value(QStringLiteral("midi")).toBool(false);
                 plan.dryStems = options.value(QStringLiteral("dryStems")).toBool(false);
                 plan.wetStems = options.value(QStringLiteral("wetStems")).toBool(false);

@@ -11,6 +11,7 @@ Rectangle {
     required property int rowHeight
     required property int headerHeight
     required property real scrollY
+    required property bool readOnlyRecovery
     signal scroll(real value)
     signal addTrack(string kind)
     signal removeTrack(string id)
@@ -38,6 +39,7 @@ Rectangle {
             objectName: 'tracks.add'
             anchors.right: parent.right; anchors.rightMargin: 7; anchors.verticalCenter: parent.verticalCenter
             icon: 'plus'; height: Math.min(25, parent.height); width: 26; hint: '添加轨道'
+            enabled: !root.readOnlyRecovery
             onClicked: createMenu.open()
         }
     }
@@ -56,6 +58,7 @@ Rectangle {
                     width: 151; height: 31; alignLeft: true; flat: true
                     icon: S.instrument(modelData) ? 'keys' : S.instrumentIcon(modelData)
                     label: (modelData === 'instrument' ? '空白乐器' : S.kinds[modelData] || S.deviceName(modelData)) + '轨道'
+                    enabled: !root.readOnlyRecovery
                     onClicked: { createMenu.close(); root.addTrack(modelData) }
                 }
             }
@@ -81,7 +84,10 @@ Rectangle {
                         color: modelData; width: 24; height: 21; radius: 3
                         border.color: S.ink; border.width: choose.hovered ? 1 : 0
                         HoverHandler { id: choose; cursorShape: Qt.PointingHandCursor }
-                        TapHandler { onTapped: { root.setFields(options.trackId, {color: parent.modelData}); options.close() } }
+                        TapHandler {
+                            enabled: !root.readOnlyRecovery
+                            onTapped: { root.setFields(options.trackId, {color: parent.modelData}); options.close() }
+                        }
                     }
                 }
             }
@@ -89,17 +95,19 @@ Rectangle {
                 objectName: 'track.phrase'
                 width: 164; alignLeft: true; flat: true; icon: 'piano'; label: '新建四小节乐句'
                 visible: options.current?.kind === 'instrument'
+                enabled: !root.readOnlyRecovery
                 onClicked: { options.close(); root.newPhrase(options.trackId) }
             }
             Pad {
                 objectName: 'track.route'
                 width: 164; alignLeft: true; flat: true; icon: 'route'; label: '路由与发送'
                 visible: options.current?.kind !== 'reference'
+                enabled: !root.readOnlyRecovery
                 onClicked: { options.close(); root.route(options.trackId) }
             }
             Pad {
                 width: 164; alignLeft: true; flat: true; icon: 'delete'; tint: S.red; label: '移除轨道…'
-                enabled: S.byId(root.tracks, options.trackId)?.kind !== 'master'
+                enabled: !root.readOnlyRecovery && S.byId(root.tracks, options.trackId)?.kind !== 'master'
                 onClicked: { options.close(); root.removeTrack(options.trackId) }
             }
         }
@@ -165,6 +173,7 @@ Rectangle {
                         value: row.modelData.name; display: S.title(value)
                         tint: row.current ? S.ink : '#d5d8df'; pixels: root.rowHeight >= 53 ? 14 : 13
                         hint: value + '   ·   单击选择，双击改名，右击打开轨道菜单'
+                        enabled: !root.readOnlyRecovery
                         onPressed: { root.forceActiveFocus(); root.studio.selectTrack(row.modelData.id) }
                         onCommit: text => root.setFields(row.modelData.id, {name: text})
                     }
@@ -181,17 +190,20 @@ Rectangle {
                         Pad {
                             width: 23; height: Math.min(22, row.middle - 2); label: 'M'; pixels: 11
                             checked: row.modelData.muted; solid: true; accent: S.red
+                            enabled: !root.readOnlyRecovery
                             hint: '静音'; onClicked: root.setFields(row.modelData.id, {muted: !row.modelData.muted})
                         }
                         Pad {
                             width: 23; height: Math.min(22, row.middle - 2); label: 'S'; pixels: 11
                             checked: row.modelData.solo; solid: true
+                            enabled: !root.readOnlyRecovery
                             hint: '独听'; onClicked: root.setFields(row.modelData.id, {solo: !row.modelData.solo})
                         }
                         Entry {
                             width: Math.min(72, row.width - 141); height: Math.min(22, row.middle - 2)
                             base: S.recess; numeric: true; pixels: 11; singleClick: true
                             value: String(row.modelData.fader_db); display: row.modelData.fader_db.toFixed(1) + ' dB'
+                            enabled: !root.readOnlyRecovery
                             hint: '轨道增益  dB'; tint: S.sub
                             onCommit: text => root.setFields(row.modelData.id, {fader_db: Number(text)})
                         }
@@ -199,6 +211,7 @@ Rectangle {
                             width: 36; height: Math.min(22, row.middle - 2)
                             numeric: true; pixels: 11; singleClick: true
                             value: String(Math.round(row.modelData.pan * 100))
+                            enabled: !root.readOnlyRecovery
                             display: row.modelData.pan === 0 ? 'C' : (row.modelData.pan < 0 ? 'L' : 'R') + Math.abs(Number(value))
                             hint: '声像  −100 至 100'; tint: S.sub
                             onCommit: text => root.setFields(row.modelData.id, {pan: S.clamp(Number(text) / 100, -1, 1)})

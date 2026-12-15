@@ -10,7 +10,21 @@ Rectangle {
     required property var shortcutsModel
     required property bool monitoring
     required property bool unsupportedAlgorithm
-    readonly property bool canTogglePlay: available && !monitoring && (studio.playing || !unsupportedAlgorithm)
+    property bool readOnlyRecovery: false
+    readonly property bool recoveryGraphReady: {
+        if (!readOnlyRecovery) return true
+        const graph = studio.liveGraphStatus || ({})
+        const dependencies = studio.externalRecoveryStatus?.devices || []
+        const frozenEligible = dependencies.every(device =>
+            (device.track_ids || []).every(trackId =>
+                (device.current_frozen_track_ids || []).includes(trackId)))
+        return frozenEligible && !graph.compiling && !graph.error && !graph.rendering_original_sources &&
+            String(graph.active_project_id || '') === String(studio.project?.id || '') &&
+            String(graph.active_branch || '') === String(studio.branchName || '') &&
+            String(graph.active_revision || '') === String(studio.revisionId || '')
+    }
+    readonly property bool canTogglePlay: available && !monitoring &&
+        (studio.playing || (!unsupportedAlgorithm && recoveryGraphReady))
     function keyText(id) {
         const keys = shortcutsModel.sequenceFor(id)
         return keys ? shortcutsModel.formatSequence(keys) : ''
@@ -142,7 +156,8 @@ Rectangle {
                     required property var modelData
                     objectName: 'project.' + modelData[0]
                     width: fileMenu.availableWidth; height: 32; alignLeft: true; flat: true
-                    enabled: !root.recording || !['new','open','saveAs','demo'].includes(modelData[0])
+                    enabled: (!root.recording || !['new','open','saveAs','demo'].includes(modelData[0])) &&
+                        (!root.readOnlyRecovery || ['open','saveAs','delivery'].includes(modelData[0]))
                     label: modelData[1]; tint: S.ink
                     onClicked: { fileMenu.close(); root.fileAction(modelData[0]) }
                     Ink {
@@ -201,7 +216,7 @@ Rectangle {
             icon: 'record'; width: root.narrow ? 29 : 38; height: 38
             objectName: 'transport.record'
             checked: root.recording; tint: S.red; solid: true; accent: S.red
-            enabled: !root.monitoring || root.recording
+            enabled: (!root.monitoring || root.recording) && (!root.readOnlyRecovery || root.recording)
             hint: (checked ? '结束录音' : root.audio && root.armed ? '录制 MIDI · ' + root.armed.name : '打开演奏面板，选择 MIDI 录音轨道') + '    ' + root.keyText(objectName)
             onClicked: root.record()
         }
@@ -214,7 +229,7 @@ Rectangle {
         Pad {
             icon: 'metronome'; width: root.narrow ? 29 : 38; height: 38
             objectName: 'transport.metronome'
-            enabled: !root.monitoring
+            enabled: !root.monitoring && !root.readOnlyRecovery
             checked: root.studio.metronomeEnabled
             hint: root.audio ? '节拍器' : '打开演奏面板查看音频设备'
             onClicked: { if (root.audio) root.studio.setMetronomeEnabled(!checked); else root.fileAction('performance') }
@@ -261,7 +276,7 @@ Rectangle {
                 x: 3; width: parent.width - (root.width < 820 ? 6 : 37); height: parent.height
                 numeric: true; pixels: root.narrow ? 13 : 15; value: String(root.bpm); display: root.bpm ? root.bpm.toFixed(1) : '—'
                 objectName: 'transport.bpm'
-                enabled: !root.monitoring && !root.recording && root.available
+                enabled: !root.monitoring && !root.recording && root.available && !root.readOnlyRecovery
                 onEditingChanged: if (editing) root.bpmEditContext = root.editContextSnapshot()
                 hint: root.tempoFeedback || '双击设置全局首点速度（0 QN）；不会清除其他速度点'
                 onCommit: text => root.editGlobalTempo(text)
@@ -274,7 +289,7 @@ Rectangle {
             width: root.width < 820 ? 68 : root.narrow ? 70 : root.compact ? 74 : 78; height: 38
             label: root.activeSignature; pixels: root.narrow ? 11 : 13
             checked: tempoMapEditor.visible; accent: S.amber; tint: S.ink
-            enabled: root.available
+            enabled: root.available && !root.readOnlyRecovery
             hint: root.playheadTime.valid
                 ? '点击编辑速度 / 拍号图 · 播放头当前 ' + root.activeSignature
                 : '编辑速度 / 拍号图'

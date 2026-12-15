@@ -50,6 +50,8 @@ class StudioController final : public QObject {
     Q_PROPERTY(QString branchName READ branchName NOTIFY revisionChanged)
     Q_PROPERTY(QString revisionId READ revisionId NOTIFY revisionChanged)
     Q_PROPERTY(QJsonObject project READ project NOTIFY projectChanged)
+    Q_PROPERTY(QJsonObject externalRecoveryStatus READ externalRecoveryStatus NOTIFY projectChanged)
+    Q_PROPERTY(bool readOnlyRecovery READ readOnlyRecovery NOTIFY projectChanged)
     Q_PROPERTY(QString selectedTrackId READ selectedTrackId NOTIFY selectionChanged)
     Q_PROPERTY(QString selectedClipId READ selectedClipId NOTIFY selectionChanged)
     Q_PROPERTY(bool playing READ playing NOTIFY transportChanged)
@@ -115,6 +117,8 @@ public:
     [[nodiscard]] QString branchName() const;
     [[nodiscard]] QString revisionId() const;
     [[nodiscard]] QJsonObject project() const;
+    [[nodiscard]] QJsonObject externalRecoveryStatus() const { return externalRecoveryStatus_; }
+    [[nodiscard]] bool readOnlyRecovery() const noexcept { return readOnlyRecovery_; }
     [[nodiscard]] QString selectedTrackId() const;
     [[nodiscard]] QString selectedClipId() const;
     [[nodiscard]] bool playing() const;
@@ -386,6 +390,7 @@ private:
     struct WaveformCache;
     void setStatus(QString text);
     void setError(QString text);
+    [[nodiscard]] bool rejectReadOnlyRecoveryEdit();
     void applyState(State state);
     void invokeWorker(std::function<void(Worker&)> task);
     [[nodiscard]] std::optional<QStringList> prepareProjectReplacement(
@@ -426,6 +431,8 @@ private:
     QString branchName_;
     QString revisionId_;
     QJsonObject project_;
+    QJsonObject externalRecoveryStatus_;
+    bool readOnlyRecovery_{};
     QString selectedTrackId_;
     QString selectedClipId_;
     bool loading_{true};

@@ -1188,10 +1188,12 @@ struct StudioController::Worker {
     }
 
 
-    void postResult(bool ok, QString error) {
+    void postResult(bool ok, QString error, QString requestId = {}) {
         auto* target = owner;
-        QMetaObject::invokeMethod(target, [target, ok, error = std::move(error)] {
+        QMetaObject::invokeMethod(target,
+            [target, ok, error = std::move(error), requestId = std::move(requestId)] {
             emit target->operationFinished(ok, error);
+            if (!requestId.isEmpty()) emit target->operationFinishedFor(requestId, ok, error);
         }, Qt::QueuedConnection);
     }
 
@@ -1244,10 +1246,10 @@ struct StudioController::Worker {
         }, Qt::QueuedConnection);
     }
 
-    void fail(const QString& message, const QString& method = {}) {
+    void fail(const QString& message, const QString& method = {}, const QString& requestId = {}) {
         lastError = message;
         if (!method.isEmpty()) postServiceError(method, message);
-        postResult(false, message);
+        postResult(false, message, requestId);
         publishState(false);
     }
 
@@ -7129,20 +7131,21 @@ struct StudioController::Worker {
         }
     }
 
-    void dispatchBatch(const QJsonArray& operations, const QString& label,
-                       const QString& expectedHead, const QString& branch) {
-        if (!session) { fail(QStringLiteral("没有打开的工程")); return; }
-        if (operations.isEmpty()) { fail(QStringLiteral("批量编辑没有任何操作")); return; }
+    bool dispatchBatch(const QJsonArray& operations, const QString& label,
+                       const QString& expectedHead, const QString& branch,
+                       const QString& requestId = {}) {
+        if (!session) { fail(QStringLiteral("没有打开的工程"), {}, requestId); return false; }
+        if (operations.isEmpty()) { fail(QStringLiteral("批量编辑没有任何操作"), {}, requestId); return false; }
         if (expectedHead.isEmpty() || branch.isEmpty()) {
-            fail(QStringLiteral("批量编辑缺少分支或 expected head"));
-            return;
+            fail(QStringLiteral("批量编辑缺少分支或 expected head"), {}, requestId);
+            return false;
         }
         try {
             const auto service = session->state(client);
             if (service.activeBranch != branch.toStdString() ||
                 service.headRevision != expectedHead.toStdString()) {
-                fail(QStringLiteral("工程版本已变化；批量编辑已拒绝，未自动重基"));
-                return;
+                fail(QStringLiteral("工程版本已变化；批量编辑已拒绝，未自动重基"), {}, requestId);
+                return false;
             }
             const Json operationList =
                 fromQJsonObject(QJsonObject{{QStringLiteral("operations"), operations}}).at("operations");
@@ -7153,21 +7156,27 @@ struct StudioController::Worker {
                             {"ops", operationList}};
             QString error;
             const auto [editOk, editResult] = rpcResult(QStringLiteral("edit"), editParams, &error);
-            if (!editOk) { fail(error); return; }
+            if (!editOk) { fail(error, {}, requestId); return false; }
             const std::string transactionId = editResult.value("transaction_id", std::string{});
-            if (transactionId.empty()) { fail(QStringLiteral("Session 未返回批量编辑事务标识")); return; }
+            if (transactionId.empty()) {
+                fail(QStringLiteral("Session 未返回批量编辑事务标识"), {}, requestId);
+                return false;
+            }
             Json commitParams{{"branch", branch.toStdString()},
                               {"transaction_id", transactionId},
                               {"expected_head", expectedHead.toStdString()},
                               {"idempotency_key", "studio.batch.commit." + uuid().toStdString()}};
             const auto [commitOk, commitResult] = rpcResult(QStringLiteral("commit"), commitParams, &error);
-            if (!commitOk) { fail(error); return; }
+            if (!commitOk) { fail(error, {}, requestId); return false; }
             lastError.clear();
             publishState(false, true);
-            postResult(true, {});
+            postResult(true, {}, requestId);
             postServiceResult(QStringLiteral("commit"), commitResult);
+            return true;
         } catch (const std::exception& error) {
-            fail(QStringLiteral("批量编辑事务失败：%1").arg(QString::fromUtf8(error.what())));
+            fail(QStringLiteral("批量编辑事务失败：%1").arg(QString::fromUtf8(error.what())),
+                 {}, requestId);
+            return false;
         }
     }
     bool applyTakeOperationsAtBase(const RetainedTakePlan& retained, const QString& label) {
@@ -9040,6 +9049,28 @@ void StudioController::dispatchBatch(const QJsonArray& operations, const QString
     invokeWorker([operations, label, expectedHead, branch](Worker& worker) {
         worker.dispatchBatch(operations, label, expectedHead, branch);
     });
+}
+QString StudioController::dispatchBatchWithId(const QJsonArray& operations, const QString& label,
+                                              const QString& expectedHead, const QString& branch) {
+    const QString requestId = uuid();
+    const auto postCorrelatedFailure = [this, requestId](const QString& message) {
+        const QPointer<StudioController> guard(this);
+        QMetaObject::invokeMethod(this, [guard, requestId, message] {
+            if (guard) emit guard->operationFinishedFor(requestId, false, message);
+        }, Qt::QueuedConnection);
+    };
+    if (rejectReadOnlyRecoveryEdit(QStringLiteral("edit"))) {
+        postCorrelatedFailure(errorText_);
+        return requestId;
+    }
+    if (!worker_ || !workerThread_.isRunning()) {
+        postCorrelatedFailure(QStringLiteral("工程服务未就绪；批量编辑未提交。"));
+        return requestId;
+    }
+    invokeWorker([operations, label, expectedHead, branch, requestId](Worker& worker) {
+        worker.dispatchBatch(operations, label, expectedHead, branch, requestId);
+    });
+    return requestId;
 }
 void StudioController::requestWaveformPeaks(const QString& sourceId, const QString& requestId) {
     requestWaveformPeaks(sourceId, requestId, 256);

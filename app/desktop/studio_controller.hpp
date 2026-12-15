@@ -284,6 +284,10 @@ public:
                                    const QString& label,
                                    const QString& expectedHead,
                                    const QString& branch);
+    Q_INVOKABLE QString dispatchBatchWithId(const QJsonArray& operations,
+                                            const QString& label,
+                                            const QString& expectedHead,
+                                            const QString& branch);
     Q_INVOKABLE void play();
     Q_INVOKABLE void pause();
     Q_INVOKABLE void stop();
@@ -380,6 +384,7 @@ signals:
     void trackFreezeChanged();
     void liveGraphStatusChanged();
     void operationFinished(bool ok, const QString& error);
+    void operationFinishedFor(const QString& requestId, bool ok, const QString& error);
     void serviceResult(const QString& method, const QJsonObject& result);
     void stagedMergePreviewChanged();
     void serviceError(const QString& method, const QString& error);

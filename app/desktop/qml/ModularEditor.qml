@@ -15,6 +15,7 @@ Rectangle {
     property var draft: null
     property var basePatch: null
     property var applyingPatch: null
+    property string applyRequestId: ''
     property bool applyAccepted: false
     property string errorText: ''
     property bool applying: false
@@ -111,6 +112,10 @@ Rectangle {
     }
     function canonicalPatchText(value) { return JSON.stringify(canonicalPatch(value)) }
     function canonicalPatchEqual(left,right) { return canonicalPatchText(left) === canonicalPatchText(right) }
+    function canonicalDraftText() { return canonicalPatchText(draft) }
+    function applyingPatchComparison() {
+        return canonicalPatchText(applyingPatch) + ' <> ' + canonicalPatchText(committedPatch)
+    }
     function emptyPatch() { return {version:1,nodes:[],connections:[]} }
     function nodeKindName(kind) {
         return ({oscillator:'振荡器',envelope:'包络',filter:'滤波器',mixer:'混音器',vca:'放大器',output:'输出'})[kind] || kind
@@ -199,6 +204,7 @@ Rectangle {
         applying = false
         applyAccepted = false
         applyingPatch = null
+        applyRequestId = ''
         sourceSelection = null
         pointerWireActive = false
         dragInputTarget = null
@@ -234,6 +240,7 @@ Rectangle {
             applying = false
             applyAccepted = false
             applyingPatch = null
+            applyRequestId = ''
             setError('补丁提交时工程、分支或设备已切换；请重新检查当前设备。')
         } else if (applyingPatchMatches()) resetFromCommitted()
     }
@@ -422,10 +429,34 @@ Rectangle {
         applyAccepted = false
         applying = true
         errorText = ''
-        studio.dispatchBatch([{op:'modular.patch.set',device_id:baseDeviceId,patch:clone(applyingPatch)}],
+        applyRequestId = studio.dispatchBatchWithId(
+            [{op:'modular.patch.set',device_id:baseDeviceId,patch:clone(applyingPatch)}],
             '编辑模块合成补丁',baseRevision,baseBranch)
     }
     function discardDraft() { resetFromCommitted() }
+    function acceptApplyResult(requestId, ok, error) {
+        if (!applying || String(requestId) !== applyRequestId) return false
+        if (!ok) {
+            applying = false
+            applyAccepted = false
+            applyingPatch = null
+            applyRequestId = ''
+            setError(error || '补丁编译或提交失败；原设备补丁保持不变。')
+            return true
+        }
+        applyAccepted = true
+        completeApplyIfReady()
+        return true
+    }
+    function expireApply(requestId) {
+        if (!applying || String(requestId) !== applyRequestId) return false
+        applying = false
+        applyAccepted = false
+        applyingPatch = null
+        applyRequestId = ''
+        setError('补丁提交超时；草稿仍保留，可重试或丢弃。')
+        return true
+    }
     function onProjectUpdated() {
         if (applying) {
             if (!applyIdentityMatches()) {
@@ -440,6 +471,7 @@ Rectangle {
                 applying = false
                 applyAccepted = false
                 applyingPatch = null
+                applyRequestId = ''
                 setError('提交已返回成功，但当前设备补丁与草稿不同；草稿已过期。')
             }
             return
@@ -460,18 +492,16 @@ Rectangle {
         function onProjectChanged() { root.onProjectUpdated() }
         function onRevisionChanged() { root.refreshGuard() }
         function onProjectEpochChanged() { root.refreshGuard() }
-        function onOperationFinished(ok,error) {
-            if (!root.applying) return
-            if (!ok) {
-                root.applying = false
-                root.applyAccepted = false
-                root.applyingPatch = null
-                root.setError(error || '补丁编译或提交失败；原设备补丁保持不变。')
-                return
-            }
-            root.applyAccepted = true
-            root.completeApplyIfReady()
+        function onOperationFinishedFor(requestId,ok,error) {
+            root.acceptApplyResult(requestId,ok,error)
         }
+    }
+    Timer {
+        objectName: 'modular.applyTimeout'
+        interval: 30000
+        running: root.applying
+        repeat: false
+        onTriggered: root.expireApply(root.applyRequestId)
     }
 
     Row {

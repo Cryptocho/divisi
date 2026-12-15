@@ -134,6 +134,21 @@ if(BUILD_TESTING)
         "-DDIVISI_XVFB_RUN=${DIVISI_XVFB_RUN}"
         -P "${PROJECT_SOURCE_DIR}/cmake/RunTimelineSmoke.cmake")
     set_tests_properties(desktop.timeline_audio PROPERTIES LABELS "desktop;isolated" TIMEOUT 35)
+    add_executable(divisi-tests-editor-completion tests/desktop_editor_completion.cpp)
+    set_target_properties(divisi-tests-editor-completion PROPERTIES AUTOMOC ON)
+    target_link_libraries(divisi-tests-editor-completion PRIVATE
+        Qt6::Core Qt6::Gui Qt6::Qml Qt6::Quick Qt6::QuickControls2)
+    divisi_target_options(divisi-tests-editor-completion)
+    add_test(NAME desktop.editor_completion COMMAND "${CMAKE_COMMAND}" -E env
+        --unset=GIT_PAT --unset=DISPLAY --unset=WAYLAND_DISPLAY --unset=XAUTHORITY
+        "QT_QPA_PLATFORM=offscreen" "QT_QUICK_BACKEND=software"
+        "QML_DISABLE_DISK_CACHE=1"
+        "XDG_CONFIG_HOME=${CMAKE_CURRENT_BINARY_DIR}/Testing/editor-completion/config"
+        "XDG_CACHE_HOME=${CMAKE_CURRENT_BINARY_DIR}/Testing/editor-completion/cache"
+        "$<TARGET_FILE:divisi-tests-editor-completion>"
+        "${PROJECT_SOURCE_DIR}/app/desktop/qml")
+    set_tests_properties(desktop.editor_completion PROPERTIES
+        LABELS "desktop;isolated;qml" TIMEOUT 30)
     add_executable(divisi-tests-display-profiles tests/desktop_display_profiles.cpp)
     target_link_libraries(divisi-tests-display-profiles PRIVATE Qt6::Core Qt6::Qml)
     divisi_target_options(divisi-tests-display-profiles)

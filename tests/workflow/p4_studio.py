@@ -2133,16 +2133,77 @@ class P4StudioHarness(Harness):
         require(device_before is not None, "new mastering device missing from trial snapshot")
         self.mastering_track_id = str(device_before.get("track_id", self.mastering_track_id))
         def click_visible_switch(object_name: str, row_name: str) -> dict[str, Any]:
-            """Click the unique visible Switch by geometry when an invisible Entry shares its name."""
+            """Click only a stable, enabled Switch fully inside its row and clipping viewports."""
             self._ensure_visible(row_name)
-            matches = [
-                node for node in _walk(self._tree())
-                if node.get("objectName") == object_name and node.get("visible") is True and
-                node.get("enabled") is True and "switch" in str(node.get("type", "")).lower()
-            ]
-            require(len(matches) == 1,
-                    f"expected one visible mastering Switch for {object_name}, found {matches!r}")
-            bounds = matches[0].get("bounds", {})
+            previous_geometry: tuple[float, ...] | None = None
+
+            def stable_switch() -> dict[str, Any] | None:
+                nonlocal previous_geometry
+                tree = self._tree()
+                matches: list[tuple[dict[str, Any], list[dict[str, Any]]]] = []
+
+                def walk(node: dict[str, Any], ancestors: list[dict[str, Any]]) -> None:
+                    path = ancestors + [node]
+                    if (node.get("objectName") == object_name and
+                            "switch" in str(node.get("type", "")).lower()):
+                        matches.append((node, path))
+                    for child in node.get("children", []):
+                        if isinstance(child, dict):
+                            walk(child, path)
+
+                walk(tree, [])
+                if len(matches) != 1:
+                    previous_geometry = None
+                    return None
+                switch, path = matches[0]
+                bounds = switch.get("bounds", {})
+                x = float(bounds.get("x", 0))
+                y = float(bounds.get("y", 0))
+                width = float(bounds.get("width", 0))
+                height = float(bounds.get("height", 0))
+                if (switch.get("visible") is not True or switch.get("enabled") is not True or
+                        width <= 2 or height <= 2 or any(item.get("visible") is not True
+                                                          for item in path)):
+                    previous_geometry = None
+                    return None
+
+                row = next((item for item in path
+                            if item.get("objectName") == row_name), None)
+                if row is None:
+                    previous_geometry = None
+                    return None
+                clips = [item for item in path[:-1]
+                         if "flickable" in str(item.get("type", "")).lower()]
+                if not clips:
+                    previous_geometry = None
+                    return None
+                for clip in [row, *clips]:
+                    clip_bounds = clip.get("bounds", {})
+                    clip_x = float(clip_bounds.get("x", 0))
+                    clip_y = float(clip_bounds.get("y", 0))
+                    clip_right = clip_x + float(clip_bounds.get("width", 0))
+                    clip_bottom = clip_y + float(clip_bounds.get("height", 0))
+                    if (x < clip_x - 0.5 or y < clip_y - 0.5 or
+                            x + width > clip_right + 0.5 or
+                            y + height > clip_bottom + 0.5):
+                        previous_geometry = None
+                        return None
+
+                geometry = tuple(round(value, 1) for value in (x, y, width, height))
+                if geometry != previous_geometry:
+                    previous_geometry = geometry
+                    return None
+                return {
+                    "bounds": bounds,
+                    "geometry": geometry,
+                    "clipping_ancestors": [
+                        item.get("objectName") or item.get("type") for item in clips
+                    ],
+                }
+
+            stable = self.wait_for(
+                f"stable, unclipped mastering Switch {object_name}", stable_switch, timeout=20)
+            bounds = stable["bounds"]
             require(float(bounds.get("width", 0)) > 0 and float(bounds.get("height", 0)) > 0,
                     f"visible mastering Switch has no clickable area: {bounds!r}")
             x = float(bounds.get("x", 0)) + float(bounds.get("width", 0)) / 2
@@ -2150,7 +2211,12 @@ class P4StudioHarness(Harness):
             click = self.dbg("click", windowX=x, windowY=y)
             require(click.get("sent") == "click",
                     f"visible mastering Switch did not receive a real QtTest click: {click!r}")
-            return {"click": click, "bounds": bounds, "type": matches[0].get("type")}
+            return {
+                "click": click, "bounds": bounds, "type": "QML Switch",
+                "geometry_stable": stable["geometry"],
+                "clipping_ancestors": stable["clipping_ancestors"],
+                "window_point": {"x": x, "y": y},
+            }
 
         def wait_for_clean_mastering_editor(action: str) -> dict[str, str]:
             def clean_state() -> dict[str, str] | None:
@@ -2167,6 +2233,23 @@ class P4StudioHarness(Harness):
             label="p4-mastering-before")
         require(before_render_meta["rms"] > 0,
                 f"mastering baseline render is silent: {before_render_meta!r}")
+        initial_clean_state = wait_for_clean_mastering_editor(
+            "mastering editor committed before enabling its EQ band")
+        require(initial_clean_state["draft_state"] == "committed",
+                f"mastering editor was not committed before the Switch action: {initial_clean_state!r}")
+        enable_band = "mastering.parameterValue:band1_enabled"
+        initial_band_enabled = float(device_before.get("parameters", {}).get("band1_enabled", 0.0))
+        band_toggle = None
+        if initial_band_enabled < 0.5:
+            band_toggle = click_visible_switch(enable_band, "mastering.parameterRow:band1_enabled")
+            switch_draft = self.wait_for(
+                "one visible Switch click changes the mastering draft before Apply",
+                lambda: ("draft" if self._state("mastering.draftState") == "draft" else None))
+            require(switch_draft == "draft",
+                    "one visible Switch click did not check band 1 before Apply")
+            band_toggle["checked_before"] = initial_band_enabled
+            band_toggle["checked_after"] = 1.0
+            band_toggle["draft_state_after_click"] = switch_draft
         expected_draft: dict[str, float] = {}
         for key, value in (("width", "1.4"), ("low_mono_amount", "1"),
                            ("low_mono_hz", "180"), ("band1_center_hz", "220"),
@@ -2178,11 +2261,6 @@ class P4StudioHarness(Harness):
             require(abs(_number(shown_value) - float(value)) < 1e-6,
                     f"visible mastering draft edit did not take for {key}: {shown_value!r}")
             expected_draft[key] = float(value)
-        enable_band = "mastering.parameterValue:band1_enabled"
-        initial_band_enabled = float(device_before.get("parameters", {}).get("band1_enabled", 0.0))
-        band_toggle = None
-        if initial_band_enabled < 0.5:
-            band_toggle = click_visible_switch(enable_band, "mastering.parameterRow:band1_enabled")
         require(self._state("mastering.draftState") == "draft",
                 "mastering edits did not remain a draft until Apply")
         branch_before_apply = self._project()

@@ -15,6 +15,7 @@ Rectangle {
     property var draftValues: ({})
     property var baseValues: ({})
     property var applyingValues: null
+    property string applyRequestId: ''
     property bool applyAccepted: false
     property string errorText: ''
     property bool applying: false
@@ -82,6 +83,7 @@ Rectangle {
         applying = false
         applyAccepted = false
         applyingValues = null
+        applyRequestId = ''
         const next = {}
         for (const spec of specs) next[spec.key] = committedValue(spec.key)
         baseValues = Object.assign({},next)
@@ -106,8 +108,14 @@ Rectangle {
     function applyingSnapshotMatches() {
         if (applyingValues === null || !applyIdentityMatches()) return false
         for (const key of Object.keys(applyingValues))
-            if (Number(committedValue(key)) !== Number(applyingValues[key])) return false
+            if (!parameterValuesMatch(committedValue(key), applyingValues[key])) return false
         return true
+    }
+    function parameterValuesMatch(left, right) {
+        const a = Number(left), b = Number(right)
+        if (!Number.isFinite(a) || !Number.isFinite(b)) return false
+        const floatA = Math.fround(a), floatB = Math.fround(b)
+        return Number.isFinite(floatA) && floatA === floatB
     }
     function completeApplyIfReady() {
         if (!applying || !applyAccepted) return
@@ -115,6 +123,7 @@ Rectangle {
             applying = false
             applyAccepted = false
             applyingValues = null
+            applyRequestId = ''
             errorText = '参数提交时工程、分支或设备已切换；请重新检查当前设备。'
         } else if (applyingSnapshotMatches()) resetFromCommitted()
     }
@@ -190,9 +199,32 @@ Rectangle {
         applyAccepted = false
         applying = true
         errorText = ''
-        studio.dispatchBatch(operations,'编辑母带处理器',baseRevision,baseBranch)
+        applyRequestId = studio.dispatchBatchWithId(operations,'编辑母带处理器',baseRevision,baseBranch)
     }
     function discardDraft() { resetFromCommitted() }
+    function acceptApplyResult(requestId, ok, error) {
+        if (!applying || String(requestId) !== applyRequestId) return false
+        if (!ok) {
+            applying = false
+            applyAccepted = false
+            applyingValues = null
+            applyRequestId = ''
+            errorText = error || '母带参数提交失败；已提交参数保持不变。'
+            return true
+        }
+        applyAccepted = true
+        completeApplyIfReady()
+        return true
+    }
+    function expireApply(requestId) {
+        if (!applying || String(requestId) !== applyRequestId) return false
+        applying = false
+        applyAccepted = false
+        applyingValues = null
+        applyRequestId = ''
+        errorText = '母带参数提交超时；草稿仍保留，可重试或丢弃。'
+        return true
+    }
     function onProjectUpdated() {
         if (applying) {
             if (!applyIdentityMatches()) {
@@ -207,6 +239,7 @@ Rectangle {
                 applying = false
                 applyAccepted = false
                 applyingValues = null
+                applyRequestId = ''
                 errorText = '提交已返回成功，但当前设备参数与草稿不同；草稿已过期。'
             }
             return
@@ -227,18 +260,16 @@ Rectangle {
         function onProjectChanged() { root.onProjectUpdated() }
         function onRevisionChanged() { root.refreshGuard() }
         function onProjectEpochChanged() { root.refreshGuard() }
-        function onOperationFinished(ok,error) {
-            if (!root.applying) return
-            if (!ok) {
-                root.applying = false
-                root.applyAccepted = false
-                root.applyingValues = null
-                root.errorText = error || '母带参数提交失败；已提交参数保持不变。'
-                return
-            }
-            root.applyAccepted = true
-            root.completeApplyIfReady()
+        function onOperationFinishedFor(requestId,ok,error) {
+            root.acceptApplyResult(requestId,ok,error)
         }
+    }
+    Timer {
+        objectName: 'mastering.applyTimeout'
+        interval: 30000
+        running: root.applying
+        repeat: false
+        onTriggered: root.expireApply(root.applyRequestId)
     }
 
     component ParameterRow: Item {

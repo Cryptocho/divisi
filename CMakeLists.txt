@@ -248,6 +248,10 @@ if(BUILD_TESTING)
         tests/script.cpp
         tests/delivery.cpp
         tests/session.cpp
+        tests/p5_binding.cpp
+        tests/p5_storage.cpp
+        tests/p5_recovery.cpp
+        tests/p5_missing.cpp
         tests/p3_audio_recording.cpp
         tests/p3_elastic_edit.cpp
         tests/r2_touch.cpp
@@ -273,6 +277,9 @@ if(BUILD_TESTING)
     )
     divisi_target_options(divisi-tests)
     add_dependencies(divisi-tests divisi-faust-supervisor)
+    if(TARGET divisi-p5-fixture-cli)
+        add_dependencies(divisi-tests divisi-p5-fixture-cli)
+    endif()
     add_executable(divisi-p4-trial tests/p4_trial.cpp)
     target_link_libraries(divisi-p4-trial PRIVATE
         divisi::session divisi::media divisi::journal divisi::faust_lab Threads::Threads)
@@ -328,6 +335,18 @@ if(BUILD_TESTING)
         FAIL_REGULAR_EXPRESSION "test cases: *0 ")
     add_test(NAME p4.faust_lab COMMAND divisi-tests "--test-case=P4 Faust lab:*")
     set_tests_properties(p4.faust_lab PROPERTIES LABELS "unit;headless;p4;faust" TIMEOUT 120
+        FAIL_REGULAR_EXPRESSION "test cases: *0 ")
+    add_test(NAME p5.storage COMMAND divisi-tests "--test-case=P5 storage:*")
+    set_tests_properties(p5.storage PROPERTIES LABELS "unit;headless;p5;storage" TIMEOUT 60
+        FAIL_REGULAR_EXPRESSION "test cases: *0 ")
+    add_test(NAME p5.recovery COMMAND divisi-tests "--test-case=P5 recovery:*")
+    set_tests_properties(p5.recovery PROPERTIES LABELS "unit;headless;p5;recovery" TIMEOUT 90
+        FAIL_REGULAR_EXPRESSION "test cases: *0 ")
+    add_test(NAME p5.binding COMMAND divisi-tests "--test-case=*[p5_binding]")
+    set_tests_properties(p5.binding PROPERTIES LABELS "unit;headless;p5;binding" TIMEOUT 60
+        FAIL_REGULAR_EXPRESSION "test cases: *0 ")
+    add_test(NAME p5.missing COMMAND divisi-tests "--test-case=P5 missing device:*")
+    set_tests_properties(p5.missing PROPERTIES LABELS "unit;headless;p5;missing-device" TIMEOUT 90
         FAIL_REGULAR_EXPRESSION "test cases: *0 ")
     if(DIVISI_BUILD_PRODUCTION_TESTS)
         set_property(TARGET divisi-observation-acceptance PROPERTY EXCLUDE_FROM_ALL FALSE)

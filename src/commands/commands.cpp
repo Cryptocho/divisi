@@ -1,6 +1,8 @@
 #include <divisi/commands.hpp>
 
 #include <divisi/catalog.hpp>
+#include <divisi/modular_codec.hpp>
+
 
 #include <divisi/timeline_clock.hpp>
 
@@ -222,6 +224,14 @@ void materializeAutomationParameter(Device& device, const ParamSpec& spec) {
         }
     }
     device.parameters.try_emplace(spec.key, initialValue);
+}
+void storeModularPatch(Device& deviceValue, const Json& patch, std::string_view path) {
+    const auto decoded = parseModularPatch(patch);
+    if (!decoded) {
+        const auto& issue = decoded.issues.front();
+        fail(std::string(path) + "." + issue.path, issue.code, issue.message);
+    }
+    deviceValue.extensions.rawValues["modular_patch"] = modularPatchToJson(*decoded.graph).dump();
 }
 void materializeDeviceDefaults(std::map<std::string, double, std::less<>>& parameters,
                                std::string_view kind) {
@@ -883,6 +893,15 @@ void applyP2DeviceOperation(Project& p, const Json& op, std::string_view kind) {
         const auto newKind = text(fields, {"kind"}, "fields.kind");
         if (!catalog_device(newKind)) fail("fields.kind", "capability_missing", "unknown device kind");
         const bool reset = optionalBool(fields, {"reset_parameters"}, false, "fields.reset_parameters");
+        const bool changesModularKind = d.kind != newKind && (d.kind == "modular" || newKind == "modular");
+        const bool changesVersionedKind = d.kind != newKind &&
+            (d.kind == "modular" || newKind == "modular" ||
+             d.kind == "mastering" || newKind == "mastering");
+        if (changesModularKind && !reset)
+            fail("fields.kind", "incompatible_device_state", "transferring to or from modular requires reset_parameters=true");
+        const bool hasModularPatch = d.extensions.rawValues.contains("modular_patch");
+        if (newKind != "modular" && hasModularPatch && !reset)
+            fail("fields.kind", "stale_device_state", "reset_parameters=true is required to remove stale modular_patch state");
         if (!d.pads.empty() && !samplerKind(newKind))
             fail("fields.kind", "dependency_exists", "remove sampler/drum pads before changing to a non-sampler device kind");
         std::map<std::string, double, std::less<>> parameters;
@@ -906,6 +925,17 @@ void applyP2DeviceOperation(Project& p, const Json& op, std::string_view kind) {
         }
         d.kind = newKind;
         d.parameters = std::move(parameters);
+        if (changesVersionedKind)
+            d.algorithmVersion = newKind == "synth" ? 2U : 1U;
+        if (changesModularKind) {
+            if (newKind == "modular")
+                d.extensions.rawValues["modular_patch"] =
+                    modularPatchToJson(modular::PatchGraph::default_patch()).dump();
+            else
+                d.extensions.rawValues.erase("modular_patch");
+        } else if (newKind != "modular" && hasModularPatch && reset) {
+            d.extensions.rawValues.erase("modular_patch");
+        }
     } else if (kind == "preset.apply" || kind == "device.preset.apply") {
         auto& d = device(p, text(op, {"device_id", "deviceId"}, "device_id"));
         const Json payload = readObject(op, {"preset"}, "preset");
@@ -1315,6 +1345,10 @@ void applyOne(Project& p, const Json& op) {
         const auto version = optionalInteger(body, {"algorithm_version", "algorithmVersion"},
                                              d.kind == "synth" ? 2 : 1, "device.algorithm_version");
         if (version <= 0 || version > std::numeric_limits<std::uint32_t>::max()) fail("device.algorithm_version", "out_of_range", "algorithm version must be a positive uint32");
+        if ((d.kind == "modular" || d.kind == "mastering") && version != 1)
+            fail("device.algorithm_version", "unsupported_version", d.kind + " devices support algorithm version 1 only");
+        if (d.kind != "modular" && body.contains("modular_patch"))
+            fail("device.modular_patch", "invalid_device_kind", "modular_patch is valid only for modular devices");
         if (hasAny(body, {"asset_ids", "assetIds"})) {
             d.assetIds = typed<std::vector<Id>>(required(body, {"asset_ids", "assetIds"}, "device.asset_ids"), "device.asset_ids", "array of asset IDs");
             for (const auto& assetId : d.assetIds) if (!findAsset(p, assetId))
@@ -1326,6 +1360,12 @@ void applyOne(Project& p, const Json& op) {
         d.sidechainTrackId = optionalText(body, {"sidechain_track_id", "sidechainTrackId"}, {}, "device.sidechain_track_id");
         d.sidechainPreFader = optionalBool(body, {"sidechain_pre_fader", "sidechainPreFader"}, true, "device.sidechain_pre_fader");
         if (!d.sidechainTrackId.empty() && !findTrack(p, d.sidechainTrackId)) fail("device.sidechain_track_id", "invalid_reference", "unknown sidechain track ID: " + d.sidechainTrackId);
+        if (d.kind == "modular") {
+            if (const auto* patch = lookup(body, {"modular_patch"}))
+                storeModularPatch(d, *patch, "device.modular_patch");
+            else
+                d.extensions.rawValues["modular_patch"] = modularPatchToJson(modular::PatchGraph::default_patch()).dump();
+        }
         materializeDeviceDefaults(d.parameters, d.kind);
         if (const auto* params = lookup(body, {"parameters"})) {
             if (!params->is_object()) fail("device.parameters", "invalid_type", "parameters must be an object of parameter values");
@@ -1352,6 +1392,14 @@ void applyOne(Project& p, const Json& op) {
         }
         p.devices.push_back(std::move(d));
         if (chainOwner) chainOwner->deviceIds.insert(chainOwner->deviceIds.begin() + chainIndex, p.devices.back().id);
+    } else if (kind == "modular.patch.set") {
+        rejectUnknownKeys(op, {"op", "device_id", "deviceId", "patch"}, "op");
+        auto& target = device(p, text(op, {"device_id", "deviceId"}, "device_id"), "device_id");
+        if (target.kind != "modular")
+            fail("device_id", "invalid_device_kind", "modular.patch.set requires a modular device");
+        if (target.algorithmVersion != 1)
+            fail("device_id", "unsupported_algorithm_version", "modular.patch.set requires modular algorithm version 1");
+        storeModularPatch(target, required(op, {"patch"}, "patch"), "patch");
     } else if (kind == "device.remove") {
         const auto id = text(op, {"device_id", "deviceId", "id"}, "device_id");
         if (!findDevice(p, id)) fail("device_id", "invalid_reference", "unknown device ID: " + id);

@@ -42,7 +42,8 @@ bool Engine::Impl::buildPdc(std::string& error) {
             const auto& device = devices[id];
             auto& stage = plan.stages[id];
             const bool instrument = device.kind == RuntimeKind::synth ||
-                device.kind == RuntimeKind::drums || device.kind == RuntimeKind::sampler;
+                device.kind == RuntimeKind::modular || device.kind == RuntimeKind::drums ||
+                device.kind == RuntimeKind::sampler;
             stage.input = phase;
             // Track detector sends fan out only to effects that actually
             // consume a sidechain. A limiter before a compressor must not
@@ -265,6 +266,8 @@ void Engine::Impl::stageMidi(std::size_t id, const PdcTag& tag) noexcept {
         } else if (auto* rack = std::get_if<DrumRack>(&device.state)) {
             if (tag.release) rack->latch_tail_controls();
             rack->allNotesOff(false);
+        } else if (auto* state = std::get_if<ModularState>(&device.state)) {
+            if (state->renderer) state->renderer->all_notes_off();
         }
     }
     if (tag.release) {

@@ -39,7 +39,32 @@ namespace {
 
 TEST_CASE("Effects catalogs provide stable device-local physical parameters") {
     using namespace divisi;
-    CHECK(effect_catalog().size() == 12);
+    CHECK(effect_catalog().size() == 13);
+    constexpr std::array<std::string_view, 12> previousKinds{
+        "envelope", "filter", "gain", "saturation", "reverb", "equalizer",
+        "compressor", "delay", "limiter", "stereo_width", "lfo", "macro",
+    };
+    for (const auto kind : previousKinds) {
+        CHECK(std::any_of(effect_catalog().begin(), effect_catalog().end(),
+            [kind](const EffectDescriptor& descriptor) { return descriptor.deviceKind == kind; }));
+    }
+    const auto mastering = std::find_if(effect_catalog().begin(), effect_catalog().end(),
+        [](const EffectDescriptor& descriptor) { return descriptor.kind == EffectKind::mastering; });
+    REQUIRE(mastering != effect_catalog().end());
+    CHECK(mastering->deviceKind == "mastering");
+    CHECK(mastering->name == "Mastering");
+    const auto masteringParameters = effect_parameters(EffectKind::mastering);
+    REQUIRE(masteringParameters.size() == 27);
+    std::size_t masteringIndex = 0;
+    for (const auto& spec : masteringParameters) {
+        ParameterId masteringId{};
+        REQUIRE(parameter_id(EffectKind::mastering, spec.key, masteringId));
+        CHECK(static_cast<std::uint16_t>(masteringId) == 0x0D01U + masteringIndex);
+        CHECK(parameter_key(masteringId) == std::string_view(spec.key));
+        ++masteringIndex;
+    }
+    CHECK(masteringParameters[8].valueType == ParamValueType::toggle);
+    CHECK(masteringParameters[26].valueType == ParamValueType::toggle);
     CHECK(effect_parameters(EffectKind::filter).size() >= 6);
     CHECK(effect_parameters(EffectKind::lfo).size() == 39);
     CHECK(effect_parameters(EffectKind::macro).size() == 2);

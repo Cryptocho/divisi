@@ -42,7 +42,7 @@ constexpr float min_cutoff_hz = 10.0F;
     return table[i] + (table[i + 1] - table[i]) * f;
 }
 
-constexpr std::array<EffectDescriptor, 12> descriptors{{
+constexpr std::array<EffectDescriptor, 13> descriptors{{
     {EffectKind::envelope, "envelope", "Envelope Follower"},
     {EffectKind::filter, "filter", "State Variable Filter"},
     {EffectKind::gain, "gain", "Gain / Sidechain Depth"},
@@ -55,6 +55,37 @@ constexpr std::array<EffectDescriptor, 12> descriptors{{
     {EffectKind::stereo_width, "stereo_width", "Stereo Width"},
     {EffectKind::lfo, "lfo", "Global LFO"},
     {EffectKind::macro, "macro", "Global Macro"},
+    {EffectKind::mastering, "mastering", "Mastering"},
+}};
+
+constexpr std::array<std::pair<ParameterId, std::string_view>, 27> mastering_keys{{
+    {ParameterId::mastering_threshold_dbfs, "threshold_dbfs"},
+    {ParameterId::mastering_ratio, "ratio"},
+    {ParameterId::mastering_attack_ms, "attack_ms"},
+    {ParameterId::mastering_release_ms, "release_ms"},
+    {ParameterId::mastering_maximum_reduction_db, "maximum_reduction_db"},
+    {ParameterId::mastering_width, "width"},
+    {ParameterId::mastering_low_mono_hz, "low_mono_hz"},
+    {ParameterId::mastering_low_mono_amount, "low_mono_amount"},
+    {ParameterId::mastering_band1_enabled, "band1_enabled"},
+    {ParameterId::mastering_band1_center_hz, "band1_center_hz"},
+    {ParameterId::mastering_band1_gain_db, "band1_gain_db"},
+    {ParameterId::mastering_band1_q, "band1_q"},
+    {ParameterId::mastering_band1_threshold_dbfs, "band1_threshold_dbfs"},
+    {ParameterId::mastering_band1_dynamic_range_db, "band1_dynamic_range_db"},
+    {ParameterId::mastering_band2_enabled, "band2_enabled"},
+    {ParameterId::mastering_band2_center_hz, "band2_center_hz"},
+    {ParameterId::mastering_band2_gain_db, "band2_gain_db"},
+    {ParameterId::mastering_band2_q, "band2_q"},
+    {ParameterId::mastering_band2_threshold_dbfs, "band2_threshold_dbfs"},
+    {ParameterId::mastering_band2_dynamic_range_db, "band2_dynamic_range_db"},
+    {ParameterId::mastering_band3_enabled, "band3_enabled"},
+    {ParameterId::mastering_band3_center_hz, "band3_center_hz"},
+    {ParameterId::mastering_band3_gain_db, "band3_gain_db"},
+    {ParameterId::mastering_band3_q, "band3_q"},
+    {ParameterId::mastering_band3_threshold_dbfs, "band3_threshold_dbfs"},
+    {ParameterId::mastering_band3_dynamic_range_db, "band3_dynamic_range_db"},
+    {ParameterId::mastering_bypass, "bypass"},
 }};
 
 const std::array<ParamSpec, 3> envelope_params{{
@@ -148,6 +179,35 @@ const std::array<ParamSpec, 2> macro_params{{
     {"out", "Macro Output", "normalized", 0.0, 1.0, 0.0, false, false, true,
      ParamMapping::linear, ParamValueType::continuous, 0.0},
 }};
+const std::array<ParamSpec, 27> mastering_params{{
+    {"threshold_dbfs", "Threshold", "dBFS", -24.0, 0.0, -6.0, true, false, false, ParamMapping::linear, ParamValueType::continuous, 0.0},
+    {"ratio", "Ratio", "ratio", 1.0, 4.0, 1.0, true, false, false, ParamMapping::logarithmic, ParamValueType::continuous, 0.0},
+    {"attack_ms", "Attack", "ms", 0.1, 100.0, 5.0, true, false, false, ParamMapping::logarithmic, ParamValueType::continuous, 0.0},
+    {"release_ms", "Release", "ms", 5.0, 1000.0, 100.0, true, false, false, ParamMapping::logarithmic, ParamValueType::continuous, 0.0},
+    {"maximum_reduction_db", "Maximum Reduction", "dB", 0.0, 12.0, 0.0, true, false, false, ParamMapping::linear, ParamValueType::continuous, 0.0},
+    {"width", "Width", "ratio", 0.0, 2.0, 1.0, true, false, false, ParamMapping::linear, ParamValueType::continuous, 0.0},
+    {"low_mono_hz", "Low Mono Corner", "Hz", 20.0, 500.0, 120.0, true, false, false, ParamMapping::logarithmic, ParamValueType::continuous, 0.0},
+    {"low_mono_amount", "Low Mono Amount", "ratio", 0.0, 1.0, 0.0, true, false, false, ParamMapping::linear, ParamValueType::continuous, 0.0},
+    {"band1_enabled", "Band 1 Enabled", "bool", 0.0, 1.0, 0.0, true, false, false, ParamMapping::linear, ParamValueType::toggle, 0.0},
+    {"band1_center_hz", "Band 1 Center", "Hz", 20.0, 20000.0, 100.0, true, false, false, ParamMapping::logarithmic, ParamValueType::continuous, 0.0},
+    {"band1_gain_db", "Band 1 Gain", "dB", -6.0, 6.0, 0.0, true, false, false, ParamMapping::linear, ParamValueType::continuous, 0.0},
+    {"band1_q", "Band 1 Q", "ratio", 0.25, 4.0, 0.70710678, true, false, false, ParamMapping::logarithmic, ParamValueType::continuous, 0.0},
+    {"band1_threshold_dbfs", "Band 1 Threshold", "dBFS", -60.0, 0.0, -18.0, true, false, false, ParamMapping::linear, ParamValueType::continuous, 0.0},
+    {"band1_dynamic_range_db", "Band 1 Dynamic Range", "dB", -6.0, 6.0, 0.0, true, false, false, ParamMapping::linear, ParamValueType::continuous, 0.0},
+    {"band2_enabled", "Band 2 Enabled", "bool", 0.0, 1.0, 0.0, true, false, false, ParamMapping::linear, ParamValueType::toggle, 0.0},
+    {"band2_center_hz", "Band 2 Center", "Hz", 20.0, 20000.0, 1000.0, true, false, false, ParamMapping::logarithmic, ParamValueType::continuous, 0.0},
+    {"band2_gain_db", "Band 2 Gain", "dB", -6.0, 6.0, 0.0, true, false, false, ParamMapping::linear, ParamValueType::continuous, 0.0},
+    {"band2_q", "Band 2 Q", "ratio", 0.25, 4.0, 0.70710678, true, false, false, ParamMapping::logarithmic, ParamValueType::continuous, 0.0},
+    {"band2_threshold_dbfs", "Band 2 Threshold", "dBFS", -60.0, 0.0, -18.0, true, false, false, ParamMapping::linear, ParamValueType::continuous, 0.0},
+    {"band2_dynamic_range_db", "Band 2 Dynamic Range", "dB", -6.0, 6.0, 0.0, true, false, false, ParamMapping::linear, ParamValueType::continuous, 0.0},
+    {"band3_enabled", "Band 3 Enabled", "bool", 0.0, 1.0, 0.0, true, false, false, ParamMapping::linear, ParamValueType::toggle, 0.0},
+    {"band3_center_hz", "Band 3 Center", "Hz", 20.0, 20000.0, 8000.0, true, false, false, ParamMapping::logarithmic, ParamValueType::continuous, 0.0},
+    {"band3_gain_db", "Band 3 Gain", "dB", -6.0, 6.0, 0.0, true, false, false, ParamMapping::linear, ParamValueType::continuous, 0.0},
+    {"band3_q", "Band 3 Q", "ratio", 0.25, 4.0, 0.70710678, true, false, false, ParamMapping::logarithmic, ParamValueType::continuous, 0.0},
+    {"band3_threshold_dbfs", "Band 3 Threshold", "dBFS", -60.0, 0.0, -18.0, true, false, false, ParamMapping::linear, ParamValueType::continuous, 0.0},
+    {"band3_dynamic_range_db", "Band 3 Dynamic Range", "dB", -6.0, 6.0, 0.0, true, false, false, ParamMapping::linear, ParamValueType::continuous, 0.0},
+    {"bypass", "Bypass", "bool", 0.0, 1.0, 0.0, true, false, false, ParamMapping::linear, ParamValueType::toggle, 0.0},
+}};
 constexpr std::array<ModulationSourceSpec, 3> modulation_sources{{
     {EffectKind::envelope, ParameterId::envelope_out, "out", "Envelope", "normalized", 0.0, 1.0},
     {EffectKind::lfo, ParameterId::lfo_out, "out", "LFO", "normalized", 0.0, 1.0},
@@ -168,6 +228,7 @@ constexpr std::array<ModulationSourceSpec, 3> modulation_sources{{
     case EffectKind::stereo_width: return width_params;
     case EffectKind::lfo: return lfo_params;
     case EffectKind::macro: return macro_params;
+    case EffectKind::mastering: return mastering_params;
     }
     return {};
 }
@@ -264,6 +325,14 @@ constexpr std::array<ModulationSourceSpec, 3> modulation_sources{{
         else if (key == "out") result = ParameterId::macro_out;
         else return false;
         return true;
+    case EffectKind::mastering:
+        for (const auto& [id, name] : mastering_keys) {
+            if (key == name) {
+                result = id;
+                return true;
+            }
+        }
+        return false;
     }
     return false;
 }

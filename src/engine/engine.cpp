@@ -3,11 +3,13 @@
 #include <divisi/timeline_clock.hpp>
 
 #include <divisi/effects.hpp>
+#include <divisi/mastering.hpp>
+#include <divisi/modular.hpp>
+#include <divisi/modular_codec.hpp>
 #include <divisi/synth.hpp>
 #include <divisi/catalog.hpp>
 #include <divisi/sampler.hpp>
-
-#include <algorithm>
+#include <nlohmann/json.hpp>
 #include <array>
 #include <charconv>
 #include <atomic>
@@ -128,7 +130,7 @@ void recordGraphDestroyed() noexcept {
 
 
 [[nodiscard]] bool isBuiltinDeviceKind(std::string_view kind) noexcept {
-    if (kind == "synth" || kind == "sampler" || kind == "drums") return true;
+    if (kind == "synth" || kind == "modular" || kind == "sampler" || kind == "drums") return true;
     for (const EffectDescriptor& descriptor : effect_catalog())
         if (descriptor.deviceKind == kind) return true;
     return false;
@@ -174,10 +176,35 @@ void recordGraphDestroyed() noexcept {
     return false;
 }
 
+struct ModularState {
+    std::unique_ptr<modular::Renderer> renderer;
+
+    ModularState() = default;
+    explicit ModularState(std::unique_ptr<modular::Renderer> value) noexcept
+        : renderer(std::move(value)) {}
+    ModularState(const ModularState& other)
+        : renderer(other.renderer ? std::make_unique<modular::Renderer>(*other.renderer) : nullptr) {}
+    ModularState& operator=(const ModularState& other) {
+        if (this == &other) return *this;
+        if (!other.renderer) {
+            renderer.reset();
+        } else if (renderer) {
+            *renderer = *other.renderer;
+        } else {
+            renderer = std::make_unique<modular::Renderer>(*other.renderer);
+        }
+        return *this;
+    }
+    ModularState(ModularState&&) noexcept = default;
+    ModularState& operator=(ModularState&&) noexcept = default;
+    void reset() noexcept {
+        if (renderer) renderer->reset();
+    }
+};
 
 using FxState = std::variant<std::monostate, Synthesizer, DrumRack, EnvelopeFollower, Filter, Gain,
                              Saturation, Reverb, Equalizer, Compressor, Delay, Limiter, StereoWidth,
-                             Lfo, Macro>;
+                             Lfo, Macro, ModularState, MasteringProcessor>;
 template <class Node>
 void resetNodeIfPresent(FxState& state) noexcept {
     if (auto* node = std::get_if<Node>(&state)) node->reset();
@@ -187,15 +214,20 @@ template <class Node>
 void copyNodeStateIfPresent(FxState& destination, const FxState& source) noexcept {
     auto* target = std::get_if<Node>(&destination);
     const auto* from = std::get_if<Node>(&source);
-    if (target != nullptr && from != nullptr) target->copy_state_from(*from);
+    if (target == nullptr || from == nullptr) return;
+    if constexpr (std::is_same_v<Node, ModularState>) {
+        if (target->renderer && from->renderer) *target->renderer = *from->renderer;
+    } else {
+        target->copy_state_from(*from);
+    }
 }
 
 enum class RuntimeKind : std::uint8_t {
-    synth, sampler, drums, envelope, filter, gain, saturation, reverb,
-    equalizer, compressor, delay, limiter, stereoWidth, lfo, macro
+    synth, modular, sampler, drums, envelope, filter, gain, saturation, reverb,
+    equalizer, compressor, delay, limiter, stereoWidth, lfo, macro, mastering
 };
 
-enum class ParamKind : std::uint8_t { synth, effect, sampler };
+enum class ParamKind : std::uint8_t { synth, modular, effect, sampler };
 
 enum class ModulationMap : std::uint8_t { linear, octave, bipolarLinear };
 
@@ -216,6 +248,14 @@ struct RuntimeDevice {
     std::vector<float> globalSourceValues;
     std::vector<std::vector<float>> wavetableSamples;
     std::vector<SynthWavetableLevel> wavetableLevels;
+    std::uint8_t modularVoiceLimit{};
+    std::vector<modular::MidiEvent> modularEvents;
+    MasteringSettings masteringSettings{};
+    std::uint8_t modularReplayCount{};
+    std::uint8_t modularReleaseCount{};
+    bool masteringSettingsDirty{};
+    bool masteringBypass{};
+    float modularLevel{1.0F};
     std::size_t publishedSourceOffset{};
     std::size_t tapIndex{};
     std::size_t dryTapIndex{};
@@ -230,6 +270,7 @@ struct RuntimeDevice {
     bool probeTapsEnabled{};
 };
 
+
 struct AutomationValue {
     std::uint64_t frame{};
     double value{};
@@ -241,6 +282,7 @@ struct RuntimeParameter {
     ParamKind kind{};
     std::uint32_t synthParameter{};
     std::uint32_t samplerParameter{};
+    std::uint32_t modularParameter{};
     ParameterId effectParameter{};
     double defaultValue{};
     double initialValue{};
@@ -323,6 +365,9 @@ struct RuntimeTrack {
     std::size_t tapIndex{};
     std::size_t dryTapIndex{};
     std::size_t preTapIndex{};
+    bool hasModularInstrument{};
+    std::uint16_t modularScheduledBurst{};
+    std::uint16_t modularInternalCapacity{};
     std::array<bool, 16> performanceSustain{};
     ChannelControlState arrangementControls{};
     ChannelControlState performanceControls{};
@@ -655,6 +700,7 @@ struct Engine::Impl {
     [[nodiscard]] bool buildParameters(std::string& error);
     [[nodiscard]] bool buildRoutes(std::string& error);
     [[nodiscard]] bool buildEventsAndClips(std::string& error);
+    [[nodiscard]] bool prepareModularEventBuffers(std::string& error);
     [[nodiscard]] bool buildAutomationAndModulation(std::string& error);
     [[nodiscard]] bool sortGraph(std::string& error);
     [[nodiscard]] bool buildTaps(std::string& error);
@@ -677,6 +723,9 @@ struct Engine::Impl {
                                                 std::uint32_t frames) noexcept;
     void applyPerformanceEventsAt(std::uint32_t blockOffset) noexcept;
     void handlePerformanceEvent(const PerformanceEvent& event) noexcept;
+    void queueModularEvent(std::size_t device, modular::MidiEvent event) noexcept;
+    void queueTrackModularEvent(std::size_t track, modular::MidiEvent event) noexcept;
+    void syncMasteringSettings(std::size_t device) noexcept;
     void applyChannelControl(std::size_t track, std::uint8_t channel,
                              MidiControlKind kind, std::uint8_t controller,
                              std::uint16_t value, bool performanceSource) noexcept;
@@ -686,7 +735,8 @@ struct Engine::Impl {
     void restoreLoopArrangementControlChannel(std::size_t track,
                                               std::uint8_t channel,
                                               const ChannelControlState& state) noexcept;
-    void releasePerformanceVoice(std::size_t index) noexcept;
+    void releasePerformanceVoice(std::size_t index, bool modularAlreadyReleased = false,
+                                bool boundModularRelease = false) noexcept;
     void releasePerformanceToken(std::size_t track, std::uint64_t token,
                                 std::uint8_t channel) noexcept;
     [[nodiscard]] bool releaseLivePerformanceForTrack(std::size_t track) noexcept;
@@ -904,15 +954,15 @@ bool Engine::Impl::prepareLivePerformanceTransferFrom(
                     });
                 if (sourceDevice == source.devices.end()) return false;
                 const std::string& kind = sourceDevice->model.kind;
-                if (kind == "synth" || kind == "sampler" || kind == "drums")
+                if (kind == "synth" || kind == "modular" || kind == "sampler" || kind == "drums")
                     sourceRouting.emplace_back(deviceId, kind);
             }
             std::vector<std::pair<std::string, std::string>> targetRouting;
             for (const std::size_t deviceIndex : tracks[targetTrack].devices) {
                 if (deviceIndex >= devices.size()) return false;
                 const RuntimeDevice& device = devices[deviceIndex];
-                if (device.kind == RuntimeKind::synth || device.kind == RuntimeKind::sampler ||
-                    device.kind == RuntimeKind::drums)
+                if (device.kind == RuntimeKind::synth || device.kind == RuntimeKind::modular ||
+                    device.kind == RuntimeKind::sampler || device.kind == RuntimeKind::drums)
                     targetRouting.emplace_back(device.id, device.kindName);
             }
             return sourceRouting == targetRouting;
@@ -985,7 +1035,8 @@ bool Engine::Impl::prepareLivePerformanceTransferFrom(
                                 sourceDevice.model.kind == "envelope";
         if (synth) trackPlan.sourceSynthDevices.push_back(sourceDevice.deviceIndex);
         if (smallState) ++trackPlan.sourceSmallStateDeviceCount;
-        else if (sourceDevice.model.kind == "sampler" || sourceDevice.model.kind == "drums")
+        else if (sourceDevice.model.kind == "modular" ||
+                 sourceDevice.model.kind == "sampler" || sourceDevice.model.kind == "drums")
             trackPlan.hasUntransferableInstrument = true;
 
         if (!synth && !(smallState && trackPlan.smallStateCompatible)) continue;
@@ -1074,6 +1125,15 @@ bool Engine::Impl::canApplyLivePerformanceTransferFrom(const Impl& source) const
         const std::size_t sourceTrackIndex = trackPlan.sourceTrack;
         if (sourceTrackIndex >= source.tracks.size()) return false;
         const RuntimeTrack& sourceTrack = source.tracks[sourceTrackIndex];
+        for (const std::size_t deviceIndex : sourceTrack.devices) {
+            if (deviceIndex >= source.devices.size()) return false;
+            const RuntimeDevice& device = source.devices[deviceIndex];
+            if (device.kind == RuntimeKind::modular) {
+                const auto* state = std::get_if<ModularState>(&device.state);
+                if (state != nullptr && state->renderer && state->renderer->active_voices() != 0)
+                    return false;
+            }
+        }
         const bool sustainDown = std::any_of(sourceTrack.performanceSustain.begin(),
             sourceTrack.performanceSustain.end(), [](bool down) { return down; });
         const bool hasActiveToken = trackHasActiveToken(sourceTrackIndex);
@@ -1272,10 +1332,13 @@ bool Engine::Impl::applyLivePerformanceTransferFrom(const Impl& source) noexcept
 
 bool Engine::Impl::build(std::string& error) {
     if (!buildDevices(error) || !buildParameters(error) || !buildRoutes(error) ||
-        !buildEventsAndClips(error) || !buildAutomationAndModulation(error) ||
-        !sortGraph(error) || !buildTaps(error) || !buildProbes(error)) {
+        !buildEventsAndClips(error) || !prepareModularEventBuffers(error) ||
+        !buildAutomationAndModulation(error) || !sortGraph(error) ||
+        !buildTaps(error) || !buildProbes(error)) {
         return false;
     }
+    for (std::size_t index = 0; index < devices.size(); ++index)
+        if (devices[index].kind == RuntimeKind::mastering) syncMasteringSettings(index);
     buildTransferEligibility();
     for (auto& track : tracks)
         track.stats.activeDevices = static_cast<std::uint32_t>(track.devices.size());
@@ -1563,7 +1626,46 @@ bool Engine::Impl::buildDevices(std::string& error) {
             runtime.sidechainTrackId = model.sidechainTrackId;
             runtime.sidechainPreFader = model.sidechainPreFader;
             bool known = false;
-            if (model.kind == "synth") {
+            if (model.kind == "modular") {
+                runtime.kind = RuntimeKind::modular;
+                const std::uint64_t seed = model.seed != 0 ? model.seed : mix64(config.seed ^ hashString(model.id));
+                runtime.seed = seed;
+                modular::PatchGraph graph = modular::PatchGraph::default_patch();
+                const auto encoded = model.extensions.rawValues.find("modular_patch");
+                if (encoded != model.extensions.rawValues.end()) {
+                    try {
+                        const ModularPatchDecodeResult decoded =
+                            parseModularPatch(nlohmann::json::parse(encoded->second));
+                        if (!decoded) {
+                            error = "invalid modular_patch on " + model.id;
+                            if (!decoded.issues.empty()) {
+                                const auto& issue = decoded.issues.front();
+                                error += ": " + issue.path + " " + issue.code + " " + issue.message;
+                            }
+                            return false;
+                        }
+                        graph = *decoded.graph;
+                    } catch (const std::exception& exception) {
+                        error = "invalid modular_patch on " + model.id + ": " + exception.what();
+                        return false;
+                    }
+                }
+                const modular::CompileResult compiled =
+                    modular::compile(graph, {config.sampleRate, 1, 16, seed});
+                if (!compiled) {
+                    error = "cannot compile modular_patch on " + model.id + ": " +
+                            std::string(compiled.diagnostic.message);
+                    return false;
+                }
+                runtime.modularVoiceLimit = compiled.patch.maxVoices;
+                auto renderer = std::make_unique<modular::Renderer>();
+                if (!renderer->prepare(compiled.patch)) {
+                    error = "cannot prepare modular instrument " + model.id;
+                    return false;
+                }
+                runtime.state.emplace<ModularState>(std::move(renderer));
+                known = true;
+            } else if (model.kind == "synth") {
                 runtime.kind = RuntimeKind::synth;
                 const std::uint64_t seed = model.seed != 0 ? model.seed : mix64(config.seed ^ hashString(model.id));
                 runtime.seed = seed;
@@ -1679,6 +1781,17 @@ bool Engine::Impl::buildDevices(std::string& error) {
                             runtime.state.emplace<Macro>(node);
                             break;
                         }
+                        case EffectKind::mastering: {
+                            runtime.kind = RuntimeKind::mastering;
+                            MasteringProcessor node;
+                            if (!node.prepare(config.sampleRate)) {
+                                error = "cannot prepare mastering processor on " + model.id;
+                                return false;
+                            }
+                            runtime.masteringSettings = node.settings();
+                            runtime.state.emplace<MasteringProcessor>(std::move(node));
+                            break;
+                        }
                         }
                         break;
                     }
@@ -1788,6 +1901,46 @@ bool Engine::Impl::buildParameters(std::string& error) {
                     parameters[legacyParentIndex].legacyChildren.push_back(parameterIndex);
                 if (!applyParameter(parameterIndex, initial)) {
                     error = "invalid synth parameter: " + model.id + "/" + spec.key;
+                    return false;
+                }
+                parameters[parameterIndex].baseNow = initial;
+                parameters[parameterIndex].targetNow = initial;
+            }
+        } else if (runtime.kind == RuntimeKind::modular) {
+            for (const ParamSpec& spec : catalog_parameters(model.kind)) {
+                std::uint32_t catalogId{};
+                if (!catalog_parameter_id(model.kind, spec.key, catalogId) ||
+                    catalogId != static_cast<std::uint32_t>(ModularParameterId::level) ||
+                    catalog_parameter_key(model.kind, catalogId) != spec.key) {
+                    error = "catalog/modular parameter is not resolvable: " + model.id + "/" + spec.key;
+                    return false;
+                }
+                RuntimeParameter parameter;
+                parameter.device = deviceIndex;
+                parameter.key = spec.key;
+                parameter.kind = ParamKind::modular;
+                parameter.modularParameter = catalogId;
+                parameter.defaultValue = spec.defaultValue;
+                const auto value = model.parameters.find(spec.key);
+                const double initial = value == model.parameters.end() ? spec.defaultValue : value->second;
+                parameter.initialValue = initial;
+                parameter.minimum = spec.min;
+                parameter.maximum = spec.max;
+                parameter.readOnly = spec.readOnly;
+                if (!isFinite(initial) || initial < spec.min || initial > spec.max) {
+                    error = "parameter out of range: " + model.id + "/" + spec.key;
+                    return false;
+                }
+                if (!configureSmoothing(parameter, spec)) {
+                    error = "invalid smoothing metadata for " + model.id + "/" + spec.key;
+                    return false;
+                }
+                const std::uint32_t parameterIndex = static_cast<std::uint32_t>(parameters.size());
+                keyToIndex.emplace(spec.key, parameterIndex);
+                runtime.parameters.push_back(parameterIndex);
+                parameters.push_back(std::move(parameter));
+                if (!applyParameter(parameterIndex, initial)) {
+                    error = "invalid modular parameter: " + model.id + "/" + spec.key;
                     return false;
                 }
                 parameters[parameterIndex].baseNow = initial;
@@ -1971,6 +2124,15 @@ bool Engine::Impl::buildRoutes(std::string& error) {
                 error = "excluded reference track cannot be a sidechain source: " + device.sidechainTrackId;
                 return false;
             }
+            if (device.kind == RuntimeKind::mastering) {
+                error = "mastering device " + device.id +
+                        " does not support sidechain input; route its detector to a supported dynamics effect";
+                return false;
+            }
+            if (device.kind == RuntimeKind::modular) {
+                error = "modular instrument " + device.id + " does not accept sidechain input";
+                return false;
+            }
             device.sidechainTrack = source->second;
             device.hasSidechain = true;
         }
@@ -1978,7 +2140,22 @@ bool Engine::Impl::buildRoutes(std::string& error) {
     for (const RuntimeTrack& source : tracks) {
         for (const Route& route : source.sends) {
             if (!route.sidechain) continue;
-            for (const std::size_t deviceIndex : tracks[route.target].devices) devices[deviceIndex].hasSidechain = true;
+            bool supportedDetector = false;
+            bool unsupportedM3Target = false;
+            for (const std::size_t deviceIndex : tracks[route.target].devices) {
+                RuntimeDevice& device = devices[deviceIndex];
+                device.hasSidechain = true;
+                supportedDetector = supportedDetector ||
+                    device.kind == RuntimeKind::envelope || device.kind == RuntimeKind::filter ||
+                    device.kind == RuntimeKind::gain || device.kind == RuntimeKind::compressor;
+                unsupportedM3Target = unsupportedM3Target ||
+                    device.kind == RuntimeKind::mastering || device.kind == RuntimeKind::modular;
+            }
+            if (unsupportedM3Target && !supportedDetector) {
+                error = "sidechain route to track " + tracks[route.target].model.id +
+                        " has no supported detector; mastering and modular devices do not accept sidechain input";
+                return false;
+            }
         }
     }
 
@@ -2484,6 +2661,65 @@ bool Engine::Impl::buildEventsAndClips(std::string& error) {
     return true;
 }
 
+bool Engine::Impl::prepareModularEventBuffers(std::string& error) {
+    if (std::none_of(devices.begin(), devices.end(),
+                     [](const RuntimeDevice& device) { return device.kind == RuntimeKind::modular; }))
+        return true;
+
+    std::vector<std::size_t> maximumBurst(tracks.size(), 0);
+    std::vector<std::size_t> frameCounts(tracks.size(), 0);
+    std::vector<std::size_t> touchedTracks;
+    touchedTracks.reserve(tracks.size());
+    std::vector<std::size_t> internalCapacity(tracks.size(), 0);
+    for (const RuntimeDevice& device : devices) {
+        if (device.kind != RuntimeKind::modular) continue;
+        RuntimeTrack& track = tracks[device.track];
+        track.hasModularInstrument = true;
+        internalCapacity[device.track] = std::max(
+            internalCapacity[device.track],
+            3U * static_cast<std::size_t>(device.modularVoiceLimit) +
+                4U * modular::kMaxChannels);
+    }
+    for (std::size_t begin = 0; begin < events.size();) {
+        std::size_t end = begin + 1;
+        while (end < events.size() && events[end].frame == events[begin].frame) ++end;
+        touchedTracks.clear();
+        for (std::size_t index = begin; index < end; ++index) {
+            const std::size_t track = events[index].track;
+            if (!tracks[track].hasModularInstrument) continue;
+            if (frameCounts[track] == 0) touchedTracks.push_back(track);
+            ++frameCounts[track];
+        }
+        for (const std::size_t track : touchedTracks) {
+            maximumBurst[track] = std::max(maximumBurst[track], frameCounts[track]);
+            frameCounts[track] = 0;
+        }
+        begin = end;
+    }
+    for (std::size_t track = 0; track < tracks.size(); ++track) {
+        if (!tracks[track].hasModularInstrument) continue;
+        const std::size_t burst = maximumBurst[track];
+        const std::size_t internal = internalCapacity[track];
+        const std::size_t performance = config.performanceEventCapacity;
+        if (burst > modular::kMaxEventsPerBlock ||
+            internal > modular::kMaxEventsPerBlock - burst ||
+            performance > modular::kMaxEventsPerBlock - burst - internal) {
+            error = "scheduled, live, and transport modular MIDI events exceed the fixed block bound on track " +
+                    tracks[track].model.id;
+            return false;
+        }
+        tracks[track].modularScheduledBurst = static_cast<std::uint16_t>(burst);
+        tracks[track].modularInternalCapacity = static_cast<std::uint16_t>(internal);
+    }
+    for (RuntimeDevice& device : devices) {
+        if (device.kind != RuntimeKind::modular) continue;
+        const std::size_t capacity = maximumBurst[device.track] +
+            config.performanceEventCapacity + internalCapacity[device.track];
+        device.modularEvents.reserve(capacity);
+    }
+    return true;
+}
+
 bool Engine::Impl::buildAutomationAndModulation(std::string& error) {
     auto findParameterIndex = [&](const ParameterAddress& address) -> std::uint32_t {
         const auto device = parameterLookup.find(address.deviceId);
@@ -2821,7 +3057,8 @@ bool Engine::Impl::resolveProbeSource(std::string_view sourceId,
         return true;
     }
     if (suffix == "gain_reduction_db" &&
-        (device.kind == RuntimeKind::compressor || device.kind == RuntimeKind::gain)) {
+        (device.kind == RuntimeKind::compressor || device.kind == RuntimeKind::gain ||
+         device.kind == RuntimeKind::mastering)) {
         result.sourceKind = ProbeSourceKind::gainReduction;
         result.valueKind = ProbeValueKind::scalar;
         return true;
@@ -2994,6 +3231,8 @@ void Engine::Impl::publishModulationSources(std::size_t deviceIndex) noexcept {
         case RuntimeKind::macro:
             if (auto* node = std::get_if<Macro>(&device.state)) value = node->output();
             break;
+        case RuntimeKind::modular:
+        case RuntimeKind::mastering:
         case RuntimeKind::sampler:
         case RuntimeKind::drums:
         case RuntimeKind::filter:
@@ -3087,6 +3326,12 @@ void Engine::Impl::pollDeviceFault(std::size_t deviceIndex) noexcept {
         if (auto* node = std::get_if<Macro>(&device.state))
             code = static_cast<std::uint8_t>(node->consume_fault_code());
         break;
+    case RuntimeKind::mastering:
+        if (auto* node = std::get_if<MasteringProcessor>(&device.state))
+            code = static_cast<std::uint8_t>(node->consume_fault_code());
+        break;
+    case RuntimeKind::modular:
+        break;
     case RuntimeKind::synth:
         if (auto* node = std::get_if<Synthesizer>(&device.state))
             code = static_cast<std::uint8_t>(node->consume_fault_code());
@@ -3135,6 +3380,12 @@ bool Engine::Impl::applyParameter(std::size_t parameterIndex, double value) noex
     if (parameter.kind == ParamKind::synth) {
         if (auto* node = std::get_if<Synthesizer>(&device.state)) {
             node->setParameter(static_cast<SynthParameter>(parameter.synthParameter), value);
+            accepted = true;
+        }
+    } else if (parameter.kind == ParamKind::modular) {
+        if (device.kind == RuntimeKind::modular &&
+            parameter.modularParameter == static_cast<std::uint32_t>(ModularParameterId::level)) {
+            device.modularLevel = static_cast<float>(value);
             accepted = true;
         }
     } else if (parameter.kind == ParamKind::sampler) {
@@ -3195,6 +3446,74 @@ bool Engine::Impl::applyParameter(std::size_t parameterIndex, double value) noex
         case RuntimeKind::macro:
             if (auto* node = std::get_if<Macro>(&device.state))
                 accepted = node->set_parameter(parameter.effectParameter, argument);
+            break;
+        case RuntimeKind::mastering: {
+            MasteringParameterBinding binding{};
+            if (!mastering_parameter_binding(
+                    static_cast<std::uint32_t>(parameter.effectParameter), binding)) break;
+            if (binding.field == MasteringParameterField::bypass) {
+                device.masteringBypass = argument >= 0.5F;
+            } else {
+                MasteringBandSettings* band = binding.band < mastering_band_count
+                    ? &device.masteringSettings.bands[binding.band] : nullptr;
+                switch (binding.field) {
+                case MasteringParameterField::thresholdDbfs:
+                    device.masteringSettings.threshold_dbfs = argument;
+                    break;
+                case MasteringParameterField::ratio:
+                    device.masteringSettings.ratio = argument;
+                    break;
+                case MasteringParameterField::attackMs:
+                    device.masteringSettings.attack_ms = argument;
+                    break;
+                case MasteringParameterField::releaseMs:
+                    device.masteringSettings.release_ms = argument;
+                    break;
+                case MasteringParameterField::maximumReductionDb:
+                    device.masteringSettings.maximum_reduction_db = argument;
+                    break;
+                case MasteringParameterField::width:
+                    device.masteringSettings.width = argument;
+                    break;
+                case MasteringParameterField::lowMonoHz:
+                    device.masteringSettings.low_mono_hz = argument;
+                    break;
+                case MasteringParameterField::lowMonoAmount:
+                    device.masteringSettings.low_mono_amount = argument;
+                    break;
+                case MasteringParameterField::bandEnabled:
+                    if (band == nullptr) break;
+                    band->enabled = argument >= 0.5F;
+                    break;
+                case MasteringParameterField::bandCenterHz:
+                    if (band == nullptr) break;
+                    band->center_hz = argument;
+                    break;
+                case MasteringParameterField::bandGainDb:
+                    if (band == nullptr) break;
+                    band->gain_db = argument;
+                    break;
+                case MasteringParameterField::bandQ:
+                    if (band == nullptr) break;
+                    band->q = argument;
+                    break;
+                case MasteringParameterField::bandThresholdDbfs:
+                    if (band == nullptr) break;
+                    band->threshold_dbfs = argument;
+                    break;
+                case MasteringParameterField::bandDynamicRangeDb:
+                    if (band == nullptr) break;
+                    band->dynamic_range_db = argument;
+                    break;
+                case MasteringParameterField::bypass:
+                    break;
+                }
+            }
+            device.masteringSettingsDirty = true;
+            accepted = true;
+            break;
+        }
+        case RuntimeKind::modular:
             break;
         case RuntimeKind::synth:
             break;
@@ -3331,6 +3650,7 @@ Stereo Engine::Impl::processEffect(std::size_t deviceIndex, Stereo input, const 
     RuntimeDevice& runtime = devices[deviceIndex];
     switch (runtime.kind) {
     case RuntimeKind::synth:
+    case RuntimeKind::modular:
     case RuntimeKind::sampler:
     case RuntimeKind::drums:
         return input;
@@ -3386,8 +3706,51 @@ Stereo Engine::Impl::processEffect(std::size_t deviceIndex, Stereo input, const 
             return output;
         }
         break;
+    case RuntimeKind::mastering:
+        syncMasteringSettings(deviceIndex);
+        if (auto* node = std::get_if<MasteringProcessor>(&runtime.state))
+            return node->process(input);
+        break;
     }
     return input;
+}
+
+void Engine::Impl::syncMasteringSettings(std::size_t deviceIndex) noexcept {
+    if (deviceIndex >= devices.size()) return;
+    RuntimeDevice& device = devices[deviceIndex];
+    if (!device.masteringSettingsDirty) return;
+    auto* processor = std::get_if<MasteringProcessor>(&device.state);
+    if (processor == nullptr) return;
+    if (!processor->set_settings_preserving_state(device.masteringSettings)) return;
+    processor->set_bypass(device.masteringBypass);
+    device.masteringSettingsDirty = false;
+}
+
+void Engine::Impl::queueModularEvent(std::size_t deviceIndex,
+                                     modular::MidiEvent event) noexcept {
+    if (deviceIndex >= devices.size()) return;
+    RuntimeDevice& device = devices[deviceIndex];
+    if (device.kind != RuntimeKind::modular) return;
+    auto* state = std::get_if<ModularState>(&device.state);
+    if (state == nullptr || !state->renderer) return;
+    auto* renderer = state->renderer.get();
+    event.sampleOffset = 0;
+    if (device.modularEvents.size() >= device.modularEvents.capacity()) {
+        // Compile-time burst validation reserves every accepted scheduled/live event.
+        // If an internal invariant is violated, release safely instead of leaving held voices.
+        renderer->all_notes_off();
+        device.modularEvents.clear();
+        if (event.type == modular::EventType::note_off) return;
+    }
+    if (device.modularEvents.size() < device.modularEvents.capacity())
+        device.modularEvents.push_back(event);
+}
+
+void Engine::Impl::queueTrackModularEvent(std::size_t trackIndex,
+                                          modular::MidiEvent event) noexcept {
+    if (trackIndex >= tracks.size()) return;
+    for (const std::size_t deviceIndex : midiTrack(trackIndex).devices)
+        queueModularEvent(deviceIndex, event);
 }
 
 Stereo Engine::Impl::readClip(const RuntimeClip& clip, std::uint64_t frame) noexcept {
@@ -3464,6 +3827,21 @@ void Engine::Impl::dispatchEvent(const ScheduledEvent& event) noexcept {
                 case ScheduledKind::pitchBend: break;
                 }
             }
+        } else if (device.kind == RuntimeKind::modular) {
+            switch (event.kind) {
+            case ScheduledKind::noteOff:
+                queueModularEvent(deviceIndex, {modular::EventType::note_off, 0, event.token,
+                                                event.channel, event.pitch, 0.0F});
+                break;
+            case ScheduledKind::noteOn:
+                queueModularEvent(deviceIndex, {modular::EventType::note_on, 0, event.token,
+                                                event.channel, event.pitch, event.velocity});
+                break;
+            case ScheduledKind::noteExpression:
+            case ScheduledKind::controlChange:
+            case ScheduledKind::pitchBend:
+                break;
+            }
         } else if (device.kind == RuntimeKind::sampler || device.kind == RuntimeKind::drums) {
             if (auto* rack = std::get_if<DrumRack>(&device.state)) {
                 if (event.kind == ScheduledKind::noteOff) rack->noteOff(event.token, event.channel);
@@ -3501,9 +3879,20 @@ void Engine::Impl::applyChannelControl(std::size_t trackIndex, std::uint8_t chan
         } else if (device.kind == RuntimeKind::sampler) {
             if (auto* rack = std::get_if<DrumRack>(&device.state))
                 (void)rack->set_channel_control(channel, kind, controller, value, performanceSource);
-        }
+        } else if (device.kind == RuntimeKind::modular &&
+                   kind == MidiControlKind::controlChange &&
+                   (controller == 64U || controller == 121U || controller == 123U)) {
+            if (controller == 123U) {
+                if (auto* stateWrapper = std::get_if<ModularState>(&device.state))
+                    if (stateWrapper->renderer) stateWrapper->renderer->all_notes_off(channel);
+            } else {
+                const bool down = controller == 64U && value >= 64U;
+                queueModularEvent(deviceIndex, {modular::EventType::sustain_pedal, 0, 0, channel, 0,
+                                                down ? 1.0F : 0.0F});
+            }
     }
 }
+    }
 
 void Engine::Impl::resetChannelControlBank(std::size_t trackIndex,
                                           bool performanceSource) noexcept {
@@ -3726,7 +4115,8 @@ void Engine::Impl::compactPerformanceVoices() noexcept {
     performanceCompactionPending = false;
 }
 
-void Engine::Impl::releasePerformanceVoice(std::size_t index) noexcept {
+void Engine::Impl::releasePerformanceVoice(std::size_t index, bool modularAlreadyReleased,
+                                          bool boundModularRelease) noexcept {
     if (index >= livePerformanceVoices.size() || !livePerformanceVoices[index].active) return;
     const LivePerformanceVoice voice = livePerformanceVoices[index];
     const NoteToken token = voice.token | kPerformanceTokenBit;
@@ -3737,6 +4127,14 @@ void Engine::Impl::releasePerformanceVoice(std::size_t index) noexcept {
             if (device.kind == RuntimeKind::synth) {
                 if (auto* synth = std::get_if<Synthesizer>(&device.state))
                     synth->noteOff(token, voice.channel);
+            } else if (device.kind == RuntimeKind::modular) {
+                if (!modularAlreadyReleased &&
+                    (!boundModularRelease ||
+                     device.modularReleaseCount < device.modularVoiceLimit)) {
+                    queueModularEvent(deviceIndex, {modular::EventType::note_off, 0, token,
+                                                    voice.channel, voice.pitch, 0.0F});
+                    if (boundModularRelease) ++device.modularReleaseCount;
+                }
             } else if (device.kind == RuntimeKind::sampler || device.kind == RuntimeKind::drums) {
                 if (auto* rack = std::get_if<DrumRack>(&device.state))
                     rack->noteOff(token, voice.channel);
@@ -3764,9 +4162,13 @@ bool Engine::Impl::releaseLivePerformanceForTrack(std::size_t trackIndex) noexce
     }
     RuntimeTrack& track = midiTrack(trackIndex);
     track.performanceSustain.fill(false);
-    for (std::size_t index = 0; index < livePerformanceVoices.size(); ++index) {
-        const LivePerformanceVoice& voice = livePerformanceVoices[index];
-        if (voice.active && voice.track == trackIndex) releasePerformanceVoice(index);
+    for (const std::size_t deviceIndex : track.devices)
+        if (deviceIndex < devices.size() && devices[deviceIndex].kind == RuntimeKind::modular)
+            devices[deviceIndex].modularReleaseCount = 0;
+    for (std::size_t index = livePerformanceVoices.size(); index != 0; --index) {
+        const LivePerformanceVoice& voice = livePerformanceVoices[index - 1];
+        if (voice.active && voice.track == trackIndex)
+            releasePerformanceVoice(index - 1, false, true);
     }
     if (performanceCompactionPending) compactPerformanceVoices();
     resetChannelControlBank(trackIndex, true);
@@ -3798,6 +4200,9 @@ bool Engine::Impl::hasLivePerformanceForTrack(std::size_t trackIndex) const noex
                 const SynthVoiceInfo voice = synth->inspectVoice(voiceIndex);
                 if (voice.active && (voice.token & kPerformanceTokenBit) != 0) return true;
             }
+        } else if (device.kind == RuntimeKind::modular) {
+            const auto* state = std::get_if<ModularState>(&device.state);
+            if (state != nullptr && state->renderer && state->renderer->active_voices() != 0) return true;
         } else if (device.kind == RuntimeKind::sampler || device.kind == RuntimeKind::drums) {
             const auto* rack = std::get_if<DrumRack>(&device.state);
             if (rack == nullptr) continue;
@@ -3842,7 +4247,7 @@ void Engine::Impl::handlePerformanceEvent(const PerformanceEvent& event) noexcep
             if (livePerformanceVoices[index].active &&
                 livePerformanceVoices[index].track == trackIndex &&
                 livePerformanceVoices[index].token == event.token) {
-                releasePerformanceVoice(index);
+                releasePerformanceVoice(index, true);
                 break;
             }
         }
@@ -3862,6 +4267,9 @@ void Engine::Impl::handlePerformanceEvent(const PerformanceEvent& event) noexcep
                 if (device.kind == RuntimeKind::synth) {
                     if (auto* synth = std::get_if<Synthesizer>(&device.state))
                         synth->noteOn(event.channel, token, event.pitch, event.velocity);
+                } else if (device.kind == RuntimeKind::modular) {
+                    queueModularEvent(deviceIndex, {modular::EventType::note_on, 0, token,
+                                                    event.channel, event.pitch, event.velocity});
                 } else if (device.kind == RuntimeKind::sampler || device.kind == RuntimeKind::drums) {
                     if (auto* rack = std::get_if<DrumRack>(&device.state))
                         rack->noteOn(event.channel, token, event.pitch, event.velocity);
@@ -3877,12 +4285,14 @@ void Engine::Impl::handlePerformanceEvent(const PerformanceEvent& event) noexcep
         const bool down = event.controlValue >= 0.5F;
         if (track.performanceSustain[event.channel] == down) return;
         track.performanceSustain[event.channel] = down;
+        queueTrackModularEvent(trackIndex, {modular::EventType::sustain_pedal, 0, 0,
+                                            event.channel, 0, down ? 1.0F : 0.0F});
         if (!down) {
             for (std::size_t index = 0; index < livePerformanceVoices.size(); ++index) {
                 const LivePerformanceVoice& voice = livePerformanceVoices[index];
                 if (voice.active && voice.track == trackIndex && voice.channel == event.channel &&
                     voice.releasePending) {
-                    releasePerformanceVoice(index);
+                    releasePerformanceVoice(index, true);
                 }
             }
         }
@@ -3890,11 +4300,16 @@ void Engine::Impl::handlePerformanceEvent(const PerformanceEvent& event) noexcep
     }
     case PerformanceEventKind::allNotesOff:
         track.performanceSustain[event.channel] = false;
+        for (const std::size_t deviceIndex : track.devices) {
+            if (deviceIndex < devices.size() && devices[deviceIndex].kind == RuntimeKind::modular) {
+                if (auto* state = std::get_if<ModularState>(&devices[deviceIndex].state))
+                    if (state->renderer) state->renderer->all_notes_off(event.channel);
+            }
+        }
         for (std::size_t index = 0; index < livePerformanceVoices.size(); ++index) {
             const LivePerformanceVoice& voice = livePerformanceVoices[index];
-            if (voice.active && voice.track == trackIndex && voice.channel == event.channel) {
-                releasePerformanceVoice(index);
-            }
+            if (voice.active && voice.track == trackIndex && voice.channel == event.channel)
+                releasePerformanceVoice(index, true);
         }
         return;
     case PerformanceEventKind::controlChange:
@@ -3909,9 +4324,10 @@ void Engine::Impl::handlePerformanceEvent(const PerformanceEvent& event) noexcep
 }
 
 void Engine::Impl::replayLivePerformanceVoices() noexcept {
-    for (const LivePerformanceVoice& voice : livePerformanceVoices) {
-        if (!voice.active) continue;
-        if (voice.track >= tracks.size()) continue;
+    for (RuntimeDevice& device : devices) device.modularReplayCount = 0;
+    for (std::size_t index = livePerformanceVoices.size(); index != 0; --index) {
+        const LivePerformanceVoice& voice = livePerformanceVoices[index - 1];
+        if (!voice.active || voice.track >= tracks.size()) continue;
         const NoteToken token = voice.token | kPerformanceTokenBit;
         for (const std::size_t deviceIndex : midiTrack(voice.track).devices) {
             if (deviceIndex >= devices.size()) continue;
@@ -3919,6 +4335,11 @@ void Engine::Impl::replayLivePerformanceVoices() noexcept {
             if (device.kind == RuntimeKind::synth) {
                 if (auto* synth = std::get_if<Synthesizer>(&device.state))
                     synth->noteOn(voice.channel, token, voice.pitch, voice.velocity);
+            } else if (device.kind == RuntimeKind::modular) {
+                if (device.modularReplayCount >= device.modularVoiceLimit) continue;
+                queueModularEvent(deviceIndex, {modular::EventType::note_on, 0, token,
+                                                voice.channel, voice.pitch, voice.velocity});
+                ++device.modularReplayCount;
             } else if (device.kind == RuntimeKind::sampler || device.kind == RuntimeKind::drums) {
                 if (auto* rack = std::get_if<DrumRack>(&device.state))
                     rack->noteOn(voice.channel, token, voice.pitch, voice.velocity);
@@ -4012,6 +4433,8 @@ void Engine::Impl::captureProbeSamples(std::uint32_t blockOffset) noexcept {
                 sample.value = compressor->gain_reduction_db();
             else if (const auto* gain = std::get_if<Gain>(&device.state))
                 sample.value = gain->gain_reduction_db();
+            else if (const auto* mastering = std::get_if<MasteringProcessor>(&device.state))
+                sample.value = mastering->gain_reduction_db();
             else
                 continue;
             break;
@@ -4163,6 +4586,7 @@ void Engine::Impl::processSample(Stereo& output, std::uint32_t blockOffset, bool
                     ++activeIndex;
                 }
             }
+            if (device.kind == RuntimeKind::mastering) syncMasteringSettings(deviceIndex);
             taps[device.dryTapIndex].samples[static_cast<std::size_t>(lastTapFrames)] = signal;
             Stereo deviceOutput{};
             if (device.kind == RuntimeKind::synth) {
@@ -4173,6 +4597,19 @@ void Engine::Impl::processSample(Stereo& output, std::uint32_t blockOffset, bool
                     signal.l += deviceOutput.l;
                     signal.r += deviceOutput.r;
                 }
+            } else if (device.kind == RuntimeKind::modular) {
+                float mono{};
+                if (auto* state = std::get_if<ModularState>(&device.state);
+                    state != nullptr && state->renderer) {
+                    const bool rendered = state->renderer->render(
+                        &mono, 1, std::span<const modular::MidiEvent>(device.modularEvents));
+                    if (!rendered) mono = 0.0F;
+                }
+                device.modularEvents.clear();
+                const float levelled = mono * device.modularLevel;
+                deviceOutput = {levelled, levelled};
+                signal.l += levelled;
+                signal.r += levelled;
             } else if (device.kind == RuntimeKind::sampler || device.kind == RuntimeKind::drums) {
                 std::fill(device.laneOutput.begin(), device.laneOutput.end(), Stereo{});
                 if (auto* rack = std::get_if<DrumRack>(&device.state)) {
@@ -4291,6 +4728,9 @@ void Engine::Impl::processRange(float* left, float* right, std::uint32_t frames,
                 for (RuntimeDevice& device : devices) {
                     if (device.kind == RuntimeKind::synth) {
                         if (auto* synth = std::get_if<Synthesizer>(&device.state)) synth->allNotesOff(false);
+                    } else if (device.kind == RuntimeKind::modular) {
+                        if (auto* state = std::get_if<ModularState>(&device.state))
+                            if (state->renderer) state->renderer->all_notes_off();
                     } else if (device.kind == RuntimeKind::sampler || device.kind == RuntimeKind::drums) {
                         if (auto* rack = std::get_if<DrumRack>(&device.state)) rack->allNotesOff(false);
                     }
@@ -4333,6 +4773,7 @@ bool Engine::Impl::resetState(bool keepInput) noexcept {
     for (RuntimeDevice& device : devices) {
         switch (device.kind) {
         case RuntimeKind::synth: resetNodeIfPresent<Synthesizer>(device.state); break;
+        case RuntimeKind::modular: resetNodeIfPresent<ModularState>(device.state); break;
         case RuntimeKind::sampler:
         case RuntimeKind::drums: resetNodeIfPresent<DrumRack>(device.state); break;
         case RuntimeKind::envelope: resetNodeIfPresent<EnvelopeFollower>(device.state); break;
@@ -4347,7 +4788,12 @@ bool Engine::Impl::resetState(bool keepInput) noexcept {
         case RuntimeKind::stereoWidth: resetNodeIfPresent<StereoWidth>(device.state); break;
         case RuntimeKind::lfo: resetNodeIfPresent<Lfo>(device.state); break;
         case RuntimeKind::macro: resetNodeIfPresent<Macro>(device.state); break;
+        case RuntimeKind::mastering:
+            resetNodeIfPresent<MasteringProcessor>(device.state);
+            device.masteringSettingsDirty = false;
+            break;
         }
+        device.modularEvents.clear();
         device.latestOutput = 0.0F;
         device.activeSmoothParameters.clear();
         std::fill(device.globalSourceValues.begin(), device.globalSourceValues.end(), 0.0F);
@@ -4431,6 +4877,11 @@ void Engine::Impl::stop(bool preserveEffectTails) noexcept {
             }
             continue;
         }
+        if (device.kind == RuntimeKind::modular) {
+            if (auto* state = std::get_if<ModularState>(&device.state))
+                if (state->renderer) state->renderer->all_notes_off();
+            continue;
+        }
         if (device.kind == RuntimeKind::sampler || device.kind == RuntimeKind::drums) {
             if (auto* rack = std::get_if<DrumRack>(&device.state)) {
                 if (preserveEffectTails) rack->latch_tail_controls();
@@ -4441,6 +4892,7 @@ void Engine::Impl::stop(bool preserveEffectTails) noexcept {
         if (preserveEffectTails) continue;
         switch (device.kind) {
         case RuntimeKind::synth:
+        case RuntimeKind::modular:
         case RuntimeKind::sampler:
         case RuntimeKind::drums: break;
         case RuntimeKind::envelope: resetNodeIfPresent<EnvelopeFollower>(device.state); break;
@@ -4455,6 +4907,7 @@ void Engine::Impl::stop(bool preserveEffectTails) noexcept {
         case RuntimeKind::stereoWidth: resetNodeIfPresent<StereoWidth>(device.state); break;
         case RuntimeKind::lfo: resetNodeIfPresent<Lfo>(device.state); break;
         case RuntimeKind::macro: resetNodeIfPresent<Macro>(device.state); break;
+        case RuntimeKind::mastering: resetNodeIfPresent<MasteringProcessor>(device.state); break;
         }
     }
     for (std::size_t trackIndex = 0; trackIndex < tracks.size(); ++trackIndex) {
@@ -4569,6 +5022,8 @@ bool Engine::Impl::prepareCheckpoint(LoopRegion requested) noexcept {
                     plan.saved.emplace_back(std::in_place_type<Limiter>);
                     continue;
                 }
+                if (device.kind == RuntimeKind::modular)
+                    plan.budget.charge(1, sizeof(modular::Renderer));
                 if (device.kind == RuntimeKind::delay)
                     plan.budget.charge(static_cast<std::size_t>(config.sampleRate), 16 * sizeof(float));
                 if (device.kind == RuntimeKind::reverb)

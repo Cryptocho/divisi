@@ -1,10 +1,16 @@
 #include <divisi/catalog.hpp>
 
 #include <divisi/effects.hpp>
+#include <divisi/modular.hpp>
+
 #include <divisi/sampler.hpp>
 #include <divisi/synth.hpp>
+#include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <array>
+#include <limits>
+#include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -14,17 +20,19 @@ namespace {
 
 DeviceRole roleFor(std::string_view kind) noexcept {
     if (kind == "envelope" || kind == "lfo" || kind == "macro") return DeviceRole::modulator;
-    if (kind == "synth" || kind == "sampler" || kind == "drums") return DeviceRole::instrument;
+    if (kind == "synth" || kind == "sampler" || kind == "drums" || kind == "modular") return DeviceRole::instrument;
     return DeviceRole::effect;
 }
 
 std::vector<DeviceSpec> makeDevices() {
     std::vector<DeviceSpec> result;
-    result.reserve(3 + effect_catalog().size());
+    const auto effects = effect_catalog();
+    result.reserve(4 + effects.size());
     result.push_back({"synth", "Polyphonic Synth", DeviceRole::instrument});
     result.push_back({"sampler", "Sampler", DeviceRole::instrument});
     result.push_back({"drums", "Drum Rack", DeviceRole::instrument});
-    for (const auto& effect : effect_catalog())
+    result.push_back({"modular", "Modular", DeviceRole::instrument});
+    for (const auto& effect : effects)
         result.push_back({effect.deviceKind, effect.name, roleFor(effect.deviceKind)});
     std::sort(result.begin(), result.end(), [](const DeviceSpec& a, const DeviceSpec& b) {
         return a.kind < b.kind;
@@ -93,6 +101,13 @@ const DeviceSpec* catalog_device(std::string_view kind) {
 std::span<const ParamSpec> catalog_parameters(std::string_view kind) noexcept {
     if (kind == "synth") return synthParameterSpecs();
     if (kind == "sampler" || kind == "drums") return samplerParameterSpecs();
+    if (kind == "modular") {
+        static const std::array<ParamSpec, 1> parameters{{
+            {"level", "Level", "ratio", 0.0, 2.0, 1.0, true, false, false,
+             ParamMapping::linear, ParamValueType::continuous, 0.0},
+        }};
+        return parameters;
+    }
     if (const auto* descriptor = effectDescriptor(kind)) return effect_parameters(descriptor->kind);
     return {};
 }
@@ -104,6 +119,11 @@ const ParamSpec* catalog_parameter(std::string_view kind, std::string_view key) 
 
 bool catalog_parameter_id(std::string_view kind, std::string_view key,
                           std::uint32_t& runtimeId) noexcept {
+    if (kind == "modular") {
+        if (key != "level") return false;
+        runtimeId = static_cast<std::uint32_t>(ModularParameterId::level);
+        return true;
+    }
     if (kind == "synth") {
         SynthParameter id{};
         if (!synth_parameter_id(key, id)) return false;
@@ -126,6 +146,10 @@ bool catalog_parameter_id(std::string_view kind, std::string_view key,
 
 std::string_view catalog_parameter_key(std::string_view kind,
                                        std::uint32_t runtimeId) noexcept {
+    if (kind == "modular") {
+        return runtimeId == static_cast<std::uint32_t>(ModularParameterId::level)
+            ? std::string_view{"level"} : std::string_view{};
+    }
     if (kind == "synth") return synth_parameter_key(static_cast<SynthParameter>(runtimeId));
     if (kind == "sampler" || kind == "drums")
         return sampler_parameter_key(static_cast<SamplerParameter>(runtimeId));
@@ -173,6 +197,92 @@ std::string_view catalog_modulation_source_key(std::string_view deviceKind,
         return item.runtimeId == runtimeId;
     });
     return found == sources.end() ? std::string_view{} : found->key;
+}
+bool mastering_parameter_binding(std::uint32_t runtimeId,
+                                 MasteringParameterBinding& binding) noexcept {
+    const auto bind = [&](MasteringParameterField field, std::uint8_t band = 0) {
+        binding = {field, band};
+        return true;
+    };
+    switch (runtimeId) {
+    case static_cast<std::uint32_t>(ParameterId::mastering_threshold_dbfs): return bind(MasteringParameterField::thresholdDbfs);
+    case static_cast<std::uint32_t>(ParameterId::mastering_ratio): return bind(MasteringParameterField::ratio);
+    case static_cast<std::uint32_t>(ParameterId::mastering_attack_ms): return bind(MasteringParameterField::attackMs);
+    case static_cast<std::uint32_t>(ParameterId::mastering_release_ms): return bind(MasteringParameterField::releaseMs);
+    case static_cast<std::uint32_t>(ParameterId::mastering_maximum_reduction_db): return bind(MasteringParameterField::maximumReductionDb);
+    case static_cast<std::uint32_t>(ParameterId::mastering_width): return bind(MasteringParameterField::width);
+    case static_cast<std::uint32_t>(ParameterId::mastering_low_mono_hz): return bind(MasteringParameterField::lowMonoHz);
+    case static_cast<std::uint32_t>(ParameterId::mastering_low_mono_amount): return bind(MasteringParameterField::lowMonoAmount);
+    case static_cast<std::uint32_t>(ParameterId::mastering_band1_enabled): return bind(MasteringParameterField::bandEnabled, 0);
+    case static_cast<std::uint32_t>(ParameterId::mastering_band1_center_hz): return bind(MasteringParameterField::bandCenterHz, 0);
+    case static_cast<std::uint32_t>(ParameterId::mastering_band1_gain_db): return bind(MasteringParameterField::bandGainDb, 0);
+    case static_cast<std::uint32_t>(ParameterId::mastering_band1_q): return bind(MasteringParameterField::bandQ, 0);
+    case static_cast<std::uint32_t>(ParameterId::mastering_band1_threshold_dbfs): return bind(MasteringParameterField::bandThresholdDbfs, 0);
+    case static_cast<std::uint32_t>(ParameterId::mastering_band1_dynamic_range_db): return bind(MasteringParameterField::bandDynamicRangeDb, 0);
+    case static_cast<std::uint32_t>(ParameterId::mastering_band2_enabled): return bind(MasteringParameterField::bandEnabled, 1);
+    case static_cast<std::uint32_t>(ParameterId::mastering_band2_center_hz): return bind(MasteringParameterField::bandCenterHz, 1);
+    case static_cast<std::uint32_t>(ParameterId::mastering_band2_gain_db): return bind(MasteringParameterField::bandGainDb, 1);
+    case static_cast<std::uint32_t>(ParameterId::mastering_band2_q): return bind(MasteringParameterField::bandQ, 1);
+    case static_cast<std::uint32_t>(ParameterId::mastering_band2_threshold_dbfs): return bind(MasteringParameterField::bandThresholdDbfs, 1);
+    case static_cast<std::uint32_t>(ParameterId::mastering_band2_dynamic_range_db): return bind(MasteringParameterField::bandDynamicRangeDb, 1);
+    case static_cast<std::uint32_t>(ParameterId::mastering_band3_enabled): return bind(MasteringParameterField::bandEnabled, 2);
+    case static_cast<std::uint32_t>(ParameterId::mastering_band3_center_hz): return bind(MasteringParameterField::bandCenterHz, 2);
+    case static_cast<std::uint32_t>(ParameterId::mastering_band3_gain_db): return bind(MasteringParameterField::bandGainDb, 2);
+    case static_cast<std::uint32_t>(ParameterId::mastering_band3_q): return bind(MasteringParameterField::bandQ, 2);
+    case static_cast<std::uint32_t>(ParameterId::mastering_band3_threshold_dbfs): return bind(MasteringParameterField::bandThresholdDbfs, 2);
+    case static_cast<std::uint32_t>(ParameterId::mastering_band3_dynamic_range_db): return bind(MasteringParameterField::bandDynamicRangeDb, 2);
+    case static_cast<std::uint32_t>(ParameterId::mastering_bypass): return bind(MasteringParameterField::bypass);
+    default: return false;
+    }
+}
+
+nlohmann::json modularNodeCatalog() {
+    using namespace modular;
+    const std::array<std::pair<NodeKind, std::string_view>, 6> kinds{{
+        {NodeKind::oscillator, "oscillator"}, {NodeKind::envelope, "envelope"},
+        {NodeKind::filter, "filter"}, {NodeKind::mixer, "mixer"},
+        {NodeKind::vca, "vca"}, {NodeKind::output, "output"},
+    }};
+    const auto displayName = [](NodeKind kind) -> std::string_view {
+        switch (kind) {
+        case NodeKind::oscillator: return "Oscillator";
+        case NodeKind::envelope: return "Envelope";
+        case NodeKind::filter: return "Filter";
+        case NodeKind::mixer: return "Mixer";
+        case NodeKind::vca: return "VCA";
+        case NodeKind::output: return "Output";
+        }
+        return {};
+    };
+    const auto portType = [](PortType type) -> std::string_view {
+        return type == PortType::audio ? "audio" : "control";
+    };
+    nlohmann::json result = nlohmann::json::object();
+    for (const auto& [kind, key] : kinds) {
+        nlohmann::json inputs = nlohmann::json::array();
+        nlohmann::json outputs = nlohmann::json::array();
+        for (std::uint16_t index = 0; index <= std::numeric_limits<std::uint8_t>::max(); ++index) {
+            PortDescriptor descriptor{};
+            if (port_descriptor(kind, PortDirection::input, static_cast<std::uint8_t>(index), descriptor)) {
+                inputs.push_back({{"index", index}, {"name", std::string(descriptor.name)},
+                                  {"type", std::string(portType(descriptor.type))}, {"required", descriptor.required}});
+            }
+            if (port_descriptor(kind, PortDirection::output, static_cast<std::uint8_t>(index), descriptor)) {
+                outputs.push_back({{"index", index}, {"name", std::string(descriptor.name)},
+                                   {"type", std::string(portType(descriptor.type))}});
+            }
+        }
+        nlohmann::json parameters = nlohmann::json::array();
+        for (const auto& spec : parameter_specs(kind)) {
+            parameters.push_back({{"key", std::string(spec.key)}, {"name", std::string(spec.key)},
+                                  {"unit", std::string(spec.unit)}, {"min", spec.minimum},
+                                  {"max", spec.maximum}, {"defaultValue", spec.defaultValue}});
+        }
+        result[std::string(key)] = {{"name", std::string(displayName(kind))},
+                                    {"inputs", std::move(inputs)}, {"outputs", std::move(outputs)},
+                                    {"parameters", std::move(parameters)}};
+    }
+    return result;
 }
 
 } // namespace divisi

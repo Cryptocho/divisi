@@ -1,5 +1,8 @@
 #include <divisi/freeze.hpp>
 
+#include <divisi/modular.hpp>
+#include <divisi/modular_codec.hpp>
+
 #include <nlohmann/json.hpp>
 #include <openssl/evp.h>
 
@@ -14,9 +17,11 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <utility>
 #include <vector>
+
 
 namespace divisi {
 namespace {
@@ -24,8 +29,10 @@ namespace {
 bool consumesSidechain(const Device& device) noexcept {
     // Instruments and sampler voices are rendered as sources; the Engine only
     // asks for detector input while processing an effect device.
-    return device.kind != "synth" && device.kind != "sampler" && device.kind != "drums";
+    return device.kind != "synth" && device.kind != "modular" &&
+           device.kind != "sampler" && device.kind != "drums";
 }
+
 
 bool validTrackKind(TrackKind kind) noexcept {
     switch (kind) {
@@ -46,6 +53,32 @@ bool validStableReference(std::string_view id) noexcept {
 using Json = nlohmann::json;
 using Wide = __int128_t;
 using UWide = __uint128_t;
+
+bool validFreezeDeviceKind(std::string_view kind) noexcept {
+    if (kind == "synth" || kind == "modular" ||
+        kind == "sampler" || kind == "drums") return true;
+    return kind == "envelope" || kind == "filter" || kind == "gain" ||
+           kind == "saturation" || kind == "reverb" || kind == "equalizer" ||
+           kind == "compressor" || kind == "delay" || kind == "limiter" ||
+           kind == "stereo_width" || kind == "lfo" || kind == "macro" ||
+           kind == "mastering";
+}
+
+bool validFreezeDeviceVersion(const Device& device) noexcept {
+    if (device.kind == "synth")
+        return device.algorithmVersion == 1U || device.algorithmVersion == 2U;
+    return device.algorithmVersion == 1U;
+}
+
+Json modularPatchValue(const Device& device) {
+    const auto found = device.extensions.rawValues.find("modular_patch");
+    if (found == device.extensions.rawValues.end())
+        return modularPatchToJson(modular::PatchGraph::default_patch());
+    const Json patch = Json::parse(found->second);
+    const ModularPatchDecodeResult decoded = parseModularPatch(patch);
+    if (!decoded) throw std::invalid_argument("invalid modular_patch extension");
+    return modularPatchToJson(*decoded.graph);
+}
 
 UWide magnitude(std::int64_t value) noexcept {
     if (value >= 0) return static_cast<UWide>(value);
@@ -803,6 +836,22 @@ private:
                 fail("source device has a missing stable ID or algorithm kind", {deviceId});
                 continue;
             }
+            if (!validFreezeDeviceKind(device->kind)) {
+                fail("source device kind is unsupported for freeze", {device->id});
+                continue;
+            }
+            if (!validFreezeDeviceVersion(*device)) {
+                fail("source device algorithm version is unsupported for freeze", {device->id});
+                continue;
+            }
+            if (device->kind == "modular") {
+                try {
+                    (void)modularPatchValue(*device);
+                } catch (const std::exception&) {
+                    fail("source modular patch is invalid or cannot be normalized", {device->id});
+                    continue;
+                }
+            }
             for (const auto& [key, value] : device->parameters) {
                 if (key.empty() || !std::isfinite(value)) {
                     fail("source device has an invalid parameter", {device->id});
@@ -893,13 +942,17 @@ private:
                 pads.push_back(padValue(*pad, routeIncluded));
             }
         }
-        return Json{{"id", device.id}, {"kind", device.kind},
+        // Preserve the M2 canonical device shape for every legacy kind. Only
+        // modular's validated, signal-bearing graph extends that identity.
+        Json result{{"id", device.id}, {"kind", device.kind},
                     {"algorithm_version", device.algorithmVersion}, {"seed", device.seed},
                     {"parameters", std::move(parameters)}, {"asset_ids", std::move(assets)},
                     {"pads", std::move(pads)},
                     {"sidechain_track_id", consumesSidechain(device) ? device.sidechainTrackId : Id{}},
                     {"sidechain_pre_fader", consumesSidechain(device) &&
                                                   !device.sidechainTrackId.empty() && device.sidechainPreFader}};
+        if (device.kind == "modular") result["modular_patch"] = modularPatchValue(device);
+        return result;
     }
 
     void buildClosureJson() {

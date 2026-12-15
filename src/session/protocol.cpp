@@ -294,12 +294,20 @@ void addModulationTargets(ModulationTargetMap& targets,
                 }
                 addDeviceSemanticTargets(targets, selector.id, beforeDevices);
                 addDeviceSemanticTargets(targets, selector.id, afterDevices);
+            } else if (selector.field == "$extensions" && selector.key == "modular_patch") {
+                if (explicitControlTargets) {
+                    addDeviceDirectTargets(*explicitControlTargets, selector.id, beforeDevices);
+                    addDeviceDirectTargets(*explicitControlTargets, selector.id, afterDevices);
+                }
+                addDeviceSemanticTargets(targets, selector.id, beforeDevices);
+                addDeviceSemanticTargets(targets, selector.id, afterDevices);
             }
             if (selector.field == "$entity" || selector.field == "kind" ||
                 selector.field == "algorithm_version" || selector.field == "seed" ||
                 selector.field == "parameters" || selector.field == "asset_ids" ||
                 selector.field == "asset_ids/order" || selector.field == "sidechain_track_id" ||
-                selector.field == "sidechain_pre_fader" || selector.field == "pads") {
+                selector.field == "sidechain_pre_fader" || selector.field == "pads" ||
+                (selector.field == "$extensions" && selector.key == "modular_patch")) {
                 changedSourceDevices.insert(selector.id);
             }
             break;

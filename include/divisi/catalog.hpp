@@ -2,11 +2,14 @@
 
 #include <divisi/types.hpp>
 
+#include <nlohmann/json_fwd.hpp>
+
 #include <cstdint>
 #include <span>
 #include <string_view>
 
 namespace divisi {
+
 
 enum class DeviceRole : std::uint8_t { instrument, effect, modulator };
 
@@ -54,6 +57,40 @@ catalog_modulation_sources(std::string_view deviceKind);
                                                  std::uint32_t& runtimeId);
 [[nodiscard]] std::string_view catalog_modulation_source_key(
     std::string_view deviceKind, std::uint32_t runtimeId);
+/// Stable ID for the modular instrument's ordinary output-level parameter.
+enum class ModularParameterId : std::uint32_t { level = 0x1001 };
+
+enum class MasteringParameterField : std::uint8_t {
+    thresholdDbfs,
+    ratio,
+    attackMs,
+    releaseMs,
+    maximumReductionDb,
+    width,
+    lowMonoHz,
+    lowMonoAmount,
+    bandEnabled,
+    bandCenterHz,
+    bandGainDb,
+    bandQ,
+    bandThresholdDbfs,
+    bandDynamicRangeDb,
+    bypass,
+};
+
+/// Kind-local runtime parameter ID mapped to a typed MasteringSettings member.
+/// `band` is 0..2 for band fields and zero for scalar fields.
+struct MasteringParameterBinding {
+    MasteringParameterField field{MasteringParameterField::thresholdDbfs};
+    std::uint8_t band{};
+};
+
+[[nodiscard]] bool mastering_parameter_binding(
+    std::uint32_t runtimeId, MasteringParameterBinding& binding) noexcept;
+
+/// Node-level catalog projection used by the Studio UI. Metadata is sourced
+/// from modular::port_descriptor and modular::parameter_specs.
+[[nodiscard]] nlohmann::json modularNodeCatalog();
 
 /// Parent control used by legacy sparse synth snapshots when a new child
 /// oscillator-2 key is absent. Only apply to synth parameter lookups.

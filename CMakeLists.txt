@@ -36,7 +36,9 @@ target_link_libraries(divisi_model PUBLIC nlohmann_json::nlohmann_json PRIVATE O
 divisi_library(synth
     src/synth/synth.cpp src/synth/synth_parameters.cpp src/synth/synth_modulation.cpp
     src/synth/synth_wavetable.cpp src/synth/synth_voice.cpp)
-divisi_library(effects src/effects/effects.cpp)
+divisi_library(modular src/synth/modular.cpp)
+
+divisi_library(effects src/effects/effects.cpp src/effects/mastering.cpp)
 target_link_libraries(divisi_synth PRIVATE divisi::effects)
 
 divisi_library(sampler src/sampler/sampler.cpp src/sampler/kit.cpp)
@@ -46,12 +48,24 @@ divisi_library(audition src/audition/audition.cpp)
 divisi_library(script src/script/script.cpp)
 target_link_libraries(divisi_script PUBLIC nlohmann_json::nlohmann_json)
 
+divisi_library(faust_lab src/faust_lab/faust_lab.cpp)
+target_link_libraries(divisi_faust_lab PUBLIC nlohmann_json::nlohmann_json PRIVATE OpenSSL::Crypto)
+add_executable(divisi-faust-supervisor src/faust_lab/supervisor.cpp)
+divisi_target_options(divisi-faust-supervisor)
+add_dependencies(divisi_faust_lab divisi-faust-supervisor)
+
 divisi_library(catalog src/commands/catalog.cpp)
-target_link_libraries(divisi_catalog PRIVATE divisi::synth divisi::effects divisi::sampler)
+target_link_libraries(divisi_catalog PUBLIC nlohmann_json::nlohmann_json PRIVATE
+    divisi::synth divisi::effects divisi::sampler divisi::modular)
+
+divisi_library(modular_codec src/commands/modular_codec.cpp)
+target_link_libraries(divisi_modular_codec PUBLIC
+    divisi::modular nlohmann_json::nlohmann_json)
+target_link_libraries(divisi_model PRIVATE divisi::modular_codec)
 
 divisi_library(engine src/engine/engine.cpp)
 target_link_libraries(divisi_engine PUBLIC divisi::model PRIVATE
-    divisi::synth divisi::effects divisi::sampler divisi::catalog)
+    divisi::modular divisi::modular_codec divisi::synth divisi::effects divisi::sampler divisi::catalog)
 
 divisi_library(demo src/demo/demo.cpp)
 target_link_libraries(divisi_demo PUBLIC divisi::model)
@@ -63,7 +77,7 @@ divisi_library(pipewire src/pipewire/pipewire.cpp src/pipewire/midi.cpp src/pipe
 target_link_libraries(divisi_pipewire PRIVATE PkgConfig::PipeWire Threads::Threads)
 
 divisi_library(commands src/commands/commands.cpp)
-target_link_libraries(divisi_commands PUBLIC divisi::model PRIVATE divisi::catalog)
+target_link_libraries(divisi_commands PUBLIC divisi::model PRIVATE divisi::catalog divisi::modular_codec)
 
 divisi_library(journal src/journal/journal.cpp src/journal/pack.cpp)
 target_link_libraries(divisi_journal PUBLIC divisi::model PRIVATE
@@ -77,7 +91,7 @@ target_link_libraries(divisi_take PUBLIC divisi::model)
 divisi_library(recording src/recording/audio_take.cpp src/recording/audio_storage.cpp)
 target_link_libraries(divisi_recording PRIVATE OpenSSL::Crypto nlohmann_json::nlohmann_json Threads::Threads)
 
-divisi_library(analysis src/analysis/analysis.cpp)
+divisi_library(analysis src/analysis/analysis.cpp src/analysis/reference_match.cpp)
 target_include_directories(divisi_analysis SYSTEM PRIVATE "${DIVISI_POCKETFFT_INCLUDE_DIR}")
 target_link_libraries(divisi_analysis PRIVATE Threads::Threads)
 
@@ -97,10 +111,12 @@ target_link_libraries(divisi_live PUBLIC divisi::audition divisi::engine divisi:
 divisi_library(session
     src/session/session.cpp src/session/protocol.cpp src/session/assets.cpp
     src/session/device_assets.cpp src/session/kit.cpp src/session/save_as.cpp
-    src/session/audio_recording.cpp src/session/elastic_edit.cpp src/session/freeze_edit.cpp)
+    src/session/audio_recording.cpp src/session/elastic_edit.cpp src/session/freeze_edit.cpp
+    src/session/trial_lab.cpp)
 target_link_libraries(divisi_session PUBLIC divisi::model PRIVATE
     divisi::authorized_jobs divisi::catalog divisi::commands divisi::demo divisi::engine divisi::history divisi::journal
-    divisi::live divisi::media divisi::recording divisi::sampler divisi::synth Threads::Threads)
+    divisi::live divisi::media divisi::analysis divisi::faust_lab divisi::recording divisi::sampler divisi::synth Threads::Threads OpenSSL::Crypto)
+add_dependencies(divisi_session divisi-faust-supervisor)
 
 divisi_library(observation_views src/observation/views.cpp)
 target_link_libraries(divisi_observation_views PUBLIC divisi::analysis divisi::engine PRIVATE
@@ -151,11 +167,12 @@ if(DIVISI_BUILD_AGENT)
 endif()
 
 set(divisi_production_targets
-    divisi_model divisi_synth divisi_effects divisi_engine divisi_demo divisi_media
-    divisi_audition divisi_script
+    divisi_model divisi_synth divisi_modular divisi_effects divisi_engine divisi_modular_codec divisi_demo divisi_media
+    divisi_audition divisi_script divisi_faust_lab
     divisi_sampler divisi_catalog divisi_pipewire divisi_commands divisi_journal divisi_history divisi_take divisi_recording divisi_analysis divisi_delivery divisi_live
     divisi_authorized_jobs divisi_session divisi_observation_views divisi_observation
     divisi_gateway divisi_cli_options divisi-cli)
+list(APPEND divisi_production_targets divisi-faust-supervisor)
 if(DIVISI_BUILD_DESKTOP)
     list(APPEND divisi_production_targets divisi divisi_desktop_timeline)
 endif()
@@ -169,6 +186,7 @@ if(BUILD_TESTING)
     add_executable(divisi-tests
         tests/main.cpp
         tests/model.cpp
+        tests/p4_freeze.cpp
         tests/synth.cpp
         tests/synth_modulation.cpp
         tests/synth_production.cpp
@@ -176,8 +194,12 @@ if(BUILD_TESTING)
         tests/sampler.cpp
         tests/kit.cpp
         tests/effects.cpp
+        tests/p4_mastering.cpp
+        tests/p4_modular.cpp
         tests/p3_lookahead.cpp
         tests/engine.cpp
+        tests/p4_sound.cpp
+        tests/p4_faust_lab.cpp
         tests/r2_midirender.cpp
         tests/demo.cpp
         tests/media.cpp
@@ -186,6 +208,7 @@ if(BUILD_TESTING)
         tests/pipewire/midi.cpp
         tests/commands.cpp
         tests/commands_catalog.cpp
+        tests/p4_catalog.cpp
         tests/commands_p2.cpp
         tests/journal.cpp
         tests/pack.cpp
@@ -220,6 +243,7 @@ if(BUILD_TESTING)
         tests/pipewire/live_audio_capture.cpp
         tests/take.cpp
         tests/analysis.cpp
+        tests/p4_reference_match.cpp
         tests/audition.cpp
         tests/script.cpp
         tests/delivery.cpp
@@ -238,16 +262,25 @@ if(BUILD_TESTING)
     )
     target_include_directories(divisi-tests PRIVATE "${PROJECT_SOURCE_DIR}/app/cli")
     target_link_libraries(divisi-tests PRIVATE
-        doctest::doctest divisi::model divisi::synth divisi::effects divisi::engine
+        doctest::doctest divisi::model divisi::synth divisi::modular divisi::modular_codec divisi::effects divisi::engine
         divisi::demo divisi::media divisi::pipewire PkgConfig::PipeWire divisi_cli_options Threads::Threads
         divisi::commands divisi::journal divisi::history divisi::live
         divisi::authorized_jobs divisi::session divisi::observation divisi::observation_views divisi::gateway
-        divisi::audition divisi::script
+        divisi::audition divisi::script divisi::faust_lab
         divisi::analysis divisi::sampler divisi::catalog divisi::delivery divisi::take
         PkgConfig::Cairo LibArchive::LibArchive OpenSSL::Crypto ${divisi_sqlite_target}
         divisi::recording
     )
     divisi_target_options(divisi-tests)
+    add_dependencies(divisi-tests divisi-faust-supervisor)
+    add_executable(divisi-p4-trial tests/p4_trial.cpp)
+    target_link_libraries(divisi-p4-trial PRIVATE
+        divisi::session divisi::media divisi::journal divisi::faust_lab Threads::Threads)
+    divisi_target_options(divisi-p4-trial)
+    add_dependencies(divisi-p4-trial divisi-faust-supervisor)
+    add_test(NAME p4.trial COMMAND "${CMAKE_COMMAND}" -E env
+        --unset=GIT_PAT "$<TARGET_FILE:divisi-p4-trial>")
+    set_tests_properties(p4.trial PROPERTIES LABELS "unit;headless;p4;trial" TIMEOUT 180 SKIP_RETURN_CODE 77)
     add_test(NAME unit COMMAND divisi-tests
         "--test-case-exclude=PipeWire*,TimelineClock*,P3 time ops:*,P3 elastic:*,P3 audio storage:*,P3 elastic edit:*,p3_audio_take_*,p3-audio-recording*,*P3 PDC kernel*")
     add_test(NAME p3.clock COMMAND divisi-tests "--test-case=TimelineClock*")
@@ -274,12 +307,48 @@ if(BUILD_TESTING)
     add_test(NAME p3.pdc_kernel COMMAND divisi-tests "--test-case=*P3 PDC kernel*")
     set_tests_properties(p3.pdc_kernel PROPERTIES LABELS "unit;headless;pdc" TIMEOUT 30
         FAIL_REGULAR_EXPRESSION "test cases: *0 ")
+    add_test(NAME p4.modular COMMAND divisi-tests "--test-case=modular*")
+    set_tests_properties(p4.modular PROPERTIES LABELS "unit;headless;p4" TIMEOUT 45
+        FAIL_REGULAR_EXPRESSION "test cases: *0 ")
+    add_test(NAME p4.mastering COMMAND divisi-tests "--test-case=Mastering*")
+    set_tests_properties(p4.mastering PROPERTIES LABELS "unit;headless;p4" TIMEOUT 45
+        FAIL_REGULAR_EXPRESSION "test cases: *0 ")
+    add_test(NAME p4.reference COMMAND divisi-tests
+        "--test-case=Reference*,Silence and short selections *")
+    set_tests_properties(p4.reference PROPERTIES LABELS "unit;headless;p4;analysis" TIMEOUT 60
+        FAIL_REGULAR_EXPRESSION "test cases: *0 ")
+    add_test(NAME p4.catalog COMMAND divisi-tests "--test-case=P4 catalog:*")
+    set_tests_properties(p4.catalog PROPERTIES LABELS "unit;headless;p4;catalog" TIMEOUT 60
+        FAIL_REGULAR_EXPRESSION "test cases: *0 ")
+    add_test(NAME p4.freeze COMMAND divisi-tests "--test-case=P4 freeze:*")
+    set_tests_properties(p4.freeze PROPERTIES LABELS "unit;headless;p4;freeze" TIMEOUT 60
+        FAIL_REGULAR_EXPRESSION "test cases: *0 ")
+    add_test(NAME p4.sound COMMAND divisi-tests "--test-case=*[p4][sound]")
+    set_tests_properties(p4.sound PROPERTIES LABELS "unit;headless;p4;sound" TIMEOUT 180
+        FAIL_REGULAR_EXPRESSION "test cases: *0 ")
+    add_test(NAME p4.faust_lab COMMAND divisi-tests "--test-case=P4 Faust lab:*")
+    set_tests_properties(p4.faust_lab PROPERTIES LABELS "unit;headless;p4;faust" TIMEOUT 120
+        FAIL_REGULAR_EXPRESSION "test cases: *0 ")
     if(DIVISI_BUILD_PRODUCTION_TESTS)
         set_property(TARGET divisi-observation-acceptance PROPERTY EXCLUDE_FROM_ALL FALSE)
         add_test(NAME production.observations COMMAND divisi-observation-acceptance)
         set_tests_properties(production.observations PROPERTIES
             LABELS "production;headless;observations"
             TIMEOUT 240
+            WORKING_DIRECTORY "${PROJECT_BINARY_DIR}")
+        add_executable(divisi-p4-duo-acceptance tests/p4_duo.cpp)
+        target_link_libraries(divisi-p4-duo-acceptance PRIVATE
+            divisi::gateway divisi::observation divisi::session divisi::live Threads::Threads)
+        divisi_target_options(divisi-p4-duo-acceptance)
+        add_test(NAME production.p4_duo COMMAND "${CMAKE_COMMAND}" -E env
+            --unset=GIT_PAT "PYTHONNOUSERSITE=1" "PYTHONDONTWRITEBYTECODE=1"
+            "$<TARGET_FILE:divisi-p4-duo-acceptance>"
+            --python "${PROJECT_SOURCE_DIR}/.venv/bin/python"
+            --driver "${PROJECT_SOURCE_DIR}/tests/production/p4_duo.py"
+            --python-root "${PROJECT_SOURCE_DIR}/python")
+        set_tests_properties(production.p4_duo PROPERTIES
+            LABELS "production;headless;integration;p4;isolated"
+            TIMEOUT 360
             WORKING_DIRECTORY "${PROJECT_BINARY_DIR}")
     endif()
     add_test(NAME cli.help COMMAND divisi-cli --help)

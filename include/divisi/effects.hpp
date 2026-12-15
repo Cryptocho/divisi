@@ -25,6 +25,7 @@ enum class EffectKind : std::uint8_t {
     stereo_width,
     lfo,
     macro,
+    mastering = 12,
 };
 
 /// Numeric IDs are stable across UI labels and parameter ordering.
@@ -108,6 +109,33 @@ enum class ParameterId : std::uint16_t {
     macro_out = 0x0c02,
     filter_drive_db = 0x0207,
     filter_oversample = 0x0208,
+    mastering_threshold_dbfs = 0x0D01,
+    mastering_ratio = 0x0D02,
+    mastering_attack_ms = 0x0D03,
+    mastering_release_ms = 0x0D04,
+    mastering_maximum_reduction_db = 0x0D05,
+    mastering_width = 0x0D06,
+    mastering_low_mono_hz = 0x0D07,
+    mastering_low_mono_amount = 0x0D08,
+    mastering_band1_enabled = 0x0D09,
+    mastering_band1_center_hz = 0x0D0A,
+    mastering_band1_gain_db = 0x0D0B,
+    mastering_band1_q = 0x0D0C,
+    mastering_band1_threshold_dbfs = 0x0D0D,
+    mastering_band1_dynamic_range_db = 0x0D0E,
+    mastering_band2_enabled = 0x0D0F,
+    mastering_band2_center_hz = 0x0D10,
+    mastering_band2_gain_db = 0x0D11,
+    mastering_band2_q = 0x0D12,
+    mastering_band2_threshold_dbfs = 0x0D13,
+    mastering_band2_dynamic_range_db = 0x0D14,
+    mastering_band3_enabled = 0x0D15,
+    mastering_band3_center_hz = 0x0D16,
+    mastering_band3_gain_db = 0x0D17,
+    mastering_band3_q = 0x0D18,
+    mastering_band3_threshold_dbfs = 0x0D19,
+    mastering_band3_dynamic_range_db = 0x0D1A,
+    mastering_bypass = 0x0D1B,
 };
 
 enum class FilterMode : std::uint8_t { low_pass, high_pass, band_pass, notch, low_pass_24 };

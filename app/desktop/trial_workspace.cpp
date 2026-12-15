@@ -108,6 +108,12 @@ QString TrialWorkspace::startFaustTest(const QString& trackId, const QString& cl
 
 QString TrialWorkspace::startReferenceSearch(const QString& referenceClipId,
                                              const QStringList& candidateClipIds) {
+    return startReferenceSearch(referenceClipId, candidateClipIds, QVariantMap{});
+}
+
+QString TrialWorkspace::startReferenceSearch(const QString& referenceClipId,
+                                             const QStringList& candidateClipIds,
+                                             const QVariantMap& alignmentOptions) {
     QStringList candidates;
     for (const QString& id : candidateClipIds) {
         const QString trimmed = id.trimmed();
@@ -123,7 +129,8 @@ QString TrialWorkspace::startReferenceSearch(const QString& referenceClipId,
     const QString jobId = newJob(QStringLiteral("reference"));
     if (jobId.isEmpty()) return {};
     emit referenceSearchRequested(jobId, projectEpoch_, projectId_, branch_, head_,
-                                  referenceClipId.trimmed(), candidates);
+                                  referenceClipId.trimmed(), candidates,
+                                  QJsonObject::fromVariantMap(alignmentOptions));
     return jobId;
 }
 

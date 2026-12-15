@@ -960,17 +960,24 @@ class P4StudioHarness(Harness):
         before_clip_ids = {str(item.get("id", "")) for item in before.get("clips", [])}
         before_revision = self._revision()
         position_before = self._read("transport.position", "value").get("value")
-        self._replace_text("transport.position", "1")
         def at_bar_one() -> Any:
             value = self._read("transport.position", "value").get("value")
             try:
                 return value if abs(_number(value) - 1.0) < 1e-6 else None
             except Exception:
                 return None
+        self._ensure_visible("transport.stop")
+        self._click("transport.stop")
+        self.wait_for("transport stopped before synthetic import", lambda: (
+            True if self._read("transport.play", "checked").get("checked") is False else None))
+        position_after_stop = self._read("transport.position", "value").get("value")
+        if at_bar_one() is None:
+            self._replace_text("transport.position", "1")
         self.wait_for("transport playhead at bar one before synthetic import", at_bar_one, timeout=10)
         self.record("synthetic_import_timeline_position", {
             "fixture": fixture_key,
             "before_bar": position_before,
+            "after_stop_bar": position_after_stop,
             "after_bar": self._read("transport.position", "value").get("value"),
         })
         self._ensure_visible(selector)
@@ -2503,6 +2510,43 @@ class P4StudioHarness(Harness):
         else:
             self._open_trial_lab()
         self._select_analysis_inputs()
+        self._ensure_visible("trial.reference.alignment.downbeat")
+        self._replace_text("trial.reference.alignment.downbeat", "0", commit=False)
+        self._ensure_visible("trial.reference.alignment.firstBeat")
+        self._replace_text("trial.reference.alignment.firstBeat", "0", commit=False)
+        require(self._bounds("trial.reference.search").get("enabled") is False,
+                "reference search accepted an incomplete manually entered beat range")
+        for name, value in (
+                ("trial.reference.alignment.endBeat", "2"),
+                ("trial.reference.alignment.framesPerBeat", "12000")):
+            self._ensure_visible(name)
+            self._replace_text(name, value, commit=False)
+        candidate_id = str(self.candidate_clip.get("id", ""))
+        candidate_alignment_values = (
+            ("trial.candidate.alignment.downbeat:" + candidate_id, "0"),
+            ("trial.candidate.alignment.firstBeat:" + candidate_id, "0"),
+            ("trial.candidate.alignment.endBeat:" + candidate_id, "2"),
+            ("trial.candidate.alignment.framesPerBeat:" + candidate_id, "12000"),
+            ("trial.candidate.alignment.adjustment:" + candidate_id, "960"),
+        )
+        for name, value in candidate_alignment_values:
+            self._ensure_visible(name)
+            self._replace_text(name, value, commit=False)
+        candidate_selector = "trial.candidate:" + candidate_id
+        self._ensure_visible(candidate_selector)
+        self._click(candidate_selector)
+        self.wait_for("candidate deselection clears alignment overrides", lambda: (
+            True if self._read(candidate_selector, "checked").get("checked") is False else None))
+        self._click(candidate_selector)
+        self.wait_for("candidate reselection clears old alignment field text", lambda: (
+            True if self._read(candidate_selector, "checked").get("checked") is True and
+            all(self._read(name, "text").get("text", "") == ""
+                for name, _value in candidate_alignment_values) else None))
+        for name, value in candidate_alignment_values:
+            self._ensure_visible(name)
+            self._replace_text(name, value, commit=False)
+        require(self._bounds("trial.reference.search").get("enabled") is True,
+                "valid non-default downbeat/beat-range/alignment adjustment did not enable reference search")
         before_search = self._project()
         before_search_digest = _digest(before_search)
         before_track_meta, before_track_samples = self._listen(
@@ -2515,6 +2559,13 @@ class P4StudioHarness(Harness):
         proposal_name = "trial.proposal.row:" + str(self.candidate_clip.get("id", ""))
         self.wait_for("ranked explicit reference proposal appears", lambda: (
             box if (box := self._bounds(proposal_name)).get("visible") is True else None), timeout=120)
+        algorithm_readback = self._read("trial.reference.algorithm", "text").get("text", "")
+        algorithm_metadata = re.search(
+            r"算法版本\s+(\d+)\s+·\s+特征步长\s+(\d+)\s+帧", str(algorithm_readback))
+        algorithm_version = int(algorithm_metadata.group(1)) if algorithm_metadata else -1
+        feature_hop_frames = int(algorithm_metadata.group(2)) if algorithm_metadata else 0
+        require(algorithm_version == 2 and feature_hop_frames == 960,
+                f"reference UI did not expose the active algorithm version: {algorithm_readback!r}")
         row_read = self._read(proposal_name, "candidate")
         candidate_report = row_read.get("candidate")
         if not isinstance(candidate_report, dict):
@@ -2522,8 +2573,17 @@ class P4StudioHarness(Harness):
         score = float(candidate_report.get("score", -1))
         require(0.0 <= score <= 1.0, f"reference candidate score is out of range: {candidate_report!r}")
         alignment = candidate_report.get("alignment", {})
-        require(isinstance(alignment, dict) and int(alignment.get("overlap_frames", 0)) >= SAMPLE_RATE * 2 // 5,
-                f"reference result did not meet the 400 ms overlap contract: {candidate_report!r}")
+        overlap_frames = int(alignment.get("overlap_frames", 0)) if isinstance(alignment, dict) else 0
+        require(isinstance(alignment, dict) and SAMPLE_RATE * 2 // 5 <= overlap_frames <= 24_000,
+                f"reference beat-range crop did not bound overlap to the requested two beats: "
+                f"{candidate_report!r}")
+        require(alignment.get("downbeat_anchored") is True and
+                int(alignment.get("candidate_minus_reference_frames", 0)) == feature_hop_frames,
+                f"non-default GUI downbeat and one-feature-hop adjustment did not reach the final alignment: "
+                f"{alignment!r}")
+        confidence = float(candidate_report.get("confidence", -1))
+        require(0.0 <= confidence <= 1.0,
+                f"reference UI report omitted bounded confidence: {candidate_report!r}")
         require(candidate_report.get("usable_for_timbre_proposal") is True,
                 f"synthetic target did not yield an explicitly usable fit proposal: {candidate_report!r}")
         uncertainty = [str(item) for item in candidate_report.get("uncertainty", [])]
@@ -2537,6 +2597,15 @@ class P4StudioHarness(Harness):
                     -6.0 <= float(band.get("gain_db", 0)) <= 6.0 and
                     0.25 <= float(band.get("q", 0)) <= 4.0,
                     f"reference EQ proposal exceeded mastering bounds: {band!r}")
+        adjustment_selector = "trial.candidate.alignment.adjustment:" + candidate_id
+        self._ensure_visible(adjustment_selector)
+        self._replace_text(adjustment_selector, "961", commit=False)
+        require(self._read("trial.reference.resultStatus", "current").get("current") is False,
+                "editing alignment controls left a stale reference proposal eligible for Apply")
+        self._replace_text(adjustment_selector, "960", commit=False)
+        self.wait_for("restoring the analyzed alignment re-enables its proposal readback",
+                      lambda: True if self._read(
+                          "trial.reference.resultStatus", "current").get("current") is True else None)
         require(_digest(self._project()) == before_search_digest,
                 "reference scoring auto-applied a proposal before explicit user confirmation")
         self._click("trial.proposal.select:" + str(self.candidate_clip.get("id", "")))
@@ -2573,6 +2642,15 @@ class P4StudioHarness(Harness):
             "candidate_track_id": self.candidate_track_id,
             "score": score, "components": candidate_report.get("components", {}),
             "alignment": alignment, "uncertainty": uncertainty, "bands": bands,
+            "algorithm_version": algorithm_version, "confidence": confidence,
+            "feature_hop_frames": feature_hop_frames,
+            "manual_alignment_options": {
+                "reference_first_downbeat_frame": 0,
+                "reference_beat_range": {
+                    "first_beat": 0, "end_beat": 2, "frames_per_beat": 12000,
+                },
+                "candidate_alignment_adjustment_frames": 960,
+            },
             "proposal_only_until_clicked": True,
             "target_track_render_before_rms": before_track_meta["rms"],
             "target_track_render_after_rms": after_track_meta["rms"],
@@ -2696,7 +2774,50 @@ class P4StudioHarness(Harness):
                 })
             raise
         self._authorize_faust_run()
+        edited_faust_source = FAUST_SOURCE.replace("0.8", "0.81", 1)
+        require(edited_faust_source != FAUST_SOURCE,
+                "Faust authorization regression fixture did not change the source")
+        self._replace_text("trial.faust.source", edited_faust_source, commit=False)
+        edited_source_readback = self.wait_for(
+            "manual Faust source text reaches the editor",
+            lambda: (text if (text := str(
+                self._read("trial.faust.source", "text").get("text", ""))) == edited_faust_source
+                else None))
+        stale_authorization = self._read("trial.faust.authorize", "checked").get("checked")
+        stale_run_button = self._bounds("trial.faust.run").get("enabled")
+        require(stale_authorization is False and stale_run_button is False,
+                "manual Faust source edit did not revoke checked authorization before execution: "
+                f"authorized={stale_authorization!r}, run_enabled={stale_run_button!r}, "
+                f"visible_text_matches={edited_source_readback == edited_faust_source}")
+        self.record("faust_source_edit_revokes_one_time_authorization", {
+            "source_text_changed_in_editor": True,
+            "authorization_checked_after_edit": stale_authorization,
+            "run_button_enabled_after_edit": stale_run_button,
+            "changed_source_sha256": hashlib.sha256(
+                edited_source_readback.encode("utf-8")).hexdigest(),
+        })
+        self._replace_text("trial.faust.source", FAUST_SOURCE, commit=False)
+        self.wait_for("restored Faust source remains unauthorized", lambda: (
+            True if self._read("trial.faust.authorize", "checked").get("checked") is False and
+            str(self._read("trial.faust.source", "text").get("text", "")) == FAUST_SOURCE
+            else None))
+        self._authorize_faust_run()
+        self._click("trial.open")
+        self.wait_for("leaving TrialLab clears one-time Faust authorization", lambda: (
+            True if self._bounds("trial.faust.authorize").get("visible") is False else None))
+        self._click("trial.open")
+        self._ensure_visible("trial.faust.authorize")
+        self.wait_for("returning to TrialLab does not restore old Faust authorization", lambda: (
+            True if self._read("trial.faust.authorize", "checked").get("checked") is False and
+            str(self._read("trial.faust.source", "text").get("text", "")) == FAUST_SOURCE
+            else None))
+        self._authorize_faust_run()
         self._run_faust_user_action(timeout=150)
+        expected_source_digest = hashlib.sha256(FAUST_SOURCE.encode("utf-8")).hexdigest()[:16]
+        verified_source_readback = str(
+            self._read("trial.faust.verified.readback", "text").get("text", ""))
+        require(expected_source_digest in verified_source_readback,
+                "verified Faust digest does not match the exact text visible in the source editor")
         require(_digest(self._project()) == before_digest,
                 "Faust verification changed project content before explicit Print")
         self._verify_faust_controls()
@@ -3168,8 +3289,47 @@ class P4StudioHarness(Harness):
         self._click("source.submit")
         wait_project_loaded("isolated original project loaded through visible Studio Open")
         self._click("dock.analysis")
+        self._click("dock.delivery")
+        self.wait_for("DeliveryPanel reopens after project epoch change", lambda: (
+            item if (item := self._bounds("delivery.panel")).get("visible") is True else None))
+        switched_context_key = str(self._read(
+            "delivery.panel", "externalConsentContextKey").get("externalConsentContextKey", ""))
+        switched_context = json.loads(switched_context_key)
+        previous_context = getattr(self, "delivery_context_before_project_switch", [])
+        previous_project_context = previous_context[0] if previous_context else None
+        require(switched_context[0] != previous_project_context and
+                switched_context[5] == "0" and switched_context[9] is False and
+                switched_context[14] is True and switched_context[15] == [] and
+                switched_context[16] == "none" and
+                self._read("delivery.panel", "externalFrozenConsent").get("externalFrozenConsent") is False,
+                "project epoch did not clear DeliveryPanel export/consent state")
+        self.record("delivery_project_epoch_clears_consent_context", {
+            "context_key_changed": switched_context[0] != previous_project_context,
+            "start_frame_reset": switched_context[5],
+            "midi_reset": switched_context[9],
+            "all_tracks_selected": switched_context[14],
+            "tail_mode": switched_context[16],
+            "frozen_consent": False,
+        })
+        self._click("dock.analysis")
         if self._read("trial.open", "checked").get("checked") is not True:
             self._click("trial.open")
+        self.wait_for(
+            "project switch clears TrialLab source, clip/track targets, and authorization",
+            lambda: (True if
+                str(self._read("trial.faust.source", "text").get("text", "")) == "" and
+                self._read("trial.faust.authorize", "checked").get("checked") is False and
+                self._read("trial.faust.track", "value").get("value") == "" and
+                self._read("trial.faust.clip", "value").get("value") == "" and
+                self._read("trial.apply.track", "value").get("value") == ""
+                else None), timeout=30)
+        self.record("project_switch_clears_trial_sensitive_state", {
+            "source_cleared": True,
+            "faust_track_cleared": True,
+            "faust_clip_cleared": True,
+            "reference_target_track_cleared": True,
+            "authorization_unchecked": True,
+        })
         if save_as_session_path != original_path:
             self.wait_for("distinct original-root Open clears the prior inert recipe",
                           lambda: (item if (item := self._bounds("trial.recipe.status")).get("visible") is False
@@ -3287,6 +3447,21 @@ class P4StudioHarness(Harness):
                 "reading an inert recipe unexpectedly compiled it")
         require(self._run_count() == before_count,
                 "reading an inert recipe unexpectedly launched another Faust worker")
+        count_before_recipe_load = self._run_count()
+        self._ensure_visible("trial.recipe.load")
+        self._click("trial.recipe.load")
+        loaded_recipe_source = self.wait_for(
+            "loading inert recipe synchronizes visible Faust source text",
+            lambda: (text if (text := str(
+                self._read("trial.faust.source", "text").get("text", ""))) == FAUST_SOURCE else None))
+        require(self._read("trial.faust.authorize", "checked").get("checked") is False and
+                self._run_count() == count_before_recipe_load,
+                "loading a recipe did not clear authorization or unexpectedly executed Faust")
+        self.record("inert_recipe_load_updates_visible_editor_without_execution", {
+            "source_sha256": hashlib.sha256(loaded_recipe_source.encode("utf-8")).hexdigest(),
+            "authorization_unchecked": True,
+            "faust_run_count_unchanged": True,
+        })
         reopened_revision = self._revision(self.trial_branch)
         reopened_meta, reopened_samples = self._listen(
             self.trial_branch, reopened_revision, signal="track", object_id=self.faust_track_id,

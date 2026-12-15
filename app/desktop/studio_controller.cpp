@@ -726,6 +726,7 @@ QJsonObject referenceTrialReportJson(const divisi::ReferenceTrialReport& report)
         ranked.append(QJsonObject{
             {QStringLiteral("candidate_id"), qString(candidate.candidateId)},
             {QStringLiteral("score"), candidate.score},
+            {QStringLiteral("confidence"), candidate.confidence},
             {QStringLiteral("components"), QJsonObject{
                 {QStringLiteral("frequency_envelope"), components.frequencyEnvelope},
                 {QStringLiteral("temporal_brightness"), components.temporalBrightness},
@@ -751,12 +752,139 @@ QJsonObject referenceTrialReportJson(const divisi::ReferenceTrialReport& report)
         {QStringLiteral("expected_head"), qString(report.expectedHead)},
         {QStringLiteral("reference_clip_id"), qString(report.referenceClipId)},
         {QStringLiteral("candidate_clip_ids"), candidateIds},
+        {QStringLiteral("algorithm_version"),
+            static_cast<int>(report.search.algorithmVersion)},
         {QStringLiteral("sample_rate"),
             static_cast<qint64>(report.search.sampleRate)},
         {QStringLiteral("feature_hop_frames"),
             QString::number(report.search.featureHopFrames)},
         {QStringLiteral("ranked_candidates"), ranked},
     };
+}
+
+std::optional<std::uint64_t> referenceFrameOption(const QJsonValue& value) {
+    if (!value.isDouble()) return std::nullopt;
+    const double number = value.toDouble();
+    constexpr double maxExactInteger = 9007199254740991.0;
+    if (!std::isfinite(number) || number < 0.0 || std::trunc(number) != number ||
+        number > maxExactInteger) return std::nullopt;
+    return static_cast<std::uint64_t>(number);
+}
+
+std::optional<std::int64_t> referenceAdjustmentOption(const QJsonValue& value) {
+    if (!value.isDouble()) return std::nullopt;
+    const double number = value.toDouble();
+    constexpr double maxExactInteger = 9007199254740991.0;
+    if (!std::isfinite(number) || std::trunc(number) != number ||
+        number < -maxExactInteger || number > maxExactInteger) return std::nullopt;
+    return static_cast<std::int64_t>(number);
+}
+
+std::optional<divisi::analysis::BeatRange> referenceBeatRangeOption(
+    const QJsonValue& value) {
+    if (!value.isObject()) return std::nullopt;
+    const QJsonObject object = value.toObject();
+    static const QSet<QString> allowedFields{
+        QStringLiteral("first_beat"),
+        QStringLiteral("end_beat"),
+        QStringLiteral("frames_per_beat"),
+    };
+    for (auto it = object.begin(); it != object.end(); ++it)
+        if (!allowedFields.contains(it.key())) return std::nullopt;
+    const QJsonValue first = object.value(QStringLiteral("first_beat"));
+    const QJsonValue end = object.value(QStringLiteral("end_beat"));
+    const QJsonValue framesPerBeat = object.value(QStringLiteral("frames_per_beat"));
+    if (!first.isDouble() || !end.isDouble() || !framesPerBeat.isDouble())
+        return std::nullopt;
+    const double firstBeat = first.toDouble();
+    const double endBeat = end.toDouble();
+    const double frames = framesPerBeat.toDouble();
+    if (!std::isfinite(firstBeat) || !std::isfinite(endBeat) ||
+        !std::isfinite(frames) || firstBeat < 0.0 || endBeat <= firstBeat ||
+        frames <= 0.0) return std::nullopt;
+    return divisi::analysis::BeatRange{firstBeat, endBeat, frames};
+}
+
+QString applyReferenceAlignmentOptions(
+    const QJsonObject& options, const QStringList& candidateClipIds,
+    divisi::ReferenceTrialRequest& request) {
+    static const QSet<QString> allowedFields{
+        QStringLiteral("reference_first_downbeat_frame"),
+        QStringLiteral("reference_beat_range"),
+        QStringLiteral("candidate_alignments"),
+    };
+    for (auto it = options.begin(); it != options.end(); ++it)
+        if (!allowedFields.contains(it.key()))
+            return QStringLiteral("参考对齐请求包含未知字段：%1").arg(it.key());
+
+    if (options.contains(QStringLiteral("reference_first_downbeat_frame"))) {
+        const auto frame = referenceFrameOption(
+            options.value(QStringLiteral("reference_first_downbeat_frame")));
+        if (!frame)
+            return QStringLiteral("参考强拍帧必须是非负且精确的整数。");
+        request.referenceFirstDownbeatFrame = frame;
+    }
+    if (options.contains(QStringLiteral("reference_beat_range"))) {
+        const auto range = referenceBeatRangeOption(
+            options.value(QStringLiteral("reference_beat_range")));
+        if (!range)
+            return QStringLiteral("参考拍范围必须包含有效的 first_beat、end_beat 与 frames_per_beat。");
+        request.referenceBeatRange = *range;
+    }
+
+    const QJsonValue candidateValue = options.value(QStringLiteral("candidate_alignments"));
+    if (!candidateValue.isUndefined() && !candidateValue.isObject())
+        return QStringLiteral("候选对齐必须是按候选片段 ID 索引的对象。");
+    const QJsonObject candidates = candidateValue.toObject();
+    QSet<QString> selected;
+    for (const QString& id : candidateClipIds) selected.insert(id);
+    for (auto it = candidates.begin(); it != candidates.end(); ++it) {
+        if (!selected.contains(it.key()))
+            return QStringLiteral("候选对齐包含未选择的片段：%1").arg(it.key());
+        if (!it.value().isObject())
+            return QStringLiteral("候选 %1 的对齐参数必须是对象。").arg(it.key());
+        const QJsonObject candidateOptions = it.value().toObject();
+        static const QSet<QString> candidateFields{
+            QStringLiteral("first_downbeat_frame"),
+            QStringLiteral("beat_range"),
+            QStringLiteral("alignment_adjustment_frames"),
+        };
+        for (auto field = candidateOptions.begin(); field != candidateOptions.end(); ++field)
+            if (!candidateFields.contains(field.key()))
+                return QStringLiteral("候选 %1 的对齐参数包含未知字段：%2")
+                    .arg(it.key(), field.key());
+
+        divisi::ReferenceClipAlignment alignment;
+        bool hasOption = false;
+        if (candidateOptions.contains(QStringLiteral("first_downbeat_frame"))) {
+            const auto frame = referenceFrameOption(
+                candidateOptions.value(QStringLiteral("first_downbeat_frame")));
+            if (!frame)
+                return QStringLiteral("候选 %1 的强拍帧必须是非负且精确的整数。").arg(it.key());
+            alignment.firstDownbeatFrame = frame;
+            hasOption = true;
+        }
+        if (candidateOptions.contains(QStringLiteral("beat_range"))) {
+            const auto range = referenceBeatRangeOption(
+                candidateOptions.value(QStringLiteral("beat_range")));
+            if (!range)
+                return QStringLiteral("候选 %1 的拍范围字段无效。").arg(it.key());
+            alignment.beatRange = *range;
+            hasOption = true;
+        }
+        if (candidateOptions.contains(QStringLiteral("alignment_adjustment_frames"))) {
+            const auto adjustment = referenceAdjustmentOption(
+                candidateOptions.value(QStringLiteral("alignment_adjustment_frames")));
+            if (!adjustment)
+                return QStringLiteral("候选 %1 的手动帧偏移必须是精确整数。").arg(it.key());
+            alignment.alignmentAdjustmentFrames = adjustment;
+            hasOption = true;
+        }
+        if (!hasOption)
+            return QStringLiteral("候选 %1 的对齐参数为空。").arg(it.key());
+        request.candidateAlignments.emplace(it.key().toStdString(), alignment);
+    }
+    return {};
 }
 } // namespace
 
@@ -1712,7 +1840,8 @@ struct StudioController::Worker {
     void startReferenceTrial(const QString& jobId, quint64 epoch,
                              const QString& projectId, const QString& branch,
                              const QString& expectedHead, const QString& referenceClipId,
-                             const QStringList& candidateClipIds) {
+                             const QStringList& candidateClipIds,
+                             const QJsonObject& alignmentOptions) {
         cancelAllTrialJobs();
         const QString contextError = trialContextError(epoch, projectId, branch, expectedHead, true);
         if (!contextError.isEmpty()) {
@@ -1743,6 +1872,12 @@ struct StudioController::Worker {
             request.candidateClipIds.reserve(static_cast<std::size_t>(candidateClipIds.size()));
             for (const QString& id : candidateClipIds)
                 request.candidateClipIds.push_back(id.toStdString());
+            const QString alignmentError =
+                applyReferenceAlignmentOptions(alignmentOptions, candidateClipIds, request);
+            if (!alignmentError.isEmpty()) {
+                postTrialFailure(jobId, QStringLiteral("invalidRequest"), alignmentError);
+                return;
+            }
             const std::filesystem::path root = session->projectRoot();
             auto job = std::make_shared<TrialJob>();
             job->id = jobId;
@@ -4159,6 +4294,10 @@ struct StudioController::Worker {
         const QString previousCachedRevision = cachedRevision;
         const bool refresh = refreshServiceState || cachedProject.isEmpty() ||
             cachedBranch != service.activeBranch || cachedRevision != service.headRevision;
+        if (refresh && !previousCachedBranch.isEmpty() &&
+            (previousCachedBranch != state.branchName ||
+             previousCachedRevision != state.revisionId))
+            cancelAllTrialJobs();
         if (refresh) {
             cachedProject = currentProject();
             const QJsonArray cachedDevices =
@@ -6532,8 +6671,10 @@ struct StudioController::Worker {
         if (parameterGestureActive && parameterGestureAutomationWriting)
             finishParameterGesture(false);
         clearAutomationWriteArm();
+        const bool changingBranch = session->state(client).activeBranch != name.toStdString();
         const auto result = session->selectBranch(name.toStdString(), client);
         if (!result.ok) { fail(errorMessage(result)); return; }
+        if (changingBranch) cancelAllTrialJobs();
         updateAudioWorkspaceContext();
         updateFreezeWorkspaceContext();
         if (audioWorkspace && audioWorkspaceAttached) {
@@ -8538,10 +8679,12 @@ StudioController::StudioController(LaunchOptions options, QObject* parent)
     QObject::connect(trialWorkspace_, &TrialWorkspace::referenceSearchRequested, this,
         [this](const QString& jobId, quint64 epoch, const QString& projectId,
                const QString& branch, const QString& head, const QString& referenceClipId,
-               const QStringList& candidateClipIds) {
+               const QStringList& candidateClipIds,
+               const QJsonObject& alignmentOptions) {
             invokeWorker([=](Worker& worker) {
                 worker.startReferenceTrial(jobId, epoch, projectId, branch, head,
-                                           referenceClipId, candidateClipIds);
+                                           referenceClipId, candidateClipIds,
+                                           alignmentOptions);
             });
         });
     QObject::connect(trialWorkspace_, &TrialWorkspace::commitRequested, this,
@@ -8744,12 +8887,23 @@ StudioController::~StudioController() {
         projectEpoch_.store(shutdownEpoch + 1U, std::memory_order_release);
     if (access_) access_->stop();
     if (worker_ && workerThread_.isRunning()) {
+        const auto cancelTrials = [worker = worker_] { worker->cancelAllTrialJobs(); };
+        if (QThread::currentThread() == &workerThread_)
+            cancelTrials();
+        else
+            QMetaObject::invokeMethod(worker_->context, cancelTrials,
+                                      Qt::BlockingQueuedConnection);
+        // Trial tasks may still post their completion to the service worker. Keep that
+        // worker alive until every task has observed cancellation and stopped touching
+        // the controller's lifetime guard.
+        trialPool_.waitForDone();
         QMetaObject::invokeMethod(worker_->context,
             [worker = worker_] { worker->cleanup(); }, Qt::BlockingQueuedConnection);
         workerThread_.quit();
         workerThread_.wait();
+    } else {
+        trialPool_.waitForDone();
     }
-    trialPool_.waitForDone();
     waveformPool_.waitForDone();
     delete worker_;
 }

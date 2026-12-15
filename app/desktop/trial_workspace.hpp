@@ -56,6 +56,9 @@ public:
                                        bool explicitlyAuthorized = false);
     Q_INVOKABLE QString startReferenceSearch(const QString& referenceClipId,
                                              const QStringList& candidateClipIds);
+    Q_INVOKABLE QString startReferenceSearch(const QString& referenceClipId,
+                                             const QStringList& candidateClipIds,
+                                             const QVariantMap& alignmentOptions);
     Q_INVOKABLE void commitFaustTrial(const QString& jobId);
     Q_INVOKABLE void applyReferenceProposal(const QString& jobId,
                                             const QString& candidateClipId,
@@ -105,7 +108,8 @@ signals:
                                   const QString& projectId, const QString& branch,
                                   const QString& expectedHead,
                                   const QString& referenceClipId,
-                                  const QStringList& candidateClipIds);
+                                  const QStringList& candidateClipIds,
+                                  const QJsonObject& alignmentOptions);
     void commitRequested(const QString& jobId, quint64 epoch,
                          const QString& projectId, const QString& branch,
                          const QString& expectedHead);

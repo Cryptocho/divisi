@@ -19,7 +19,7 @@ Item {
     readonly property var targetTracks: audioTracks
     readonly property var selectedReference: root.clipFor(root.referenceClipId)
     readonly property var selectedProposal: (workspace?.referenceReport?.ranked_candidates || [])
-        .find(c => c.candidate_id === root.selectedProposalId) || null
+        .find(c => root.referenceResultCurrent && c.candidate_id === root.selectedProposalId) || null
     readonly property bool trialBranch: !!workspace && !!workspace.branch && workspace.branch !== "main"
     readonly property bool verifiedCurrent: !!workspace?.faustVerified &&
         workspace.activeJobId === root.verifiedJobId && root.verifiedSource === root.faustSource &&
@@ -61,7 +61,22 @@ Item {
     property bool parameterDirty: false
     property bool authorizationChecked: false
     property var candidateClipIds: []
+    property string referenceDownbeatFrameText: ""
+    property string referenceFirstBeatText: ""
+    property string referenceEndBeatText: ""
+    property string referenceFramesPerBeatText: ""
+    property var candidateAlignmentInputs: ({})
     property string selectedProposalId: ""
+    property string pendingReferenceJobId: ""
+    property string pendingReferenceSearchContextKey: ""
+    property string referenceResultContextKey: ""
+    readonly property string referenceSearchContextKey: JSON.stringify([
+        referenceClipId, candidateClipIds, referenceDownbeatFrameText,
+        referenceFirstBeatText, referenceEndBeatText, referenceFramesPerBeatText,
+        candidateAlignmentInputs, String(workspace?.branch || ""), String(workspace?.head || "")
+    ])
+    readonly property bool referenceResultCurrent: !!workspace?.referenceReady &&
+        !!referenceResultContextKey && referenceResultContextKey === referenceSearchContextKey
     property real columnWidth: Math.min(Math.max(0, width - 24), 1040)
     signal importRequested(string kind)
 
@@ -76,12 +91,110 @@ Item {
     function toggleCandidate(id) {
         const next = candidateClipIds.slice()
         const index = next.indexOf(id)
-        if (index >= 0) next.splice(index, 1)
+        if (index >= 0) {
+            next.splice(index, 1)
+            const alignments = Object.assign({}, candidateAlignmentInputs)
+            delete alignments[id]
+            candidateAlignmentInputs = alignments
+        }
         else if (id !== referenceClipId && next.length < 16) next.push(id)
         candidateClipIds = next
+        selectedProposalId = ""
     }
+    function candidateAlignmentInput(id, field) {
+        const inputs = candidateAlignmentInputs[id] || ({})
+        return String(inputs[field] || "")
+    }
+    function setCandidateAlignmentInput(id, field, value) {
+        const alignments = Object.assign({}, candidateAlignmentInputs)
+        const alignment = Object.assign({}, alignments[id] || {})
+        alignment[field] = String(value)
+        alignments[id] = alignment
+        candidateAlignmentInputs = alignments
+    }
+    function clearReferenceAlignmentInputs() {
+        referenceDownbeatFrameText = ""
+        referenceFirstBeatText = ""
+        referenceEndBeatText = ""
+        referenceFramesPerBeatText = ""
+        candidateAlignmentInputs = ({})
+        if (scroller) scroller.forceActiveFocus()
+    }
+    function alignmentInteger(text, signed) {
+        const value = String(text || "").trim()
+        if (!(signed ? /^-?[0-9]+$/.test(value) : /^[0-9]+$/.test(value)))
+            return null
+        const number = Number(value)
+        return Number.isSafeInteger(number) ? number : null
+    }
+    function alignmentBeatRange(firstText, endText, framesText) {
+        const firstValue = String(firstText || "").trim()
+        const endValue = String(endText || "").trim()
+        const framesValue = String(framesText || "").trim()
+        if (!firstValue && !endValue && !framesValue) return ({ state: "absent" })
+        if (!firstValue || !endValue || !framesValue) return ({ state: "invalid" })
+        const first = Number(firstValue)
+        const end = Number(endValue)
+        const frames = Number(framesValue)
+        if (!Number.isFinite(first) || !Number.isFinite(end) || !Number.isFinite(frames) ||
+                first < 0 || end <= first || frames <= 0)
+            return ({ state: "invalid" })
+        return {
+            state: "valid",
+            value: { first_beat: first, end_beat: end, frames_per_beat: frames }
+        }
+    }
+    function referenceAlignmentOptions() {
+        const options = {}
+        const referenceFrame = String(referenceDownbeatFrameText).trim()
+        if (referenceFrame) {
+            const frame = alignmentInteger(referenceFrame, false)
+            if (frame === null) return null
+            options.reference_first_downbeat_frame = frame
+        }
+        const referenceRange = alignmentBeatRange(
+            referenceFirstBeatText, referenceEndBeatText, referenceFramesPerBeatText)
+        if (referenceRange.state === "invalid") return null
+        if (referenceRange.state === "valid" && !referenceFrame) return null
+        if (referenceRange.state === "valid")
+            options.reference_beat_range = referenceRange.value
+        const candidateAlignments = {}
+        for (const clipId of candidateClipIds) {
+            const inputs = candidateAlignmentInputs[clipId] || ({})
+            const alignment = {}
+            const downbeat = String(inputs.firstDownbeatFrame || "").trim()
+            if (downbeat) {
+                const frame = alignmentInteger(downbeat, false)
+                if (frame === null) return null
+                alignment.first_downbeat_frame = frame
+            }
+            const beatRange = alignmentBeatRange(
+                inputs.firstBeat, inputs.endBeat, inputs.framesPerBeat)
+            if (beatRange.state === "invalid") return null
+            if (beatRange.state === "valid" && !downbeat) return null
+            if (beatRange.state === "valid") alignment.beat_range = beatRange.value
+            const adjustmentText = String(inputs.alignmentAdjustmentFrames || "").trim()
+            if (adjustmentText) {
+                const adjustment = alignmentInteger(adjustmentText, true)
+                const rate = Number(project.sample_rate || 0)
+                if (adjustment === null || rate <= 0 || Math.abs(adjustment) > rate * 60)
+                    return null
+                alignment.alignment_adjustment_frames = adjustment
+            }
+            if (Object.keys(alignment).length) candidateAlignments[clipId] = alignment
+        }
+        if (Object.keys(candidateAlignments).length)
+            options.candidate_alignments = candidateAlignments
+        return options
+    }
+    readonly property bool referenceAlignmentValid: referenceAlignmentOptions() !== null
     function clearFaustVerification() {
         pendingFaustJobId = ""
+        pendingFaustSource = ""
+        pendingFaustTrackId = ""
+        pendingFaustClipId = ""
+        pendingFaustBranch = ""
+        pendingFaustHead = ""
         verifiedJobId = ""
         verifiedSource = ""
         verifiedTrackId = ""
@@ -111,7 +224,8 @@ Item {
         }
     }
     function runFaust() {
-        if (!trialBranch || !authorizationChecked || !faustTrackId || !faustClipId || !faustSource.trim()) return
+        if (!trialBranch || !authorizationChecked || !faustTrackId || !faustClipId ||
+                !faustSource.trim() || String(sourceEditor.text) !== faustSource) return
         const source = faustSource
         const trackId = faustTrackId
         const clipId = faustClipId
@@ -138,8 +252,39 @@ Item {
     }
     function applySelectedProposal() {
         if (!selectedProposal?.usable_for_timbre_proposal ||
-                !(selectedProposal?.bands || []).length || !targetTrackId || !workspace?.referenceReady) return
+                !(selectedProposal?.bands || []).length || !targetTrackId || !referenceResultCurrent) return
         workspace.applyReferenceProposal(String(workspace.activeJobId), selectedProposalId, targetTrackId)
+    }
+    function syncReferenceAlignmentFields() {
+        if (referenceDownbeatInput && referenceDownbeatInput.text !== referenceDownbeatFrameText)
+            referenceDownbeatInput.text = referenceDownbeatFrameText
+        if (referenceFirstBeatInput && referenceFirstBeatInput.text !== referenceFirstBeatText)
+            referenceFirstBeatInput.text = referenceFirstBeatText
+        if (referenceEndBeatInput && referenceEndBeatInput.text !== referenceEndBeatText)
+            referenceEndBeatInput.text = referenceEndBeatText
+        if (referenceFramesPerBeatInput && referenceFramesPerBeatInput.text !== referenceFramesPerBeatText)
+            referenceFramesPerBeatInput.text = referenceFramesPerBeatText
+    }
+    function ancestorsVisible() {
+        let item = root
+        while (item) {
+            if (!item.visible) return false
+            item = item.parent
+        }
+        return true
+    }
+    onReferenceDownbeatFrameTextChanged: syncReferenceAlignmentFields()
+    onReferenceFirstBeatTextChanged: syncReferenceAlignmentFields()
+    onReferenceEndBeatTextChanged: syncReferenceAlignmentFields()
+    onReferenceFramesPerBeatTextChanged: syncReferenceAlignmentFields()
+    onFaustSourceChanged: {
+        if (sourceEditor && sourceEditor.text !== faustSource)
+            sourceEditor.text = faustSource
+        authorizationChecked = false
+    }
+    onAuthorizationCheckedChanged: {
+        if (faustAuthorization && faustAuthorization.checked !== authorizationChecked)
+            faustAuthorization.checked = authorizationChecked
     }
     function uncertaintyText(items) {
         const labels = {
@@ -165,22 +310,40 @@ Item {
             : "无可用频段建议；仍可试听匹配结果"
     }
 
-            component SectionTitle: Ink {
-                width: form.width; height: 22; color: S.ink
-                font.pixelSize: 13; font.weight: Font.DemiBold
-            }
-            component NoteText: Ink {
-                width: form.width; wrapMode: Text.Wrap; color: S.sub
-                font.pixelSize: 11
-            }
-            component TrialPad: Pad {
-                pixels: 13
-                glyphSize: 17
-            }
-            component Select: AnalysisPicker {
-                width: form.width; height: Math.max(30, 30 * root.densityScale)
-                pixels: 13
-            }
+    component SectionTitle: Ink {
+        width: form.width; height: 22; color: S.ink
+        font.pixelSize: 13; font.weight: Font.DemiBold
+    }
+    component NoteText: Ink {
+        width: form.width; wrapMode: Text.Wrap; color: S.sub
+        font.pixelSize: 11
+    }
+    component TrialPad: Pad {
+        pixels: 13
+        glyphSize: 17
+    }
+    component Select: AnalysisPicker {
+        width: form.width; height: Math.max(30, 30 * root.densityScale)
+        pixels: 13
+    }
+    component AlignmentInput: TextField {
+        selectByMouse: true
+        font.family: S.mono
+        font.pixelSize: Math.max(12, Math.min(13, Math.round(13 * root.densityScale)))
+        color: S.ink
+        placeholderTextColor: S.sub
+        Accessible.name: placeholderText
+        Accessible.description: placeholderText
+        ToolTip.visible: hovered || activeFocus
+        ToolTip.delay: 500
+        ToolTip.text: placeholderText
+        implicitHeight: Math.max(25, 27 * root.densityScale)
+        background: Rectangle {
+            color: S.recess
+            border.color: parent.activeFocus ? S.amber : S.line
+            radius: 3
+        }
+    }
     clip: true
     Flickable {
         id: scroller
@@ -229,7 +392,12 @@ Item {
                     placeholder: "请选择工程内的参考音频片段"
                     options: root.referenceClips.map(c => ({value:c.id,label:root.clipLabel(c),detail:c.id}))
                     value: root.referenceClipId
-                    onChosen: next => { root.referenceClipId = next; root.selectedProposalId = "" }
+                    enabled: !root.workspace?.busy
+                    onChosen: next => {
+                        if (root.referenceClipId !== next) root.clearReferenceAlignmentInputs()
+                        root.referenceClipId = next
+                        root.selectedProposalId = ""
+                    }
                 }
                 TrialPad {
                     id: importReference
@@ -245,14 +413,60 @@ Item {
                 visible: !root.referenceClips.length
                 text: "尚无参考音频。请先在试验分支导入参考曲；导入完成后从上方列表明确选择片段。"
             }
+            NoteText {
+                text: "参考对齐（可选；帧相对所选片段解码/裁切后的音频，拍范围坐标相对强拍锚点）："
+            }
+            Row {
+                width: form.width; spacing: 5
+                AlignmentInput {
+                    id: referenceDownbeatInput
+                    objectName: "trial.reference.alignment.downbeat"
+                    width: (parent.width - 15) / 4
+                    placeholderText: "参考强拍帧"
+                    enabled: !root.workspace?.busy
+                    text: root.referenceDownbeatFrameText
+                    onTextEdited: root.referenceDownbeatFrameText = text
+                }
+                AlignmentInput {
+                    id: referenceFirstBeatInput
+                    objectName: "trial.reference.alignment.firstBeat"
+                    width: (parent.width - 15) / 4
+                    placeholderText: "首拍"
+                    enabled: !root.workspace?.busy
+                    text: root.referenceFirstBeatText
+                    onTextEdited: root.referenceFirstBeatText = text
+                }
+                AlignmentInput {
+                    id: referenceEndBeatInput
+                    objectName: "trial.reference.alignment.endBeat"
+                    width: (parent.width - 15) / 4
+                    placeholderText: "末拍（不含）"
+                    enabled: !root.workspace?.busy
+                    text: root.referenceEndBeatText
+                    onTextEdited: root.referenceEndBeatText = text
+                }
+                AlignmentInput {
+                    id: referenceFramesPerBeatInput
+                    objectName: "trial.reference.alignment.framesPerBeat"
+                    width: (parent.width - 15) / 4
+                    placeholderText: "每拍帧数"
+                    enabled: !root.workspace?.busy
+                    text: root.referenceFramesPerBeatText
+                    onTextEdited: root.referenceFramesPerBeatText = text
+                }
+            }
             NoteText { text: "候选片段（可多选；仅分析下列工程音频，不扫描文件夹）：" }
             Row {
                 width: form.width; spacing: 6
                 TrialPad {
                     objectName: "trial.candidate.clear"
                     width: 80; height: Math.max(28, 30 * root.densityScale)
-                    label: "清空选择"; flat: true; enabled: root.candidateClipIds.length > 0
-                    onClicked: root.candidateClipIds = []
+                    label: "清空选择"; flat: true
+                    enabled: root.candidateClipIds.length > 0 && !root.workspace?.busy
+                    onClicked: {
+                        root.candidateClipIds = []
+                        root.candidateAlignmentInputs = ({})
+                    }
                 }
                 TrialPad {
                     objectName: "trial.import.candidate"
@@ -272,22 +486,123 @@ Item {
                 }
             }
             ListView {
+                id: candidateList
                 objectName: "trial.candidate.list"
-                width: form.width; height: Math.min(contentHeight, 5 * Math.max(29, 31 * root.densityScale))
+                width: form.width; height: Math.min(contentHeight, 4 * Math.max(66, 70 * root.densityScale))
                 clip: true; interactive: contentHeight > height; spacing: 2
                 model: root.candidateClips
-                delegate: Pad {
+                delegate: Column {
+                    id: candidateRow
                     required property var modelData
                     required property int index
-                    width: ListView.view.width - 8; height: Math.max(27, 29 * root.densityScale)
-                    objectName: "trial.candidate:" + modelData.id
-                    label: root.clipLabel(modelData)
-                    checked: root.candidateClipIds.includes(modelData.id)
-                    enabled: checked || root.candidateClipIds.length < 16
-                    accent: S.amber; flat: true
-                    hint: checked ? "已纳入本次参考分析" : "点击加入本次参考分析"
-                    onClicked: root.toggleCandidate(modelData.id)
+                    readonly property bool selected: root.candidateClipIds.includes(modelData.id)
+                    width: ListView.view.width - 8
+                    height: selected ? Math.max(62, 66 * root.densityScale) : Math.max(27, 29 * root.densityScale)
+                    spacing: 3
+                    Pad {
+                        width: parent.width; height: Math.max(26, 28 * root.densityScale)
+                        objectName: "trial.candidate:" + candidateRow.modelData.id
+                        label: root.clipLabel(candidateRow.modelData)
+                        checked: candidateRow.selected
+                        enabled: !root.workspace?.busy &&
+                            (checked || root.candidateClipIds.length < 16)
+                        accent: S.amber; flat: true
+                        hint: checked ? "已纳入本次参考分析" : "点击加入本次分析；可选填锚点/拍范围/帧偏移"
+                        onClicked: root.toggleCandidate(candidateRow.modelData.id)
+                    }
+                    Row {
+                        width: parent.width; height: Math.max(26, 27 * root.densityScale)
+                        spacing: 4
+                        visible: candidateRow.selected
+                        onVisibleChanged: {
+                            if (visible || !candidateAdjustmentInput) return
+                            candidateDownbeatInput.text = ""
+                            candidateFirstBeatInput.text = ""
+                            candidateEndBeatInput.text = ""
+                            candidateFramesPerBeatInput.text = ""
+                            candidateAdjustmentInput.text = ""
+                        }
+                        AlignmentInput {
+                            id: candidateDownbeatInput
+                            objectName: "trial.candidate.alignment.downbeat:" + candidateRow.modelData.id
+                            width: (parent.width - 16) / 5
+                            placeholderText: "强拍帧"
+                            enabled: !root.workspace?.busy
+                            onTextEdited: root.setCandidateAlignmentInput(
+                                candidateRow.modelData.id, "firstDownbeatFrame", text)
+                            Binding {
+                                target: candidateDownbeatInput; property: "text"
+                                value: root.candidateAlignmentInput(candidateRow.modelData.id, "firstDownbeatFrame")
+                                when: !candidateDownbeatInput.activeFocus
+                                restoreMode: Binding.RestoreNone
+                            }
+                        }
+                        AlignmentInput {
+                            id: candidateFirstBeatInput
+                            objectName: "trial.candidate.alignment.firstBeat:" + candidateRow.modelData.id
+                            width: (parent.width - 16) / 5
+                            placeholderText: "首拍"
+                            enabled: !root.workspace?.busy
+                            onTextEdited: root.setCandidateAlignmentInput(
+                                candidateRow.modelData.id, "firstBeat", text)
+                            Binding {
+                                target: candidateFirstBeatInput; property: "text"
+                                value: root.candidateAlignmentInput(candidateRow.modelData.id, "firstBeat")
+                                when: !candidateFirstBeatInput.activeFocus
+                                restoreMode: Binding.RestoreNone
+                            }
+                        }
+                        AlignmentInput {
+                            id: candidateEndBeatInput
+                            objectName: "trial.candidate.alignment.endBeat:" + candidateRow.modelData.id
+                            width: (parent.width - 16) / 5
+                            placeholderText: "末拍（不含）"
+                            enabled: !root.workspace?.busy
+                            onTextEdited: root.setCandidateAlignmentInput(
+                                candidateRow.modelData.id, "endBeat", text)
+                            Binding {
+                                target: candidateEndBeatInput; property: "text"
+                                value: root.candidateAlignmentInput(candidateRow.modelData.id, "endBeat")
+                                when: !candidateEndBeatInput.activeFocus
+                                restoreMode: Binding.RestoreNone
+                            }
+                        }
+                        AlignmentInput {
+                            id: candidateFramesPerBeatInput
+                            objectName: "trial.candidate.alignment.framesPerBeat:" + candidateRow.modelData.id
+                            width: (parent.width - 16) / 5
+                            placeholderText: "帧/拍"
+                            enabled: !root.workspace?.busy
+                            onTextEdited: root.setCandidateAlignmentInput(
+                                candidateRow.modelData.id, "framesPerBeat", text)
+                            Binding {
+                                target: candidateFramesPerBeatInput; property: "text"
+                                value: root.candidateAlignmentInput(candidateRow.modelData.id, "framesPerBeat")
+                                when: !candidateFramesPerBeatInput.activeFocus
+                                restoreMode: Binding.RestoreNone
+                            }
+                        }
+                        AlignmentInput {
+                            id: candidateAdjustmentInput
+                            objectName: "trial.candidate.alignment.adjustment:" + candidateRow.modelData.id
+                            width: (parent.width - 16) / 5
+                            placeholderText: "偏移帧 ±"
+                            enabled: !root.workspace?.busy
+                            onTextEdited: root.setCandidateAlignmentInput(
+                                candidateRow.modelData.id, "alignmentAdjustmentFrames", text)
+                            Binding {
+                                target: candidateAdjustmentInput; property: "text"
+                                value: root.candidateAlignmentInput(
+                                    candidateRow.modelData.id, "alignmentAdjustmentFrames")
+                                when: !candidateAdjustmentInput.activeFocus
+                                restoreMode: Binding.RestoreNone
+                            }
+                        }
+                    }
                 }
+            }
+            NoteText {
+                text: "候选手动偏移是自动匹配结果上的帧增量（正值将候选移后）；部分填写的拍范围不会提交。"
             }
             NoteText { visible: !root.candidateClips.length; text: "尚无候选音频；请在试验分支导入本地候选片段。" }
             TrialPad {
@@ -296,18 +611,55 @@ Item {
                 label: root.workspace?.busy ? "正在准备…" : "仅分析所选参考与候选"
                 icon: "analyze"; accent: S.lilac
                 enabled: root.trialBranch && !root.workspace?.busy && !!root.selectedReference &&
-                    root.candidateClipIds.length > 0 && !root.candidateClipIds.includes(root.referenceClipId)
+                    root.candidateClipIds.length > 0 && !root.candidateClipIds.includes(root.referenceClipId) &&
+                    root.referenceAlignmentValid
                 hint: "每次至多处理 16 个明确选择的候选；边界与采样率会严格校验"
                 onClicked: {
                     root.selectedProposalId = ""
-                    root.workspace.startReferenceSearch(root.referenceClipId, root.candidateClipIds)
+                    root.referenceResultContextKey = ""
+                    const options = root.referenceAlignmentOptions()
+                    root.pendingReferenceSearchContextKey =
+                        options !== null ? root.referenceSearchContextKey : ""
+                    const jobId = options !== null
+                        ? root.workspace?.startReferenceSearch(
+                            root.referenceClipId, root.candidateClipIds, options)
+                        : ""
+                    root.pendingReferenceJobId = String(jobId || "")
+                    if (!jobId) root.pendingReferenceSearchContextKey = ""
                 }
+            }
+            NoteText {
+                visible: !root.referenceAlignmentValid
+                color: S.red
+                text: "对齐参数不完整或无效；拍范围须与强拍帧锚点一起填写，且末拍大于首拍。"
             }
             NoteText {
                 objectName: "trial.reference.status"
                 visible: !!root.workspace?.referenceReady || !!root.workspace?.busy || !!root.workspace?.errorText
                 color: root.workspace?.errorText ? S.red : S.sub
-                text: root.workspace?.errorText || root.workspace?.statusText || ""
+                text: root.workspace?.errorText || (root.workspace?.referenceReady &&
+                    !root.referenceResultCurrent
+                    ? "对齐输入已更改；请重新分析后使用结果。"
+                    : root.workspace?.referenceReady
+                    ? "参考匹配算法 v" +
+                        String(root.workspace?.referenceReport?.algorithm_version || "—") +
+                        " · " + String(root.workspace?.statusText || "")
+                    : root.workspace?.statusText || "")
+            }
+            NoteText {
+                objectName: "trial.reference.algorithm"
+                visible: root.referenceResultCurrent
+                text: "对齐算法版本 " +
+                    String(root.workspace?.referenceReport?.algorithm_version || "—") +
+                    " · 特征步长 " +
+                    String(root.workspace?.referenceReport?.feature_hop_frames || "—") + " 帧"
+            }
+            NoteText {
+                objectName: "trial.reference.resultStatus"
+                property bool current: root.referenceResultCurrent
+                visible: !!root.workspace?.referenceReady
+                color: current ? S.mint : S.amber
+                text: current ? "当前对齐输入的分析结果" : "对齐输入已更改；重新分析后才能使用结果"
             }
             TrialPad {
                 objectName: "trial.reference.cancel"
@@ -315,14 +667,14 @@ Item {
                 visible: !!root.workspace?.busy && !!root.workspace?.activeJobId
                 label: root.workspace?.committing ? "提交中…" : "取消当前任务"
                 flat: true; enabled: visible && !root.workspace?.committing
-                onClicked: root.workspace.cancel(String(root.workspace.activeJobId))
+                onClicked: root.workspace?.cancel(String(root.workspace?.activeJobId || ""))
             }
             ListView {
                 objectName: "trial.proposal.list"
-                visible: !!root.workspace?.referenceReady
+                visible: root.referenceResultCurrent
                 width: form.width; height: Math.min(contentHeight, 4 * 80)
                 clip: true; interactive: contentHeight > height; spacing: 4
-                model: visible ? (root.workspace.referenceReport.ranked_candidates || []) : []
+                model: visible ? (root.workspace?.referenceReport?.ranked_candidates || []) : []
                 delegate: Rectangle {
                     id: proposalRow
                     required property var modelData
@@ -336,7 +688,8 @@ Item {
                         objectName: "trial.proposal.select:" + proposalRow.candidate.candidate_id
                         anchors.fill: parent; flat: true
                         label: "#" + (proposalRow.index + 1) + "  " + root.clipLabel(root.clipFor(proposalRow.candidate.candidate_id)) +
-                            "   ·   匹配 " + (100 * Number(proposalRow.candidate.score || 0)).toFixed(1) + "%"
+                            "   ·   匹配 " + (100 * Number(proposalRow.candidate.score || 0)).toFixed(1) +
+                            "%  ·  置信度 " + (100 * Number(proposalRow.candidate.confidence || 0)).toFixed(1) + "%"
                         checked: root.selectedProposalId === proposalRow.candidate.candidate_id
                         accent: S.lilac
                         onClicked: root.selectedProposalId = proposalRow.candidate.candidate_id
@@ -358,7 +711,8 @@ Item {
                 }
             }
             NoteText {
-                visible: !!root.workspace?.referenceReady && !(root.workspace.referenceReport.ranked_candidates || []).length
+                visible: root.referenceResultCurrent &&
+                    !(root.workspace?.referenceReport?.ranked_candidates || []).length
                 text: "没有可排序的结果。请确认所选片段具有足够重叠的非静音 PCM。"
             }
             Row {
@@ -428,7 +782,7 @@ Item {
                     label: "读取已存配方"; flat: true
                     enabled: !!root.faustTrackId && !!root.faustClipId && !root.workspace?.busy
                     hint: "只读取所选片段里的源码与参数 JSON，不编译、不运行"
-                    onClicked: root.workspace.recoverRecipe(root.faustTrackId, root.faustClipId)
+                    onClicked: root.workspace?.recoverRecipe(root.faustTrackId, root.faustClipId)
                 }
                 TrialPad {
                     id: loadRecipe
@@ -439,9 +793,9 @@ Item {
                     enabled: visible
                     hint: "只填入源码，不运行 Faust"
                     onClicked: {
-                        root.faustSource = String(root.workspace.recoveredRecipe.source || "")
-                        root.faustTrackId = String(root.workspace.recoveredRecipe.track_id || root.faustTrackId)
-                        root.faustClipId = String(root.workspace.recoveredRecipe.clip_id || root.faustClipId)
+                        root.faustSource = String(root.workspace?.recoveredRecipe?.source || "")
+                        root.faustTrackId = String(root.workspace?.recoveredRecipe?.track_id || root.faustTrackId)
+                        root.faustClipId = String(root.workspace?.recoveredRecipe?.clip_id || root.faustClipId)
                         root.clearFaustVerification()
                     }
                 }
@@ -452,7 +806,7 @@ Item {
                 color: root.workspace?.recoveredRecipe?.available ? S.mint : S.sub
                 text: root.workspace?.recoveredRecipe?.available
                     ? "已读取惰性配方，未执行 · SHA-256 " +
-                        String(root.workspace.recoveredRecipe.source_sha256 || "").slice(0, 16)
+                        String(root.workspace?.recoveredRecipe?.source_sha256 || "").slice(0, 16)
                     : String(root.workspace?.recoveredRecipe?.message || root.workspace?.statusText || "未读取配方")
             }
             TextArea {
@@ -465,7 +819,10 @@ Item {
                 color: S.ink; placeholderText: "输入受限 Faust 源码"
                 background: Rectangle { color: S.recess; border.color: sourceEditor.activeFocus ? S.amber : S.line; radius: 4 }
                 onTextChanged: {
-                    if (root.faustSource !== text) root.faustSource = text
+                    if (root.faustSource !== text) {
+                        root.faustSource = text
+                        root.authorizationChecked = false
+                    }
                     if (root.verifiedSource !== text) root.invalidateFaustInput()
                 }
             }
@@ -475,6 +832,7 @@ Item {
                 width: form.width; height: Math.max(38, 34 * root.densityScale)
                 checked: root.authorizationChecked
                 onToggled: root.authorizationChecked = checked
+                enabled: !root.workspace?.busy
                 text: "我明确授权本次在隔离环境运行 Faust"
                 font.family: S.face; font.pixelSize: 13
                 palette.text: S.ink
@@ -505,7 +863,7 @@ Item {
                     visible: !!root.workspace?.activeJobId
                     enabled: !!root.workspace?.activeJobId && !root.workspace?.committing
                     hint: "取消正在进行的任务，或丢弃尚未打印的单次准备结果"
-                    onClicked: root.workspace.cancel(String(root.workspace.activeJobId))
+                    onClicked: root.workspace?.cancel(String(root.workspace?.activeJobId || ""))
                 }
             }
             NoteText {
@@ -562,8 +920,8 @@ Item {
                         objectName: "trial.faust.verified.readback"
                         width: parent.width; height: Math.max(26, 25 * root.densityScale)
                         color: S.sub; font.pixelSize: 10
-                        text: "SHA-256 " + String(root.workspace.faustReport.source_sha256 || "—").slice(0, 16) +
-                            "  ·  Faust " + String(root.workspace.faustReport.faust_version || "—") +
+                        text: "SHA-256 " + String(root.workspace?.faustReport?.source_sha256 || "—").slice(0, 16) +
+                            "  ·  Faust " + String(root.workspace?.faustReport?.faust_version || "—") +
                             "  ·  状态往返已验证"
                         elide: Text.ElideRight
                     }
@@ -573,7 +931,7 @@ Item {
                         label: "打印已验证结果到试验片段"; icon: "check"; accent: S.mint
                         enabled: root.trialBranch && root.verifiedCurrent && !root.parameterDirty && !root.workspace?.busy
                         hint: "只提交通过状态往返验证的结果到当前试验分支；原片段保留在撤销历史"
-                        onClicked: root.workspace.commitFaustTrial(String(root.workspace.activeJobId))
+                        onClicked: root.workspace?.commitFaustTrial(String(root.workspace?.activeJobId || ""))
                     }
                 }
             }
@@ -592,31 +950,76 @@ Item {
             root.parameterValues = ({})
             root.parameterDirty = false
         }
-        function onReferenceReady(jobId, report) { root.selectedProposalId = "" }
+        function onReferenceReady(jobId, report) {
+            if (String(jobId) !== root.pendingReferenceJobId) return
+            root.selectedProposalId = ""
+            root.referenceResultContextKey = root.pendingReferenceSearchContextKey
+            root.pendingReferenceJobId = ""
+            root.pendingReferenceSearchContextKey = ""
+        }
         function onJobFailed(jobId) {
             if (String(jobId) === root.pendingFaustJobId) root.clearFaustVerification()
+            if (String(jobId) === root.pendingReferenceJobId) {
+                root.pendingReferenceJobId = ""
+                root.pendingReferenceSearchContextKey = ""
+            }
         }
         function onJobCancelled(jobId) {
             if (String(jobId) === root.pendingFaustJobId) root.clearFaustVerification()
+            if (String(jobId) === root.pendingReferenceJobId) {
+                root.pendingReferenceJobId = ""
+                root.pendingReferenceSearchContextKey = ""
+            }
         }
     }
     Connections {
         target: root.studio
         function onProjectEpochChanged() {
+            root.invalidateFaustInput()
             root.referenceClipId = ""
             root.candidateClipIds = []
             root.selectedProposalId = ""
-            root.clearFaustVerification()
+            root.pendingReferenceJobId = ""
+            root.pendingReferenceSearchContextKey = ""
+            root.referenceResultContextKey = ""
+            root.clearReferenceAlignmentInputs()
+            root.faustTrackId = ""
+            root.faustClipId = ""
+            root.targetTrackId = ""
+            root.faustSource = ""
         }
         function onRevisionChanged() {
             root.selectedProposalId = ""
+            root.pendingReferenceJobId = ""
+            root.pendingReferenceSearchContextKey = ""
+            root.referenceResultContextKey = ""
+            root.clearReferenceAlignmentInputs()
             root.clearFaustVerification()
         }
         function onProjectChanged() {
             if (!root.clipFor(root.referenceClipId)) root.referenceClipId = ""
             root.candidateClipIds = root.candidateClipIds.filter(id => !!root.clipFor(id))
+            root.pendingReferenceJobId = ""
+            root.pendingReferenceSearchContextKey = ""
+            root.referenceResultContextKey = ""
+            root.clearReferenceAlignmentInputs()
             if (!root.clipFor(root.faustClipId)) root.faustClipId = ""
             root.clearFaustVerification()
+        }
+    }
+    onVisibleChanged: {
+        if (!root.ancestorsVisible()) root.authorizationChecked = false
+    }
+    Connections {
+        target: root.parent || null
+        function onVisibleChanged() {
+            if (!root.ancestorsVisible()) root.authorizationChecked = false
+        }
+    }
+    Connections {
+        target: root.parent?.parent || null
+        function onVisibleChanged() {
+            if (!root.ancestorsVisible()) root.authorizationChecked = false
         }
     }
     Component.onCompleted: {

@@ -385,13 +385,15 @@ public:
     [[nodiscard]] bool canUndo(const ClientContext& client, std::string_view branch = {}) const;
     [[nodiscard]] bool canRedo(const ClientContext& client, std::string_view branch = {}) const;
     /// Trusted Studio-only transient lease used by timeline object drags.
-    /// A note lease pins both selected note IDs in a pattern and the parent
-    /// clip mapping; clip IDs may be leased independently for multi-drag.
+    /// A note lease pins selected note IDs and their parent clip mapping;
+    /// track IDs protect mixer faders and automation IDs protect a whole lane.
     [[nodiscard]] std::pair<std::string, SessionResult> beginTimelineObjectLease(
         const ClientContext& client, std::string_view branch, std::string_view expectedHead,
         const std::vector<std::string>& clipIds,
         std::string_view noteClipId = {}, std::string_view notePatternId = {},
-        const std::vector<std::string>& noteIds = {});
+        const std::vector<std::string>& noteIds = {},
+        const std::vector<std::string>& trackIds = {},
+        const std::vector<std::string>& automationIds = {});
     [[nodiscard]] SessionResult endTimelineObjectLease(
         const ClientContext& client, std::string_view token);
 

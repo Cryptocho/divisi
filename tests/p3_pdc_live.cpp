@@ -77,6 +77,35 @@ constexpr std::uint32_t kLookaheadFrames = 37;
     return live.process(left.data(), right.data(), kBlockFrames, kOutputRate);
 }
 
+[[nodiscard]] float renderPeak(LiveRuntime& live) {
+    std::array<float, kBlockFrames> left{};
+    std::array<float, kBlockFrames> right{};
+    if (!live.process(left.data(), right.data(), kBlockFrames, kOutputRate)) return 0.0F;
+    float peak = 0.0F;
+    for (std::size_t i = 0; i < left.size(); ++i)
+        peak = std::max({peak, std::abs(left[i]), std::abs(right[i])});
+    return peak;
+}
+
+[[nodiscard]] bool sendNoteOn(LiveRuntime& live, std::uint64_t sequence) {
+    MidiInputEvent event;
+    event.sourceFrame = live.transport().monotonicFrame;
+    event.cycleStartFrame = static_cast<std::uint32_t>(event.sourceFrame);
+    event.sourceSequence = sequence;
+    event.sourceSampleRate = kOutputRate;
+    event.sourceClockId = 1;
+    event.kind = MidiInputKind::noteOn;
+    event.channel = 2;
+    event.data1 = 60;
+    event.data2 = 108;
+    if (!live.submit_midi_input(event)) return false;
+    event.kind = MidiInputKind::watermark;
+    event.frameOffset = kBlockFrames;
+    event.sourceFrame += kBlockFrames;
+    ++event.sourceSequence;
+    return live.submit_midi_input(event);
+}
+
 [[nodiscard]] bool waitForRevision(LiveRuntime& live, std::string_view revision) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     do {
@@ -84,6 +113,24 @@ constexpr std::uint32_t kLookaheadFrames = 37;
         const LiveGraphStatus graph = live.graph_status();
         if (graph.activeRevision == revision && graph.activeRequest == graph.request &&
             !live.transport().graphPending) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    } while (std::chrono::steady_clock::now() < deadline);
+    return false;
+}
+
+[[nodiscard]] bool waitForRevisionPair(
+    LiveRuntime& first, LiveRuntime& second, std::string_view revision) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    do {
+        if (!renderBlock(first) || !renderBlock(second)) return false;
+        const LiveGraphStatus firstGraph = first.graph_status();
+        const LiveGraphStatus secondGraph = second.graph_status();
+        if (firstGraph.activeRevision == revision &&
+            firstGraph.activeRequest == firstGraph.request &&
+            !first.transport().graphPending &&
+            secondGraph.activeRevision == revision &&
+            secondGraph.activeRequest == secondGraph.request &&
+            !second.transport().graphPending) return true;
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     } while (std::chrono::steady_clock::now() < deadline);
     return false;
@@ -201,4 +248,133 @@ TEST_CASE("Live PDC graph replacement drains live performance without stopping t
     }
     CHECK(live.graph_status().activeRevision == "replacement");
     CHECK(live.graph_status().delayCompensationFrames == 0);
+}
+
+TEST_CASE("Live Studio fader preview changes rendered gain, cancels smoothly, and commits without bounce") {
+    LiveRuntime live;
+    LiveRuntime reference;
+    Project initial = liveProject(0, "fader-r1");
+    initial.tracks[1].deviceIds = {"p3.pdc.synth"};
+    initial.devices.pop_back();
+    const std::string projectId = initial.id;
+    const std::string trackId = "p3.pdc.voice";
+    REQUIRE(live.publish_committed_snapshot(snapshot(initial)));
+    REQUIRE(reference.publish_committed_snapshot(snapshot(initial)));
+    REQUIRE(waitForRevisionPair(live, reference, "fader-r1"));
+
+    for (LiveRuntime* runtime : {&live, &reference}) {
+        REQUIRE(runtime->set_active_input_track(trackId));
+        REQUIRE(runtime->play());
+        REQUIRE(renderBlock(*runtime));
+    }
+    REQUIRE(sendNoteOn(live, 1));
+    REQUIRE(sendNoteOn(reference, 1));
+
+    const auto renderPair = [&]() {
+        const float actual = renderPeak(live);
+        const float baseline = renderPeak(reference);
+        return std::pair{actual, baseline};
+    };
+    std::pair<float, float> peaks{};
+    for (int i = 0; i < 12; ++i) peaks = renderPair();
+    REQUIRE(peaks.second > 1.0e-6F);
+    CHECK(peaks.first / peaks.second == doctest::Approx(1.0F).epsilon(0.03));
+
+    LiveTrackFaderGesture gesture{
+        projectId, "main", "fader-r1", trackId, 1, 0.0, liveFrameNow};
+    REQUIRE(live.track_fader_gesture_begin(gesture));
+    REQUIRE(renderPair().second > 1.0e-6F);
+    gesture.value = -18.0;
+    REQUIRE(live.track_fader_gesture_change(gesture));
+    for (int i = 0; i < 32; ++i) peaks = renderPair();
+    CHECK(peaks.first / peaks.second < 0.15F);
+
+    REQUIRE(live.track_fader_gesture_cancel(gesture));
+    for (int i = 0; i < 40; ++i) peaks = renderPair();
+    CHECK(peaks.first / peaks.second == doctest::Approx(1.0F).epsilon(0.03));
+
+    Project parameterOnly = initial;
+    parameterOnly.revisionId = "fader-r1-parameter";
+    parameterOnly.devices[0].parameters["level"] = 0.25;
+    REQUIRE(live.publish_committed_snapshot(snapshot(parameterOnly)));
+    REQUIRE(reference.publish_committed_snapshot(snapshot(parameterOnly)));
+    REQUIRE(waitForRevisionPair(live, reference, "fader-r1-parameter"));
+    gesture.revision = "fader-r1-parameter";
+    gesture.generation = 2;
+    gesture.value = 0.0;
+    REQUIRE(live.track_fader_gesture_begin(gesture));
+    gesture.value = -12.0;
+    REQUIRE(live.track_fader_gesture_change(gesture));
+    for (int i = 0; i < 32; ++i) peaks = renderPair();
+    CHECK(peaks.first / peaks.second < 0.30F);
+    REQUIRE(live.track_fader_gesture_cancel(gesture));
+    for (int i = 0; i < 40; ++i) peaks = renderPair();
+    CHECK(peaks.first / peaks.second == doctest::Approx(1.0F).epsilon(0.03));
+
+    Project noOp = parameterOnly;
+    noOp.revisionId = "fader-r1-noop";
+    REQUIRE(live.publish_committed_snapshot(snapshot(noOp)));
+    REQUIRE(reference.publish_committed_snapshot(snapshot(noOp)));
+    REQUIRE(waitForRevisionPair(live, reference, "fader-r1-noop"));
+    gesture.revision = "fader-r1-noop";
+    gesture.generation = 3;
+    gesture.value = 0.0;
+    REQUIRE(live.track_fader_gesture_begin(gesture));
+    gesture.value = -6.0;
+    REQUIRE(live.track_fader_gesture_change(gesture));
+    for (int i = 0; i < 32; ++i) peaks = renderPair();
+    CHECK(peaks.first / peaks.second < 0.60F);
+    REQUIRE(live.track_fader_gesture_cancel(gesture));
+    for (int i = 0; i < 40; ++i) peaks = renderPair();
+    CHECK(peaks.first / peaks.second == doctest::Approx(1.0F).epsilon(0.03));
+
+    gesture.generation = 4;
+    gesture.value = 0.0;
+    REQUIRE(live.track_fader_gesture_begin(gesture));
+    gesture.value = -12.0;
+    REQUIRE(live.track_fader_gesture_change(gesture));
+    for (int i = 0; i < 3; ++i) peaks = renderPair();
+    float preCommitRatio = peaks.first / peaks.second;
+    Project committed = noOp;
+    committed.revisionId = "fader-r2";
+    committed.tracks[1].faderDb = -12.0;
+    REQUIRE(live.publish_committed_snapshot(snapshot(committed)));
+    REQUIRE(live.track_fader_gesture_end(gesture));
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    bool firstCommittedBlockObserved = false;
+    float committedRatio = 0.0F;
+    while (std::chrono::steady_clock::now() < deadline) {
+        const bool wasCommitted =
+            live.graph_status().activeRevision == "fader-r2";
+        peaks = renderPair();
+        const float ratio = peaks.first / peaks.second;
+        if (!wasCommitted &&
+            live.graph_status().activeRevision == "fader-r2") {
+            committedRatio = ratio;
+            firstCommittedBlockObserved = true;
+            break;
+        }
+        preCommitRatio = ratio;
+        if (wasCommitted) {
+            committedRatio = ratio;
+            firstCommittedBlockObserved = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    REQUIRE(live.graph_status().activeRevision == "fader-r2");
+    REQUIRE(firstCommittedBlockObserved);
+    CHECK(committedRatio < preCommitRatio + 0.1F);
+    for (int i = 0; i < 32; ++i) peaks = renderPair();
+    CHECK(peaks.first / peaks.second ==
+          doctest::Approx(std::pow(10.0F, -12.0F / 20.0F)).epsilon(0.03));
+
+    LiveTrackFaderGesture stale = gesture;
+    stale.generation = 5;
+    stale.value = -6.0;
+    CHECK_FALSE(live.track_fader_gesture_begin(stale));
+    stale.projectId = "another-project";
+    stale.revision = "fader-r2";
+    stale.generation = 6;
+    CHECK_FALSE(live.track_fader_gesture_begin(stale));
 }

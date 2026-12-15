@@ -73,6 +73,7 @@ struct Session::Impl {
         std::string id;
         std::string patternId;
         nlohmann::json snapshot;
+        std::string collection{"clips"};
     };
 
     struct TimelineObjectLease {

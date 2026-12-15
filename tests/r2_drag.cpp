@@ -76,6 +76,15 @@ struct TempRoot {
     unrelated.length = {16, 1};
     unrelated.patternId = other.id;
     project.clips.push_back(std::move(unrelated));
+
+    const auto filter = std::find_if(project.devices.begin(), project.devices.end(),
+        [](const Device& value) { return value.kind == "filter"; });
+    REQUIRE(filter != project.devices.end());
+    Automation automation;
+    automation.id = "drag.automation.cutoff";
+    automation.target = {filter->id, "cutoff"};
+    automation.points = {{{0, 1}, 1000.0, {}}, {{4, 1}, 8000.0, {}}};
+    project.automation.push_back(std::move(automation));
     return project;
 }
 
@@ -124,6 +133,15 @@ struct TempRoot {
 
 [[nodiscard]] Json clipUpdate(std::string_view id, Json fields) {
     return {{"op", "clip.update"}, {"clip_id", id}, {"fields", std::move(fields)}};
+}
+
+[[nodiscard]] Json trackUpdate(std::string_view id, Json fields) {
+    return {{"op", "track.update"}, {"track_id", id}, {"fields", std::move(fields)}};
+}
+
+[[nodiscard]] Json automationPointSet(std::string_view id, Json at, double value) {
+    return {{"op", "automation.point.set"}, {"automation_id", id},
+            {"at", std::move(at)}, {"value", value}, {"unit", "Hz"}};
 }
 } // namespace
 
@@ -256,4 +274,86 @@ TEST_CASE("timeline object lease requires trusted Studio and matching displayed 
         studio, "main", "not-the-current-revision", {"drag.clip.a"});
     CHECK(stale.empty());
     CHECK(staleResult.code == "STALE_REVISION");
+}
+
+TEST_CASE("timeline leases protect mixer tracks and whole automation lanes") {
+    TempRoot root;
+    const auto project = dragProject();
+    auto session = Session::createNew(root.path, project);
+    const auto studio = ClientContext::trustedStudio();
+    ClientContext remote;
+    remote.clientId = "drag.remote.mixer-automation";
+    remote.permissions = {Permission::readProject, Permission::writeMain};
+    remote.readableBranches.insert("main");
+
+    const auto head = session->state(studio).headRevision;
+    const auto trackId = std::find_if(project.tracks.begin(), project.tracks.end(),
+        [](const Track& value) { return value.kind == TrackKind::instrument; })->id;
+    auto [lease, started] = session->beginTimelineObjectLease(
+        studio, "main", head, {}, {}, {}, {}, {trackId}, {"drag.automation.cutoff"});
+    REQUIRE(started.ok);
+    REQUIRE_FALSE(lease.empty());
+
+    const auto filter = std::find_if(project.devices.begin(), project.devices.end(),
+        [](const Device& value) { return value.kind == "filter"; });
+    REQUIRE(filter != project.devices.end());
+    const auto [blockedWrite, blockedWriteResult] = session->beginGesture(
+        studio, "main", {filter->id, "cutoff"}, 12000.0,
+        "drag.automation.cutoff", 1.0, 48000);
+    CHECK(blockedWrite.value.empty());
+    CHECK(blockedWriteResult.code == "HUMAN_OVERRIDE");
+
+    const auto [duplicateTrack, duplicateTrackResult] = session->beginTimelineObjectLease(
+        studio, "main", head, {}, {}, {}, {}, {trackId});
+    CHECK(duplicateTrack.empty());
+    CHECK(duplicateTrackResult.code == "HUMAN_OVERRIDE");
+    const auto [duplicateAutomation, duplicateAutomationResult] = session->beginTimelineObjectLease(
+        studio, "main", head, {}, {}, {}, {}, {}, {"drag.automation.cutoff"});
+    CHECK(duplicateAutomation.empty());
+    CHECK(duplicateAutomationResult.code == "HUMAN_OVERRIDE");
+
+    const auto faderEdit = edit(*session, remote, "main",
+        Json::array({trackUpdate(trackId, {{"fader_db", -3.0}})}), "drag-leased-fader");
+    CHECK(errorCode(faderEdit) == "HUMAN_OVERRIDE");
+    const auto curveEdit = edit(*session, remote, "main",
+        Json::array({automationPointSet("drag.automation.cutoff", {{"numerator", 0}, {"denominator", 1}},
+                                        2400.0)}), "drag-leased-automation");
+    CHECK(errorCode(curveEdit) == "HUMAN_OVERRIDE");
+
+    const auto unrelatedEdit = edit(*session, remote, "main",
+        Json::array({noteUpdate("drag.note.other", {{"pitch", 68}})}), "drag-unrelated-to-new-leases");
+    REQUIRE(unrelatedEdit.contains("result"));
+    CHECK(commit(*session, remote, "main", unrelatedEdit, "drag-unrelated-to-new-leases-commit")
+              .contains("result"));
+
+    REQUIRE(session->releaseClient(studio.clientId).ok);
+    CHECK(session->endTimelineObjectLease(studio, lease).code == "NOT_FOUND");
+    const auto releasedFaderEdit = edit(*session, remote, "main",
+        Json::array({trackUpdate(trackId, {{"fader_db", -3.0}})}), "drag-released-fader");
+    REQUIRE(releasedFaderEdit.contains("result"));
+    CHECK(commit(*session, remote, "main", releasedFaderEdit, "drag-released-fader-commit")
+              .contains("result"));
+    const auto releasedCurveEdit = edit(*session, remote, "main",
+        Json::array({automationPointSet("drag.automation.cutoff", {{"numerator", 0}, {"denominator", 1}},
+                                        2400.0)}), "drag-released-automation");
+    REQUIRE(releasedCurveEdit.contains("result"));
+    CHECK(commit(*session, remote, "main", releasedCurveEdit, "drag-released-automation-commit")
+              .contains("result"));
+
+    const auto [writeGesture, writeGestureResult] = session->beginGesture(
+        studio, "main", {filter->id, "cutoff"}, 12000.0,
+        "drag.automation.cutoff", 1.0, 48000);
+    REQUIRE(writeGestureResult.ok);
+    const auto [blockedPointLease, blockedPointLeaseResult] = session->beginTimelineObjectLease(
+        studio, "main", session->state(studio).headRevision, {}, {}, {}, {}, {},
+        {"drag.automation.cutoff"});
+    CHECK(blockedPointLease.empty());
+    CHECK(blockedPointLeaseResult.code == "HUMAN_OVERRIDE");
+    CHECK(session->cancelGesture(studio, writeGesture.value).ok);
+
+    const auto staleHead = head;
+    const auto [staleLease, staleLeaseResult] = session->beginTimelineObjectLease(
+        studio, "main", staleHead, {}, {}, {}, {}, {trackId});
+    CHECK(staleLease.empty());
+    CHECK(staleLeaseResult.code == "STALE_REVISION");
 }

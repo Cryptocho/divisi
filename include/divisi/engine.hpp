@@ -355,6 +355,18 @@ public:
     /// True at a quiescent block boundary for held/sustained live input or any
     /// still-active high-bit live voice, including a released tail.
     [[nodiscard]] bool has_live_performance_for_track(TrackHandle track) const noexcept;
+    /// Sample-timed track fader preview. These queue bounded events only; the
+    /// audio callback smooths dB changes before applying them to the post-fader
+    /// signal. Commit promotes the preview to the runtime base without a bounce;
+    /// cancel smoothly returns to the compiled track fader.
+    [[nodiscard]] bool enqueue_track_fader_preview(TrackHandle track,
+                                                   std::uint64_t monotonicFrame,
+                                                   double faderDb) noexcept;
+    [[nodiscard]] bool enqueue_track_fader_cancel(TrackHandle track,
+                                                  std::uint64_t monotonicFrame) noexcept;
+    [[nodiscard]] bool enqueue_track_fader_commit(TrackHandle track,
+                                                  std::uint64_t monotonicFrame,
+                                                  double faderDb) noexcept;
     [[nodiscard]] DeviceHandle find_device(std::string_view deviceId) const noexcept;
     [[nodiscard]] std::string_view device_id(DeviceHandle handle) const noexcept;
     /// Drain one preallocated callback-to-control diagnostic record.

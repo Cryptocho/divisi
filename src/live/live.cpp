@@ -212,6 +212,7 @@ private:
 struct ParameterValueChange {
     ParameterAddress address;
     double value{};
+    bool trackFader{};
 };
 
 [[nodiscard]] const ParamSpec* findParameterSpec(std::string_view kind,
@@ -245,6 +246,9 @@ struct ParameterValueChange {
 [[nodiscard]] nlohmann::json audioTopology(const Project& project) {
     nlohmann::json shape = toJson(project);
     for (const char* key : {"name", "revision_id", "parent_revision_id"}) shape.erase(key);
+    if (shape.contains("tracks") && shape["tracks"].is_array())
+        for (auto& track : shape["tracks"])
+            if (track.is_object()) track.erase("fader_db");
     if (shape.contains("devices") && shape["devices"].is_array())
         for (auto& device : shape["devices"])
             if (device.is_object()) device.erase("parameters");
@@ -319,6 +323,27 @@ struct ParameterValueChange {
         oldDevice.erase("parameters");
         newDevice.erase("parameters");
     }
+    if (!before.contains("tracks") || !after.contains("tracks") ||
+        !before["tracks"].is_array() || !after["tracks"].is_array() ||
+        before["tracks"].size() != after["tracks"].size()) return false;
+    for (std::size_t i = 0; i < before["tracks"].size(); ++i) {
+        auto& oldTrack = before["tracks"][i];
+        auto& newTrack = after["tracks"][i];
+        if (!oldTrack.is_object() || !newTrack.is_object() ||
+            oldTrack.value("id", std::string{}) != newTrack.value("id", std::string{}) ||
+            !oldTrack.contains("fader_db") || !newTrack.contains("fader_db") ||
+            !oldTrack["fader_db"].is_number() || !newTrack["fader_db"].is_number())
+            return false;
+        const double oldFaderDb = oldTrack["fader_db"].get<double>();
+        const double newFaderDb = newTrack["fader_db"].get<double>();
+        if (oldFaderDb != newFaderDb) {
+            const std::string trackId = oldTrack["id"].get<std::string>();
+            changes.push_back({
+                ParameterAddress{trackId, "fader_db"}, newFaderDb, true});
+        }
+        oldTrack.erase("fader_db");
+        newTrack.erase("fader_db");
+    }
     if (before != after) return false;
     topologyHash = audioContextHash(next);
     return true;
@@ -340,10 +365,13 @@ struct TargetRecord {
     std::array<std::atomic<SourceValueRecord*>, kMaxSourcesPerParameter> activeSources{};
     std::atomic<std::uint32_t> activeSourceCount{};
     std::atomic<std::uint64_t> generation{};
+    std::atomic<std::uint64_t> gestureProjectHash{};
+    std::atomic<std::uint64_t> gestureRevisionHash{};
     std::atomic<std::uint64_t> valueEpoch{};
     std::atomic<bool> gestureActive{};
     std::atomic<bool> registered{};
     std::atomic<bool> visible{};
+    std::atomic<bool> trackFaderTarget{};
     std::atomic<bool> hasManualValue{};
     std::atomic<double> manualValue{};
     std::atomic<double> baseValue{};
@@ -383,6 +411,12 @@ struct ParameterEvent {
     std::uint64_t topologyHash{};
     std::uint32_t batchCount{};
     std::uint64_t valueEpoch{};
+    std::uint64_t projectHash{};
+    std::uint64_t logicalBranchHash{};
+    std::uint64_t revisionHash{};
+    std::uint64_t committedRevisionHash{};
+    bool trackFader{};
+    bool commitHandoff{};
 };
 
 struct QueuedMidiEvent {
@@ -546,6 +580,17 @@ struct ParameterBinding {
     double monitorOverrideValue{};
     bool liveWriteAllowed{true};
 };
+struct FaderBinding {
+    std::uint32_t target{};
+    TrackHandle handle{};
+    TrackHandle monitorHandle{};
+    double mainBaseDb{};
+    double monitorBaseDb{};
+    bool mainOverrideActive{};
+    bool monitorOverrideActive{};
+    double mainOverrideDb{};
+    double monitorOverrideDb{};
+};
 struct MeterBinding {
     std::uint32_t meter{};
     TapHandle tap{};
@@ -614,6 +659,8 @@ struct Graph {
     std::string branch;
     std::string revision;
     std::uint64_t branchId{};
+    std::uint64_t projectHash{};
+    std::uint64_t revisionHash{};
     std::uint64_t topologyHash{};
     std::uint64_t request{};
     std::uint64_t mainFaultDropsSeen{};
@@ -637,6 +684,7 @@ struct Graph {
     std::array<bool, kMidiTrackCapacity> liveMidiControlStateCompatible{};
     std::vector<std::uint32_t> targetSlots;
     std::vector<ParameterBinding> parameters;
+    std::vector<FaderBinding> faders;
     std::vector<MeterBinding> meters;
     std::vector<TapBinding> taps;
     std::array<bool, kMeterCapacity> activeMeterSlots{};
@@ -691,6 +739,7 @@ struct TapCaptureState {
     std::atomic<std::uint32_t> delayCompensationFrames{};
     std::uint64_t requestedFrames{};
     std::atomic<std::uint64_t> compileRequest{};
+    std::atomic<std::uint64_t> versionRequest{};
     std::uint64_t graphRequest{};    // audio-thread-only
     std::vector<ProbeSample> samples;
     std::unique_ptr<CapturedOverrideValue[]> overrides;
@@ -843,6 +892,11 @@ struct LiveRuntime::Impl {
     std::atomic<std::uint64_t> desiredRequest{};
     std::atomic<std::uint64_t> activeRequest{};
     std::atomic<std::uint64_t> activeBranchId{};
+    std::atomic<std::uint64_t> activeProjectHash{};
+    std::atomic<std::uint64_t> activeRevisionHash{};
+    std::atomic<std::uint64_t> latestProjectHash{};
+    std::atomic<std::uint64_t> latestBranchHash{};
+    std::atomic<std::uint64_t> latestRevisionHash{};
     std::atomic<std::uint64_t> requestedBranchId{};
     std::atomic<std::uint64_t> activeTopologyHash{};
     std::atomic<std::uint32_t> activeGraphSampleRate{};
@@ -1132,11 +1186,6 @@ struct LiveRuntime::Impl {
                              afterState, forceCompile, requestTransportSequence,
                              requestRestartEpoch, requestedProbeSources};
         queuedBuild = std::move(request);
-        if (TapCaptureState* capture = activeTapCapture.load(std::memory_order_acquire);
-            capture != nullptr &&
-            std::find(queuedBuild->probeSources.begin(), queuedBuild->probeSources.end(),
-                      capture->sourceId) != queuedBuild->probeSources.end())
-            capture->compileRequest.store(id, std::memory_order_release);
         if (seekFrame) {
             transportGeneration.fetch_add(1, std::memory_order_relaxed);
             pendingSeekRestartEpoch.store(requestRestartEpoch, std::memory_order_release);
@@ -1208,6 +1257,7 @@ struct LiveRuntime::Impl {
         bool sampleRateChanged = false;
         bool logicalRevisionChanged = false;
         bool queued = false;
+        std::unique_lock tapCaptureLock(tapCaptureMutex);
         {
             std::lock_guard lock(workerMutex);
             projectChanged = latestSnapshot != nullptr &&
@@ -1218,14 +1268,24 @@ struct LiveRuntime::Impl {
             logicalRevisionChanged = latestSnapshot != nullptr &&
                 (latestSnapshot->branch != stored->branch ||
                  latestSnapshot->revision != stored->revision);
+            if (projectChanged || sampleRateChanged || logicalRevisionChanged) {
+                if (TapCaptureState* capture =
+                        activeTapCapture.load(std::memory_order_acquire)) {
+                    capture->endReason.store(
+                        projectChanged ? LiveTapCaptureEndReason::projectChanged
+                                       : LiveTapCaptureEndReason::revisionChanged,
+                        std::memory_order_release);
+                    capture->cancelRequested.store(true, std::memory_order_release);
+                }
+            }
             latestSnapshot = std::move(stored);
+            latestProjectHash.store(hashText(latestSnapshot->project->id), std::memory_order_release);
+            latestBranchHash.store(branchHash(latestSnapshot->branch), std::memory_order_release);
+            latestRevisionHash.store(hashText(latestSnapshot->revision), std::memory_order_release);
             queued = queueBuildLocked(std::nullopt, std::nullopt);
         }
+        tapCaptureLock.unlock();
         if (projectChanged || sampleRateChanged) stopAuditionForProjectChange();
-        if (projectChanged)
-            cancelTapCaptureForChange(LiveTapCaptureEndReason::projectChanged);
-        else if (sampleRateChanged || logicalRevisionChanged)
-            cancelTapCaptureForChange(LiveTapCaptureEndReason::revisionChanged);
         return queued;
     }
     [[nodiscard]] bool startAudition(LiveAuditionGroup group, std::uint64_t startFrame,
@@ -1326,14 +1386,6 @@ struct LiveRuntime::Impl {
         if (activeAudition.load(std::memory_order_acquire) != nullptr)
             auditionProcessActive.store(true, std::memory_order_release);
     }
-    void cancelTapCaptureForChange(LiveTapCaptureEndReason reason) noexcept {
-        std::lock_guard lock(tapCaptureMutex);
-        TapCaptureState* capture = activeTapCapture.load(std::memory_order_acquire);
-        if (capture == nullptr) return;
-        capture->endReason.store(reason, std::memory_order_release);
-        capture->cancelRequested.store(true, std::memory_order_release);
-    }
-
     [[nodiscard]] LiveAuditionStatus auditionStatus() const {
         std::lock_guard lock(auditionMutex);
         AuditionMonitor* monitor = activeAudition.load(std::memory_order_acquire);
@@ -1374,15 +1426,27 @@ struct LiveRuntime::Impl {
             }
             std::vector<ParameterValueChange> changes;
             std::uint64_t contextHash{};
-            if (!parameterOnlyDiff(*previous, *request.source, changes, contextHash) ||
-                contextHash != activeTopologyHash.load(std::memory_order_acquire)) return false;
+            if (!parameterOnlyDiff(*previous, *request.source, changes, contextHash))
+                return false;
+            const std::uint64_t activeContextHash =
+                contextHash ^ (activeGraphRenderingOriginalSources.load(
+                    std::memory_order_acquire)
+                    ? hashText("live.renderOriginalSources") : 0U);
+            const std::uint64_t expectedTopologyHash =
+                activeTopologyHash.load(std::memory_order_acquire);
+            if (activeContextHash != expectedTopologyHash) return false;
             if (activeRequest.load(std::memory_order_acquire) != previousRequest) return false;
             if (request.id != desiredRequest.load(std::memory_order_acquire)) return true;
             if (changes.empty()) {
                 std::uint64_t expected = previousRequest;
                 if (!activeRequest.compare_exchange_strong(expected, request.id,
                         std::memory_order_acq_rel, std::memory_order_acquire)) return false;
-                activeBranchId.store(branchHash(request.source->branch), std::memory_order_release);
+                const std::uint64_t branchId = branchHash(request.source->branch);
+                activeBranchId.store(branchId, std::memory_order_release);
+                activeProjectHash.store(hashText(request.source->project->id),
+                                        std::memory_order_release);
+                activeRevisionHash.store(hashText(request.source->revision),
+                                         std::memory_order_release);
                 compiling.store(false, std::memory_order_release);
                 return true;
             }
@@ -1393,9 +1457,13 @@ struct LiveRuntime::Impl {
             events.reserve(changes.size());
             for (const ParameterValueChange& change : changes) {
                 LiveParameterTarget target{request.source->branch, change.address};
-                const std::uint32_t slot = findTarget(target, true);
-                if (slot == std::numeric_limits<std::uint32_t>::max() ||
-                    targets[slot].gestureActive.load(std::memory_order_acquire)) return false;
+                const std::uint32_t slot = findTarget(target, true, !change.trackFader);
+                if (slot == std::numeric_limits<std::uint32_t>::max()) return false;
+                const TargetRecord& targetRecord = targets[slot];
+                if (targetRecord.gestureActive.load(std::memory_order_acquire) &&
+                    (!targetRecord.hasManualValue.load(std::memory_order_acquire) ||
+                     targetRecord.manualValue.load(std::memory_order_relaxed) != change.value))
+                    return false;
                 ParameterEvent event;
                 event.target = slot;
                 event.generation = targets[slot].generation.load(std::memory_order_acquire);
@@ -1404,13 +1472,19 @@ struct LiveRuntime::Impl {
                 event.order = eventSequence.fetch_add(1, std::memory_order_relaxed);
                 event.baseUpdate = true;
                 event.request = request.id;
-                event.topologyHash = contextHash;
+                event.topologyHash = expectedTopologyHash;
                 event.batchCount = batchCount;
+                event.projectHash = hashText(request.source->project->id);
+                event.logicalBranchHash = branchHash(request.source->branch);
+                event.revisionHash = hashText(request.source->revision);
+                event.trackFader = change.trackFader;
                 events.push_back(event);
             }
             if (baseParameterQueue.available() < events.size()) return false;
             if (request.id != desiredRequest.load(std::memory_order_acquire) ||
-                contextHash != activeTopologyHash.load(std::memory_order_acquire)) return true;
+                expectedTopologyHash != activeTopologyHash.load(std::memory_order_acquire) ||
+                activeContextHash != activeTopologyHash.load(std::memory_order_acquire))
+                return true;
             for (const ParameterEvent& event : events) {
                 if (!baseParameterQueue.push(event)) {
                     reportCompileFailure(request.id, "live parameter update queue is full");
@@ -1812,6 +1886,8 @@ struct LiveRuntime::Impl {
         graph->branch = request.source->branch;
         graph->revision = request.source->revision;
         graph->branchId = branchHash(graph->branch);
+        graph->projectHash = hashText(request.source->project->id);
+        graph->revisionHash = hashText(graph->revision);
         graph->topologyHash = audioContextHash(*request.source);
         graph->request = request.id;
         graph->transportSequenceAtBuild = request.transportSequenceAtBuild;
@@ -1970,9 +2046,9 @@ struct LiveRuntime::Impl {
                 graph->transferSourceRequest == transferSource->request;
             for (const Track& track : request.source->project->tracks) {
                 const std::uint32_t trackSlot = findMidiTrackSlot(track.id, false);
+                const TrackHandle mainTrack = graph->engine->find_track(track.id);
+                const TrackHandle monitorTrack = graph->monitorEngine->find_track(track.id);
                 if (trackSlot < graph->inputTrackHandles.size()) {
-                    const TrackHandle mainTrack = graph->engine->find_track(track.id);
-                    const TrackHandle monitorTrack = graph->monitorEngine->find_track(track.id);
                     graph->inputTrackHandles[trackSlot] = mainTrack;
                     graph->monitorInputTrackHandles[trackSlot] = monitorTrack;
                     graph->liveMidiInputAllowed[trackSlot] = mainTrack && monitorTrack &&
@@ -1982,6 +2058,19 @@ struct LiveRuntime::Impl {
                         canRetainLiveControls && sameMidiControlTargetIdentity(
                             *transferSource->source->project, *graph->source->project, track.id);
                 }
+                LiveParameterTarget faderTarget{
+                    graph->branch, ParameterAddress{track.id, "fader_db"}};
+                const std::uint32_t faderSlot = findTarget(faderTarget, true, false);
+                if (faderSlot == std::numeric_limits<std::uint32_t>::max() ||
+                    !mainTrack || !monitorTrack) {
+                    reportCompileFailure(request.id,
+                        "compiled graph is missing a track fader target");
+                    return;
+                }
+                targets[faderSlot].trackFaderTarget.store(true, std::memory_order_release);
+                graph->targetSlots.push_back(faderSlot);
+                graph->faders.push_back({faderSlot, mainTrack, monitorTrack,
+                                         track.faderDb, track.faderDb});
             }
             buildLiveWetTrackSlots(*graph);
             const auto deviceAcceptsLiveWrites = [&](std::string_view deviceId) noexcept {
@@ -2326,6 +2415,13 @@ struct LiveRuntime::Impl {
         return nullptr;
     }
 
+    [[nodiscard]] FaderBinding* findFaderBinding(
+        Graph& graph, std::uint32_t target) noexcept {
+        for (FaderBinding& binding : graph.faders)
+            if (binding.target == target) return &binding;
+        return nullptr;
+    }
+
     [[nodiscard]] CommitBatchState* commitBatch(std::uint64_t request,
                                                std::uint32_t count,
                                                bool create) noexcept {
@@ -2359,6 +2455,9 @@ struct LiveRuntime::Impl {
                 event.topologyHash != activeTopologyHash.load(std::memory_order_acquire)) {
                 failedRequest.store(event.request, std::memory_order_release);
             } else if (event.request > activeRequest.load(std::memory_order_acquire)) {
+                activeProjectHash.store(event.projectHash, std::memory_order_release);
+                activeBranchId.store(event.logicalBranchHash, std::memory_order_release);
+                activeRevisionHash.store(event.revisionHash, std::memory_order_release);
                 activeRequest.store(event.request, std::memory_order_release);
             }
         }
@@ -2425,11 +2524,26 @@ struct LiveRuntime::Impl {
             const bool currentGeneration =
                 target.generation.load(std::memory_order_acquire) == pending.generation;
             const bool gestureActive = target.gestureActive.load(std::memory_order_acquire);
-            if (!currentGeneration) {
+            if (!currentGeneration && !pending.baseUpdate) {
                 if (pending.manual) droppedManualEvents.fetch_add(1, std::memory_order_relaxed);
                 else if (!pending.baseUpdate) rejectedAgentEvents.fetch_add(1, std::memory_order_relaxed);
                 completeBaseEvent(pending, false);
                 continue;
+            }
+            if (pending.manual && pending.commitHandoff && !pending.trackFader &&
+                pending.phase == LiveGesturePhase::end) {
+                // Only a committed edit owns a handoff request; no-op/cancel
+                // releases must not wait behind an unrelated staged graph.
+                const std::uint64_t requested =
+                    desiredRequest.load(std::memory_order_acquire);
+                const bool failed =
+                    failedRequest.load(std::memory_order_acquire) == requested;
+                if (!failed &&
+                    activeRequest.load(std::memory_order_acquire) != requested) {
+                    pending.frame = blockEnd;
+                    pendingEvents[write++] = pending;
+                    continue;
+                }
             }
             if (!pending.manual && !pending.baseUpdate &&
                 target.valueEpoch.load(std::memory_order_acquire) != pending.valueEpoch) {
@@ -2457,6 +2571,87 @@ struct LiveRuntime::Impl {
                     rejectedAgentEvents.fetch_add(1, std::memory_order_relaxed);
                     completeBaseEvent(pending, false);
                 }
+                continue;
+            }
+            if (pending.trackFader) {
+                FaderBinding* binding = findFaderBinding(*activeGraph, pending.target);
+                const bool originalGraph =
+                    pending.projectHash == activeProjectHash.load(std::memory_order_acquire) &&
+                    pending.logicalBranchHash == activeBranchId.load(std::memory_order_acquire) &&
+                    pending.revisionHash == activeRevisionHash.load(std::memory_order_acquire);
+                const bool committedGraph = pending.phase == LiveGesturePhase::end &&
+                    pending.projectHash == activeProjectHash.load(std::memory_order_acquire) &&
+                    pending.logicalBranchHash == activeBranchId.load(std::memory_order_acquire) &&
+                    pending.committedRevisionHash != 0 &&
+                    pending.committedRevisionHash ==
+                        activeRevisionHash.load(std::memory_order_acquire) &&
+                    binding != nullptr && binding->mainBaseDb == pending.value;
+                const bool baseUpdateContext = pending.baseUpdate &&
+                    pending.request == desiredRequest.load(std::memory_order_acquire) &&
+                    pending.topologyHash ==
+                        activeTopologyHash.load(std::memory_order_acquire) &&
+                    pending.projectHash == activeProjectHash.load(std::memory_order_acquire) &&
+                    pending.logicalBranchHash ==
+                        activeBranchId.load(std::memory_order_acquire);
+                if (binding == nullptr ||
+                    (!originalGraph && !committedGraph && !baseUpdateContext)) {
+                    if (pending.manual) droppedManualEvents.fetch_add(1, std::memory_order_relaxed);
+                    completeBaseEvent(pending, false);
+                    continue;
+                }
+                const std::uint64_t frame = monitorPerformanceTarget
+                    ? activeGraph->monitorEngine->monotonic_frame_position()
+                    : activeGraph->engine->monotonic_frame_position();
+                bool accepted = false;
+                if (pending.baseUpdate) {
+                    accepted = monitorPerformanceTarget
+                        ? activeGraph->monitorEngine->enqueue_track_fader_commit(
+                            binding->monitorHandle, frame, pending.value)
+                        : activeGraph->engine->enqueue_track_fader_commit(
+                            binding->handle, frame, pending.value);
+                } else if (pending.phase == LiveGesturePhase::cancel) {
+                    accepted = monitorPerformanceTarget
+                        ? activeGraph->monitorEngine->enqueue_track_fader_cancel(
+                            binding->monitorHandle, frame)
+                        : activeGraph->engine->enqueue_track_fader_cancel(binding->handle, frame);
+                } else if (pending.phase == LiveGesturePhase::end) {
+                    accepted = monitorPerformanceTarget
+                        ? activeGraph->monitorEngine->enqueue_track_fader_commit(
+                            binding->monitorHandle, frame, pending.value)
+                        : activeGraph->engine->enqueue_track_fader_commit(
+                            binding->handle, frame, pending.value);
+                } else {
+                    accepted = monitorPerformanceTarget
+                        ? activeGraph->monitorEngine->enqueue_track_fader_preview(
+                            binding->monitorHandle, frame, pending.value)
+                        : activeGraph->engine->enqueue_track_fader_preview(
+                            binding->handle, frame, pending.value);
+                }
+                if (!accepted) {
+                    if (pending.manual) droppedManualEvents.fetch_add(1, std::memory_order_relaxed);
+                    completeBaseEvent(pending, false);
+                    continue;
+                }
+                bool& overrideActive = monitorPerformanceTarget
+                    ? binding->monitorOverrideActive : binding->mainOverrideActive;
+                double& overrideValue = monitorPerformanceTarget
+                    ? binding->monitorOverrideDb : binding->mainOverrideDb;
+                double& baseValue = monitorPerformanceTarget
+                    ? binding->monitorBaseDb : binding->mainBaseDb;
+                if (pending.baseUpdate || pending.phase == LiveGesturePhase::end) {
+                    baseValue = pending.value;
+                    overrideActive = false;
+                } else if (pending.phase == LiveGesturePhase::cancel) {
+                    overrideActive = false;
+                } else {
+                    overrideActive = true;
+                    overrideValue = pending.value;
+                }
+                target.baseValue.store(baseValue, std::memory_order_relaxed);
+                target.effectiveValue.store(
+                    overrideActive ? overrideValue : baseValue, std::memory_order_relaxed);
+                ++pendingParameterApplications;
+                if (pending.baseUpdate) completeBaseEvent(pending, true);
                 continue;
             }
             ParameterBinding* binding = findBinding(*activeGraph, pending.target);
@@ -2612,6 +2807,53 @@ struct LiveRuntime::Impl {
                 destinationOverrideActive = false;
             }
         }
+        for (FaderBinding& binding : graph.faders) {
+            if (binding.target >= targetCount.load(std::memory_order_acquire)) continue;
+            const TrackHandle destinationTrack =
+                fromMonitor ? binding.handle : binding.monitorHandle;
+            if (!destinationTrack) continue;
+            double& destinationBase =
+                fromMonitor ? binding.mainBaseDb : binding.monitorBaseDb;
+            const double sourceBase =
+                fromMonitor ? binding.monitorBaseDb : binding.mainBaseDb;
+            bool& destinationOverrideActive =
+                fromMonitor ? binding.mainOverrideActive : binding.monitorOverrideActive;
+            double& destinationOverrideValue =
+                fromMonitor ? binding.mainOverrideDb : binding.monitorOverrideDb;
+            const bool sourceOverrideActive =
+                fromMonitor ? binding.monitorOverrideActive : binding.mainOverrideActive;
+            const double sourceOverrideValue =
+                fromMonitor ? binding.monitorOverrideDb : binding.mainOverrideDb;
+            const std::uint64_t frame = destination.monotonic_frame_position();
+            if (destinationBase != sourceBase &&
+                destination.enqueue_track_fader_commit(destinationTrack, frame, sourceBase)) {
+                destinationBase = sourceBase;
+                destinationOverrideActive = false;
+            }
+            const TargetRecord& target = targets[binding.target];
+            const bool manualOverride = target.hasManualValue.load(std::memory_order_acquire);
+            const double manualValue = target.manualValue.load(std::memory_order_relaxed);
+            const bool pendingManualGesture =
+                target.gestureActive.load(std::memory_order_acquire);
+            const bool useManualValue = manualOverride &&
+                (!sourceOverrideActive || sourceOverrideValue == manualValue ||
+                 pendingManualGesture);
+            const bool desiredOverrideActive = useManualValue || sourceOverrideActive;
+            const double desiredOverrideValue =
+                useManualValue ? manualValue : sourceOverrideValue;
+            if (desiredOverrideActive) {
+                if ((!destinationOverrideActive ||
+                     destinationOverrideValue != desiredOverrideValue) &&
+                    destination.enqueue_track_fader_preview(
+                        destinationTrack, frame, desiredOverrideValue)) {
+                    destinationOverrideActive = true;
+                    destinationOverrideValue = desiredOverrideValue;
+                }
+            } else if (destinationOverrideActive &&
+                       destination.enqueue_track_fader_cancel(destinationTrack, frame)) {
+                destinationOverrideActive = false;
+            }
+        }
     }
     [[nodiscard]] AuditionMonitor* getOrCreateAuditionMonitorLocked(
         std::uint32_t sampleRate) noexcept {
@@ -2758,11 +3000,6 @@ struct LiveRuntime::Impl {
                              LiveTapCaptureEndReason::revisionChanged);
             return nullptr;
         }
-        if (capture->captureStarted && capture->graphRequest != graph->request) {
-            finishTapCapture(graph, *capture, LiveTapCaptureState::cancelled,
-                             LiveTapCaptureEndReason::revisionChanged);
-            return nullptr;
-        }
         const std::uint64_t compileRequest =
             capture->compileRequest.load(std::memory_order_acquire);
         if (compileRequest != 0 &&
@@ -2770,6 +3007,21 @@ struct LiveRuntime::Impl {
             const LiveTapCaptureEndReason reason =
                 tapCompileFailureReason.load(std::memory_order_acquire);
             finishTapCapture(graph, *capture, LiveTapCaptureState::failed, reason);
+            return nullptr;
+        }
+        const std::uint64_t versionRequest =
+            capture->versionRequest.load(std::memory_order_acquire);
+        const std::uint64_t activeVersion =
+            activeRequest.load(std::memory_order_acquire);
+        if (activeVersion != versionRequest) {
+            if (activeVersion < versionRequest) return nullptr;
+            finishTapCapture(graph, *capture, LiveTapCaptureState::cancelled,
+                             LiveTapCaptureEndReason::revisionChanged);
+            return nullptr;
+        }
+        if (capture->captureStarted && capture->graphRequest != graph->request) {
+            finishTapCapture(graph, *capture, LiveTapCaptureState::cancelled,
+                             LiveTapCaptureEndReason::revisionChanged);
             return nullptr;
         }
         return capture;
@@ -2831,6 +3083,7 @@ struct LiveRuntime::Impl {
             const TargetRecord& target = targets[i];
             if (!target.registered.load(std::memory_order_acquire) ||
                 target.branchId != capture.branchId ||
+                target.trackFaderTarget.load(std::memory_order_acquire) ||
                 !target.hasManualValue.load(std::memory_order_acquire)) continue;
             capture.overrides[write++] = {
                 static_cast<std::uint32_t>(i),
@@ -3015,9 +3268,11 @@ struct LiveRuntime::Impl {
         stagedGraph = nullptr;
         deferredRefreshRequest = 0;
         pendingParameterApplications = 0;
-        activeRequest.store(activeGraph->request, std::memory_order_release);
         activeGraphForCompile.store(activeGraph, std::memory_order_release);
         activeBranchId.store(activeGraph->branchId, std::memory_order_release);
+        activeProjectHash.store(activeGraph->projectHash, std::memory_order_release);
+        activeRevisionHash.store(activeGraph->revisionHash, std::memory_order_release);
+        activeRequest.store(activeGraph->request, std::memory_order_release);
         activeTopologyHash.store(activeGraph->topologyHash, std::memory_order_release);
         activeGraphSampleRate.store(activeGraph->engine->sample_rate(), std::memory_order_release);
         activeGraphDelayCompensationFrames.store(
@@ -3111,6 +3366,37 @@ struct LiveRuntime::Impl {
                     binding.monitorHandle, monitorFrame, value)) {
                 binding.monitorOverrideActive = true;
                 binding.monitorOverrideValue = value;
+            }
+        }
+        for (FaderBinding& binding : activeGraph->faders) {
+            if (binding.target >= count) continue;
+            TargetRecord& target = targets[binding.target];
+            target.acceptsLiveWrites.store(true, std::memory_order_release);
+            target.baseValue.store(binding.mainBaseDb, std::memory_order_relaxed);
+            const bool matchingGesture =
+                target.gestureProjectHash.load(std::memory_order_acquire) ==
+                    activeGraph->projectHash &&
+                target.gestureRevisionHash.load(std::memory_order_acquire) ==
+                    activeGraph->revisionHash;
+            if (target.gestureActive.load(std::memory_order_acquire) && !matchingGesture) {
+                target.hasManualValue.store(false, std::memory_order_release);
+                target.gestureActive.store(false, std::memory_order_release);
+            }
+            if (!matchingGesture ||
+                !target.hasManualValue.load(std::memory_order_acquire)) continue;
+            const double value = target.manualValue.load(std::memory_order_relaxed);
+            const std::uint64_t mainFrame = activeGraph->engine->monotonic_frame_position();
+            if (activeGraph->engine->enqueue_track_fader_preview(
+                    binding.handle, mainFrame, value)) {
+                binding.mainOverrideActive = true;
+                binding.mainOverrideDb = value;
+            }
+            const std::uint64_t monitorFrame =
+                activeGraph->monitorEngine->monotonic_frame_position();
+            if (activeGraph->monitorEngine->enqueue_track_fader_preview(
+                    binding.monitorHandle, monitorFrame, value)) {
+                binding.monitorOverrideActive = true;
+                binding.monitorOverrideDb = value;
             }
         }
         updateSnapshots(*activeGraph);
@@ -3580,7 +3866,8 @@ struct LiveRuntime::Impl {
     }
 
     [[nodiscard]] bool queueGesture(const LiveParameterGesture& gesture,
-                                    LiveGesturePhase phase) noexcept {
+                                    LiveGesturePhase phase,
+                                    bool commitHandoff = false) noexcept {
         if (!validParameterValue(gesture.target, gesture.value)) return false;
         const std::uint32_t slot = findTarget(gesture.target, true);
         if (slot == std::numeric_limits<std::uint32_t>::max() || !std::isfinite(gesture.value)) return false;
@@ -3598,6 +3885,7 @@ struct LiveRuntime::Impl {
         }
         ParameterEvent event{slot, gesture.generation, gesture.frame, gesture.value, phase, true,
                              eventSequence.fetch_add(1, std::memory_order_relaxed)};
+        event.commitHandoff = commitHandoff;
         if (!manualQueue.push(event)) {
             droppedManualEvents.fetch_add(1, std::memory_order_relaxed);
             if (phase == LiveGesturePhase::begin) target.gestureActive.store(false, std::memory_order_release);
@@ -3610,6 +3898,148 @@ struct LiveRuntime::Impl {
             target.hasManualValue.store(true, std::memory_order_release);
         }
         if (phase == LiveGesturePhase::end || phase == LiveGesturePhase::cancel)
+            target.gestureActive.store(false, std::memory_order_release);
+        return true;
+    }
+
+    [[nodiscard]] bool latestSnapshotHasFaderValue(
+        const LiveTrackFaderGesture& gesture) const noexcept {
+        try {
+            std::shared_ptr<const LiveCommittedSnapshot> snapshot;
+            {
+                std::lock_guard lock(workerMutex);
+                snapshot = latestSnapshot;
+            }
+            if (!snapshot || !snapshot->project ||
+                snapshot->project->id != gesture.projectId ||
+                snapshot->branch != gesture.branch) return false;
+            for (const Track& track : snapshot->project->tracks)
+                if (track.id == gesture.trackId) return track.faderDb == gesture.value;
+        } catch (...) {
+        }
+        return false;
+    }
+
+    [[nodiscard]] bool queueTrackFaderGesture(
+        const LiveTrackFaderGesture& gesture, LiveGesturePhase phase) noexcept {
+        if (gesture.projectId.empty() || gesture.branch.empty() ||
+            gesture.revision.empty() || gesture.trackId.empty() ||
+            gesture.generation == 0 || !std::isfinite(gesture.value)) return false;
+        const std::uint64_t projectHash = hashText(gesture.projectId);
+        const std::uint64_t branchId = branchHash(gesture.branch);
+        const std::uint64_t revisionHash = hashText(gesture.revision);
+        const bool activeProjectMatches =
+            activeProjectHash.load(std::memory_order_acquire) == projectHash;
+        const bool activeBranchMatches =
+            activeBranchId.load(std::memory_order_acquire) == branchId;
+        const bool activeRevisionMatches =
+            activeRevisionHash.load(std::memory_order_acquire) == revisionHash;
+        const bool latestMatches =
+            latestProjectHash.load(std::memory_order_acquire) == projectHash &&
+            latestBranchHash.load(std::memory_order_acquire) == branchId &&
+            latestRevisionHash.load(std::memory_order_acquire) == revisionHash;
+        if (phase == LiveGesturePhase::begin) {
+            if (!activeProjectMatches || !activeBranchMatches ||
+                !activeRevisionMatches || !latestMatches) return false;
+        } else if (!activeProjectMatches || !activeBranchMatches) {
+            return false;
+        }
+
+        const LiveParameterTarget targetKey{
+            gesture.branch, ParameterAddress{gesture.trackId, "fader_db"}};
+        const std::uint32_t slot = findTarget(targetKey, true, false);
+        if (slot == std::numeric_limits<std::uint32_t>::max()) return false;
+        TargetRecord& target = targets[slot];
+        if (!target.registered.load(std::memory_order_acquire) ||
+            !target.acceptsLiveWrites.load(std::memory_order_acquire)) return false;
+        const std::uint64_t currentGeneration =
+            target.generation.load(std::memory_order_acquire);
+        if (phase == LiveGesturePhase::cancel &&
+            gesture.generation == currentGeneration &&
+            !target.gestureActive.load(std::memory_order_acquire) &&
+            target.gestureProjectHash.load(std::memory_order_acquire) == projectHash &&
+            target.gestureRevisionHash.load(std::memory_order_acquire) == revisionHash &&
+            activeProjectHash.load(std::memory_order_acquire) == projectHash &&
+            activeBranchId.load(std::memory_order_acquire) == branchId)
+            return true;
+        if (phase == LiveGesturePhase::end &&
+            gesture.generation == currentGeneration &&
+            !target.gestureActive.load(std::memory_order_acquire) &&
+            activeRevisionHash.load(std::memory_order_acquire) ==
+                latestRevisionHash.load(std::memory_order_acquire) &&
+            activeProjectHash.load(std::memory_order_acquire) == projectHash &&
+            activeBranchId.load(std::memory_order_acquire) == branchId &&
+            latestSnapshotHasFaderValue(gesture))
+            return true;
+        if (phase == LiveGesturePhase::begin) {
+            if (gesture.generation < currentGeneration) return false;
+            const bool alreadyActive = target.gestureActive.load(std::memory_order_acquire);
+            if (alreadyActive) return false;
+            target.gestureProjectHash.store(projectHash, std::memory_order_relaxed);
+            target.gestureRevisionHash.store(revisionHash, std::memory_order_relaxed);
+            if (gesture.generation > currentGeneration)
+                target.generation.store(gesture.generation, std::memory_order_release);
+            bool expected = false;
+            if (!target.gestureActive.compare_exchange_strong(
+                    expected, true, std::memory_order_acq_rel)) return false;
+            if (activeProjectHash.load(std::memory_order_acquire) != projectHash ||
+                activeBranchId.load(std::memory_order_acquire) != branchId ||
+                activeRevisionHash.load(std::memory_order_acquire) != revisionHash) {
+                target.gestureActive.store(false, std::memory_order_release);
+                return false;
+            }
+        } else {
+            if (gesture.generation != currentGeneration ||
+                !target.gestureActive.load(std::memory_order_acquire) ||
+                target.gestureProjectHash.load(std::memory_order_acquire) != projectHash ||
+                target.gestureRevisionHash.load(std::memory_order_acquire) != revisionHash)
+                return false;
+            if (phase == LiveGesturePhase::change && !latestMatches) return false;
+            if (phase == LiveGesturePhase::end && !activeRevisionMatches) {
+                if (!latestSnapshotHasFaderValue(gesture) ||
+                    latestRevisionHash.load(std::memory_order_acquire) == 0) return false;
+            }
+        }
+
+        std::uint64_t committedRevisionHash = 0;
+        if (phase == LiveGesturePhase::end) {
+            if (latestSnapshotHasFaderValue(gesture)) {
+                committedRevisionHash =
+                    latestRevisionHash.load(std::memory_order_acquire);
+            } else if (!activeRevisionMatches) {
+                return false;
+            }
+        }
+        const double oldManualValue = target.manualValue.load(std::memory_order_relaxed);
+        const bool oldHasManual = target.hasManualValue.load(std::memory_order_acquire);
+        if (phase == LiveGesturePhase::cancel || phase == LiveGesturePhase::end) {
+            target.hasManualValue.store(false, std::memory_order_release);
+        } else {
+            target.manualValue.store(gesture.value, std::memory_order_relaxed);
+            target.hasManualValue.store(true, std::memory_order_release);
+        }
+        ParameterEvent event;
+        event.target = slot;
+        event.generation = gesture.generation;
+        event.frame = gesture.frame;
+        event.value = gesture.value;
+        event.phase = phase;
+        event.manual = true;
+        event.order = eventSequence.fetch_add(1, std::memory_order_relaxed);
+        event.projectHash = projectHash;
+        event.logicalBranchHash = branchId;
+        event.revisionHash = revisionHash;
+        event.committedRevisionHash = committedRevisionHash;
+        event.trackFader = true;
+        if (!manualQueue.push(event)) {
+            target.manualValue.store(oldManualValue, std::memory_order_relaxed);
+            target.hasManualValue.store(oldHasManual, std::memory_order_release);
+            if (phase == LiveGesturePhase::begin)
+                target.gestureActive.store(false, std::memory_order_release);
+            droppedManualEvents.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+        if (phase == LiveGesturePhase::cancel || phase == LiveGesturePhase::end)
             target.gestureActive.store(false, std::memory_order_release);
         return true;
     }
@@ -5897,6 +6327,7 @@ struct LiveRuntime::Impl {
             const TargetRecord& target = targets[i];
             if (!target.registered.load(std::memory_order_acquire) ||
                 target.branchId != branch ||
+                target.trackFaderTarget.load(std::memory_order_acquire) ||
                 !target.hasManualValue.load(std::memory_order_acquire)) continue;
             context.activeOverrides.push_back({target.target,
                 target.generation.load(std::memory_order_acquire),
@@ -5937,6 +6368,7 @@ struct LiveRuntime::Impl {
                 activeGraphDelayCompensationFrames.load(std::memory_order_acquire),
                 std::memory_order_relaxed);
             capture->requestedFrames = requestedFrames;
+            capture->versionRequest.store(status.activeRequest, std::memory_order_relaxed);
             capture->samples.resize(storedFrames);
             capture->overrides = std::make_unique<CapturedOverrideValue[]>(kTargetCapacity);
             capture->overrideCapacity = kTargetCapacity;
@@ -5972,6 +6404,8 @@ struct LiveRuntime::Impl {
                 return false;
             }
             capture->compileRequest.store(predeclared ? 0 :
+                desiredRequest.load(std::memory_order_acquire), std::memory_order_relaxed);
+            capture->versionRequest.store(predeclared ? status.activeRequest :
                 desiredRequest.load(std::memory_order_acquire), std::memory_order_relaxed);
         }
         capture->id = ++nextTapCaptureId;
@@ -6168,6 +6602,26 @@ bool LiveRuntime::parameter_gesture_cancel(const LiveParameterGesture& gesture) 
 }
 bool LiveRuntime::parameter_gesture_end(const LiveParameterGesture& gesture) noexcept {
     return impl_->queueGesture(gesture, LiveGesturePhase::end);
+}
+bool LiveRuntime::parameter_gesture_end_committed(
+    const LiveParameterGesture& gesture) noexcept {
+    return impl_->queueGesture(gesture, LiveGesturePhase::end, true);
+}
+bool LiveRuntime::track_fader_gesture_begin(
+    const LiveTrackFaderGesture& gesture) noexcept {
+    return impl_->queueTrackFaderGesture(gesture, LiveGesturePhase::begin);
+}
+bool LiveRuntime::track_fader_gesture_change(
+    const LiveTrackFaderGesture& gesture) noexcept {
+    return impl_->queueTrackFaderGesture(gesture, LiveGesturePhase::change);
+}
+bool LiveRuntime::track_fader_gesture_cancel(
+    const LiveTrackFaderGesture& gesture) noexcept {
+    return impl_->queueTrackFaderGesture(gesture, LiveGesturePhase::cancel);
+}
+bool LiveRuntime::track_fader_gesture_end(
+    const LiveTrackFaderGesture& gesture) noexcept {
+    return impl_->queueTrackFaderGesture(gesture, LiveGesturePhase::end);
 }
 bool LiveRuntime::submit_agent_parameter(const LiveParameterGesture& event) noexcept {
     return impl_->submitAgent(event);

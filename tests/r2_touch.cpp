@@ -1,16 +1,20 @@
 #include <divisi/demo.hpp>
+#include <divisi/live.hpp>
 #include <divisi/session.hpp>
 #include <divisi/timeline_clock.hpp>
 
 #include <doctest/doctest.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <filesystem>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 
 namespace {
 
@@ -408,4 +412,98 @@ TEST_CASE("R2 Touch captures through tempo changes and preserves exact frame han
     });
     CHECK(device.parameters.at("cutoff") == doctest::Approx(8'000.0));
     CHECK(session->state(user).activeBranch == "main");
+}
+
+TEST_CASE("R2 Touch hands the committed base value to Live without rebuilding or bouncing") {
+    ScratchRepository scratch("live-gesture-handoff");
+    divisi::LiveRuntime live;
+    auto sessionOptions = options();
+    sessionOptions.live = &live;
+    auto project = projectFixture();
+    project.automation.clear();
+    project.modulations.clear();
+    auto session = divisi::Session::createNew(
+        scratch.root, std::move(project), std::move(sessionOptions));
+    const auto user = divisi::ClientContext::trustedStudio();
+    const std::string initialRevision = session->state(user).headRevision;
+
+    std::array<float, 128> left{};
+    std::array<float, 128> right{};
+    const auto process = [&] {
+        return live.process(left.data(), right.data(), 128, 44'100);
+    };
+    const auto waitForRevision = [&](std::string_view revision) {
+        const auto deadline = std::chrono::steady_clock::now() +
+            std::chrono::seconds(5);
+        do {
+            if (!process()) return false;
+            const auto status = live.graph_status();
+            if (status.activeRevision == revision &&
+                status.activeRequest == status.request) return true;
+            std::this_thread::yield();
+        } while (std::chrono::steady_clock::now() < deadline);
+        return false;
+    };
+    REQUIRE(waitForRevision(initialRevision));
+    REQUIRE(live.play());
+    REQUIRE(process());
+
+    auto [gesture, begun] = session->beginGesture(user, "main", kTarget, 8'000.0);
+    REQUIRE(begun.ok);
+    REQUIRE(session->changeGesture(user, gesture.value, 9'000.0).ok);
+    REQUIRE(process());
+    const auto beforeEnd = live.parameter_snapshots();
+    const auto liveCutoff = std::find_if(beforeEnd.begin(), beforeEnd.end(),
+        [](const auto& parameter) {
+            return parameter.target.branch == "main" &&
+                   parameter.target.address == kTarget;
+        });
+    REQUIRE(liveCutoff != beforeEnd.end());
+    CHECK(liveCutoff->manualGestureActive);
+    CHECK(liveCutoff->effectiveValue == doctest::Approx(9'000.0));
+
+    const std::uint64_t adoptionsBeforeEnd = live.stats().graphAdoptions;
+    std::atomic<bool> audioRunning{true};
+    std::atomic<bool> audioReady{};
+    std::thread audioThread([&] {
+        std::array<float, 128> audioLeft{};
+        std::array<float, 128> audioRight{};
+        do {
+            if (!live.process(audioLeft.data(), audioRight.data(), 128, 44'100)) break;
+            audioReady.store(true, std::memory_order_release);
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        } while (audioRunning.load(std::memory_order_acquire));
+    });
+    const auto audioDeadline = std::chrono::steady_clock::now() +
+        std::chrono::seconds(1);
+    while (!audioReady.load(std::memory_order_acquire) &&
+           std::chrono::steady_clock::now() < audioDeadline)
+        std::this_thread::yield();
+    const bool audioStarted = audioReady.load(std::memory_order_acquire);
+    const auto committed = session->endGesture(user, gesture.value, "Live touch");
+    audioRunning.store(false, std::memory_order_release);
+    audioThread.join();
+    CHECK(audioStarted);
+    REQUIRE(committed.ok);
+    CHECK_FALSE(committed.transactionId.empty());
+    const auto duringHandoff = live.parameter_snapshots();
+    const auto handoffCutoff = std::find_if(duringHandoff.begin(), duringHandoff.end(),
+        [](const auto& parameter) {
+            return parameter.target.branch == "main" &&
+                   parameter.target.address == kTarget;
+        });
+    REQUIRE(handoffCutoff != duringHandoff.end());
+    CHECK(handoffCutoff->effectiveValue == doctest::Approx(9'000.0));
+    REQUIRE(waitForRevision(committed.revisionId));
+    CHECK(live.stats().graphAdoptions == adoptionsBeforeEnd);
+    const auto afterEnd = live.parameter_snapshots();
+    const auto committedCutoff = std::find_if(afterEnd.begin(), afterEnd.end(),
+        [](const auto& parameter) {
+            return parameter.target.branch == "main" &&
+                   parameter.target.address == kTarget;
+        });
+    REQUIRE(committedCutoff != afterEnd.end());
+    CHECK_FALSE(committedCutoff->manualGestureActive);
+    CHECK(committedCutoff->baseValue == doctest::Approx(9'000.0));
+    CHECK(committedCutoff->effectiveValue == doctest::Approx(9'000.0));
 }

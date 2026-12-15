@@ -349,6 +349,11 @@ struct LoopControlChannel {
 
 struct RuntimeTrack {
     Track model;
+    double baseFaderDb{};
+    double faderTargetDb{};
+    double smoothedFaderDb{};
+    double faderSmoothingCoefficient{};
+    std::uint64_t faderLastReleaseOrder{};
     EngineTrackExecutionStats stats;
     bool freezeLocked{};
     const Stereo* frozenPcm{};
@@ -465,6 +470,7 @@ struct LiveEvent {
     double value{};
     bool releaseOverride{};
     bool setBaseValue{};
+    bool trackFader{};
 };
 struct QueuedPerformanceEvent {
     PerformanceEvent event{};
@@ -1244,6 +1250,7 @@ bool Engine::Impl::applyLivePerformanceTransferFrom(const Impl& source) noexcept
         if (trackPlan.targetTrack == kInvalid) continue;
         const std::size_t sourceTrackIndex = trackPlan.sourceTrack;
         const RuntimeTrack& sourceTrack = source.tracks[sourceTrackIndex];
+        tracks[trackPlan.targetTrack].smoothedFaderDb = sourceTrack.smoothedFaderDb;
         const bool sustainDown = std::any_of(sourceTrack.performanceSustain.begin(),
             sourceTrack.performanceSustain.end(), [](bool down) { return down; });
         const bool hasActiveToken = trackHasActiveToken(sourceTrackIndex);
@@ -1549,6 +1556,11 @@ bool Engine::Impl::buildDevices(std::string& error) {
         trackIndex.emplace(modelTrack.id, tracks.size());
         RuntimeTrack track;
         track.model = modelTrack;
+        track.baseFaderDb = modelTrack.faderDb;
+        track.faderTargetDb = std::clamp(track.baseFaderDb, -120.0, 120.0);
+        track.smoothedFaderDb = track.faderTargetDb;
+        track.faderSmoothingCoefficient =
+            1.0 - std::exp(-1.0 / (0.005 * config.sampleRate));
         track.master = modelTrack.kind == TrackKind::master;
         track.mutedByOption = std::find(mutedIds.begin(), mutedIds.end(), modelTrack.id) != mutedIds.end();
         tracks.push_back(std::move(track));
@@ -3868,7 +3880,8 @@ Stereo Engine::Impl::readClip(const RuntimeClip& clip, std::uint64_t frame) noex
 }
 
 Stereo Engine::Impl::faderPan(const RuntimeTrack& track, Stereo input) const noexcept {
-    const float gain = static_cast<float>(std::pow(10.0, track.model.faderDb / 20.0));
+    const double safeFaderDb = std::clamp(track.smoothedFaderDb, -120.0, 120.0);
+    const float gain = static_cast<float>(std::pow(10.0, safeFaderDb / 20.0));
     const double pan = std::clamp(track.model.pan, -1.0, 1.0);
     const float leftPan = static_cast<float>(std::sqrt(1.0 - pan));
     const float rightPan = static_cast<float>(std::sqrt(1.0 + pan));
@@ -4046,8 +4059,10 @@ void Engine::Impl::drainControlQueue() noexcept {
     while (read < write && pendingControlCount < capacity) {
         LiveEvent event = controlQueue[static_cast<std::size_t>(read % controlQueue.size())];
         ++read;
-        if (event.generation != generation || event.parameter >= parameters.size()) continue;
-        if (pdc) {
+        if (event.generation != generation ||
+            (event.trackFader ? event.parameter >= tracks.size()
+                              : event.parameter >= parameters.size())) continue;
+        if (pdc && !event.trackFader) {
             const auto input = pdc->stages[parameters[event.parameter].device].input;
             const auto ahead = pdc->latency - input;
             event.frame = event.frame > ahead ? event.frame - ahead : 0;
@@ -4075,7 +4090,23 @@ void Engine::Impl::applyPendingControls() noexcept {
     while (consumed < pendingControlCount && pendingControls[consumed].frame <= monotonicFrame) {
         const LiveEvent event = pendingControls[consumed++];
         if (event.generation != liveGeneration.load(std::memory_order_relaxed) ||
-            event.parameter >= parameters.size()) continue;
+            (event.trackFader ? event.parameter >= tracks.size()
+                              : event.parameter >= parameters.size())) continue;
+        if (event.trackFader) {
+            RuntimeTrack& track = tracks[event.parameter];
+            if (event.order <= track.faderLastReleaseOrder) continue;
+            if (event.setBaseValue) {
+                track.baseFaderDb = event.value;
+                track.faderTargetDb = std::clamp(event.value, -120.0, 120.0);
+                track.faderLastReleaseOrder = event.order;
+            } else if (event.releaseOverride) {
+                track.faderTargetDb = std::clamp(track.baseFaderDb, -120.0, 120.0);
+                track.faderLastReleaseOrder = event.order;
+            } else {
+                track.faderTargetDb = std::clamp(event.value, -120.0, 120.0);
+            }
+            continue;
+        }
         RuntimeParameter& parameter = parameters[event.parameter];
         if (pdc) pdc->liveHistory = true;
         if (event.setBaseValue) {
@@ -4833,6 +4864,12 @@ void Engine::Impl::processSample(Stereo& output, std::uint32_t blockOffset, bool
         }
         preFader[trackIndex] = signal;
         taps[track.preTapIndex].samples[static_cast<std::size_t>(lastTapFrames)] = signal;
+        const double faderDelta = track.faderTargetDb - track.smoothedFaderDb;
+        if (std::abs(faderDelta) <= 1.0e-6) {
+            track.smoothedFaderDb = track.faderTargetDb;
+        } else {
+            track.smoothedFaderDb += faderDelta * track.faderSmoothingCoefficient;
+        }
         Stereo post = track.model.enabled ? faderPan(track, signal) : Stereo{};
         if (track.model.muted || track.mutedByOption) post = {};
         postFader[trackIndex] = post;
@@ -5659,6 +5696,51 @@ bool Engine::enqueue_base_parameter(ParameterHandle handle, std::uint64_t monoto
     if (write - read >= impl_->controlQueue.size()) return false;
     LiveEvent event{monotonicFrame, write, impl_->liveGeneration.load(std::memory_order_acquire),
                     handle.value, value, false, true};
+    impl_->controlQueue[static_cast<std::size_t>(write % impl_->controlQueue.size())] = event;
+    impl_->controlWrite.store(write + 1U, std::memory_order_release);
+    return true;
+}
+
+bool Engine::enqueue_track_fader_preview(TrackHandle track, std::uint64_t monotonicFrame,
+                                         double faderDb) noexcept {
+    if (!impl_ || !track || track.value >= impl_->tracks.size() || !std::isfinite(faderDb) ||
+        monotonicFrame < impl_->publishedMonotonic.load(std::memory_order_acquire)) return false;
+    const std::uint64_t write = impl_->controlWrite.load(std::memory_order_relaxed);
+    const std::uint64_t read = impl_->controlRead.load(std::memory_order_acquire);
+    if (write - read >= impl_->controlQueue.size()) return false;
+    LiveEvent event{monotonicFrame, write, impl_->liveGeneration.load(std::memory_order_acquire),
+                    track.value, faderDb};
+    event.trackFader = true;
+    impl_->controlQueue[static_cast<std::size_t>(write % impl_->controlQueue.size())] = event;
+    impl_->controlWrite.store(write + 1U, std::memory_order_release);
+    return true;
+}
+
+bool Engine::enqueue_track_fader_cancel(TrackHandle track,
+                                        std::uint64_t monotonicFrame) noexcept {
+    if (!impl_ || !track || track.value >= impl_->tracks.size() ||
+        monotonicFrame < impl_->publishedMonotonic.load(std::memory_order_acquire)) return false;
+    const std::uint64_t write = impl_->controlWrite.load(std::memory_order_relaxed);
+    const std::uint64_t read = impl_->controlRead.load(std::memory_order_acquire);
+    if (write - read >= impl_->controlQueue.size()) return false;
+    LiveEvent event{monotonicFrame, write, impl_->liveGeneration.load(std::memory_order_acquire),
+                    track.value, 0.0, true};
+    event.trackFader = true;
+    impl_->controlQueue[static_cast<std::size_t>(write % impl_->controlQueue.size())] = event;
+    impl_->controlWrite.store(write + 1U, std::memory_order_release);
+    return true;
+}
+
+bool Engine::enqueue_track_fader_commit(TrackHandle track, std::uint64_t monotonicFrame,
+                                        double faderDb) noexcept {
+    if (!impl_ || !track || track.value >= impl_->tracks.size() || !std::isfinite(faderDb) ||
+        monotonicFrame < impl_->publishedMonotonic.load(std::memory_order_acquire)) return false;
+    const std::uint64_t write = impl_->controlWrite.load(std::memory_order_relaxed);
+    const std::uint64_t read = impl_->controlRead.load(std::memory_order_acquire);
+    if (write - read >= impl_->controlQueue.size()) return false;
+    LiveEvent event{monotonicFrame, write, impl_->liveGeneration.load(std::memory_order_acquire),
+                    track.value, faderDb, false, true};
+    event.trackFader = true;
     impl_->controlQueue[static_cast<std::size_t>(write % impl_->controlQueue.size())] = event;
     impl_->controlWrite.store(write + 1U, std::memory_order_release);
     return true;

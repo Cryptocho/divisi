@@ -55,6 +55,19 @@ struct LiveParameterGesture {
     std::uint64_t frame{liveFrameNow};
 };
 
+/// Studio-only preview for a track's actual post-chain fader, independent of
+/// device parameters and pan. Identity is captured at begin; all later phases
+/// must use the same project/branch/revision and per-track generation.
+struct LiveTrackFaderGesture {
+    std::string projectId;
+    std::string branch;
+    std::string revision;
+    std::string trackId;
+    std::uint64_t generation{};
+    double value{};
+    std::uint64_t frame{liveFrameNow};
+};
+
 struct LiveTransportSnapshot {
     enum class State : std::uint8_t { stopped, playing, paused } state{State::stopped};
     std::uint64_t timelineFrame{};
@@ -298,6 +311,24 @@ public:
     virtual bool parameter_gesture_change(const LiveParameterGesture& gesture) noexcept = 0;
     virtual bool parameter_gesture_cancel(const LiveParameterGesture& gesture) noexcept = 0;
     virtual bool parameter_gesture_end(const LiveParameterGesture& gesture) noexcept = 0;
+    /// End a gesture whose final value was committed; Live may keep the preview
+    /// until the matching snapshot has been applied.
+    virtual bool parameter_gesture_end_committed(
+        const LiveParameterGesture& gesture) noexcept {
+        return parameter_gesture_end(gesture);
+    }
+    virtual bool track_fader_gesture_begin(const LiveTrackFaderGesture&) noexcept {
+        return false;
+    }
+    virtual bool track_fader_gesture_change(const LiveTrackFaderGesture&) noexcept {
+        return false;
+    }
+    virtual bool track_fader_gesture_cancel(const LiveTrackFaderGesture&) noexcept {
+        return false;
+    }
+    virtual bool track_fader_gesture_end(const LiveTrackFaderGesture&) noexcept {
+        return false;
+    }
     virtual bool submit_agent_parameter(const LiveParameterGesture& event) noexcept = 0;
     /// Install a strictly newer per-target epoch and reject all older queued Agent writes.
     virtual bool invalidate_agent_target(const LiveParameterTarget& target,
@@ -321,6 +352,12 @@ public:
     bool parameter_gesture_change(const LiveParameterGesture& gesture) noexcept override;
     bool parameter_gesture_cancel(const LiveParameterGesture& gesture) noexcept override;
     bool parameter_gesture_end(const LiveParameterGesture& gesture) noexcept override;
+    bool parameter_gesture_end_committed(
+        const LiveParameterGesture& gesture) noexcept override;
+    bool track_fader_gesture_begin(const LiveTrackFaderGesture& gesture) noexcept override;
+    bool track_fader_gesture_change(const LiveTrackFaderGesture& gesture) noexcept override;
+    bool track_fader_gesture_cancel(const LiveTrackFaderGesture& gesture) noexcept override;
+    bool track_fader_gesture_end(const LiveTrackFaderGesture& gesture) noexcept override;
     bool submit_agent_parameter(const LiveParameterGesture& event) noexcept override;
     bool invalidate_agent_target(const LiveParameterTarget& target,
                                  std::uint64_t generation) noexcept override;

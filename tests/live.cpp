@@ -944,6 +944,192 @@ TEST_CASE("manual gesture end releases temporary overrides but keeps committed b
     CHECK(cutoff->baseValue == doctest::Approx(9'000.0).epsilon(1e-5));
     CHECK(cutoff->effectiveValue == doctest::Approx(9'000.0).epsilon(1e-5));
 }
+
+TEST_CASE("committed parameter base survives a second gesture cancelled before audio handoff") {
+    Project project = makeLiveProject(1.0);
+    project.clips.clear();
+    project.patterns.clear();
+    project.modulations.clear();
+    Device* filter = findDevice(project, "live.filter");
+    REQUIRE(filter != nullptr);
+    filter->parameters["cutoff"] = 4'000.0;
+
+    LiveRuntime live;
+    REQUIRE(live.publish_committed_snapshot(snapshot(project, "gesture-handoff-r1")));
+    REQUIRE(waitForActive(live, live.graph_status().request, "gesture-handoff-r1"));
+    REQUIRE(live.play());
+    std::array<float, kBlock> left{};
+    std::array<float, kBlock> right{};
+    REQUIRE(processBlock(live, left, right));
+
+    const LiveParameterTarget target{"main", ParameterAddress{"live.filter", "cutoff"}};
+    constexpr std::uint64_t firstGeneration = 1;
+    REQUIRE(live.parameter_gesture_begin({target, firstGeneration, 12'000.0}));
+    REQUIRE(live.parameter_gesture_change({target, firstGeneration, 9'000.0}));
+    REQUIRE(processBlock(live, left, right));
+
+    Project committed = project;
+    findDevice(committed, "live.filter")->parameters["cutoff"] = 9'000.0;
+    const std::uint64_t adoptionsBeforeCommit = live.stats().graphAdoptions;
+    REQUIRE(live.publish_committed_snapshot(
+        snapshot(std::move(committed), "gesture-handoff-r2")));
+    const std::uint64_t request = live.graph_status().request;
+    REQUIRE(waitForCompile(live));
+    CHECK(live.graph_status().activeRequest != request);
+    REQUIRE(live.parameter_gesture_end_committed(
+        {target, firstGeneration, 9'000.0}));
+
+    constexpr std::uint64_t secondGeneration = 2;
+    REQUIRE(live.invalidate_agent_target(target, secondGeneration));
+    REQUIRE(live.parameter_gesture_begin({target, secondGeneration, 15'000.0}));
+    REQUIRE(live.parameter_gesture_cancel({target, secondGeneration, 9'000.0}));
+    REQUIRE(processBlock(live, left, right));
+    CHECK(waitForActive(live, request, "gesture-handoff-r2"));
+    CHECK(live.stats().graphAdoptions == adoptionsBeforeCommit);
+
+    const auto parameters = live.parameter_snapshots();
+    const auto cutoff = std::find_if(parameters.begin(), parameters.end(),
+        [&](const auto& item) { return item.target.address == target.address; });
+    REQUIRE(cutoff != parameters.end());
+    CHECK_FALSE(cutoff->manualGestureActive);
+    CHECK(cutoff->baseValue == doctest::Approx(9'000.0));
+    CHECK(cutoff->effectiveValue == doctest::Approx(9'000.0));
+}
+
+TEST_CASE("uncommitted no-op gesture releases during an unrelated PDC graph wait") {
+    Project project = makeLiveProject(1.0);
+    project.clips.clear();
+    project.patterns.clear();
+    project.modulations.clear();
+    Device* synth = findDevice(project, "live.synth");
+    REQUIRE(synth != nullptr);
+    synth->parameters["level"] = 0.2;
+    Track* voice = findTrack(project, "live.voice");
+    REQUIRE(voice != nullptr);
+    voice->deviceIds.push_back("no-op-pdc.limiter");
+    Device limiter;
+    limiter.id = "no-op-pdc.limiter";
+    limiter.kind = "limiter";
+    limiter.parameters = {{"ceiling_db", -6.0}, {"lookahead_frames", 37.0}};
+    project.devices.push_back(std::move(limiter));
+    Automation automation;
+    automation.id = "no-op-pdc.level-automation";
+    automation.target = {"live.synth", "level"};
+    automation.interpolation = "linear";
+    automation.points = {{MusicalTime{0, 1}, 0.8, {}},
+                         {MusicalTime{8, 1}, 0.8, {}}};
+    project.automation.push_back(std::move(automation));
+
+    LiveRuntime live;
+    REQUIRE(live.publish_committed_snapshot(snapshot(project, "no-op-pdc-r1")));
+    REQUIRE(waitForActive(live, live.graph_status().request, "no-op-pdc-r1"));
+    REQUIRE(live.set_active_input_track("live.voice"));
+    REQUIRE(live.play());
+    std::array<float, kBlock> left{};
+    std::array<float, kBlock> right{};
+    REQUIRE(processBlock(live, left, right));
+
+    const LiveParameterTarget target{"main", ParameterAddress{"live.synth", "level"}};
+    const std::uint64_t generation = live.target_generation(target);
+    REQUIRE(live.parameter_gesture_begin({target, generation, 0.2}));
+    REQUIRE(processBlock(live, left, right));
+    const auto preview = live.parameter_snapshots();
+    const auto previewLevel = std::find_if(preview.begin(), preview.end(),
+        [&](const auto& item) { return item.target.address == target.address; });
+    REQUIRE(previewLevel != preview.end());
+    CHECK(previewLevel->effectiveValue == doctest::Approx(0.2));
+
+    const auto noteFrame = static_cast<std::uint32_t>(live.transport().monotonicFrame);
+    REQUIRE(live.submit_midi_input(midiInput(0, noteFrame, 0, 1,
+        MidiInputKind::noteOn, 2, 60, 108)));
+    REQUIRE(live.submit_midi_input(midiInput(0, noteFrame, kBlock, 2,
+        MidiInputKind::watermark)));
+    REQUIRE(processBlock(live, left, right));
+    REQUIRE(live.stats().midiActiveNotes == 1);
+
+    REQUIRE(live.set_loop({0, 96'000}));
+    const std::uint64_t loopRequest = live.graph_status().request;
+    REQUIRE(waitForCompile(live));
+    CHECK(live.graph_status().activeRequest != loopRequest);
+    REQUIRE(live.parameter_gesture_end({target, generation, 0.2}));
+    REQUIRE(processBlock(live, left, right));
+    const auto released = live.parameter_snapshots();
+    const auto releasedLevel = std::find_if(released.begin(), released.end(),
+        [&](const auto& item) { return item.target.address == target.address; });
+    REQUIRE(releasedLevel != released.end());
+    CHECK_FALSE(releasedLevel->manualGestureActive);
+    CHECK(releasedLevel->effectiveValue == doctest::Approx(0.8).epsilon(1e-4));
+    CHECK(live.stats().midiActiveNotes == 1);
+    CHECK(live.graph_status().activeRequest != loopRequest);
+}
+
+TEST_CASE("active Tap capture continues on its graph while a PDC loop build is blocked") {
+    Project project = makeLiveProject(1.0);
+    project.clips.clear();
+    project.patterns.clear();
+    project.modulations.clear();
+    Track* voice = findTrack(project, "live.voice");
+    REQUIRE(voice != nullptr);
+    voice->deviceIds.push_back("tap-pdc.limiter");
+    Device limiter;
+    limiter.id = "tap-pdc.limiter";
+    limiter.kind = "limiter";
+    limiter.parameters = {{"ceiling_db", -6.0}, {"lookahead_frames", 37.0}};
+    project.devices.push_back(std::move(limiter));
+
+    LiveRuntime live;
+    REQUIRE(live.publish_committed_snapshot(snapshot(project, "tap-pdc-r1")));
+    REQUIRE(waitForActive(live, live.graph_status().request, "tap-pdc-r1"));
+    REQUIRE(live.set_active_input_track("live.voice"));
+    REQUIRE(live.play());
+    std::array<float, kBlock> left{};
+    std::array<float, kBlock> right{};
+    REQUIRE(processBlock(live, left, right));
+
+    LiveTapCaptureRequest tapRequest;
+    tapRequest.sourceId = "live.voice";
+    tapRequest.expectedProjectId = "live.test.project";
+    tapRequest.expectedBranch = "main";
+    tapRequest.expectedRevision = "tap-pdc-r1";
+    tapRequest.durationMs = 1'000;
+    std::uint64_t captureId = 0;
+    REQUIRE(live.begin_live_tap_capture(tapRequest, captureId));
+    const std::uint64_t probeRequest = live.graph_status().request;
+    REQUIRE(waitForActiveRealtime(live, probeRequest, "tap-pdc-r1"));
+
+    LiveTapCapturePage beforeLoop;
+    REQUIRE(live.read_live_tap_capture(captureId, 0, 4'096, beforeLoop));
+    REQUIRE(beforeLoop.status.capturedFrames > 0);
+    CHECK(beforeLoop.status.state == LiveTapCaptureState::capturing);
+
+    const auto noteFrame = static_cast<std::uint32_t>(live.transport().monotonicFrame);
+    REQUIRE(live.submit_midi_input(midiInput(0, noteFrame, 0, 1,
+        MidiInputKind::noteOn, 2, 60, 108)));
+    REQUIRE(live.submit_midi_input(midiInput(0, noteFrame, kBlock, 2,
+        MidiInputKind::watermark)));
+    REQUIRE(processBlock(live, left, right));
+    REQUIRE(live.stats().midiActiveNotes == 1);
+
+    REQUIRE(live.set_loop({0, 96'000}));
+    const std::uint64_t loopRequest = live.graph_status().request;
+    REQUIRE(waitForCompile(live));
+    CHECK(live.graph_status().activeRequest != loopRequest);
+    for (int block = 0; block < 4; ++block)
+        REQUIRE(processBlock(live, left, right));
+    LiveTapCapturePage afterLoop;
+    REQUIRE(live.read_live_tap_capture(captureId, 0, 4'096, afterLoop));
+    CHECK(afterLoop.status.state == LiveTapCaptureState::capturing);
+    CHECK(afterLoop.status.endReason == LiveTapCaptureEndReason::none);
+    CHECK(afterLoop.status.capturedFrames > beforeLoop.status.capturedFrames);
+    CHECK(live.graph_status().activeRequest != loopRequest);
+
+    REQUIRE(live.cancel_live_tap_capture(captureId));
+    REQUIRE(processBlock(live, left, right));
+    REQUIRE(live.release_live_tap_capture(captureId));
+    REQUIRE(live.disconnect_midi_source(0));
+    REQUIRE(processBlock(live, left, right));
+}
+
 TEST_CASE("prepared seek play, pause resume, and stop restart preserve transport anchors") {
     LiveRuntime live;
     REQUIRE(live.publish_committed_snapshot(snapshot(makeLiveProject(1.0), "transport-r1")));
@@ -1649,7 +1835,6 @@ TEST_CASE("predeclared probe capture follows logical revisions on the same physi
     longRequest.durationMs = 1'000;
     std::uint64_t staleCaptureId = 0;
     REQUIRE(live.begin_live_tap_capture(longRequest, staleCaptureId));
-    REQUIRE(processBlock(live, left, right));
     Project topologyChange = makeLiveProject(1.0);
     Device extraSynth = *findDevice(topologyChange, "live.synth");
     extraSynth.id = "tap-unrelated-synth";
@@ -1664,6 +1849,13 @@ TEST_CASE("predeclared probe capture follows logical revisions on the same physi
     topologyChange.devices.push_back(std::move(extraSynth));
     REQUIRE(live.publish_committed_snapshot(
         snapshot(std::move(topologyChange), "tap-logical-r4")));
+    LiveTapCapturePage cancelledBeforeAudio;
+    REQUIRE(live.read_live_tap_capture(staleCaptureId, 0, 4'096, cancelledBeforeAudio));
+    CHECK(cancelledBeforeAudio.status.state == LiveTapCaptureState::cancelled);
+    CHECK(cancelledBeforeAudio.status.endReason == LiveTapCaptureEndReason::revisionChanged);
+    CHECK(cancelledBeforeAudio.status.capturedFrames == 0);
+    CHECK(cancelledBeforeAudio.samples.empty());
+    REQUIRE(processBlock(live, left, right));
     const std::uint64_t changedRequest = live.graph_status().request;
     CHECK(waitForCompile(live));
     CHECK(waitForActive(live, changedRequest, "tap-logical-r4"));
@@ -2973,23 +3165,34 @@ TEST_CASE("Live consumes main and monitor Engine faults and retains IDs across p
         } while (std::chrono::steady_clock::now() < deadline);
         return diagnostics;
     };
+    struct ConcurrentReadResult {
+        bool inputReady{true};
+        bool processed{true};
+        bool ordered{true};
+        bool readDuringProcessing{};
+        std::uint64_t readCount{};
+    };
     const auto exerciseConcurrentReads = [](LiveRuntime& live, bool sendMidi) {
+        ConcurrentReadResult result;
         if (sendMidi) {
             if (!live.set_active_input_track("fault.drums") ||
                 !live.submit_midi_input(midiInput(
                     0, 0, 0, 1, MidiInputKind::noteOn, 0, 60, 127)) ||
                 !live.submit_midi_input(midiInput(
                     0, 0, kBlock, 2, MidiInputKind::watermark)))
-                return false;
+                result.inputReady = false;
         } else if (!live.play()) {
-            return false;
+            result.inputReady = false;
         }
         std::atomic<bool> finished{};
+        std::atomic<bool> processing{};
+        std::atomic<bool> readerReady{};
+        std::atomic<bool> readDuringProcessing{};
         std::atomic<bool> ordered{true};
         std::atomic<std::uint64_t> reads{};
         std::thread reader([&] {
             std::uint64_t previousTotal = 0;
-            while (!finished.load(std::memory_order_acquire)) {
+            const auto observe = [&] {
                 const LiveFaultDiagnostics diagnostics = live.fault_diagnostics();
                 if (diagnostics.total < previousTotal ||
                     (diagnostics.total != 0 && diagnostics.recent.empty() &&
@@ -2999,19 +3202,40 @@ TEST_CASE("Live consumes main and monitor Engine faults and retains IDs across p
                     ordered.store(false, std::memory_order_relaxed);
                 previousTotal = diagnostics.total;
                 reads.fetch_add(1, std::memory_order_relaxed);
+                if (processing.load(std::memory_order_acquire))
+                    readDuringProcessing.store(true, std::memory_order_release);
+            };
+            observe();
+            readerReady.store(true, std::memory_order_release);
+            while (!finished.load(std::memory_order_acquire)) {
+                observe();
             }
         });
+        while (!readerReady.load(std::memory_order_acquire))
+            std::this_thread::yield();
         std::array<float, kBlock> left{};
         std::array<float, kBlock> right{};
-        bool processed = true;
-        for (int block = 0; block < 16; ++block) {
-            if (!processBlock(live, left, right)) processed = false;
+        if (!processBlock(live, left, right)) result.processed = false;
+        processing.store(true, std::memory_order_release);
+        const auto readDeadline = std::chrono::steady_clock::now() +
+            std::chrono::seconds(2);
+        while (!readDuringProcessing.load(std::memory_order_acquire) &&
+               std::chrono::steady_clock::now() < readDeadline) {
+            if (!processBlock(live, left, right)) result.processed = false;
             std::this_thread::yield();
         }
+        result.readDuringProcessing =
+            readDuringProcessing.load(std::memory_order_acquire);
+        for (int block = 0; block < 16; ++block) {
+            if (!processBlock(live, left, right)) result.processed = false;
+            std::this_thread::yield();
+        }
+        processing.store(false, std::memory_order_release);
         finished.store(true, std::memory_order_release);
         reader.join();
-        return processed && ordered.load(std::memory_order_relaxed) &&
-               reads.load(std::memory_order_relaxed) != 0;
+        result.ordered = ordered.load(std::memory_order_relaxed);
+        result.readCount = reads.load(std::memory_order_relaxed);
+        return result;
     };
 
     LiveRuntime live;
@@ -3019,7 +3243,12 @@ TEST_CASE("Live consumes main and monitor Engine faults and retains IDs across p
     const std::uint64_t firstRequest = live.graph_status().request;
     REQUIRE(waitForActive(live, firstRequest, "fault-main-r1"));
     const std::uint64_t firstAdoptions = live.stats().graphAdoptions;
-    REQUIRE(exerciseConcurrentReads(live, false));
+    const ConcurrentReadResult mainReadResult = exerciseConcurrentReads(live, false);
+    CHECK(mainReadResult.inputReady);
+    CHECK(mainReadResult.processed);
+    CHECK(mainReadResult.ordered);
+    CHECK(mainReadResult.readCount >= 2);
+    CHECK(mainReadResult.readDuringProcessing);
     const LiveFaultDiagnostics mainFaults = waitForFault(live);
     REQUIRE_FALSE(mainFaults.recent.empty());
     CHECK(std::any_of(mainFaults.recent.begin(), mainFaults.recent.end(),
@@ -3058,7 +3287,12 @@ TEST_CASE("Live consumes main and monitor Engine faults and retains IDs across p
     REQUIRE(monitor.publish_committed_snapshot(
         makeFaultSnapshot(project, "fault-monitor-r1")));
     REQUIRE(waitForActive(monitor, monitor.graph_status().request, "fault-monitor-r1"));
-    REQUIRE(exerciseConcurrentReads(monitor, true));
+    const ConcurrentReadResult monitorReadResult = exerciseConcurrentReads(monitor, true);
+    CHECK(monitorReadResult.inputReady);
+    CHECK(monitorReadResult.processed);
+    CHECK(monitorReadResult.ordered);
+    CHECK(monitorReadResult.readCount >= 2);
+    CHECK(monitorReadResult.readDuringProcessing);
     const LiveFaultDiagnostics monitorFaults = waitForFault(monitor);
     REQUIRE_FALSE(monitorFaults.recent.empty());
     CHECK(std::any_of(monitorFaults.recent.begin(), monitorFaults.recent.end(),

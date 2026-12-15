@@ -890,6 +890,8 @@ std::optional<std::string> Session::Impl::timelineLeaseConflict(
     std::set<std::string, std::less<>> requiredClips;
     std::set<std::string, std::less<>> requiredPatterns;
     std::set<std::pair<std::string, std::string>> requiredNotes;
+    std::set<std::string, std::less<>> requiredTracks;
+    std::set<std::string, std::less<>> requiredAutomation;
     for (const auto& [token, lease] : timelineLeases) {
         (void)token;
         if (lease.branch != branch) continue;
@@ -898,6 +900,10 @@ std::optional<std::string> Session::Impl::timelineLeaseConflict(
             if (pin.note) {
                 requiredPatterns.insert(pin.patternId);
                 requiredNotes.emplace(pin.patternId, pin.id);
+            } else if (pin.collection == "tracks") {
+                requiredTracks.insert(pin.id);
+            } else if (pin.collection == "automation") {
+                requiredAutomation.insert(pin.id);
             } else {
                 requiredClips.insert(pin.id);
             }
@@ -910,6 +916,8 @@ std::optional<std::string> Session::Impl::timelineLeaseConflict(
     struct SnapshotIndex {
         std::map<std::string, const nlohmann::json*, std::less<>> clips;
         std::map<std::pair<std::string, std::string>, const nlohmann::json*> notes;
+        std::map<std::string, const nlohmann::json*, std::less<>> tracks;
+        std::map<std::string, const nlohmann::json*, std::less<>> automation;
     };
     const auto indexObjects = [&](const nlohmann::json& encoded) {
         SnapshotIndex index;
@@ -919,6 +927,22 @@ std::optional<std::string> Session::Impl::timelineLeaseConflict(
                 if (!item.is_object()) continue;
                 auto id = item.value("id", std::string{});
                 if (requiredClips.contains(id)) index.clips.emplace(std::move(id), &item);
+            }
+        }
+        const auto tracks = encoded.find("tracks");
+        if (tracks != encoded.end() && tracks->is_array()) {
+            for (const auto& item : *tracks) {
+                if (!item.is_object()) continue;
+                auto id = item.value("id", std::string{});
+                if (requiredTracks.contains(id)) index.tracks.emplace(std::move(id), &item);
+            }
+        }
+        const auto automation = encoded.find("automation");
+        if (automation != encoded.end() && automation->is_array()) {
+            for (const auto& item : *automation) {
+                if (!item.is_object()) continue;
+                auto id = item.value("id", std::string{});
+                if (requiredAutomation.contains(id)) index.automation.emplace(std::move(id), &item);
             }
         }
         const auto patterns = encoded.find("patterns");
@@ -942,6 +966,14 @@ std::optional<std::string> Session::Impl::timelineLeaseConflict(
     const auto candidateIndex = indexObjects(candidateJson);
     const auto valueFor = [](const SnapshotIndex& index, const TimelineLeasePin& pin)
         -> const nlohmann::json* {
+        if (pin.collection == "tracks") {
+            const auto found = index.tracks.find(pin.id);
+            return found == index.tracks.end() ? nullptr : found->second;
+        }
+        if (pin.collection == "automation") {
+            const auto found = index.automation.find(pin.id);
+            return found == index.automation.end() ? nullptr : found->second;
+        }
         if (!pin.note) {
             const auto found = index.clips.find(pin.id);
             return found == index.clips.end() ? nullptr : found->second;
@@ -953,8 +985,10 @@ std::optional<std::string> Session::Impl::timelineLeaseConflict(
         const auto* prior = valueFor(beforeIndex, *pin);
         const auto* next = valueFor(candidateIndex, *pin);
         if (!prior || *prior != pin->snapshot || !next || *next != *prior) {
-            return pin->note ? "pattern:" + pin->patternId + "/note:" + pin->id
-                             : "clip:" + pin->id;
+            if (pin->note) return "pattern:" + pin->patternId + "/note:" + pin->id;
+            if (pin->collection == "tracks") return "track:" + pin->id;
+            if (pin->collection == "automation") return "automation:" + pin->id;
+            return "clip:" + pin->id;
         }
     }
     return std::nullopt;
@@ -1228,7 +1262,9 @@ bool Session::canRedo(const ClientContext& client, std::string_view branch) cons
 std::pair<std::string, SessionResult> Session::beginTimelineObjectLease(
     const ClientContext& client, std::string_view branchName, std::string_view expectedHead,
     const std::vector<std::string>& clipIds, std::string_view noteClipId,
-    std::string_view notePatternId, const std::vector<std::string>& noteIds) {
+    std::string_view notePatternId, const std::vector<std::string>& noteIds,
+    const std::vector<std::string>& trackIds,
+    const std::vector<std::string>& automationIds) {
     impl_->requireOwnerThread();
     if (!client.trustedUser || client.clientId != "studio" ||
         impl_->revokedClients.contains(client.clientId)) {
@@ -1244,7 +1280,7 @@ std::pair<std::string, SessionResult> Session::beginTimelineObjectLease(
         const bool hasNoteTarget = !noteClipId.empty() || !notePatternId.empty() || !noteIds.empty();
         if (hasNoteTarget && (noteClipId.empty() || notePatternId.empty() || noteIds.empty()))
             return {{}, failure("INVALID_REQUEST", "note lease requires a clip, pattern, and note IDs")};
-        if (clipIds.empty() && !hasNoteTarget)
+        if (clipIds.empty() && !hasNoteTarget && trackIds.empty() && automationIds.empty())
             return {{}, failure("INVALID_REQUEST", "timeline object lease has no targets")};
 
         const auto project = impl_->loadAuthorized(client, branch);
@@ -1275,6 +1311,48 @@ std::pair<std::string, SessionResult> Session::beginTimelineObjectLease(
         for (const auto& id : clipIds) {
             if (!appendClip(id))
                 return {{}, failure("INVALID_EDIT", "selected timeline clip does not exist: " + id)};
+        }
+        const auto appendObjects = [&](const std::vector<std::string>& ids,
+                                       std::string_view collection,
+                                       std::string_view objectName) -> std::optional<std::string> {
+            if (ids.empty()) return std::nullopt;
+            std::set<std::string, std::less<>> seen;
+            for (const auto& id : ids) {
+                if (id.empty() || !seen.insert(id).second)
+                    return "timeline " + std::string(objectName) +
+                        " lease contains an empty or duplicate ID";
+            }
+            const auto values = encoded.find(std::string(collection));
+            if (values == encoded.end() || !values->is_array())
+                return "timeline " + std::string(objectName) + " collection does not exist";
+            std::map<std::string, const nlohmann::json*, std::less<>> snapshots;
+            for (const auto& item : *values) {
+                if (!item.is_object()) continue;
+                auto id = item.value("id", std::string{});
+                if (seen.contains(id)) snapshots.emplace(std::move(id), &item);
+            }
+            for (const auto& id : ids) {
+                const auto found = snapshots.find(id);
+                if (found == snapshots.end())
+                    return "selected timeline " + std::string(objectName) +
+                        " does not exist: " + id;
+                pins.push_back({false, id, {}, *found->second, std::string(collection)});
+            }
+            return std::nullopt;
+        };
+        if (const auto error = appendObjects(trackIds, "tracks", "track"))
+            return {{}, failure("INVALID_EDIT", *error)};
+        if (const auto error = appendObjects(automationIds, "automation", "automation lane"))
+            return {{}, failure("INVALID_EDIT", *error)};
+        for (const auto& id : automationIds) {
+            const auto activeCapture = std::find_if(impl_->gestures.begin(), impl_->gestures.end(),
+                [&](const auto& entry) {
+                    const auto& active = entry.second;
+                    return active.branch == branch && active.automationLaneId == id;
+                });
+            if (activeCapture != impl_->gestures.end())
+                return {{}, failure("HUMAN_OVERRIDE",
+                    "automation lane is already controlled by a parameter write gesture")};
         }
         if (hasNoteTarget) {
             if (!appendClip(noteClipId))
@@ -1314,17 +1392,23 @@ std::pair<std::string, SessionResult> Session::beginTimelineObjectLease(
         }
         std::set<std::string, std::less<>> activeClips;
         std::set<std::pair<std::string, std::string>> activeNotes;
+        std::set<std::string, std::less<>> activeTracks;
+        std::set<std::string, std::less<>> activeAutomation;
         for (const auto& [token, active] : impl_->timelineLeases) {
             (void)token;
             if (active.branch != branch) continue;
             for (const auto& pin : active.pins) {
                 if (pin.note) activeNotes.emplace(pin.patternId, pin.id);
+                else if (pin.collection == "tracks") activeTracks.insert(pin.id);
+                else if (pin.collection == "automation") activeAutomation.insert(pin.id);
                 else activeClips.insert(pin.id);
             }
         }
         for (const auto& requested : pins) {
             const bool alreadyLeased = requested.note
                 ? activeNotes.contains({requested.patternId, requested.id})
+                : requested.collection == "tracks" ? activeTracks.contains(requested.id)
+                : requested.collection == "automation" ? activeAutomation.contains(requested.id)
                 : activeClips.contains(requested.id);
             if (alreadyLeased)
                 return {{}, failure("HUMAN_OVERRIDE", "timeline object is already controlled by another gesture")};
@@ -1571,6 +1655,18 @@ std::pair<GestureToken, SessionResult> Session::beginGesture(
                 [&](const Automation& value) { return value.id == automationLaneId; });
             if (lane == project.automation.end() || lane->target != target) {
                 return {{}, failure("AUTOMATION_CAPTURE_INVALID", "武装的自动化曲线不再对应此参数")};
+            }
+            for (const auto& [token, lease] : impl_->timelineLeases) {
+                (void)token;
+                if (lease.branch != branch) continue;
+                if (std::any_of(lease.pins.begin(), lease.pins.end(),
+                        [&](const Impl::TimelineLeasePin& pin) {
+                            return !pin.note && pin.collection == "automation" &&
+                                   pin.id == automationLaneId;
+                        })) {
+                    return {{}, failure("HUMAN_OVERRIDE",
+                        "automation lane is already controlled by a point-edit gesture")};
+                }
             }
             if (lane->interpolation != "linear" && lane->interpolation != "step") {
                 return {{}, failure("AUTOMATION_CAPTURE_UNSUPPORTED", "只支持线性或阶梯曲线写入")};
@@ -1825,7 +1921,6 @@ SessionResult Session::endGesture(const ClientContext& client, std::string_view 
         impl_->notifyPending();
         return ended;
     };
-
     if (writingAutomation) {
         if (gesture.automationCaptureInvalid || !automationAtQuarterNotes ||
             !gestureTime(*automationAtQuarterNotes) || !gesture.automationClock) {
@@ -1992,7 +2087,8 @@ SessionResult Session::endGesture(const ClientContext& client, std::string_view 
             (void)cancelGesture(client, gesture.token);
             return result;
         }
-        const bool liveEnded = !impl_->options.live || impl_->options.live->parameter_gesture_end(
+        const bool liveEnded = !impl_->options.live ||
+            impl_->options.live->parameter_gesture_end_committed(
             LiveParameterGesture{{gesture.branch, gesture.target}, gesture.generation,
                                  gesture.value, liveFrameNow});
         impl_->gestures.erase(found);
@@ -2026,7 +2122,8 @@ SessionResult Session::endGesture(const ClientContext& client, std::string_view 
                                          {}, true, false, gesture.token);
     if (!result.ok) return result;
 
-    const bool liveEnded = !impl_->options.live || impl_->options.live->parameter_gesture_end(
+    const bool liveEnded = !impl_->options.live ||
+        impl_->options.live->parameter_gesture_end_committed(
         LiveParameterGesture{{gesture.branch, gesture.target}, gesture.generation,
                              gesture.value, liveFrameNow});
     impl_->gestures.erase(found);

@@ -27,6 +27,8 @@ class ReconnectGateway:
         self.missing_history = missing_history
         self.lost_events = lost_events
         self.continuous_events = continuous_events
+        self.project_epoch = 7
+        self.monitor_epoch = "monitor-a"
         self.temp = tempfile.TemporaryDirectory(prefix="divisi-p4-resync-")
         self.path = str(Path(self.temp.name) / "gateway.sock")
         self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -56,6 +58,8 @@ class ReconnectGateway:
                 "protocol": {"name": "divisi.local-jsonrpc", "framing": "newline-delimited-utf8", "version": 1},
                 "client_id": "grant-client" if granted else f"anonymous-{number}",
                 "session_id": f"session-{number}",
+                "project_epoch": self.project_epoch,
+                "monitor_epoch": self.monitor_epoch,
                 "capabilities": params["capabilities"],
                 "scope": {"shared_monitor": self.shared_monitor and granted},
                 "methods": ["branches", "inspect", "diff"] +
@@ -94,12 +98,27 @@ class ReconnectGateway:
                     }}
             elif method == "gateway.monitor.poll":
                 after = params.get("after_sequence", 0)
-                numbers = range(after + 1, after + 101) if self.continuous_events else (2, 3)
+                high_water = None if self.continuous_events else 43
+                if high_water is not None and after > high_water:
+                    response = {"jsonrpc": "2.0", "id": request["id"], "result": {
+                        "events": [], "next_sequence": high_water,
+                        "lost_events": False, "cursor_ahead": True,
+                        "project_epoch": self.project_epoch, "monitor_epoch": self.monitor_epoch,
+                    }}
+                    wire = (json.dumps(response, separators=(",", ":")) + "\n").encode()
+                    try:
+                        conn.sendall(wire)
+                    except OSError:
+                        pass
+                    return
+                numbers = (range(after + 1, after + 101) if self.continuous_events
+                           else ((42, 43) if after >= 41 else (2, 3)))
                 page = [{"sequence": n, "event": {"branch": "take-a", "revision": f"r{n}"}}
                         for n in numbers if n > after]
                 response = {"result": {
                     "events": page, "next_sequence": page[-1]["sequence"] if page else after,
-                    "lost_events": self.lost_events,
+                    "lost_events": self.lost_events, "cursor_ahead": False,
+                    "project_epoch": self.project_epoch, "monitor_epoch": self.monitor_epoch,
                 }}
             else:
                 response = {"result": {"ok": True}}
@@ -165,7 +184,7 @@ class ReconnectGateway:
 
 
 class P4ReconnectTests(unittest.TestCase):
-    def test_grant_reconnect_reads_typed_diff_and_resumes_same_session_cursor(self) -> None:
+    def test_grant_reconnect_reads_diff_and_resumes_cursor_across_new_session(self) -> None:
         with ReconnectGateway() as gateway:
             client = DivisiClient(gateway.path, client_identity="producer-a", grant="host-grant")
             try:
@@ -188,11 +207,11 @@ class P4ReconnectTests(unittest.TestCase):
                 self.assertFalse(result["diff"]["has_more"])
                 self.assertTrue(result["history_available"])
                 self.assertTrue(result["event_stream_available"])
-                self.assertFalse(result["event_continuous"])
+                self.assertTrue(result["event_continuous"])
                 self.assertTrue(result["event_batch_complete"])
                 self.assertFalse(result["lost_events"])
-                self.assertEqual(result["event_cursor"], 3)
-                self.assertEqual([item["sequence"] for item in result["events"]], [2, 3])
+                self.assertEqual(result["event_cursor"], 43)
+                self.assertEqual([item["sequence"] for item in result["events"]], [42, 43])
                 self.assertEqual(result["identity"]["client_id"], previous_client)
                 self.assertEqual(result["identity"]["previous_session_id"], previous_session)
                 self.assertFalse(result["identity"]["client_changed"])
@@ -201,16 +220,76 @@ class P4ReconnectTests(unittest.TestCase):
                 self.assertTrue(all(item["client_identity"] == "producer-a" and
                                     item["grant"] == "host-grant" for item in gateway.handshakes))
                 polls = [item for item in gateway.requests if item["method"] == "gateway.monitor.poll"]
-                self.assertEqual(polls[0]["params"]["after_sequence"], 0)
+                self.assertEqual(polls[0]["params"]["after_sequence"], 41)
                 followup = client.resync("take-a", "r2", after_sequence=result["event_cursor"])
                 self.assertFalse(followup["identity"]["session_changed"])
                 self.assertTrue(followup["event_continuous"])
                 self.assertTrue(followup["event_batch_complete"])
                 self.assertFalse(any(item["method"] in {"edit", "commit", "branch", "merge"}
                                      for item in gateway.requests))
-                self.assertIn("resync", {tool["name"] for tool in MCPBridge(client)._tools()})
+                bridge = MCPBridge(client)
+                tools = bridge._tools()
+                self.assertIn("resync", {tool["name"] for tool in tools})
+                resync_tool = next(tool for tool in tools if tool["name"] == "resync")
+                properties = resync_tool["inputSchema"]["properties"]
+                self.assertIn("previous_project_epoch", properties)
+                self.assertIn("previous_monitor_epoch", properties)
+                routed: dict[str, Any] = {}
+                original_resync = client.resync
+
+                def capture_resync(branch: str, known_revision: str, **kwargs: Any) -> dict[str, Any]:
+                    routed.update(kwargs)
+                    return {}
+
+                client.resync = capture_resync  # type: ignore[method-assign]
+                bridge._invoke_sync("resync", {
+                    "branch": "take-a", "known_revision": "r2",
+                    "after_sequence": 43, "previous_project_epoch": 7,
+                    "previous_monitor_epoch": "monitor-a",
+                })
+                client.resync = original_resync  # type: ignore[method-assign]
+                self.assertEqual(routed["previous_project_epoch"], 7)
+                self.assertEqual(routed["previous_monitor_epoch"], "monitor-a")
             finally:
                 client.close()
+
+    def test_resync_serializes_connection_state_against_concurrent_close(self) -> None:
+        with ReconnectGateway() as gateway:
+            client = DivisiClient(gateway.path, client_identity="producer-a", grant="host-grant")
+            entered = threading.Event()
+            continue_resync = threading.Event()
+            closed = threading.Event()
+            errors: list[BaseException] = []
+            original_heads = client._resync_branch_heads
+
+            def blocked_heads() -> dict[str, str]:
+                entered.set()
+                if not continue_resync.wait(2):
+                    raise RuntimeError("test did not release the blocked resync")
+                return original_heads()
+
+            client._resync_branch_heads = blocked_heads  # type: ignore[method-assign]
+
+            def run_resync() -> None:
+                try:
+                    client.resync("take-a", "r1")
+                except BaseException as error:
+                    errors.append(error)
+
+            client.connect()
+            resync_thread = threading.Thread(target=run_resync)
+            resync_thread.start()
+            self.assertTrue(entered.wait(1))
+            close_thread = threading.Thread(target=lambda: (client.close(), closed.set()))
+            close_thread.start()
+            self.assertFalse(closed.wait(0.05))
+            continue_resync.set()
+            resync_thread.join(timeout=2)
+            close_thread.join(timeout=2)
+            self.assertFalse(resync_thread.is_alive())
+            self.assertFalse(close_thread.is_alive())
+            self.assertEqual(errors, [])
+            self.assertTrue(closed.is_set())
 
     def test_anonymous_reconnect_is_not_identity_or_event_resume(self) -> None:
         with ReconnectGateway() as gateway:
@@ -250,12 +329,58 @@ class P4ReconnectTests(unittest.TestCase):
                 result = client.resync(
                     "take-a", "r1", after_sequence=99999,
                     previous_client_id="grant-client", previous_session_id="old-session",
+                    previous_project_epoch=7, previous_monitor_epoch="monitor-a",
                 )
                 self.assertFalse(result["identity"]["client_changed"])
                 self.assertTrue(result["identity"]["session_changed"])
                 self.assertEqual(result["event_cursor"], 3)
                 self.assertFalse(result["event_continuous"])
+                self.assertTrue(result["cursor_ahead"])
                 self.assertTrue(result["event_batch_complete"])
+                polls = [item for item in gateway.requests if item["method"] == "gateway.monitor.poll"]
+                self.assertEqual(polls[0]["params"]["after_sequence"], 99999)
+                self.assertEqual(polls[1]["params"]["after_sequence"], 0)
+            finally:
+                client.close()
+
+    def test_explicit_old_session_does_not_inherit_cached_new_stream_epoch(self) -> None:
+        with ReconnectGateway() as gateway:
+            gateway.monitor_epoch = "monitor-new"
+            client = DivisiClient(gateway.path, client_identity="producer-a", grant="host-grant")
+            try:
+                # Cache the current stream identity, then supply a stale cursor
+                # belonging to an older session without its monitor epoch.
+                client.resync("take-a", "r1")
+                result = client.resync(
+                    "take-a", "r1", after_sequence=41,
+                    previous_session_id="old-session",
+                )
+
+                self.assertEqual(result["identity"]["previous_session_id"], "old-session")
+                self.assertEqual(result["event_cursor"], 3)
+                self.assertEqual([event["sequence"] for event in result["events"]], [2, 3])
+                self.assertFalse(result["event_continuous"])
+                polls = [item for item in gateway.requests if item["method"] == "gateway.monitor.poll"]
+                self.assertEqual(polls[2]["params"]["after_sequence"], 0)
+            finally:
+                client.close()
+
+    def test_project_and_monitor_epoch_change_resets_persisted_cursor(self) -> None:
+        with ReconnectGateway() as gateway:
+            client = DivisiClient(gateway.path, client_identity="producer-a", grant="host-grant")
+            try:
+                client.connect()
+                client.close()
+                gateway.project_epoch = 8
+                gateway.monitor_epoch = "monitor-b"
+                client.connect()
+                result = client.resync(
+                    "take-a", "r1", after_sequence=41,
+                    previous_project_epoch=7, previous_monitor_epoch="monitor-a",
+                )
+                self.assertEqual(result["project_epoch"], 8)
+                self.assertEqual(result["monitor_epoch"], "monitor-b")
+                self.assertFalse(result["event_continuous"])
                 polls = [item for item in gateway.requests if item["method"] == "gateway.monitor.poll"]
                 self.assertEqual(polls[0]["params"]["after_sequence"], 0)
             finally:
@@ -265,7 +390,10 @@ class P4ReconnectTests(unittest.TestCase):
         with ReconnectGateway(lost_events=True) as gateway:
             client = DivisiClient(gateway.path, client_identity="producer-a", grant="host-grant")
             try:
-                result = client.resync("take-a", "r1", after_sequence=1)
+                result = client.resync(
+                    "take-a", "r1", after_sequence=1,
+                    previous_project_epoch=7, previous_monitor_epoch="monitor-a",
+                )
                 self.assertTrue(result["lost_events"])
                 self.assertFalse(result["event_continuous"])
             finally:
@@ -298,11 +426,14 @@ class P4ReconnectTests(unittest.TestCase):
         args = build_parser().parse_args([
             "resync", "--branch", "take-a", "--known-revision", "r1",
             "--after-sequence", "7", "--previous-client-id", "client-a",
+            "--previous-project-epoch", "7", "--previous-monitor-epoch", "monitor-a",
             "--pending-transactions", '[{"branch":"take-a","base_revision":"r1","transaction_id":"tx"}]',
         ])
         self.assertEqual(args.command, "resync")
         self.assertEqual(args.after_sequence, 7)
         self.assertEqual(args.previous_client_id, "client-a")
+        self.assertEqual(args.previous_project_epoch, 7)
+        self.assertEqual(args.previous_monitor_epoch, "monitor-a")
 
 
 if __name__ == "__main__":

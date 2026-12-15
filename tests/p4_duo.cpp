@@ -18,11 +18,12 @@
 #include <filesystem>
 #include <fcntl.h>
 #include <iostream>
+#include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <poll.h>
-#include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -90,7 +91,10 @@ struct ReleaseTask {
     std::string clientId;
     std::string reason;
 };
-using OwnerTask = std::variant<DispatchTask, ReleaseTask>;
+struct ConnectionTask {
+    divisi::GatewayClientConnectionEvent event;
+};
+using OwnerTask = std::variant<DispatchTask, ReleaseTask, ConnectionTask>;
 
 class OwnerQueue final {
 public:
@@ -99,6 +103,10 @@ public:
         tasks_.emplace_back(std::move(task));
     }
     void enqueue(ReleaseTask task) {
+        std::lock_guard lock(mutex_);
+        tasks_.emplace_back(std::move(task));
+    }
+    void enqueue(ConnectionTask task) {
         std::lock_guard lock(mutex_);
         tasks_.emplace_back(std::move(task));
     }
@@ -281,6 +289,19 @@ struct Host final {
     ClientContext trusted{ClientContext::trustedStudio()};
     std::string grantBToken;
     std::size_t releasedClients{};
+    std::size_t transientDisconnects{};
+    std::size_t anonymousDiscards{};
+    std::map<std::string, std::pair<std::uint64_t, std::size_t>, std::less<>>
+        connectionGenerations{};
+    struct DisconnectCleanup {
+        std::uint64_t generation{};
+        divisi::SessionResult result;
+    };
+    std::map<std::string, DisconnectCleanup, std::less<>> disconnectCleanups{};
+    std::string transientClientId{};
+    std::string transientGestureToken{};
+    double transientGestureValue{};
+    std::uint64_t transientGestureGeneration{};
     bool finishRequested{};
     Json report = Json::object();
 
@@ -301,10 +322,26 @@ struct Host final {
                     dispatch->completion({{"jsonrpc", "2.0"}, {"id", requestId},
                         {"error", {{"code", -32603}, {"message", error.what()}}}});
                 }
-            } else {
-                const auto& release = std::get<ReleaseTask>(*pending);
-                (void)session.revokeClient(release.clientId);
+            } else if (auto* release = std::get_if<ReleaseTask>(&*pending)) {
+                (void)session.revokeClient(release->clientId);
                 ++releasedClients;
+            } else {
+                const auto& event = std::get<ConnectionTask>(*pending).event;
+                const auto found = connectionGenerations.find(event.clientId);
+                if (found != connectionGenerations.end() &&
+                    found->second.first >= event.generation) continue;
+                connectionGenerations[event.clientId] = {
+                    event.generation, event.activeConnections};
+                if (event.activeConnections != 0) continue;
+                if (event.reconnectable) {
+                    auto result = session.disconnectClient(event.clientId);
+                    ++transientDisconnects;
+                    disconnectCleanups[event.clientId] = {
+                        event.generation, std::move(result)};
+                } else {
+                    (void)session.discardClient(event.clientId);
+                    ++anonymousDiscards;
+                }
             }
         }
     }
@@ -340,7 +377,128 @@ struct Host final {
     [[nodiscard]] Json command(const Json& request) {
         const std::string op = request.value("op", std::string{});
         if (op == "stats") {
-            return statsJson(producer, observations, live, session, trusted, ownerQueue.size());
+            auto stats = statsJson(producer, observations, live, session, trusted, ownerQueue.size());
+            stats["transient_disconnects"] = transientDisconnects;
+            stats["anonymous_discards"] = anonymousDiscards;
+            return stats;
+        }
+        if (op == "await_connection_state") {
+            const std::string clientId = request.value("client_id", std::string{});
+            const std::size_t activeConnections = request.value(
+                "active_connections", std::numeric_limits<std::size_t>::max());
+            const std::uint64_t afterGeneration = request.value(
+                "after_generation", std::uint64_t{});
+            require(!clientId.empty() &&
+                    activeConnections != std::numeric_limits<std::size_t>::max(),
+                    "connection-state wait requires a client id and active count");
+            const auto deadline = std::chrono::steady_clock::now() + 3s;
+            auto state = connectionGenerations.find(clientId);
+            while ((state == connectionGenerations.end() ||
+                    state->second.second != activeConnections ||
+                    state->second.first <= afterGeneration) &&
+                   std::chrono::steady_clock::now() < deadline) {
+                processQueue();
+                state = connectionGenerations.find(clientId);
+                if (state == connectionGenerations.end() ||
+                    state->second.second != activeConnections ||
+                    state->second.first <= afterGeneration) {
+                    std::this_thread::sleep_for(1ms);
+                }
+            }
+            const bool completed = state != connectionGenerations.end() &&
+                state->second.second == activeConnections &&
+                state->second.first > afterGeneration;
+            const auto cleanup = disconnectCleanups.find(clientId);
+            const bool cleanupMatches = completed && cleanup != disconnectCleanups.end() &&
+                cleanup->second.generation == state->second.first;
+            Json result{
+                {"completed", completed},
+                {"client_id", clientId},
+                {"active_connections", completed ? state->second.second : 0},
+                {"generation", completed ? state->second.first : 0},
+                {"cleanup_performed", cleanupMatches},
+                {"cleanup_generation", cleanupMatches ? cleanup->second.generation : 0},
+                {"cleanup_ok", cleanupMatches && cleanup->second.result.ok},
+                {"cleanup_code", cleanupMatches ? cleanup->second.result.code : ""},
+                {"cleanup_session_generation",
+                    cleanupMatches ? cleanup->second.result.generation : 0},
+                {"transient_disconnects", transientDisconnects},
+            };
+            return result;
+        }
+        if (op == "await_disconnect_cleanup") {
+            const std::string clientId = request.value("client_id", std::string{});
+            const std::uint64_t afterGeneration = request.value(
+                "after_generation", std::uint64_t{});
+            require(!clientId.empty(), "disconnect cleanup wait requires a client id");
+            const auto deadline = std::chrono::steady_clock::now() + 2s;
+            auto state = connectionGenerations.find(clientId);
+            auto cleanup = disconnectCleanups.find(clientId);
+            const auto cleanupIsCurrent = [&] {
+                return state != connectionGenerations.end() &&
+                    state->second.second == 0 &&
+                    state->second.first > afterGeneration &&
+                    cleanup != disconnectCleanups.end() &&
+                    cleanup->second.generation == state->second.first;
+            };
+            while (!cleanupIsCurrent() && std::chrono::steady_clock::now() < deadline) {
+                processQueue();
+                state = connectionGenerations.find(clientId);
+                cleanup = disconnectCleanups.find(clientId);
+                std::this_thread::sleep_for(1ms);
+            }
+            const bool completed = cleanupIsCurrent();
+            divisi::SessionResult cleanupResult;
+            if (completed) cleanupResult = cleanup->second.result;
+            return {
+                {"completed", completed},
+                {"client_id", clientId},
+                {"active_connections", state != connectionGenerations.end()
+                    ? state->second.second : 0},
+                {"generation", state != connectionGenerations.end()
+                    ? state->second.first : 0},
+                {"cleanup_generation", completed ? cleanup->second.generation : 0},
+                {"cleanup_ok", completed && cleanupResult.ok},
+                {"cleanup_code", completed ? cleanupResult.code : ""},
+                {"cleanup_session_generation",
+                    completed ? cleanupResult.generation : 0},
+                {"transient_disconnects", transientDisconnects},
+            };
+        }
+        if (op == "arm_transient_resource") {
+            require(!transientClientId.empty() && transientGestureToken.empty(),
+                    "transient resource can only be armed once for a known client");
+            auto transientClient = trusted;
+            transientClient.clientId = transientClientId;
+            const double value = cutoffFor(session, trusted, "main");
+            const divisi::ParameterAddress target{
+                std::string(kFilterDevice), std::string(kFilterParameter)};
+            auto [token, begun] = session.beginGesture(
+                transientClient, "main", target, value);
+            require(begun.ok && static_cast<bool>(token),
+                    "could not begin temporary client-owned parameter gesture");
+            const auto changed = session.changeGesture(
+                transientClient, token.value, value);
+            require(changed.ok && changed.generation == begun.generation,
+                    "temporary client-owned parameter gesture was not retained");
+            transientGestureToken = token.value;
+            transientGestureValue = value;
+            transientGestureGeneration = begun.generation;
+            return {{"armed", true}, {"generation", transientGestureGeneration}};
+        }
+        if (op == "probe_transient_resource") {
+            require(!transientGestureToken.empty(),
+                    "transient resource probe ran before the gesture was armed");
+            auto transientClient = trusted;
+            transientClient.clientId = transientClientId;
+            const auto result = session.changeGesture(
+                transientClient, transientGestureToken, transientGestureValue);
+            return {
+                {"active", result.ok},
+                {"generation", result.generation},
+                {"expected_generation", transientGestureGeneration},
+                {"code", result.code},
+            };
         }
         if (op == "pressure") {
             const bool value = request.value("value", false);
@@ -358,6 +516,14 @@ struct Host final {
         if (op == "publish_marker") {
             const std::string marker = request.value("marker", std::string{});
             require(!marker.empty(), "monitor marker cannot be empty");
+            const auto connection = connectionGenerations.find(transientClientId);
+            const auto cleanup = disconnectCleanups.find(transientClientId);
+            require(connection != connectionGenerations.end() &&
+                    connection->second.second == 0 &&
+                    cleanup != disconnectCleanups.end() &&
+                    cleanup->second.generation == connection->second.first &&
+                    cleanup->second.result.ok,
+                    "offline monitor marker cannot be published before successful zero-connection cleanup");
             gateway.publishMonitorEvent({{"kind", "p4.duo.acceptance"}, {"marker", marker}});
             return {{"published", true}};
         }
@@ -542,6 +708,10 @@ int main(int argc, char** argv) {
                                                             std::uint64_t) {
             ownerQueue.enqueue(ReleaseTask{std::move(clientId), std::move(reason)});
         };
+        gatewayOptions.clientConnectionHandler = [&ownerQueue](
+            divisi::GatewayClientConnectionEvent event) {
+            ownerQueue.enqueue(ConnectionTask{std::move(event)});
+        };
         GatewayDispatchHandler dispatch = [&ownerQueue](Json request, ClientContext client,
                                                         std::stop_token stop,
                                                         GatewayCompletion completion) {
@@ -576,6 +746,7 @@ int main(int argc, char** argv) {
 
         Host host{*session, live, *observations, *gateway, producer, ownerQueue, trusted,
                   grantB.token};
+        host.transientClientId = grantA.clientId;
         const int driverResult = runDriver(host, python, driver, pythonRoot,
             gateway->socketPath(), grantAPath, grantBPath,
             grantA.clientIdentity, grantB.clientIdentity, baseRevision);
@@ -598,6 +769,8 @@ int main(int argc, char** argv) {
                     {"producer_process_calls", producer.processCalls.load(std::memory_order_relaxed)},
                     {"producer_frames", producer.frameCount.load(std::memory_order_relaxed)},
                     {"producer_nonzero_samples", producer.nonzeroSamples.load(std::memory_order_relaxed)},
+                    {"transient_disconnects", host.transientDisconnects},
+                    {"anonymous_discards", host.anonymousDiscards},
                     {"release_processed", host.releasedClients},
                     {"acceptance", host.report}};
         std::cout << report.dump(2) << '\n';

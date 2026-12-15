@@ -682,8 +682,10 @@ class DivisiClient:
         self._methods: set[str] | None = None
         self._method_versions: dict[str, int] = {}
         self._scope: dict[str, Any] = {}
-        self._previous_connection: dict[str, str] | None = None
-        self._last_resync_identity: dict[str, str] | None = None
+        self._previous_connection: dict[str, Any] | None = None
+        self._last_resync_identity: dict[str, Any] | None = None
+        self.project_epoch: int | None = None
+        self.monitor_epoch: str | None = None
 
 
     def __enter__(self) -> "DivisiClient":
@@ -725,6 +727,17 @@ class DivisiClient:
                 if not isinstance(result.get("client_id"), str) or not isinstance(result.get("session_id"), str):
                     raise DivisiError("gateway handshake omitted server-issued session identity",
                                       code="INVALID_HANDSHAKE", data=result)
+                project_epoch = result.get("project_epoch")
+                if project_epoch is not None and (
+                        isinstance(project_epoch, bool) or not isinstance(project_epoch, int) or
+                        not 0 <= project_epoch <= _UINT64_MAX):
+                    raise DivisiError("gateway handshake project epoch is invalid",
+                                      code="INVALID_HANDSHAKE", data=result)
+                monitor_epoch = result.get("monitor_epoch")
+                if monitor_epoch is not None and (
+                        not isinstance(monitor_epoch, str) or not monitor_epoch):
+                    raise DivisiError("gateway handshake monitor epoch is invalid",
+                                      code="INVALID_HANDSHAKE", data=result)
                 response_capabilities = result["capabilities"]
                 if any(key in response_capabilities and not isinstance(response_capabilities[key], bool)
                        for key in self.capabilities):
@@ -733,6 +746,8 @@ class DivisiClient:
                 self.handshake = result
                 self.client_id = result.get("client_id")
                 self.session_id = result.get("session_id")
+                self.project_epoch = project_epoch
+                self.monitor_epoch = monitor_epoch
                 self._negotiated_capabilities = {
                     key: bool(requested and response_capabilities.get(key, False))
                     for key, requested in self.capabilities.items()
@@ -770,6 +785,8 @@ class DivisiClient:
                 self._previous_connection = {
                     "client_id": self.client_id,
                     "session_id": self.session_id,
+                    "project_epoch": self.project_epoch,
+                    "monitor_epoch": self.monitor_epoch,
                 }
             sock, self._sock = self._sock, None
             self._buffer.clear()
@@ -782,6 +799,8 @@ class DivisiClient:
             self.handshake = None
             self.client_id = None
             self.session_id = None
+            self.project_epoch = None
+            self.monitor_epoch = None
             self._negotiated_capabilities = {}
             self._methods = None
             self._inflight_id = None
@@ -854,11 +873,14 @@ class DivisiClient:
                 }
             offset += len(page_changes)
 
-    def _drain_resync_events(self, after_sequence: int) -> tuple[list[dict[str, Any]], int, bool, bool]:
+    def _drain_resync_events(
+            self, after_sequence: int, *, project_epoch: int | None,
+            monitor_epoch: str | None) -> tuple[list[dict[str, Any]], int, bool, bool, bool]:
         events: list[dict[str, Any]] = []
         cursor = after_sequence
         lost_events = False
         complete = False
+        cursor_ahead = False
         # Bound work if the event source is busier than this caller can drain.
         for _ in range(10):
             page = self.monitor(after_sequence=cursor, limit=100)
@@ -868,14 +890,54 @@ class DivisiClient:
             page_events = page.get("events")
             next_sequence = page.get("next_sequence")
             page_lost = page.get("lost_events")
+            page_ahead = page.get("cursor_ahead", False)
             if (not isinstance(page_events, list) or isinstance(next_sequence, bool) or
-                    not isinstance(next_sequence, int) or next_sequence < cursor or
-                    not isinstance(page_lost, bool)):
+                    not isinstance(next_sequence, int) or
+                    not 0 <= next_sequence <= _UINT64_MAX or len(page_events) > 100 or
+                    (next_sequence < cursor and not page_ahead) or
+                    not isinstance(page_lost, bool) or not isinstance(page_ahead, bool)):
                 raise DivisiError("gateway returned an invalid monitor page during resync",
                                   code="INVALID_RESPONSE")
-            if any(not isinstance(event, dict) for event in page_events):
-                raise DivisiError("gateway returned an invalid monitor event during resync",
+            page_project_epoch = page.get("project_epoch")
+            if page_project_epoch is not None and (
+                    isinstance(page_project_epoch, bool) or not isinstance(page_project_epoch, int) or
+                    not 0 <= page_project_epoch <= _UINT64_MAX):
+                raise DivisiError("gateway returned an invalid project epoch during resync",
                                   code="INVALID_RESPONSE")
+            page_monitor_epoch = page.get("monitor_epoch")
+            if page_monitor_epoch is not None and (
+                    not isinstance(page_monitor_epoch, str) or not page_monitor_epoch):
+                raise DivisiError("gateway returned an invalid monitor epoch during resync",
+                                  code="INVALID_RESPONSE")
+            if project_epoch is not None and page_project_epoch is not None and \
+                    page_project_epoch != project_epoch:
+                raise DivisiError("gateway project epoch changed during resync",
+                                  code="PROJECT_EPOCH_CHANGED")
+            if monitor_epoch is not None and page_monitor_epoch is not None and \
+                    page_monitor_epoch != monitor_epoch:
+                raise DivisiError("gateway monitor epoch changed during resync",
+                                  code="MONITOR_EPOCH_CHANGED")
+            previous_event_sequence = cursor
+            for event in page_events:
+                if not isinstance(event, dict):
+                    raise DivisiError("gateway returned an invalid monitor event during resync",
+                                      code="INVALID_RESPONSE")
+                sequence = event.get("sequence")
+                if (isinstance(sequence, bool) or not isinstance(sequence, int) or
+                        not 0 < sequence <= _UINT64_MAX or sequence <= previous_event_sequence or
+                        sequence > next_sequence or not isinstance(event.get("event"), dict)):
+                    raise DivisiError("gateway returned a non-monotonic monitor event during resync",
+                                      code="INVALID_RESPONSE")
+                previous_event_sequence = sequence
+            if page_ahead:
+                if page_events or next_sequence > cursor:
+                    raise DivisiError("gateway returned an invalid future-cursor response",
+                                      code="INVALID_RESPONSE")
+                cursor = next_sequence
+                lost_events = lost_events or page_lost
+                cursor_ahead = True
+                complete = True
+                break
             events.extend(page_events)
             lost_events = lost_events or page_lost
             if next_sequence == cursor and page_events:
@@ -885,20 +947,42 @@ class DivisiClient:
             if len(page_events) < 100:
                 complete = True
                 break
-        return events, cursor, lost_events, complete
+        return events, cursor, lost_events, complete, cursor_ahead
 
     def resync(self, branch: str, known_revision: str, *,
                after_sequence: int | None = None,
                pending_transactions: Sequence[Mapping[str, Any]] = (),
                previous_client_id: str | None = None,
                previous_session_id: str | None = None,
+               previous_project_epoch: int | None = None,
+               previous_monitor_epoch: str | None = None,
                diff_page_size: int = 1000) -> dict[str, Any]:
         """Read an authorized branch snapshot/diff and resume event polling.
 
-        No writes are retried or replayed. Persist ``event_cursor`` and pass it as
-        ``after_sequence`` on the next call. ``lost_events`` is explicit when the
-        gateway has already evicted part of that cursor's event history.
+        No writes are retried or replayed. Persist ``event_cursor`` and
+        ``monitor_epoch`` and pass them as ``after_sequence`` and
+        ``previous_monitor_epoch`` on a later connection. Session IDs rotate on
+        reconnect; the monitor epoch binds a resumable event cursor.
         """
+        with self._lock:
+            return self._resync_locked(
+                branch, known_revision, after_sequence=after_sequence,
+                pending_transactions=pending_transactions,
+                previous_client_id=previous_client_id,
+                previous_session_id=previous_session_id,
+                previous_project_epoch=previous_project_epoch,
+                previous_monitor_epoch=previous_monitor_epoch,
+                diff_page_size=diff_page_size,
+            )
+
+    def _resync_locked(self, branch: str, known_revision: str, *,
+                       after_sequence: int | None,
+                       pending_transactions: Sequence[Mapping[str, Any]],
+                       previous_client_id: str | None,
+                       previous_session_id: str | None,
+                       previous_project_epoch: int | None,
+                       previous_monitor_epoch: str | None,
+                       diff_page_size: int) -> dict[str, Any]:
         if not isinstance(branch, str) or not branch:
             raise ValueError("resync requires an explicit branch")
         if not isinstance(known_revision, str) or not known_revision:
@@ -932,6 +1016,13 @@ class DivisiClient:
                              ("previous_session_id", previous_session_id)):
             if value is not None and (not isinstance(value, str) or not value):
                 raise ValueError(f"{label} must be a non-empty string when provided")
+        if previous_project_epoch is not None and (
+                isinstance(previous_project_epoch, bool) or not isinstance(previous_project_epoch, int) or
+                not 0 <= previous_project_epoch <= _UINT64_MAX):
+            raise ValueError("previous_project_epoch must be a non-negative 64-bit integer")
+        if previous_monitor_epoch is not None and (
+                not isinstance(previous_monitor_epoch, str) or not previous_monitor_epoch):
+            raise ValueError("previous_monitor_epoch must be a non-empty string when provided")
 
         self.connect()
         for required_method in ("branches", "inspect", "diff"):
@@ -944,6 +1035,13 @@ class DivisiClient:
         old = self._previous_connection or self._last_resync_identity or {}
         old_client_id = previous_client_id or old.get("client_id")
         old_session_id = previous_session_id or old.get("session_id")
+        cached_identity_matches = (
+            previous_session_id is None or previous_session_id == old.get("session_id")
+        )
+        old_project_epoch = (previous_project_epoch if previous_project_epoch is not None
+                             else old.get("project_epoch") if cached_identity_matches else None)
+        old_monitor_epoch = (previous_monitor_epoch if previous_monitor_epoch is not None
+                             else old.get("monitor_epoch") if cached_identity_matches else None)
         identity = {
             "client_id": self.client_id,
             "session_id": self.session_id,
@@ -951,6 +1049,8 @@ class DivisiClient:
             "previous_session_id": old_session_id,
             "client_changed": None if old_client_id is None else old_client_id != self.client_id,
             "session_changed": None if old_session_id is None else old_session_id != self.session_id,
+            "project_epoch": self.project_epoch,
+            "monitor_epoch": self.monitor_epoch,
         }
 
 
@@ -966,15 +1066,37 @@ class DivisiClient:
             self._methods is not None and "gateway.monitor.poll" in self._methods and
             self._scope.get("shared_monitor") is True
         )
-        # The host echoes a cursor newer than its current monitor high-water mark.
-        # Start a fresh bounded replay when the session epoch is new or unknown.
+        # Session IDs rotate on each handshake; only a matching project/monitor
+        # epoch makes a persisted sequence cursor resumable.
         same_session = identity["session_changed"] is False
-        cursor = after_sequence if same_session and after_sequence is not None else 0
+        project_epoch_matches = (
+            old_project_epoch is None or self.project_epoch is None or
+            old_project_epoch == self.project_epoch
+        )
+        same_monitor_epoch = (
+            old_monitor_epoch is not None and self.monitor_epoch is not None and
+            old_monitor_epoch == self.monitor_epoch and project_epoch_matches
+        )
+        legacy_same_session = (
+            old_monitor_epoch is None and self.monitor_epoch is None and same_session
+        )
+        cursor_epoch_matches = same_monitor_epoch or legacy_same_session
+        cursor = after_sequence if cursor_epoch_matches and after_sequence is not None else 0
         events: list[dict[str, Any]] | None = [] if event_available else None
         lost_events = False
+        cursor_ahead = False
         event_batch_complete: bool | None = None
         if event_available:
-            first_events, cursor, first_lost, _ = self._drain_resync_events(cursor)
+            first_events, cursor, first_lost, _, first_ahead = self._drain_resync_events(
+                cursor, project_epoch=self.project_epoch, monitor_epoch=self.monitor_epoch)
+            cursor_ahead = first_ahead
+            if first_ahead:
+                first_events, cursor, retry_lost, _, retry_ahead = self._drain_resync_events(
+                    0, project_epoch=self.project_epoch, monitor_epoch=self.monitor_epoch)
+                if retry_ahead:
+                    raise DivisiError("gateway rejected a fresh monitor cursor during resync",
+                                      code="INVALID_RESPONSE")
+                first_lost = first_lost or retry_lost
             assert events is not None
             events.extend(first_events)
             lost_events = first_lost
@@ -1003,7 +1125,17 @@ class DivisiClient:
             diff = None
 
         if event_available:
-            last_events, cursor, last_lost, event_batch_complete = self._drain_resync_events(cursor)
+            last_events, cursor, last_lost, event_batch_complete, last_ahead = self._drain_resync_events(
+                cursor, project_epoch=self.project_epoch, monitor_epoch=self.monitor_epoch)
+            cursor_ahead = cursor_ahead or last_ahead
+            if last_ahead:
+                last_events, cursor, retry_lost, event_batch_complete, retry_ahead = \
+                    self._drain_resync_events(
+                        0, project_epoch=self.project_epoch, monitor_epoch=self.monitor_epoch)
+                if retry_ahead:
+                    raise DivisiError("gateway rejected a fresh monitor cursor during resync",
+                                      code="INVALID_RESPONSE")
+                last_lost = last_lost or retry_lost
             assert events is not None
             events.extend(last_events)
             lost_events = lost_events or last_lost
@@ -1024,7 +1156,7 @@ class DivisiClient:
                 entry["current_head"] = heads[item["branch"]]
             transactions.append(entry)
 
-        baseline_start = old_session_id is None and after_sequence is None
+        baseline_start = old_session_id is None and old_monitor_epoch is None and after_sequence is None
         result = {
             "branch": branch,
             "known_revision": known_revision,
@@ -1036,18 +1168,24 @@ class DivisiClient:
             "history_error": history_error,
             "events": events,
             "event_cursor": cursor if event_available else None,
+            "project_epoch": self.project_epoch,
+            "monitor_epoch": self.monitor_epoch,
             "event_stream_available": event_available,
             "event_continuous": bool(
-                event_available and not lost_events and (same_session or baseline_start)
+                event_available and not lost_events and not cursor_ahead and
+                (same_monitor_epoch or legacy_same_session or baseline_start)
             ),
             "event_batch_complete": event_batch_complete,
             "lost_events": lost_events,
+            "cursor_ahead": cursor_ahead,
             "identity": identity,
             "transactions": transactions,
         }
         self._last_resync_identity = {
             "client_id": self.client_id or "",
             "session_id": self.session_id or "",
+            "project_epoch": self.project_epoch,
+            "monitor_epoch": self.monitor_epoch,
         }
         self._previous_connection = None
         return result
@@ -1070,8 +1208,9 @@ class DivisiClient:
 
     def reconnect(self) -> "DivisiClient":
         """Open a new gateway session with the same explicit identity and grant."""
-        self.close()
-        return self.connect()
+        with self._lock:
+            self.close()
+            return self.connect()
 
     @property
     def methods(self) -> frozenset[str] | None:

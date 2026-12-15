@@ -938,11 +938,17 @@ TEST_CASE("project replacement releases active anonymous and offline grant clien
     struct Release { std::string clientId; std::string reason; std::uint64_t epoch; };
     std::mutex releaseMutex;
     std::vector<Release> releases;
+    std::vector<std::pair<std::string, bool>> terminalKinds;
     auto gatewayOptions = optionsFor(runtime);
     gatewayOptions.runtimeEpoch = 5;
     gatewayOptions.releaseClientHandler = [&](std::string clientId, std::string reason, std::uint64_t epoch) {
         std::lock_guard lock(releaseMutex);
         releases.push_back({std::move(clientId), std::move(reason), epoch});
+    };
+    gatewayOptions.clientTerminalHandler = [&](std::string clientId, std::string,
+                                                std::uint64_t, bool reconnectable) {
+        std::lock_guard lock(releaseMutex);
+        terminalKinds.emplace_back(std::move(clientId), reconnectable);
     };
     auto server = LocalGateway::start(std::move(gatewayOptions), owner.handler());
     SocketClient anonymous(server->socketPath());
@@ -968,15 +974,45 @@ TEST_CASE("project replacement releases active anonymous and offline grant clien
             ids.insert(release.clientId);
         }
         CHECK(ids.contains(anonymousId));
+        CHECK(std::any_of(terminalKinds.begin(), terminalKinds.end(), [&](const auto& item) {
+            return item.first == anonymousId && !item.second;
+        }));
         const auto offlineId = std::find_if(ids.begin(), ids.end(), [&](const std::string& id) {
             return id != anonymousId;
         });
         REQUIRE(offlineId != ids.end());
         CHECK(offlineId->starts_with("gateway-grant-"));
+        CHECK(std::any_of(terminalKinds.begin(), terminalKinds.end(), [&](const auto& item) {
+            return item.first == *offlineId && item.second;
+        }));
     }
     CHECK(offlineGrant.token.size() == 64);
+    const auto resumedGrant = server->issueGrant("new-project-client", scope);
+    SocketClient newProject(server->socketPath());
+    newProject.send(handshake(resumedGrant.clientIdentity, resumedGrant.token));
+    const auto resumed = newProject.receive();
+    REQUIRE(resumed.contains("result"));
+    CHECK(resumed["result"]["project_epoch"] == 6);
+    CHECK(resumed["result"]["monitor_epoch"] != hello["result"]["monitor_epoch"]);
+    newProject.close();
     server->stop();
 }
+
+TEST_CASE("gateway admission can fail closed while bounded disconnect cleanup is pending") {
+    RuntimeDirectory runtime;
+    OwnerQueue owner;
+    auto gatewayOptions = optionsFor(runtime);
+    gatewayOptions.clientConnectionAdmissionHandler =
+        [](std::string_view, std::uint64_t, bool) { return false; };
+    auto server = LocalGateway::start(std::move(gatewayOptions), owner.handler());
+    SocketClient client(server->socketPath());
+    client.send(handshake("admission-check"));
+    const auto response = client.receive();
+    REQUIRE(response.contains("error"));
+    CHECK(response["error"]["data"]["code"] == "RESOURCE_LIMIT");
+    server->stop();
+}
+
 TEST_CASE("closing one grant connection leaves another live client resumable") {
     RuntimeDirectory runtime;
     OwnerQueue owner;
@@ -1848,15 +1884,17 @@ TEST_CASE("host-issued grants survive reconnect, remain scoped, and unlock bound
         CHECK(!replay["result"]["events"][1]["event"]["media"].contains("path"));
         CHECK(replay.dump().find("/private/monitor.wav") == std::string::npos);
         server->publishMonitorEvent({{"kind", "revision"}, {"branch", "private-secret"}, {"revision", "rx"}});
+        server->publishMonitorEvent({{"kind", "nested"}, {"details", {{"revision", "nested-private-revision"}}}});
         server->publishMonitorEvent({{"kind", "revision"}, {"branch", "candidate-a"}, {"revision", "r4"}});
         client.send({{"jsonrpc", "2.0"}, {"id", 4}, {"method", "gateway.monitor.poll"},
                      {"params", {{"after_sequence", 3}, {"limit", 100}}}});
         const auto filtered = client.receive();
         REQUIRE(filtered.contains("result"));
         REQUIRE(filtered["result"]["events"].size() == 1);
-        CHECK(filtered["result"]["events"][0]["sequence"] == 5);
-        CHECK(filtered["result"]["next_sequence"] == 5);
+        CHECK(filtered["result"]["events"][0]["sequence"] == 6);
+        CHECK(filtered["result"]["next_sequence"] == 6);
         CHECK(filtered.dump().find("private-secret") == std::string::npos);
+        CHECK(filtered.dump().find("nested-private-revision") == std::string::npos);
     }
     {
         SocketClient reconnect(server->socketPath());

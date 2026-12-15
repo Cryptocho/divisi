@@ -1020,7 +1020,8 @@ struct LocalGateway::Impl {
         std::map<std::string, std::shared_ptr<RequestState>, std::less<>> requests;
         std::atomic<std::size_t> pendingRequests{0};
         std::string input;
-        bool handshaken{false};
+        std::atomic<bool> handshaken{false};
+        bool lifecycleRegistered{false}; // protected by connectionsMutex
         bool sharedMonitor{false};
         bool hostGrant{false};
         std::string grantToken;
@@ -1061,10 +1062,14 @@ struct LocalGateway::Impl {
     std::mutex connectionsMutex;
     std::map<std::string, std::shared_ptr<Connection>, std::less<>> connections;
     std::map<std::string, GrantRecord, std::less<>> grants;
+    using ClientConnectionKey = std::pair<std::uint64_t, std::string>;
+    std::map<ClientConnectionKey, std::size_t> activeClientConnections;
+    std::uint64_t nextClientConnectionGeneration{};
     std::atomic<std::uint64_t> currentProjectEpoch{};
     std::mutex monitorMutex;
     std::deque<GatewayMonitorEvent> monitorEvents;
     std::uint64_t nextMonitorSequence{1};
+    std::string monitorEpoch{"monitor-" + randomHex(16)};
 
     static std::uint64_t unixMillis() {
         const auto now = std::chrono::system_clock::now().time_since_epoch();
@@ -1123,12 +1128,21 @@ struct LocalGateway::Impl {
     }
 
     void notifyClientRelease(const std::string& clientId, std::string_view reason,
-                             std::uint64_t epoch) noexcept {
-        if (!options.releaseClientHandler || clientId.empty()) return;
-        try {
-            options.releaseClientHandler(clientId, std::string(reason), epoch);
-        } catch (...) {
-            // Cleanup notification is best-effort if a host callback violates its enqueue-only contract.
+                             std::uint64_t epoch, bool reconnectable) noexcept {
+        if (clientId.empty()) return;
+        if (options.releaseClientHandler) {
+            try {
+                options.releaseClientHandler(clientId, std::string(reason), epoch);
+            } catch (...) {
+                // Preserve the typed cleanup path if a legacy callback violates its contract.
+            }
+        }
+        if (options.clientTerminalHandler) {
+            try {
+                options.clientTerminalHandler(clientId, std::string(reason), epoch, reconnectable);
+            } catch (...) {
+                // Cleanup notification is best-effort if a host callback violates its contract.
+            }
         }
     }
 
@@ -1457,8 +1471,9 @@ struct LocalGateway::Impl {
     }
 
 
-    void removeConnection(const std::shared_ptr<Connection>& connection) {
-        if (!connection) return;
+    std::optional<GatewayClientConnectionEvent> removeConnection(
+        const std::shared_ptr<Connection>& connection) {
+        if (!connection) return std::nullopt;
         std::lock_guard lock(connectionsMutex);
         if (!connection->sessionId.empty()) {
             const auto found = connections.find(connection->sessionId);
@@ -1469,12 +1484,37 @@ struct LocalGateway::Impl {
                 else ++it;
             }
         }
+        if (!connection->lifecycleRegistered) return std::nullopt;
+        connection->lifecycleRegistered = false;
+        const ClientConnectionKey key{connection->projectEpoch, connection->client.clientId};
+        auto count = activeClientConnections.find(key);
+        if (count == activeClientConnections.end()) return std::nullopt;
+        if (count->second > 0) --count->second;
+        const auto active = count->second;
+        if (active == 0) activeClientConnections.erase(count);
+        const auto reason = connection->closeReason.load(std::memory_order_acquire);
+        if (reason != CloseReason::disconnected ||
+            connection->client.clientId.empty() ||
+            nextClientConnectionGeneration == std::numeric_limits<std::uint64_t>::max()) {
+            return std::nullopt;
+        }
+        auto event = GatewayClientConnectionEvent{
+            connection->client.clientId, connection->projectEpoch,
+            ++nextClientConnectionGeneration, active, connection->hostGrant};
+        if (options.clientConnectionHandler) {
+            try {
+                options.clientConnectionHandler(event);
+            } catch (...) {
+                // Lifecycle projection cannot interrupt socket teardown.
+            }
+        }
+        return event;
     }
 
     void closeConnection(const std::shared_ptr<Connection>& connection) noexcept {
         if (!connection || connection->closed.exchange(true, std::memory_order_acq_rel)) return;
         requestClose(connection);
-        if (connection->handshaken) {
+        if (connection->handshaken.load(std::memory_order_acquire)) {
             if (connection->lastFocus) {
                 auto event = activityEvent(connection, GatewayActivityKind::focusCleared);
                 event.focus = connection->lastFocus;
@@ -1493,8 +1533,11 @@ struct LocalGateway::Impl {
                 ::close(fd);
             }
         }
-        removeConnection(connection);
+        auto lifecycle = removeConnection(connection);
         connection->finished.store(true, std::memory_order_release);
+        if (lifecycle && !lifecycle->reconnectable) {
+            jobSources->eraseClient(lifecycle->projectEpoch, lifecycle->clientId);
+        }
     }
 
     void acceptLoop() {
@@ -1794,7 +1837,7 @@ struct LocalGateway::Impl {
         const auto reply = [&](const Json& response) {
             if (!isNotification(request)) enqueueRpcResponse(connection, request, response);
         };
-        if (!connection->handshaken) {
+        if (!connection->handshaken.load(std::memory_order_acquire)) {
             if (method != "gateway.handshake" || isNotification(request)) {
                 reply(rpcError(id, -32002, "gateway.handshake is required before other methods", "HANDSHAKE_REQUIRED"));
                 return;
@@ -2097,6 +2140,7 @@ struct LocalGateway::Impl {
             ClientContext context;
             GatewayCapabilities negotiated;
             GatewayScope anonymousScope;
+            bool invalidInitialGrant = false;
             if (!grantProvided) {
                 if (options.requireGrant) {
                     enqueue(connection, rpcError(id, -32003, "a host-issued grant is required", "GRANT_REQUIRED"));
@@ -2119,35 +2163,96 @@ struct LocalGateway::Impl {
                     grant->second.clientIdentity != identity ||
                     (grant->second.scope.jobRevocation && grant->second.scope.jobRevocation->revoked()) ||
                     (grant->second.scope.jobAuthority && grant->second.scope.jobAuthority->revoked())) {
-                    enqueue(connection, rpcError(id, -32003, "grant is invalid, revoked, or out of scope", "INVALID_GRANT"));
-                    return;
+                    invalidInitialGrant = true;
+                } else {
+                    context = grant->second.context;
+                    negotiated = negotiatedCapabilities(*params, options.capabilities, &grant->second.scope);
+                    context.sharedMonitor = grant->second.scope.sharedMonitor;
+                    context.jobAuthority = grant->second.scope.jobAuthority;
+                    connection->grantToken = token;
+                    connection->hostGrant = true;
+                    connection->activityIdentity = grant->second.clientIdentity;
                 }
-                context = grant->second.context;
-                negotiated = negotiatedCapabilities(*params, options.capabilities, &grant->second.scope);
-                context.sharedMonitor = grant->second.scope.sharedMonitor;
-                context.jobAuthority = grant->second.scope.jobAuthority;
-                connection->grantToken = token;
-                connection->hostGrant = true;
-                connection->activityIdentity = grant->second.clientIdentity;
+            }
+            if (invalidInitialGrant) {
+                enqueue(connection, rpcError(id, -32003,
+                    "grant is invalid, revoked, or out of scope", "INVALID_GRANT"));
+                return;
             }
             context.audioMediaAllowed = negotiated.audio;
             context.imageMediaAllowed = negotiated.image;
             context.inlineMediaAllowed = negotiated.inlineMedia;
             context.localFileRefsAllowed = negotiated.localFileRefs;
+            std::optional<GatewayClientConnectionEvent> lifecycle;
+            const std::string nextSessionId = "session-" + randomHex(16);
+            std::string currentMonitorEpoch;
+            bool invalidFinalGrant = false;
+            bool admissionDenied = false;
             {
-                std::lock_guard lock(connectionsMutex);
+                std::scoped_lock lock(connectionsMutex, monitorMutex);
                 if (connection->stop.stop_requested() ||
                     connection->projectEpoch != currentProjectEpoch) return;
-                connection->clientIdentity = identity;
-                connection->client = std::move(context);
-                connection->capabilities = negotiated;
-                connection->sharedMonitor = connection->client.sharedMonitor;
-                const auto pendingSessionId = connection->sessionId;
-                connection->sessionId = "session-" + randomHex(16);
-                connection->handshaken = true;
-                const auto pending = connections.find(pendingSessionId);
-                if (pending != connections.end() && pending->second == connection) connections.erase(pending);
-                connections[connection->sessionId] = connection;
+                if (connection->hostGrant) {
+                    const auto grant = grants.find(connection->grantToken);
+                    if (grant == grants.end() ||
+                        grant->second.projectEpoch != currentProjectEpoch ||
+                        grant->second.peerUid != connection->peerUid ||
+                        grant->second.clientIdentity != identity ||
+                        grant->second.context.clientId != context.clientId ||
+                        (grant->second.scope.jobRevocation &&
+                         grant->second.scope.jobRevocation->revoked()) ||
+                        (grant->second.scope.jobAuthority &&
+                         grant->second.scope.jobAuthority->revoked())) {
+                        invalidFinalGrant = true;
+                    }
+                }
+                if (!invalidFinalGrant && options.clientConnectionAdmissionHandler &&
+                    !options.clientConnectionAdmissionHandler(
+                        context.clientId, connection->projectEpoch, connection->hostGrant)) {
+                    admissionDenied = true;
+                }
+                if (!invalidFinalGrant && !admissionDenied) {
+                    connection->clientIdentity = identity;
+                    connection->client = std::move(context);
+                    connection->capabilities = negotiated;
+                    connection->sharedMonitor = connection->client.sharedMonitor;
+                    const auto pendingSessionId = connection->sessionId;
+                    connection->sessionId = nextSessionId;
+                    connection->handshaken.store(true, std::memory_order_release);
+                    const auto pending = connections.find(pendingSessionId);
+                    if (pending != connections.end() && pending->second == connection)
+                        connections.erase(pending);
+                    connections[connection->sessionId] = connection;
+                    if (!connection->client.clientId.empty()) {
+                        auto& active = activeClientConnections[
+                            ClientConnectionKey{connection->projectEpoch, connection->client.clientId}];
+                        ++active;
+                        connection->lifecycleRegistered = true;
+                        if (nextClientConnectionGeneration != std::numeric_limits<std::uint64_t>::max()) {
+                            lifecycle = GatewayClientConnectionEvent{
+                                connection->client.clientId, connection->projectEpoch,
+                                ++nextClientConnectionGeneration, active, connection->hostGrant};
+                        }
+                    }
+                    currentMonitorEpoch = monitorEpoch;
+                    if (lifecycle && options.clientConnectionHandler) {
+                        try {
+                            options.clientConnectionHandler(std::move(*lifecycle));
+                        } catch (...) {
+                            // Lifecycle projection cannot affect handshake authorization.
+                        }
+                    }
+                }
+            }
+            if (invalidFinalGrant) {
+                enqueue(connection, rpcError(id, -32003,
+                    "grant is invalid, revoked, or out of scope", "INVALID_GRANT"));
+                return;
+            }
+            if (admissionDenied) {
+                enqueue(connection, rpcError(id, -32008,
+                    "gateway is temporarily draining client cleanup", "RESOURCE_LIMIT"));
+                return;
             }
             const Json methods = enabledMethods(connection->client, connection->capabilities, options);
             Json methodVersions = Json::object();
@@ -2158,6 +2263,8 @@ struct LocalGateway::Impl {
                 {"protocol", {{"name", "divisi.local-jsonrpc"}, {"version", localGatewayApiVersion},
                               {"framing", "newline-delimited-utf8"}}},
                 {"session_id", connection->sessionId}, {"client_id", connection->client.clientId},
+                {"project_epoch", connection->projectEpoch},
+                {"monitor_epoch", std::move(currentMonitorEpoch)},
                 {"capabilities", capabilitiesJson(connection->capabilities)},
                 {"scope", scopeJson(connection->client)},
                 {"methods", methods}, {"method_versions", std::move(methodVersions)},
@@ -2192,16 +2299,34 @@ struct LocalGateway::Impl {
             const auto limit = paramLimit(params, "limit", 100);
             std::vector<GatewayMonitorEvent> snapshot;
             bool lost = false;
+            bool cursorAhead = false;
+            bool staleProject = false;
+            std::uint64_t highWater = 0;
+            std::uint64_t firstSequence = 0;
+            std::string currentMonitorEpoch;
             {
-                std::lock_guard lock(monitorMutex);
-                if (!monitorEvents.empty() && after != std::numeric_limits<std::uint64_t>::max() &&
-                    after + 1 < monitorEvents.front().sequence) lost = true;
-                for (const auto& event : monitorEvents) {
-                    if (event.sequence > after) snapshot.push_back(event);
+                std::scoped_lock lock(connectionsMutex, monitorMutex);
+                staleProject = connection->projectEpoch != currentProjectEpoch;
+                if (!staleProject) {
+                    highWater = nextMonitorSequence == 0 ? 0 : nextMonitorSequence - 1;
+                    currentMonitorEpoch = monitorEpoch;
+                    if (!monitorEvents.empty()) firstSequence = monitorEvents.front().sequence;
+                    cursorAhead = after > highWater;
+                    if (!cursorAhead && firstSequence != 0 &&
+                        after + 1 < firstSequence) lost = true;
+                    if (!cursorAhead) {
+                        for (const auto& event : monitorEvents) {
+                            if (event.sequence > after) snapshot.push_back(event);
+                        }
+                    }
                 }
             }
+            if (staleProject) {
+                fail(rpcError(id, -32007, "project epoch changed", "STALE_PROJECT_EPOCH"));
+                return;
+            }
             Json events = Json::array();
-            std::uint64_t next = after;
+            std::uint64_t next = cursorAhead ? highWater : after;
             std::size_t responseBytes = 0;
             const auto responseLimit = std::min(options.maxQueuedResponseBytesPerClient, options.maxFrameBytes);
             const auto idBytes = id.dump(-1, ' ', false, Json::error_handler_t::strict).size();
@@ -2224,12 +2349,13 @@ struct LocalGateway::Impl {
                 events.push_back({{"sequence", event.sequence}, {"event", std::move(safeEvent)}});
                 next = event.sequence;
             }
-            if (events.empty() && !snapshot.empty() && lost) {
-                std::lock_guard lock(monitorMutex);
-                if (!monitorEvents.empty()) next = monitorEvents.front().sequence - 1;
-            }
+            if (!cursorAhead && events.empty() && !snapshot.empty() && lost && firstSequence != 0)
+                next = firstSequence - 1;
             auto response = rpcResult(id, {{"events", std::move(events)},
-                {"next_sequence", next}, {"lost_events", lost}});
+                {"next_sequence", next}, {"lost_events", lost},
+                {"cursor_ahead", cursorAhead},
+                {"project_epoch", connection->projectEpoch},
+                {"monitor_epoch", std::move(currentMonitorEpoch)}});
             GatewayModalityActivity ignored;
             sanitizeJsonPaths(response, noMedia, ignored);
             if (!isNotification(request)) enqueueRpcResponse(connection, request, response);
@@ -2313,22 +2439,22 @@ struct LocalGateway::Impl {
                              std::optional<std::uint64_t> nextEpoch = std::nullopt,
                              bool* epochAdvanced = nullptr) {
         if (epochAdvanced) *epochAdvanced = false;
-        std::set<std::pair<std::string, std::uint64_t>> releases;
+        std::map<std::pair<std::string, std::uint64_t>, bool> releases;
+        const auto rememberRelease = [&releases](const std::string& clientId,
+                                                  std::uint64_t epoch,
+                                                  bool reconnectable) {
+            auto [found, inserted] = releases.emplace(std::pair{clientId, epoch}, reconnectable);
+            if (!inserted) found->second = found->second || reconnectable;
+        };
         std::set<const JobRevocation*> seenRevocations;
         std::set<std::string, std::less<>> revokedTokens;
         std::vector<std::shared_ptr<JobRevocation>> revocations;
         std::vector<std::shared_ptr<Connection>> victims;
-        {
-            std::lock_guard lock(connectionsMutex);
-            if (nextEpoch) {
-                if (*nextEpoch <= currentProjectEpoch) return 0;
-                currentProjectEpoch = *nextEpoch;
-                if (epochAdvanced) *epochAdvanced = true;
-            }
+        const auto collectLocked = [&] {
             for (const auto& [token, grant] : grants) {
                 revokedTokens.insert(token);
                 if (!grant.context.clientId.empty()) {
-                    releases.emplace(grant.context.clientId, grant.projectEpoch);
+                    rememberRelease(grant.context.clientId, grant.projectEpoch, true);
                 }
                 if (grant.scope.jobRevocation &&
                     seenRevocations.insert(grant.scope.jobRevocation.get()).second) {
@@ -2341,19 +2467,38 @@ struct LocalGateway::Impl {
                 if (!closeAllConnections && !revokedTokens.contains(connection->grantToken)) continue;
                 if (!connection->client.clientId.empty() &&
                     !connection->releaseNotified.exchange(true, std::memory_order_acq_rel)) {
-                    releases.emplace(connection->client.clientId, connection->projectEpoch);
+                    rememberRelease(connection->client.clientId, connection->projectEpoch,
+                                    connection->hostGrant);
                 }
                 markCloseReason(connection, closeReason);
                 victims.push_back(connection);
             }
+        };
+        if (nextEpoch) {
+            // Generate the new opaque epoch before taking lifecycle locks. The
+            // project and monitor epochs then change atomically with respect to
+            // handshakes, grant issuance, and monitor polls.
+            std::string nextMonitorEpoch = "monitor-" + randomHex(16);
+            std::scoped_lock lock(connectionsMutex, monitorMutex);
+            if (*nextEpoch <= currentProjectEpoch) return 0;
+            currentProjectEpoch = *nextEpoch;
+            if (epochAdvanced) *epochAdvanced = true;
+            collectLocked();
+            monitorEvents.clear();
+            nextMonitorSequence = 1;
+            monitorEpoch = std::move(nextMonitorEpoch);
+            jobSources->resetEpoch(*nextEpoch);
+        } else {
+            std::lock_guard lock(connectionsMutex);
+            collectLocked();
         }
         for (const auto& connection : victims) requestClose(connection);
         for (const auto& revocation : revocations) revocation->revoke();
-        for (const auto& [clientId, epoch] : releases) {
+        for (const auto& [identity, reconnectable] : releases) {
+            const auto& [clientId, epoch] = identity;
             if (reason == "GRANT_REVOKED") jobSources->eraseClient(epoch, clientId);
-            notifyClientRelease(clientId, reason, epoch);
+            notifyClientRelease(clientId, reason, epoch, reconnectable);
         }
-        if (nextEpoch && epochAdvanced && *epochAdvanced) jobSources->resetEpoch(*nextEpoch);
         if (reason == "SERVICE_STOPPED") jobSources->shutdown();
         return releases.size();
     }
@@ -2383,7 +2528,7 @@ struct LocalGateway::Impl {
         for (const auto& connection : victims) requestClose(connection);
         if (revocation) revocation->revoke();
         jobSources->eraseClient(projectEpoch, clientId);
-        notifyClientRelease(clientId, "GRANT_REVOKED", projectEpoch);
+        notifyClientRelease(clientId, "GRANT_REVOKED", projectEpoch, true);
         return true;
     }
 
@@ -2412,11 +2557,7 @@ struct LocalGateway::Impl {
         bool advanced = false;
         (void)revokeScopes("PROJECT_REPLACED", CloseReason::projectReplaced,
                            true, newEpoch, &advanced);
-        if (!advanced) return false;
-        std::lock_guard lock(monitorMutex);
-        monitorEvents.clear();
-        nextMonitorSequence = 1;
-        return true;
+        return advanced;
     }
 
     std::uint64_t runtimeEpoch() const noexcept {
@@ -2427,7 +2568,13 @@ struct LocalGateway::Impl {
         std::lock_guard stopLock(stopMutex);
         if (stopped) return;
         stopped = true;
-        std::set<std::pair<std::string, std::uint64_t>> releases;
+        std::map<std::pair<std::string, std::uint64_t>, bool> releases;
+        const auto rememberRelease = [&releases](const std::string& clientId,
+                                                  std::uint64_t epoch,
+                                                  bool reconnectable) {
+            auto [found, inserted] = releases.emplace(std::pair{clientId, epoch}, reconnectable);
+            if (!inserted) found->second = found->second || reconnectable;
+        };
         std::set<const JobRevocation*> seenRevocations;
         std::vector<std::shared_ptr<JobRevocation>> revocations;
         std::vector<std::shared_ptr<Connection>> activeConnections;
@@ -2438,7 +2585,7 @@ struct LocalGateway::Impl {
                 for (const auto& [token, grant] : grants) {
                     (void)token;
                     if (!grant.context.clientId.empty()) {
-                        releases.emplace(grant.context.clientId, grant.projectEpoch);
+                        rememberRelease(grant.context.clientId, grant.projectEpoch, true);
                     }
                     if (grant.scope.jobRevocation &&
                         seenRevocations.insert(grant.scope.jobRevocation.get()).second) {
@@ -2450,7 +2597,8 @@ struct LocalGateway::Impl {
                     (void)session;
                     if (!connection->client.clientId.empty() &&
                         !connection->releaseNotified.exchange(true, std::memory_order_acq_rel)) {
-                        releases.emplace(connection->client.clientId, connection->projectEpoch);
+                        rememberRelease(connection->client.clientId, connection->projectEpoch,
+                                        connection->hostGrant);
                     }
                     markCloseReason(connection, CloseReason::serviceStopped);
                     activeConnections.push_back(connection);
@@ -2459,17 +2607,25 @@ struct LocalGateway::Impl {
             for (const auto& connection : activeConnections) requestClose(connection);
             for (const auto& revocation : revocations) revocation->revoke();
             jobSources->shutdown();
-            for (const auto& [clientId, epoch] : releases) {
-                notifyClientRelease(clientId, "SERVICE_STOPPED", epoch);
+            for (const auto& [identity, reconnectable] : releases) {
+                const auto& [clientId, epoch] = identity;
+                notifyClientRelease(clientId, "SERVICE_STOPPED", epoch, reconnectable);
             }
         } catch (...) {
             running.store(false, std::memory_order_release);
-            std::lock_guard lock(connectionsMutex);
-            for (const auto& [session, connection] : connections) {
-                (void)session;
-                markCloseReason(connection, CloseReason::serviceStopped);
-                requestClose(connection);
+            std::vector<std::shared_ptr<Connection>> victims;
+            try {
+                std::lock_guard lock(connectionsMutex);
+                victims.reserve(connections.size());
+                for (const auto& [session, connection] : connections) {
+                    (void)session;
+                    markCloseReason(connection, CloseReason::serviceStopped);
+                    victims.push_back(connection);
+                }
+            } catch (...) {
+                // The ordinary stop path below still joins any worker that can exit.
             }
+            for (const auto& connection : victims) requestClose(connection);
         }
         if (listener >= 0) (void)::shutdown(listener, SHUT_RDWR);
         if (acceptThread.joinable()) acceptThread.join();
@@ -2481,12 +2637,19 @@ struct LocalGateway::Impl {
         try {
             (void)revokeScopes("SERVICE_STOPPED", CloseReason::serviceStopped, true);
         } catch (...) {
-            std::lock_guard lock(connectionsMutex);
-            for (const auto& [session, connection] : connections) {
-                (void)session;
-                markCloseReason(connection, CloseReason::serviceStopped);
-                requestClose(connection);
+            std::vector<std::shared_ptr<Connection>> victims;
+            try {
+                std::lock_guard lock(connectionsMutex);
+                victims.reserve(connections.size());
+                for (const auto& [session, connection] : connections) {
+                    (void)session;
+                    markCloseReason(connection, CloseReason::serviceStopped);
+                    victims.push_back(connection);
+                }
+            } catch (...) {
+                // Keep shutdown progressing without doing socket I/O under the lock.
             }
+            for (const auto& connection : victims) requestClose(connection);
         }
         {
             std::lock_guard lock(monitorMutex);

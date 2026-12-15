@@ -111,12 +111,45 @@ struct GatewayActivityEvent {
 
 using GatewayActivityHandler = std::function<void(GatewayActivityEvent)>;
 
-/// Called synchronously on revoke/project replacement/service stop, including
-/// offline grants. `reason` is GRANT_REVOKED, PROJECT_REPLACED, or SERVICE_STOPPED.
-/// Must promptly enqueue terminal cleanup; it must not call Session inline.
-/// Ordinary transport disconnect does not release the reconnectable client scope.
+/// Called synchronously on revoke/project replacement/service stop for every
+/// released scope (including anonymous connections and offline grants). Ordinary
+/// transport disconnects use GatewayClientConnectionHandler instead.
+/// `reason` is GRANT_REVOKED, PROJECT_REPLACED, or SERVICE_STOPPED. Must promptly
+/// enqueue terminal cleanup; it must not call Session inline.
 using GatewayClientReleaseHandler = std::function<void(
     std::string clientId, std::string reason, std::uint64_t projectEpoch)>;
+
+/// Typed terminal release for hosts that must distinguish reconnectable grant
+/// identities from anonymous, connection-scoped identities. `reconnectable` is
+/// true only for host-issued grants; the legacy release handler is still called.
+/// Must promptly enqueue cleanup and never call Session inline.
+using GatewayClientTerminalHandler = std::function<void(
+    std::string clientId, std::string reason, std::uint64_t projectEpoch,
+    bool reconnectable)>;
+
+/// Admission check for a handshake. It may run while Gateway lifecycle locks are
+/// held, so it must be prompt, memory-only, and must not call back into Gateway.
+/// False rejects the handshake before registering it.
+using GatewayClientConnectionAdmissionHandler =
+    std::function<bool(std::string_view clientId, std::uint64_t projectEpoch,
+                       bool reconnectable)>;
+
+/// Connection-count updates for one Session client. `generation` is monotonic
+/// within a gateway lifetime; a zero count for a host grant is a transient
+/// disconnect, while anonymous identities are unresumable. Hosts must ignore
+/// stale generations and enqueue
+/// transient cleanup on the Session owner thread. It may run while Gateway
+/// lifecycle locks are held, so it must be prompt, enqueue-only, memory-only,
+/// and must not re-enter the Gateway.
+struct GatewayClientConnectionEvent {
+    std::string clientId;
+    std::uint64_t projectEpoch{};
+    std::uint64_t generation{};
+    std::size_t activeConnections{};
+    bool reconnectable{false}; // true only for a host-issued stable grant
+};
+using GatewayClientConnectionHandler =
+    std::function<void(GatewayClientConnectionEvent event)>;
 
 struct GatewayOptions {
     /// Must be an absolute, user-owned, private runtime directory (0700).
@@ -148,8 +181,15 @@ struct GatewayOptions {
     bool tapAvailable{false};
     /// Must enqueue host/UI activity promptly; never call Session or Qt inline.
     GatewayActivityHandler activityHandler;
-    /// Synchronous enqueue-only cleanup barrier for revoked host client scopes.
+    /// Synchronous legacy terminal-release notification for all scopes.
     GatewayClientReleaseHandler releaseClientHandler;
+    /// Typed terminal cleanup; releaseClientHandler notifications remain.
+    GatewayClientTerminalHandler clientTerminalHandler;
+    /// Optional bounded-work admission gate for the handshake path.
+    GatewayClientConnectionAdmissionHandler clientConnectionAdmissionHandler;
+    /// Enqueue-only updates on successful handshake and ordinary disconnect.
+    /// Terminal close reasons are delivered through the terminal release handlers.
+    GatewayClientConnectionHandler clientConnectionHandler;
 };
 
 struct GatewayGrant {

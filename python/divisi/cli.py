@@ -20,7 +20,7 @@ EXAMPLES = """Examples (keep one persistent session; candidates stay private, au
   divisi> commit --branch take-b --transaction-id <transaction-id-from-edit> --expected-head <current-head>
   divisi> listen --branch take-b
   divisi> analyze --branch take-b --params '{"start_frame":0,"end_frame":48000,"signal":{"kind":"probe","probe_id":"synth-id/voice/0/out"},"outputs":["metrics"]}'
-  divisi> resync --branch take-b --known-revision r42 --previous-session-id <last-session> --after-sequence 71
+  divisi> resync --branch take-b --known-revision r42 --previous-session-id <last-session> --previous-project-epoch <project-epoch> --previous-monitor-epoch <monitor-epoch> --after-sequence 71
 
 
 Optional find/analyze/compare/render/execute/tap/focus/media operations are accepted only
@@ -29,7 +29,8 @@ MCP `tools/list` contains only methods advertised by the live Gateway.
 
 Keep the shell open through branch/edit/commit: an anonymous identity is random per connection.
 Replace the transaction/head placeholders with values from the JSON replies. Reconnection needs
-the host-issued `--client-identity` plus `--grant-file` (owner-only mode 0600), or `DIVISI_GRANT`;
+the persisted project/monitor epochs with the cursor and the host-issued `--client-identity`
+plus `--grant-file` (owner-only mode 0600), or `DIVISI_GRANT`;
 credentials are never persisted by the SDK or CLI. UTF-8 JSON is printed; media is omitted unless
 the modality and local-reference or inline transport were explicitly negotiated.
 
@@ -203,12 +204,14 @@ def _add_commands(parser: argparse.ArgumentParser) -> None:
     diff.add_argument("--offset", type=int, default=0)
     diff.add_argument("--limit", type=int, default=100)
 
-    resync = sub.add_parser("resync", help="read an authorized branch summary/diff and resume events across session epochs")
+    resync = sub.add_parser("resync", help="read an authorized branch summary/diff and resume events across monitor epochs")
     resync.add_argument("--branch", required=True)
     resync.add_argument("--known-revision", required=True)
-    resync.add_argument("--after-sequence", type=int, help="cursor paired with --previous-session-id")
+    resync.add_argument("--after-sequence", type=int, help="cursor paired with prior project and monitor epochs")
     resync.add_argument("--previous-client-id", help="identity.client_id from the prior connection")
-    resync.add_argument("--previous-session-id", help="identity.session_id paired with --after-sequence")
+    resync.add_argument("--previous-session-id", help="identity.session_id from the prior connection")
+    resync.add_argument("--previous-project-epoch", type=int, help="project_epoch paired with --after-sequence")
+    resync.add_argument("--previous-monitor-epoch", help="monitor_epoch paired with --after-sequence")
     resync.add_argument("--pending-transactions", metavar="JSON|@FILE|-", default="[]",
                         help="JSON array of {branch,base_revision,transaction_id} staged transactions")
     resync.add_argument("--diff-page-size", type=int, default=1000)
@@ -348,7 +351,10 @@ def _run(client: DivisiClient, args: argparse.Namespace) -> Any:
         return client.resync(
             args.branch, args.known_revision, after_sequence=args.after_sequence,
             pending_transactions=pending, previous_client_id=args.previous_client_id,
-            previous_session_id=args.previous_session_id, diff_page_size=args.diff_page_size,
+            previous_session_id=args.previous_session_id,
+            previous_project_epoch=args.previous_project_epoch,
+            previous_monitor_epoch=args.previous_monitor_epoch,
+            diff_page_size=args.diff_page_size,
         )
     if command in {"undo", "redo"}:
         return getattr(client, command)(args.branch)

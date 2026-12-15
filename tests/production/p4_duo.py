@@ -285,7 +285,9 @@ async def fetch_wav(client: MCPStdio, job_id: str, media: Mapping[str, Any], lab
 async def resync(client: MCPStdio, branch: str, known_revision: str, *,
                  after_sequence: int = 0, pending: list[dict[str, str]] | None = None,
                  previous_client_id: str | None = None,
-                 previous_session_id: str | None = None) -> dict[str, Any]:
+                 previous_session_id: str | None = None,
+                 previous_project_epoch: int | None = None,
+                 previous_monitor_epoch: str | None = None) -> dict[str, Any]:
     args: dict[str, Any] = {
         "branch": branch, "known_revision": known_revision,
         "after_sequence": after_sequence,
@@ -295,6 +297,10 @@ async def resync(client: MCPStdio, branch: str, known_revision: str, *,
         args["previous_client_id"] = previous_client_id
     if previous_session_id:
         args["previous_session_id"] = previous_session_id
+    if previous_project_epoch is not None:
+        args["previous_project_epoch"] = previous_project_epoch
+    if previous_monitor_epoch:
+        args["previous_monitor_epoch"] = previous_monitor_epoch
     return await client.call("resync", args)
 
 
@@ -302,6 +308,7 @@ async def run(args: argparse.Namespace) -> dict[str, Any]:
     host = HostControl()
     evidence: dict[str, Any] = {"scenario": "two authorized MCP stdio clients with simulated live producer"}
     first_a: MCPStdio | None = None
+    client_a_mirror: MCPStdio | None = None
     client_a: MCPStdio | None = None
     client_b: MCPStdio | None = None
     revoked_reconnect: MCPStdio | None = None
@@ -309,10 +316,12 @@ async def run(args: argparse.Namespace) -> dict[str, Any]:
     analysis_tasks: list[asyncio.Task[dict[str, Any]]] = []
     try:
         first_a = MCPStdio(args, args.identity_a, args.grant_a)
+        client_a_mirror = MCPStdio(args, args.identity_a, args.grant_a)
         client_b = MCPStdio(args, args.identity_b, args.grant_b)
-        await asyncio.gather(first_a.start(), client_b.start())
-        initial_a, initial_b = await asyncio.gather(
+        await asyncio.gather(first_a.start(), client_a_mirror.start(), client_b.start())
+        initial_a, mirror_initial, initial_b = await asyncio.gather(
             resync(first_a, "main", args.base_revision),
+            resync(client_a_mirror, "main", args.base_revision),
             resync(client_b, "main", args.base_revision),
         )
         need(initial_a.get("known_revision") == args.base_revision and
@@ -329,7 +338,35 @@ async def run(args: argparse.Namespace) -> dict[str, Any]:
         need(isinstance(identity_a, Mapping) and isinstance(identity_b, Mapping),
              "initial resync omitted the authenticated client identities")
         previous_a_client = _identity_value(identity_a, "client_id")
+        mirror_initial_identity = mirror_initial.get("identity")
+        need(isinstance(mirror_initial_identity, Mapping),
+             "parallel client did not return its authenticated identity")
+        mirror_identity = _identity_value(mirror_initial_identity, "client_id")
+        need(mirror_identity == previous_a_client,
+             "parallel connections under one grant did not share the Session client id")
         previous_a_session = _identity_value(identity_a, "session_id")
+        previous_a_project_epoch = initial_a.get("project_epoch")
+        previous_a_monitor_epoch = initial_a.get("monitor_epoch")
+        need(isinstance(previous_a_project_epoch, int) and
+             isinstance(previous_a_monitor_epoch, str) and previous_a_monitor_epoch,
+             "initial resync omitted epochs needed to resume the monitor cursor")
+        parallel_connections = await host.request(
+            "await_connection_state", client_id=previous_a_client,
+            active_connections=2)
+        need(parallel_connections.get("completed") is True and
+             parallel_connections.get("active_connections") == 2 and
+             parallel_connections.get("generation", 0) > 0,
+             "gateway did not register two concurrent connections for A's shared client ID")
+        transient_resource = await host.request("arm_transient_resource")
+        need(transient_resource.get("armed") is True and
+             isinstance(transient_resource.get("generation"), int) and
+             transient_resource.get("generation", 0) > 0,
+             "fixture did not arm a real client-owned transient gesture")
+        evidence["same_client_parallel_connections"] = {
+            "active_connections": parallel_connections.get("active_connections"),
+            "connection_generation": parallel_connections.get("generation"),
+            "transient_gesture_generation": transient_resource.get("generation"),
+        }
         previous_b_client = _identity_value(identity_b, "client_id")
         need(previous_a_client != previous_b_client, "distinct grants shared a client identity")
         evidence["common_source_revision"] = args.base_revision
@@ -505,6 +542,36 @@ async def run(args: argparse.Namespace) -> dict[str, Any]:
 
         await first_a.close()
         first_a = None
+        first_disconnect = await host.request(
+            "await_connection_state", client_id=previous_a_client,
+            active_connections=1,
+            after_generation=parallel_connections["generation"])
+        need(first_disconnect.get("completed") is True and
+             first_disconnect.get("generation", 0) > parallel_connections["generation"] and
+             first_disconnect.get("cleanup_performed") is False,
+             "closing one of A's parallel connections incorrectly triggered zero-connection cleanup")
+        retained_resource = await host.request("probe_transient_resource")
+        need(retained_resource.get("active") is True and
+             retained_resource.get("generation") == transient_resource.get("generation") and
+             retained_resource.get("expected_generation") == transient_resource.get("generation"),
+             "A's transient gesture was not retained while its mirror connection remained active")
+
+        await client_a_mirror.close()
+        client_a_mirror = None
+        offline_cleanup = await host.request(
+            "await_disconnect_cleanup", client_id=previous_a_client,
+            after_generation=first_disconnect["generation"])
+        need(offline_cleanup.get("completed") is True and
+             offline_cleanup.get("active_connections") == 0 and
+             offline_cleanup.get("generation", 0) > first_disconnect["generation"] and
+             offline_cleanup.get("cleanup_generation") == offline_cleanup.get("generation") and
+             offline_cleanup.get("cleanup_ok") is True and
+             offline_cleanup.get("cleanup_code") == "",
+             "A's final parallel disconnect did not successfully clean its exact zero-connection generation")
+        released_resource = await host.request("probe_transient_resource")
+        need(released_resource.get("active") is False and
+             released_resource.get("code") == "NOT_FOUND",
+             "A's final disconnect did not release its transient gesture")
         marker = "p4-duo-a-reconnect-gap-check"
         await host.request("publish_marker", marker=marker)
         takeover = await host.request("takeover", branch="p4-duo-a", value=9600.0)
@@ -516,12 +583,21 @@ async def run(args: argparse.Namespace) -> dict[str, Any]:
 
         client_a = MCPStdio(args, args.identity_a, args.grant_a)
         await client_a.start()
+        reconnected_state = await host.request(
+            "await_connection_state", client_id=previous_a_client,
+            active_connections=1,
+            after_generation=offline_cleanup["generation"])
+        need(reconnected_state.get("completed") is True and
+             reconnected_state.get("generation", 0) > offline_cleanup["generation"],
+             "A's authenticated reconnect did not create a fresh connection generation")
         pending = [{"branch": "p4-duo-a", "base_revision": revision_a,
                     "transaction_id": stale_transaction}]
         resumed = await resync(
             client_a, "p4-duo-a", revision_a,
             after_sequence=int(initial_a.get("event_cursor", 0)), pending=pending,
             previous_client_id=previous_a_client, previous_session_id=previous_a_session,
+            previous_project_epoch=previous_a_project_epoch,
+            previous_monitor_epoch=previous_a_monitor_epoch,
         )
         need(resumed.get("head_revision") == human_revision and resumed.get("head_changed") is True,
              "resync did not report the human-updated branch head")
@@ -535,11 +611,11 @@ async def run(args: argparse.Namespace) -> dict[str, Any]:
         need(identity_after.get("session_changed") is True,
              "fresh MCP process did not disclose its changed gateway session identity")
         need(resumed.get("event_stream_available") is True and
-             resumed.get("event_continuous") is False and
+             resumed.get("event_continuous") is True and
              resumed.get("event_batch_complete") is True and
              resumed.get("lost_events") is False and
              _contains_marker(_events(resumed), marker),
-             "reconnect resync hid its session discontinuity or dropped the event published while A was offline")
+             "reconnect resync failed to resume the same monitor epoch or dropped the offline event")
         transactions = resumed.get("transactions")
         need(isinstance(transactions, list), "resync omitted pending-transaction status")
         matching = [item for item in transactions if isinstance(item, Mapping) and
@@ -548,9 +624,10 @@ async def run(args: argparse.Namespace) -> dict[str, Any]:
              "resync did not mark the old staged transaction stale")
         evidence["grant_reconnect"] = {
             "client_identity_stable": True, "new_gateway_session_disclosed": True,
+            "same_client_parallel_disconnect_safe": True,
             "head_changed": True, "typed_diff_changes": len(resumed["diff"].get("changes", [])),
             "pending_transaction": matching[0].get("status"),
-            "session_discontinuity_disclosed": not resumed.get("event_continuous", False),
+            "event_cursor_resumed_across_new_session": resumed.get("event_continuous") is True,
             "event_batch_complete": resumed.get("event_batch_complete"),
             "disconnect_event_recovered": True,
         }
@@ -582,13 +659,30 @@ async def run(args: argparse.Namespace) -> dict[str, Any]:
              "revoked B grant established a new MCP connection")
         await revoked_reconnect.close()
         revoked_reconnect = None
+        await client_a.close()
+        client_a = None
+        disconnect_cleanup = await host.request(
+            "await_disconnect_cleanup", client_id=previous_a_client,
+            after_generation=reconnected_state["generation"])
+        need(disconnect_cleanup.get("completed") is True and
+             disconnect_cleanup.get("active_connections") == 0 and
+             disconnect_cleanup.get("generation", 0) > reconnected_state["generation"] and
+             disconnect_cleanup.get("cleanup_generation") == disconnect_cleanup.get("generation") and
+             disconnect_cleanup.get("cleanup_ok") is True and
+             disconnect_cleanup.get("cleanup_code") == "",
+             "ordinary final A disconnect did not successfully clean its new zero-connection generation")
         cleanup = await host.request("cleanup")
         need(cleanup.get("all_grants_revoked") is True and cleanup.get("released_clients", 0) >= 2,
              "final grant revocation did not run client-scope cleanup for both agents")
-        await client_a.close()
-        client_a = None
         evidence["revocation_and_cleanup"] = {
             "existing_connection_rejected": True, "reconnect_rejected": True,
+            "transient_disconnect_cleanup": True,
+            "parallel_disconnect_generation": offline_cleanup.get("generation"),
+            "parallel_cleanup_ok": offline_cleanup.get("cleanup_ok"),
+            "transient_resource_retained_after_one_close": retained_resource.get("active"),
+            "transient_resource_released_at_zero_connections": released_resource.get("active") is False,
+            "final_reconnect_disconnect_generation": disconnect_cleanup.get("generation"),
+            "final_reconnect_cleanup_ok": disconnect_cleanup.get("cleanup_ok"),
             "released_client_scopes": cleanup.get("released_clients"),
         }
         final_stats = await host.request("stats")
@@ -621,7 +715,7 @@ async def run(args: argparse.Namespace) -> dict[str, Any]:
                 task.cancel()
         if analysis_tasks:
             await asyncio.gather(*analysis_tasks, return_exceptions=True)
-        for client in (revoked_reconnect, client_b, client_a, first_a):
+        for client in (revoked_reconnect, client_b, client_a, client_a_mirror, first_a):
             if client is not None:
                 await client.close()
 

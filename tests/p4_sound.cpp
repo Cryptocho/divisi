@@ -1,6 +1,8 @@
+#include <divisi/delivery.hpp>
 #include <divisi/effects.hpp>
 #include <divisi/engine.hpp>
 #include <divisi/mastering.hpp>
+#include <divisi/media.hpp>
 #include <divisi/model.hpp>
 
 #include <doctest/doctest.h>
@@ -8,13 +10,14 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <filesystem>
 #include <string_view>
 #include <limits>
 #include <string>
 #include <vector>
-
 namespace {
 using namespace divisi;
 
@@ -537,4 +540,92 @@ TEST_CASE("A modular track retains existing sidechain detector routing beside ma
         return std::isfinite(sample.l) && std::isfinite(sample.r);
     }));
     CHECK(engine->track_execution_stats(engine->find_track("voice")).deviceCalls > 0);
+}
+TEST_CASE("delivery WAV preserves bounded seeded modular mastering render PCM [p4][sound]") {
+    const auto root = std::filesystem::temp_directory_path() /
+        ("divisi-p4-sound-delivery-" + std::to_string(
+            std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directories(root);
+    struct Cleanup {
+        std::filesystem::path path;
+        ~Cleanup() {
+            std::error_code ignored;
+            std::filesystem::remove_all(path, ignored);
+        }
+    } cleanup{root};
+    REQUIRE(std::filesystem::is_directory(root));
+
+    for (const bool delayed : {false, true}) {
+        Project project = soundProject(true, 1.0, true, delayed, true);
+        ExportPlan plan;
+        plan.destination = root / (delayed ? "lookahead" : "zero-latency");
+        plan.startFrame = 2'048;
+        plan.endFrame = 14'336;
+        plan.sampleRate = 48'000;
+        plan.seed = 0x5EED'D15CULL;
+        plan.blockFrames = 128;
+        plan.wavEncoding = WavEncoding::float32;
+        plan.tail.mode = ExportTailMode::none;
+
+        std::string error;
+        const EngineConfig config{48'000.0, plan.blockFrames, plan.seed};
+        auto monitor = compileSound(project, &error, config);
+        REQUIRE_MESSAGE(monitor != nullptr, error);
+        REQUIRE(monitor->schedule().notes.size() == 1);
+        CHECK(monitor->schedule().notes.front().startFrame == 3'000);
+        CHECK(monitor->latency_frames() == (delayed ? 16U : 0U));
+
+        std::vector<Stereo> fullRender;
+        REQUIRE(renderAudio(*monitor, plan.endFrame, fullRender, plan.blockFrames));
+        const auto first = fullRender.begin() + static_cast<std::ptrdiff_t>(plan.startFrame);
+        const auto last = fullRender.begin() + static_cast<std::ptrdiff_t>(plan.endFrame);
+        const std::vector<Stereo> monitorPcm(first, last);
+
+        Project bypassProject = project;
+        const auto mastering = std::find_if(
+            bypassProject.devices.begin(), bypassProject.devices.end(),
+            [](const Device& device) { return device.id == "master.mastering"; });
+        REQUIRE(mastering != bypassProject.devices.end());
+        mastering->parameters["bypass"] = 1.0;
+        auto bypassEngine = compileSound(bypassProject, &error, config);
+        REQUIRE_MESSAGE(bypassEngine != nullptr, error);
+        std::vector<Stereo> fullBypass;
+        REQUIRE(renderAudio(*bypassEngine, plan.endFrame, fullBypass, plan.blockFrames));
+        const std::vector<Stereo> bypassPcm(
+            fullBypass.begin() + static_cast<std::ptrdiff_t>(plan.startFrame),
+            fullBypass.begin() + static_cast<std::ptrdiff_t>(plan.endFrame));
+        CHECK(differenceRms(monitorPcm, bypassPcm) > 1.0e-4);
+
+        const auto exported = export_snapshot(project, root, plan);
+        REQUIRE(exported.has_value());
+        CHECK(exported->manifest.startFrame == plan.startFrame);
+        CHECK(exported->manifest.endFrame == plan.endFrame);
+        CHECK(exported->manifest.renderSeed == plan.seed);
+        CHECK(exported->manifest.tailFrames == 0);
+        CHECK(exported->manifest.wavEncoding == "float32");
+        CHECK(exported->manifest.delayCompensationFrames == (delayed ? 16U : 0U));
+        REQUIRE(exported->manifest.artifacts.size() == 1);
+        const ExportArtifact& mixArtifact = exported->manifest.artifacts.front();
+        CHECK(mixArtifact.kind == ExportArtifactKind::stereoMix);
+        CHECK(mixArtifact.startFrame == plan.startFrame);
+        CHECK(mixArtifact.frames == plan.endFrame - plan.startFrame);
+
+        const auto mix = decode_audio_file(exported->directory / "mix.wav");
+        REQUIRE(mix.has_value());
+        CHECK(mix->sampleRate == plan.sampleRate);
+        REQUIRE(mix->samples.size() == monitorPcm.size());
+        CHECK(peak(mix->samples, 0, mix->samples.size()) > 1.0e-5);
+        CHECK(peak(monitorPcm, 0, monitorPcm.size()) > 1.0e-5);
+        double leftResidual = 0.0;
+        double rightResidual = 0.0;
+        for (std::size_t frame = 0; frame < monitorPcm.size(); ++frame) {
+            leftResidual = std::max(leftResidual, std::abs(
+                static_cast<double>(mix->samples[frame].l) - monitorPcm[frame].l));
+            rightResidual = std::max(rightResidual, std::abs(
+                static_cast<double>(mix->samples[frame].r) - monitorPcm[frame].r));
+        }
+        CHECK(leftResidual < 1.0e-7);
+        CHECK(rightResidual < 1.0e-7);
+        CHECK(differenceRms(mix->samples, monitorPcm) < 1.0e-8);
+    }
 }

@@ -2,6 +2,7 @@ pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Controls
 
+import "Style.js" as S
 Flickable {
     id: root
     required property var studio
@@ -13,6 +14,7 @@ Flickable {
     required property color accent
     required property real timeOrigin
     required property real startQN
+    property bool trialMode: false
     required property real pxPerQN
     required property real snap
     required property var staged
@@ -70,6 +72,7 @@ Flickable {
     signal inspectBranch(string branchName, string revisionId)
     signal compareRequested()
     signal editReference(string clipId)
+    signal importRequested(string kind)
     signal viewportRequested(real start, real scale)
     property var pendingHistoryComparison: null
     function compareHistory(branch, beforeRevision, afterRevision) {
@@ -144,10 +147,34 @@ Flickable {
     }
     // Retain analysis and comparison after first use. A workspace change is not
     // a request to discard a pinned render, restart an audition, or reveal it.
+    Item {
+        id: trialToolbar
+        x: 0; y: 0; width: root.contentWidth; height: visible ? 34 : 0
+        visible: root.editor === 'analysis' && !root.blind
+        Rectangle { anchors.fill: parent; color: "#292e35" }
+        Pad {
+            objectName: "trial.open"
+            x: 8; y: 3; width: 130; height: 28
+            label: root.trialMode ? "返回分析" : "试验工作区"
+            icon: root.trialMode ? "left" : "scope"
+            checked: root.trialMode; accent: S.lilac
+            hint: root.trialMode ? "返回分析视图；试验结果仍受分支与版本保护"
+                : "在试验分支对比参考片段，显式验证并打印受限 Faust"
+            onClicked: root.trialMode = !root.trialMode
+        }
+        Ink {
+            x: 148; width: parent.width - x - 10; height: parent.height
+            color: S.sub; font.pixelSize: 11
+            text: root.trialMode ? "仅处理当前工程已导入的音频；试听使用 Studio 正常传输"
+                : "先在「协作与版本」新建并切换试验分支；不会自动运行源码"
+            elide: Text.ElideRight
+        }
+    }
     Loader {
         id: analysisLoader
-        width: root.contentWidth; height: root.contentHeight
-        visible: !root.blind && root.editor === 'analysis'
+        x: 0; y: trialToolbar.height
+        width: root.contentWidth; height: Math.max(0, root.contentHeight - y)
+        visible: !root.blind && root.editor === 'analysis' && !root.trialMode
         active: false
         onVisibleChanged: if (visible) active = true
         Component.onCompleted: if (visible) active = true
@@ -161,6 +188,20 @@ Flickable {
             onCompareRequested: root.compareRequested()
             onViewportRequested: (start,scale) => root.viewportRequested(start,scale)
             onEditReference: clipId => root.editReference(clipId)
+        }
+    }
+    Loader {
+        id: trialLoader
+        x: 0; y: trialToolbar.height
+        width: root.contentWidth; height: Math.max(0, root.contentHeight - y)
+        visible: !root.blind && root.editor === 'analysis' && root.trialMode
+        active: false
+        onVisibleChanged: if (visible) active = true
+        Component.onCompleted: if (visible) active = true
+        sourceComponent: TrialLab {
+            studio: root.studio
+            densityScale: root.densityScale
+            onImportRequested: kind => root.importRequested(kind)
         }
     }
     Loader {

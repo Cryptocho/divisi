@@ -1,4 +1,5 @@
 #pragma once
+#include "trial_workspace.hpp"
 
 #include <QJsonArray>
 #include <QJsonObject>
@@ -63,9 +64,11 @@ class StudioController final : public QObject {
     Q_PROPERTY(bool automationWriteArmed READ automationWriteArmed NOTIFY automationWriteChanged)
     Q_PROPERTY(QString automationWriteTarget READ automationWriteTarget NOTIFY automationWriteChanged)
     Q_PROPERTY(QJsonObject deviceCatalog READ deviceCatalog CONSTANT)
+    Q_PROPERTY(QJsonObject modularNodeCatalog READ modularNodeCatalog CONSTANT)
     Q_PROPERTY(QJsonObject modulationSourceCatalog READ modulationSourceCatalog CONSTANT)
     Q_PROPERTY(QJsonArray synthModulationSourceCatalog READ synthModulationSourceCatalog CONSTANT)
     Q_PROPERTY(QObject* delivery READ delivery CONSTANT)
+    Q_PROPERTY(QObject* trialWorkspace READ trialWorkspace CONSTANT)
     Q_PROPERTY(QObject* musicTime READ musicTime NOTIFY projectChanged)
     Q_PROPERTY(bool canUndo READ canUndo NOTIFY historyChanged)
     Q_PROPERTY(bool canRedo READ canRedo NOTIFY historyChanged)
@@ -124,12 +127,14 @@ public:
     [[nodiscard]] QJsonObject trackPeaks() const;
     [[nodiscard]] QJsonObject parameterReadouts() const;
     [[nodiscard]] QJsonObject deviceCatalog() const;
+    [[nodiscard]] QJsonObject modularNodeCatalog() const;
     [[nodiscard]] QJsonObject modulationSourceCatalog() const;
     [[nodiscard]] QJsonArray synthModulationSourceCatalog() const;
     [[nodiscard]] bool automationWriteArmed() const;
     [[nodiscard]] QString automationWriteTarget() const;
 
     [[nodiscard]] QObject* delivery() const;
+    [[nodiscard]] QObject* trialWorkspace() const;
     [[nodiscard]] bool canUndo() const;
     [[nodiscard]] bool canRedo() const;
     [[nodiscard]] QJsonArray history() const;
@@ -438,8 +443,10 @@ private:
     QJsonObject parameterReadouts_;
     QJsonObject deviceCatalog_;
     QJsonObject modulationSourceCatalog_;
+    QJsonObject modularNodeCatalog_;
     QJsonArray synthModulationSourceCatalog_;
     QObject* delivery_{};
+    TrialWorkspace* trialWorkspace_{};
     bool canUndo_{false};
     bool canRedo_{false};
     QJsonArray history_;
@@ -461,6 +468,7 @@ private:
     QString armedMidiTrackId_;
     bool midiMonitorEnabled_{false};
     bool metronomeEnabled_{false};
+    QThreadPool trialPool_;
     std::atomic<std::shared_ptr<const QJsonObject>> engineStatsSnapshot_{
         std::make_shared<const QJsonObject>()};
     double viewportStartQuarterNotes_{0.0};

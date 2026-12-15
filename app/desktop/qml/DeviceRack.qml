@@ -14,7 +14,7 @@ Rectangle {
     readonly property var devices: (track?.device_ids || []).map(id => S.byId(studio.project.devices, id)).filter(Boolean)
     readonly property var device: S.byId(devices, selectedId) || devices.find(d => d.kind === 'filter') || devices[0]
     readonly property bool isFilter: device?.kind === 'filter'
-    readonly property bool dedicated: S.instrument(device?.kind) || device?.kind === 'lfo'
+    readonly property bool dedicated: S.instrument(device?.kind) || ['lfo', 'mastering'].includes(device?.kind)
     readonly property bool collapsible: dedicated && width < 1020
     readonly property bool sourceFrozen: !!track?.pre_fader_freeze
     property bool showInspector: false
@@ -241,7 +241,11 @@ Rectangle {
                 width: panelViewport.contentWidth; height: panelViewport.contentHeight
                 active: root.dedicated
                 enabled: root.visible && root.dedicated
-                sourceComponent: !root.dedicated ? null : root.device?.kind === 'synth' ? synthPanel : root.device?.kind === 'lfo' ? lfoPanel : samplerPanel
+                sourceComponent: !root.dedicated ? null : root.device?.kind === 'synth' ? synthPanel
+                    : root.device?.kind === 'lfo' ? lfoPanel
+                    : root.device?.kind === 'sampler' || root.device?.kind === 'drums' ? samplerPanel
+                    : root.device?.kind === 'modular' ? modularPanel
+                    : root.device?.kind === 'mastering' ? masteringPanel : null
             }
             Component {
                 id: synthPanel
@@ -265,6 +269,22 @@ Rectangle {
                     studio: root.studio; track: root.track; device: root.device
                     accent: root.trackColor; densityScale: root.densityScale
                     onInspect: key => root.inspect(key)
+                }
+            }
+            Component {
+                id: modularPanel
+                ModularEditor {
+                    studio: root.studio; track: root.track; device: root.device
+                    accent: root.trackColor; densityScale: root.densityScale
+                    readOnly: root.sourceFrozen
+                }
+            }
+            Component {
+                id: masteringPanel
+                MasteringEditor {
+                    studio: root.studio; track: root.track; device: root.device
+                    accent: root.trackColor; densityScale: root.densityScale
+                    readOnly: root.sourceFrozen
                 }
             }
         }
@@ -341,7 +361,8 @@ Rectangle {
     }
     Rectangle {
         id: modulation
-        visible: !!root.spec && (!root.collapsible || root.showInspector)
+        visible: !!root.spec && !['modular', 'mastering'].includes(root.device?.kind) &&
+            (!root.collapsible || root.showInspector)
         enabled: !root.sourceFrozen
         anchors.right: parent.right
         width: root.modWidth; height: parent.height

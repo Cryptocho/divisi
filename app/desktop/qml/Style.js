@@ -21,8 +21,9 @@ const kinds = { instrument: '乐器', audio: '音频', bus: '总线', master: '�
 const deviceTypes = { synth: '合成器', envelope: '包络跟随器', gain: '增益', filter: '滤波器',
                       saturation: '饱和', reverb: '混响', compressor: '压缩', limiter: '限幅',
                       equalizer: '均衡器', stereo_width: '立体声宽度',
-                      sampler: '采样器', drums: '鼓架', delay: '延迟', eq: '均衡器', lfo: '低频振荡器', macro: '宏控制器' }
-function instrument(kind) { return ['synth', 'sampler', 'drums'].includes(kind) }
+                      sampler: '采样器', drums: '鼓架', delay: '延迟', eq: '均衡器', lfo: '低频振荡器', macro: '宏控制器',
+                      modular: '模块合成器', mastering: '母带处理器' }
+function instrument(kind) { return ['synth', 'sampler', 'drums', 'modular'].includes(kind) }
 function deviceName(kind) { return deviceTypes[kind] || kind }
 function title(name) { return String(name || '').split(' · ')[0] }
 function trackColor(track, index) {

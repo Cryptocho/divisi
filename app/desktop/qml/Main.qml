@@ -777,6 +777,7 @@ Window {
             onViewportRequested: (start,scale) => win.setViewport(start,scale)
             onCompareRequested: win.showDock('compare')
             onEditReference: clipId => win.openClip(clipId)
+            onImportRequested: kind => win.trigger(kind)
             onInspectBranch: (name,revision) => {
                 if (win.blind) return
                 win.collaboration = true

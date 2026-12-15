@@ -96,7 +96,7 @@ Item {
         const title = S.kinds[kind] || S.deviceName(kind)
         const trackId = appendTrack(ops,type,title)
         const deviceId = S.instrument(kind) ? appendDevice(ops,trackId,kind) : ''
-        const clipId = kind === 'synth' ? appendPhrase(ops,trackId) : ''
+        const clipId = ['synth','modular'].includes(kind) ? appendPhrase(ops,trackId) : ''
         send(ops,'新建' + title + '轨道',trackId,deviceId,clipId,!!clipId)
     }
     function newPhrase(trackId) {

@@ -322,6 +322,7 @@ Rectangle {
         visible: !root.comparing
         Ink { x: 13; height: 34; text: '分支    ' + root.branches.length; color: S.sub; font.pixelSize: 12 }
         Pad {
+            objectName: 'branch.create'
             x: parent.width - 96; y: 3; icon: 'plus'; label: '新分支'; pixels: 12; flat: true; tint: S.lilac
             enabled: !!root.studio.revisionId && !root.pending; onClicked: root.create(root.studio.revisionId)
         }
@@ -552,12 +553,16 @@ Rectangle {
         Ink { text: '从 ' + root.original.slice(0,10) + ' 分叉'; font.pixelSize: 13 }
         TextField {
             id: branchName
+            objectName: 'branch.name'
             y: 33; width: parent.width; height: 36; font.family: S.face; color: S.ink; font.pixelSize: 13
             placeholderText: '新分支名'; placeholderTextColor: S.dim
             background: Rectangle { color: S.recess; border.color: S.lilac; radius: 3 }
             onAccepted: createPopup.submit()
         }
-        Pad { y: 83; width: parent.width; label: '创建分支'; enabled: !!branchName.text.trim(); onClicked: createPopup.submit() }
+        Pad {
+            objectName: 'branch.create.confirm'
+            y: 83; width: parent.width; label: '创建分支'; enabled: !!branchName.text.trim(); onClicked: createPopup.submit()
+        }
     }
     DockPopup {
         id: reverseConfirmation

@@ -30,6 +30,8 @@ add_executable(divisi
     app/desktop/audio_workspace.hpp
     app/desktop/freeze_workspace.cpp
     app/desktop/freeze_workspace.hpp
+    app/desktop/trial_workspace.cpp
+    app/desktop/trial_workspace.hpp
 )
 set_target_properties(divisi PROPERTIES AUTOMOC ON)
 target_link_libraries(divisi PRIVATE
@@ -41,6 +43,7 @@ target_link_libraries(divisi PRIVATE
     divisi::sampler divisi::script divisi::session divisi::synth divisi::take divisi::recording
 )
 divisi_target_options(divisi)
+add_dependencies(divisi divisi-faust-supervisor)
 
 qt_add_resources(divisi studio_surface
     PREFIX "/"
@@ -83,6 +86,8 @@ qt_add_resources(divisi studio_surface
         app/desktop/qml/LibraryPane.qml
         app/desktop/qml/LfoCurveEditor.qml
         app/desktop/qml/MergeTray.qml
+        app/desktop/qml/ModularEditor.qml
+        app/desktop/qml/MasteringEditor.qml
         app/desktop/qml/Mixer.qml
         app/desktop/qml/ModulationLink.qml
         app/desktop/qml/Pad.qml
@@ -93,6 +98,7 @@ qt_add_resources(divisi studio_surface
         app/desktop/qml/PresetShelf.qml
         app/desktop/qml/ProductionDock.qml
         app/desktop/qml/ReviewDock.qml
+        app/desktop/qml/TrialLab.qml
         app/desktop/qml/RoutePicker.qml
         app/desktop/qml/RouteSend.qml
         app/desktop/qml/RoutingPanel.qml

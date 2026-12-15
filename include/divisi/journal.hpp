@@ -10,6 +10,8 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <functional>
+
 #include <vector>
 
 namespace divisi {
@@ -96,6 +98,23 @@ struct AssetInfo {
     std::uint64_t sizeBytes{};
     std::filesystem::path path;
 };
+enum class PluginStateStatus {
+    available,
+    missing,
+    corrupt,
+};
+struct PluginStateInfo {
+    std::string sha256;
+    std::uint64_t sizeBytes{};
+};
+/// Opaque state bytes are returned only after regular-file, size, trust, and
+/// SHA-256 checks. Missing/corrupt status is inspectable without replacing it.
+struct PluginStateRead {
+    std::string sha256;
+    PluginStateStatus status{PluginStateStatus::missing};
+    std::string bytes;
+    std::string diagnostic;
+};
 struct FrozenRepositoryIndex {
     ProjectMetadata project;
     std::vector<BranchInfo> branches;
@@ -122,6 +141,10 @@ public:
     [[nodiscard]] RevisionInfo revision(std::string_view revisionId) const;
     [[nodiscard]] std::vector<BranchInfo> branches() const;
     [[nodiscard]] Project loadRevision(std::string_view revisionId) const;
+    /// Read-only, bounded hash verification for detached UI diagnostics; no
+    /// writer lease or project-controlled path is used.
+    [[nodiscard]] PluginStateRead readPluginState(std::string_view sha256) const;
+    [[nodiscard]] bool verifyPluginState(std::string_view sha256) const;
     /// Copy branch/revision metadata under one short SQLite read snapshot. The
     /// returned value is detached and safe to hand to background work.
     [[nodiscard]] FrozenRepositoryIndex freezeIndex(std::size_t maxRevisions = 1'000'000) const;
@@ -193,6 +216,14 @@ public:
     [[nodiscard]] bool verifyAsset(std::string_view sha256) const;
     /// Resolve a validated content hash to its managed path; never accepts paths.
     [[nodiscard]] std::filesystem::path assetPath(std::string_view sha256) const;
+    /// Publish bounded opaque bytes under plugin-states/<sha256>. Existing
+    /// objects are immutable; a mismatching object is never overwritten.
+    [[nodiscard]] PluginStateInfo storePluginState(std::string_view bytes);
+    /// Read a state by content hash. Malformed hash input is rejected; missing
+    /// and mismatching managed files return explicit diagnostic status.
+    [[nodiscard]] PluginStateRead readPluginState(std::string_view sha256) const;
+    [[nodiscard]] bool verifyPluginState(std::string_view sha256) const;
+
 
 private:
     struct Impl;

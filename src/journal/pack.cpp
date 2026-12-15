@@ -44,6 +44,7 @@ constexpr std::uint64_t kMaxPackArchiveBytes = 8ULL * 1024 * 1024 * 1024;
 constexpr std::uint64_t kMaxPackExpandedBytes = 16ULL * 1024 * 1024 * 1024;
 constexpr std::size_t kMaxPackEntries = 200'000;
 constexpr std::uint64_t kMaxProjectFileBytes = 4ULL * 1024 * 1024 * 1024;
+constexpr std::uint64_t kMaxPluginStateBytes = 64ULL * 1024 * 1024;
 constexpr std::uint64_t kMaxProjectFilesExpandedBytes = 16ULL * 1024 * 1024 * 1024;
 constexpr std::size_t kMaxProjectFiles = 199'996;
 std::atomic<std::uint64_t> gPackTempId{0};
@@ -366,6 +367,7 @@ struct ProjectFileRecord {
     std::string path;
     std::string sha256;
     std::uint64_t size{};
+    bool trustedState{true};
 };
 
 bool validUtf8(std::string_view text) noexcept {
@@ -418,6 +420,18 @@ bool isProjectFilePath(std::string_view path) noexcept {
         start = end + 1;
     }
     return path.back() != '/';
+}
+/// Only direct 64-hex leaves are managed opaque state blobs; nested or
+/// differently named plugin-states files remain user sidecars.
+bool managedPluginStatePath(std::string_view path) noexcept {
+    constexpr std::string_view prefix = "plugin-states/";
+    if (!path.starts_with(prefix)) return false;
+    const std::string_view hash = path.substr(prefix.size());
+    if (hash.size() != 64 || hash.find('/') != std::string_view::npos) return false;
+    return std::all_of(hash.begin(), hash.end(), [](unsigned char c) {
+        return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
+               (c >= 'A' && c <= 'F');
+    });
 }
 
 std::string lowerAscii(std::string_view value) {
@@ -533,7 +547,8 @@ std::vector<PackFileOmission> parseProjectFileOmissions(const Json& json) {
         omission.count = value.at("count").get<std::uint64_t>();
         if ((omission.reason != "private-or-credential" &&
              omission.reason != "plugin-binary" &&
-             omission.reason != "project-files-not-included") ||
+             omission.reason != "project-files-not-included" &&
+             omission.reason != "missing-plugin-state") ||
             omission.count == 0 || !reasons.insert(omission.reason).second ||
             omission.count > kMaxProjectFiles - total) {
             fail("invalid omitted project file record");
@@ -771,6 +786,7 @@ void collectProjectFilesAt(int directory, std::string_view prefix,
         if (leaf == "." || leaf == "..") continue;
         const std::string path = std::string(prefix) + "/" + leaf;
         if (!isProjectFilePath(path)) fail("project file path is not safe UTF-8");
+        const bool managedState = managedPluginStatePath(path);
         if (++inventory.entries > kMaxProjectFiles) fail("too many project files to package");
         struct stat status{};
         if (::fstatat(directory, leaf.c_str(), &status, AT_SYMLINK_NOFOLLOW) != 0) {
@@ -824,6 +840,8 @@ void collectProjectFilesAt(int directory, std::string_view prefix,
         if (!S_ISREG(opened.st_mode) || opened.st_size != status.st_size || opened.st_nlink > 1) {
             fail("project file changed or is linked while being inspected");
         }
+        const bool trustedState = !managedState ||
+            (opened.st_uid == ::geteuid() && (opened.st_mode & 0077) == 0);
         std::array<unsigned char, 8> prefixBytes{};
         std::size_t prefixSize = 0;
         while (prefixSize < prefixBytes.size()) {
@@ -835,7 +853,7 @@ void collectProjectFilesAt(int directory, std::string_view prefix,
             if (count == 0) break;
             prefixSize += static_cast<std::size_t>(count);
         }
-        if (pluginBinarySignature(prefixBytes.data(), prefixSize)) {
+        if (!managedState && pluginBinarySignature(prefixBytes.data(), prefixSize)) {
             if (sharing) {
                 omitProjectFile(inventory, "plugin-binary");
                 continue;
@@ -858,7 +876,7 @@ void collectProjectFilesAt(int directory, std::string_view prefix,
             }
             total += static_cast<std::uint64_t>(amount);
             digest.add(buffer.data(), amount);
-            if (sharing) {
+            if (sharing && !managedState) {
                 std::string scan = tail;
                 scan.append(reinterpret_cast<const char*>(buffer.data()), amount);
                 if (possibleCredentialContent(scan)) {
@@ -871,8 +889,8 @@ void collectProjectFilesAt(int directory, std::string_view prefix,
             }
         }
         if (omitted) continue;
-        if (total != advertised) fail("project file changed while being read");
-        inventory.files.push_back(ProjectFileRecord{path, digest.finish(), total});
+        const std::string contentHash = digest.finish();
+        inventory.files.push_back(ProjectFileRecord{path, contentHash, total, trustedState});
     }
 }
 
@@ -890,6 +908,10 @@ ProjectFileInventory collectProjectFiles(int rootDirectory, bool sharing) {
         if (S_ISLNK(status.st_mode) || !S_ISDIR(status.st_mode)) {
             fail("project content root must be a real directory");
         }
+        if (root == "plugin-states" &&
+            (status.st_uid != ::geteuid() || (status.st_mode & 0077) != 0)) {
+            fail("plugin-states directory is not trusted local storage");
+        }
         Fd directory = openDirectoryAt(rootDirectory, std::string(root).c_str());
         collectProjectFilesAt(directory.get(), root, inventory, sharing);
     }
@@ -897,6 +919,86 @@ ProjectFileInventory collectProjectFiles(int rootDirectory, bool sharing) {
               [](const ProjectFileRecord& a, const ProjectFileRecord& b) { return a.path < b.path; });
     return inventory;
 }
+
+void gatherPluginStateHashes(const Project& project, std::set<std::string>& hashes) {
+    for (const auto& device : project.devices) {
+        if (!device.external || !device.external->stateHash) continue;
+        const std::string& hash = *device.external->stateHash;
+        if (!isHash(hash) || canonicalHash(hash) != hash) {
+            fail("external plugin-state reference is not a lowercase SHA-256 key");
+        }
+        hashes.insert(hash);
+    }
+}
+
+struct PluginStateReferenceScope {
+    std::set<std::string> hashes;
+    bool hasExternalSnapshot{};
+};
+
+void gatherPluginStateReferences(const Project& project, PluginStateReferenceScope& scope) {
+    if (snapshotSchemaVersion(project) == 3) scope.hasExternalSnapshot = true;
+    gatherPluginStateHashes(project, scope.hashes);
+}
+
+std::set<std::string> missingPluginStateHashes(
+    const std::set<std::string>& references,
+    const std::vector<ProjectFileRecord>& files,
+    bool projectFilesIncluded) {
+    std::map<std::string, const ProjectFileRecord*, std::less<>> filesByPath;
+    if (projectFilesIncluded) {
+        for (const auto& file : files) {
+            if (managedPluginStatePath(file.path)) filesByPath.emplace(file.path, &file);
+        }
+    }
+    std::set<std::string> missing;
+    for (const auto& hash : references) {
+        const std::string path = "plugin-states/" + hash;
+        const auto found = filesByPath.find(path);
+        if (found == filesByPath.end()) {
+            missing.insert(hash);
+            continue;
+        }
+        const ProjectFileRecord& file = *found->second;
+        if (!file.trustedState) fail("referenced plugin-state blob is not trusted local storage");
+        if (file.sha256 != hash || file.size > kMaxPluginStateBytes) {
+            fail("referenced plugin-state blob failed SHA-256 or size validation");
+        }
+    }
+    return missing;
+}
+
+void filterManagedPluginStateFiles(std::vector<ProjectFileRecord>& files,
+                                   const PluginStateReferenceScope& scope) {
+    std::erase_if(files, [&](const ProjectFileRecord& file) {
+        if (!managedPluginStatePath(file.path)) return false;
+        const std::string hash = file.path.substr(std::string_view("plugin-states/").size());
+        return !scope.hashes.contains(hash);
+    });
+}
+
+PluginStateReferenceScope collectCompleteHistoryPluginStateScope(SnapshotReader& reader) {
+    const FrozenRepositoryIndex index = reader.freezeIndex();
+    std::unordered_map<std::string, const RevisionInfo*> revisions;
+    for (const auto& revision : index.revisions) revisions.emplace(revision.id, &revision);
+    std::vector<std::string> pending;
+    for (const auto& branch : index.branches) pending.push_back(branch.headRevision);
+    std::set<std::string> visited;
+    PluginStateReferenceScope scope;
+    while (!pending.empty()) {
+        const std::string id = std::move(pending.back());
+        pending.pop_back();
+        if (!visited.insert(id).second) continue;
+        const auto found = revisions.find(id);
+        if (found == revisions.end()) fail("Save As history contains an unavailable revision");
+        const RevisionInfo& revision = *found->second;
+        gatherPluginStateReferences(reader.loadRevision(id), scope);
+        pending.insert(pending.end(), revision.parents.begin(), revision.parents.end());
+        if (revision.historyAction != "edit") pending.push_back(revision.historyTarget);
+    }
+    return scope;
+}
+
 
 Fd openProjectFileAt(int rootDirectory, std::string_view path) {
     if (!isProjectFilePath(path)) fail("unsafe project file path");
@@ -1056,6 +1158,7 @@ public:
     }
     void addProjectFile(std::string_view name, int rootDirectory,
                         const ProjectFileRecord& expected) {
+        const bool managedState = managedPluginStatePath(expected.path);
         if (!isProjectFilePath(expected.path) || privateProjectPath(expected.path) ||
             pluginBinaryPath(expected.path)) {
             fail("unsafe project file selected for pack");
@@ -1063,9 +1166,11 @@ public:
         Fd input = openProjectFileAt(rootDirectory, expected.path);
         struct stat status{};
         if (::fstat(input.get(), &status) != 0) systemFail("inspect source project file");
-        if (static_cast<std::uint64_t>(status.st_size) != expected.size ||
-            expected.size > kMaxProjectFileBytes) {
-            fail("project file changed size before pack creation");
+        if (status.st_size < 0 || static_cast<std::uint64_t>(status.st_size) != expected.size ||
+            expected.size > kMaxProjectFileBytes ||
+            (managedState && expected.trustedState &&
+             (status.st_uid != ::geteuid() || (status.st_mode & 0077) != 0))) {
+            fail("project file changed size or trust before pack creation");
         }
         archive_entry* entry = archive_entry_new();
         if (!entry) fail("libarchive entry allocation failed");
@@ -1109,7 +1214,8 @@ public:
                 offset += written;
             }
         }
-        if (total != expected.size || digest.finish() != expected.sha256) {
+        const std::string contentHash = digest.finish();
+        if (total != expected.size || contentHash != expected.sha256) {
             archive_entry_free(entry);
             fail("project file changed or failed SHA-256 verification during pack creation");
         }
@@ -1273,6 +1379,7 @@ void extractProjectFileEntry(archive* reader, int root, const std::string& membe
                              std::map<std::string, ExtractedProjectFile>& extracted) {
     if (!memberName.starts_with("project-files/")) fail("invalid project file archive member");
     const std::string relative = memberName.substr(14);
+    const bool managedState = managedPluginStatePath(relative);
     if (!isProjectFilePath(relative) || privateProjectPath(relative) || pluginBinaryPath(relative)) {
         fail("archive contains private or executable project content");
     }
@@ -1311,7 +1418,7 @@ void extractProjectFileEntry(archive* reader, int root, const std::string& membe
         const std::size_t prefixCount = std::min(prefix.size() - prefixSize, amount);
         std::copy_n(buffer.data(), prefixCount, prefix.data() + prefixSize);
         prefixSize += prefixCount;
-        if (pluginBinarySignature(prefix.data(), prefixSize)) {
+        if (!managedState && pluginBinarySignature(prefix.data(), prefixSize)) {
             fail("archive contains plugin executable content");
         }
         std::string scan = tail;
@@ -1326,8 +1433,9 @@ void extractProjectFileEntry(archive* reader, int root, const std::string& membe
     if (::fsync(file.get()) != 0) systemFail("sync unpacked project file");
     file.closeChecked("close unpacked project file");
     syncDirectory(directory.get());
+    const std::string contentHash = digest.finish();
     const auto [unused, inserted] = extracted.emplace(
-        relative, ExtractedProjectFile{digest.finish(), total});
+        relative, ExtractedProjectFile{contentHash, total});
     (void)unused;
     if (!inserted) fail("duplicate project file archive member");
 }
@@ -1343,6 +1451,38 @@ void validateProjectFileEntries(const Manifest& manifest,
             found->second.sha256 != file.sha256) {
             fail("project file failed manifest size or SHA-256 verification");
         }
+    }
+}
+
+void validatePluginStateReferences(
+    const Manifest& manifest,
+    const std::set<std::string>& references,
+    const std::map<std::string, ExtractedProjectFile>& extracted,
+    bool hasExternalSnapshot) {
+    std::uint64_t declaredMissing = 0;
+    for (const auto& omission : manifest.unbundledFiles) {
+        if (omission.reason == "missing-plugin-state") declaredMissing = omission.count;
+    }
+    if (!hasExternalSnapshot && !references.empty()) {
+        fail("legacy pack declares plugin-state references without an external snapshot");
+    }
+
+    for (const auto& [path, file] : extracted) {
+        if (!managedPluginStatePath(path)) continue;
+        const std::string hash = path.substr(std::string_view("plugin-states/").size());
+        if (!references.contains(hash)) {
+            fail("pack contains an unexpected managed plugin-state blob");
+        }
+        if (file.sha256 != hash || file.size > kMaxPluginStateBytes) {
+            fail("managed plugin-state blob failed SHA-256 or size validation");
+        }
+    }
+    std::set<std::string> missing;
+    for (const auto& hash : references) {
+        if (!extracted.contains("plugin-states/" + hash)) missing.insert(hash);
+    }
+    if (declaredMissing != missing.size()) {
+        fail("pack plugin-state references do not match its declared missing-state diagnostics");
     }
 }
 
@@ -1873,7 +2013,9 @@ static PackReport createPackImpl(const std::filesystem::path& repositoryRoot,
         std::set<std::string> missingKeys;
         std::set<std::string> excludedReferencedHashes;
         std::vector<Asset> referencedAssets;
+        PluginStateReferenceScope pluginStateScope;
         const auto gatherAssets = [&](const Project& project) {
+            gatherPluginStateReferences(project, pluginStateScope);
             for (const auto& asset : project.assets) {
                 referencedAssets.push_back(asset);
                 std::string hash;
@@ -1995,6 +2137,17 @@ static PackReport createPackImpl(const std::filesystem::path& repositoryRoot,
             }
         }
         manifest.assetHashes.assign(assetHashes.begin(), assetHashes.end());
+        filterManagedPluginStateFiles(manifest.projectFiles, pluginStateScope);
+        const auto missingPluginStates = missingPluginStateHashes(
+            pluginStateScope.hashes, manifest.projectFiles, options.includeProjectFiles);
+        if (!missingPluginStates.empty()) {
+            manifest.unbundledFiles.push_back(PackFileOmission{
+                "missing-plugin-state", static_cast<std::uint64_t>(missingPluginStates.size())});
+            manifest.portable = false;
+            if (!options.allowMissingAssets) {
+                fail("pack selection references missing plugin-state blobs");
+            }
+        }
         std::erase_if(manifest.unbundledAssets, [&](const PackDependency& dependency) {
             return !dependency.contentHash.empty() &&
                    assetHashes.contains(dependency.contentHash);
@@ -2172,6 +2325,7 @@ PackReport unpackPack(const std::filesystem::path& packFile,
         fail("non-portable pack requires explicit allowMissingAssets");
     }
     AssetReferenceUsage assetUsage;
+    PluginStateReferenceScope pluginStateScope;
     for (const auto& hash : manifest.assetHashes) {
         if (!verifyBlobAt(parsed.assets.get(), hash, "", nullptr, options.limits.maxEntryBytes)) {
             fail("pack asset failed SHA-256 verification");
@@ -2195,6 +2349,7 @@ PackReport unpackPack(const std::filesystem::path& packFile,
                 snapshot.schemaVersion != manifest.project.schemaVersion) {
                 fail("snapshot-only project does not match pack metadata");
             }
+            gatherPluginStateReferences(snapshot, pluginStateScope);
             accountProjectAssets(snapshot, manifest, assetUsage);
         } catch (const JournalError&) {
             throw;
@@ -2265,6 +2420,7 @@ PackReport unpackPack(const std::filesystem::path& packFile,
                 }
                 Project revisionProject = verified.loadRevision(revision.id);
                 accountProjectAssets(revisionProject, manifest, assetUsage);
+                gatherPluginStateReferences(revisionProject, pluginStateScope);
             }
         }
             finishAssetReferenceCheck(manifest, assetUsage);
@@ -2274,6 +2430,8 @@ PackReport unpackPack(const std::filesystem::path& packFile,
             writable.close();
         }
     }
+    validatePluginStateReferences(manifest, pluginStateScope.hashes,
+                                  parsed.projectFiles, pluginStateScope.hasExternalSnapshot);
     if (!manifest.projectFiles.empty()) {
         Fd restoredRoot = openDirectory(repoRoot);
         installProjectFiles(parsed.projectFileRoot.get(), restoredRoot.get(), manifest.projectFiles);
@@ -2299,9 +2457,17 @@ void cloneRepository(const std::filesystem::path& sourceRoot,
     StagingCleanup stagingCleanup(staging);
     try {
         Fd sourceDirectory = openDirectory(sourceRoot);
-        const ProjectFileInventory sidecars = collectProjectFiles(sourceDirectory.get(), false);
+        PluginStateReferenceScope stateScope;
+        {
+            auto reader = SnapshotReader::open(sourceRoot);
+            stateScope = collectCompleteHistoryPluginStateScope(reader);
+        }
+        ProjectFileInventory sidecars = collectProjectFiles(sourceDirectory.get(), false);
+        (void)missingPluginStateHashes(stateScope.hashes, sidecars.files, true);
+        filterManagedPluginStateFiles(sidecars.files, stateScope);
         PackOptions options;
         options.completeHistory = true;
+        options.allowMissingAssets = true; // Preserve unresolved state references without manufacturing blobs.
         options.includeProjectFiles = false;
         const PackReport stagingPack =
             createPackImpl(sourceRoot, tempPack, options, &sidecars);
@@ -2310,16 +2476,17 @@ void cloneRepository(const std::filesystem::path& sourceRoot,
         }
         std::uint64_t omittedProjectFiles = 0;
         for (const auto& omission : stagingPack.unbundledFiles) {
-            if (omission.reason != "project-files-not-included") {
+            if (omission.reason == "project-files-not-included") {
+                omittedProjectFiles += omission.count;
+            } else if (omission.reason != "missing-plugin-state") {
                 fail("Save As staging pack has an unexpected project file omission");
             }
-            omittedProjectFiles += omission.count;
         }
         if (omittedProjectFiles != sidecars.files.size()) {
             fail("Save As staging pack did not account for every project sidecar");
         }
         UnpackOptions localUnpackOptions;
-        localUnpackOptions.allowMissingAssets = true; // Only checked sidecars are intentionally absent.
+        localUnpackOptions.allowMissingAssets = true; // Checked sidecars are copied after history validation.
         (void)unpackPack(tempPack, staging, localUnpackOptions);
 
         Fd stagingDirectory = openDirectory(staging);

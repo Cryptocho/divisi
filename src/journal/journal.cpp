@@ -28,6 +28,8 @@ constexpr std::uint32_t kFormatVersion = 1;
 constexpr int kApplicationId = 0x44495649; // "DIVI"
 constexpr int kDatabaseVersion = 1;
 constexpr std::size_t kMaximumSnapshotBytes = 64U * 1024U * 1024U;
+
+constexpr std::size_t kMaximumPluginStateBytes = 64U * 1024U * 1024U;
 std::atomic<std::uint64_t> gTemporaryFileSequence{0};
 
 [[noreturn]] void systemFailure(std::string_view operation) {
@@ -237,6 +239,68 @@ std::string readFileAt(int dirFd, const std::string& name,
         contents.append(buffer.data(), static_cast<std::size_t>(amount));
     }
     return contents;
+}
+
+
+PluginStateRead readPluginStateAt(int rootFd, const std::string& hash) {
+    const auto corrupt = [&](std::string diagnostic) {
+        return PluginStateRead{hash, PluginStateStatus::corrupt, {}, std::move(diagnostic)};
+    };
+    struct stat directoryStatus{};
+    if (::fstatat(rootFd, "plugin-states", &directoryStatus, AT_SYMLINK_NOFOLLOW) != 0) {
+        if (errno == ENOENT) return PluginStateRead{hash, PluginStateStatus::missing, {}, "plugin-states directory is missing"};
+        return corrupt(std::string("cannot inspect plugin-states directory: ") + std::strerror(errno));
+    }
+    if (!S_ISDIR(directoryStatus.st_mode) || S_ISLNK(directoryStatus.st_mode)) {
+        return corrupt("plugin-states is not a real directory");
+    }
+    FileDescriptor directory(::openat(rootFd, "plugin-states",
+                                      O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
+    if (directory.get() < 0) {
+        return corrupt(std::string("cannot safely open plugin-states directory: ") + std::strerror(errno));
+    }
+    if (::fstat(directory.get(), &directoryStatus) != 0) {
+        return corrupt(std::string("cannot inspect plugin-states directory: ") + std::strerror(errno));
+    }
+    if (!S_ISDIR(directoryStatus.st_mode) || directoryStatus.st_uid != ::geteuid() ||
+        (directoryStatus.st_mode & 0077) != 0) {
+        return corrupt("plugin-states directory is not trusted local storage");
+    }
+    FileDescriptor file(::openat(directory.get(), hash.c_str(),
+                                 O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
+    if (file.get() < 0) {
+        if (errno == ENOENT) return PluginStateRead{hash, PluginStateStatus::missing, {}, "plugin-state blob is missing"};
+        return corrupt(std::string("cannot safely open plugin-state blob: ") + std::strerror(errno));
+    }
+    struct stat status{};
+    if (::fstat(file.get(), &status) != 0) {
+        return corrupt(std::string("cannot inspect plugin-state blob: ") + std::strerror(errno));
+    }
+    if (!S_ISREG(status.st_mode) || status.st_uid != ::geteuid() || (status.st_mode & 0077) != 0 ||
+        status.st_nlink != 1 || status.st_size < 0 ||
+        static_cast<std::uint64_t>(status.st_size) > kMaximumPluginStateBytes) {
+        return corrupt("plugin-state blob is not a trusted bounded single-linked regular file");
+    }
+    std::string bytes;
+    bytes.reserve(static_cast<std::size_t>(status.st_size));
+    std::array<char, 64 * 1024> buffer{};
+    for (;;) {
+        const ssize_t amount = ::read(file.get(), buffer.data(), buffer.size());
+        if (amount < 0 && errno == EINTR) continue;
+        if (amount < 0) return corrupt(std::string("cannot read plugin-state blob: ") + std::strerror(errno));
+        if (amount == 0) break;
+        const auto count = static_cast<std::size_t>(amount);
+        const auto advertised = static_cast<std::size_t>(status.st_size);
+        if (bytes.size() > advertised || count > advertised - bytes.size() ||
+            bytes.size() > kMaximumPluginStateBytes - count) {
+            return corrupt("plugin-state blob changed or exceeded its configured size limit");
+        }
+        bytes.append(buffer.data(), count);
+    }
+    if (bytes.size() != static_cast<std::size_t>(status.st_size) || sha256(bytes) != hash) {
+        return corrupt("plugin-state blob failed size or SHA-256 verification");
+    }
+    return PluginStateRead{hash, PluginStateStatus::available, std::move(bytes), {}};
 }
 
 std::string readAndVerifyBlob(int dirFd, const std::string& hash, std::string_view suffix) {
@@ -1029,6 +1093,16 @@ Project SnapshotReader::loadRevision(std::string_view revisionId) const {
     impl_->checkOpen();
     return impl_->loadRevision(revisionId);
 }
+PluginStateRead SnapshotReader::readPluginState(std::string_view sha256Hash) const {
+    if (!impl_) throw JournalError("snapshot reader is moved from");
+    impl_->checkOpen();
+    return readPluginStateAt(impl_->rootFd.get(), normalizedHash(sha256Hash));
+}
+
+bool SnapshotReader::verifyPluginState(std::string_view sha256Hash) const {
+    return readPluginState(sha256Hash).status == PluginStateStatus::available;
+}
+
 Project SnapshotReader::resolveSnapshot(std::string_view branchName, std::string_view revisionId) const {
     if (!impl_) throw JournalError("snapshot reader is moved from");
     impl_->checkOpen();
@@ -1396,5 +1470,39 @@ std::filesystem::path Repository::assetPath(std::string_view sha256Hash) const {
     const std::string hash = normalizedHash(sha256Hash);
     return impl_->rootPath / "assets" / hash;
 }
+PluginStateInfo Repository::storePluginState(std::string_view bytes) {
+    if (!impl_) throw JournalError("repository is moved from");
+    impl_->checkOpen();
+    if (bytes.size() > kMaximumPluginStateBytes) {
+        throw JournalError("plugin-state blob exceeds the 64 MiB size limit");
+    }
+    const std::string hash = sha256(bytes);
+    FileDescriptor directory = ensureDirectoryAt(impl_->rootFd.get(), "plugin-states");
+    struct stat directoryStatus{};
+    if (::fstat(directory.get(), &directoryStatus) != 0) {
+        systemFailure("inspect plugin-states directory");
+    }
+    if (!S_ISDIR(directoryStatus.st_mode) || directoryStatus.st_uid != ::geteuid() ||
+        (directoryStatus.st_mode & 0077) != 0) {
+        throw JournalError("plugin-states directory is not trusted local storage");
+    }
+    publishBytes(directory.get(), hash, bytes);
+    const auto stored = readPluginStateAt(impl_->rootFd.get(), hash);
+    if (stored.status != PluginStateStatus::available || stored.bytes != bytes) {
+        throw JournalError("existing or newly published plugin-state blob failed immutable verification: " + hash);
+    }
+    return PluginStateInfo{hash, static_cast<std::uint64_t>(bytes.size())};
+}
+
+PluginStateRead Repository::readPluginState(std::string_view sha256Hash) const {
+    if (!impl_) throw JournalError("repository is moved from");
+    impl_->checkOpen();
+    return readPluginStateAt(impl_->rootFd.get(), normalizedHash(sha256Hash));
+}
+
+bool Repository::verifyPluginState(std::string_view sha256Hash) const {
+    return readPluginState(sha256Hash).status == PluginStateStatus::available;
+}
+
 
 } // namespace divisi

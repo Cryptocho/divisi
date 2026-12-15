@@ -31,6 +31,10 @@ def lane_for(project: dict[str, Any], lane_id: str) -> dict[str, Any]:
     return lane
 
 
+def track_for(project: dict[str, Any], track_id: str) -> dict[str, Any] | None:
+    return next((item for item in project.get("tracks", []) if item.get("id") == track_id), None)
+
+
 def base_value(project: dict[str, Any]) -> float:
     device = next((item for item in project.get("devices", []) if item.get("id") == DEVICE), None)
     require(device is not None, f"project has no selected device: {DEVICE}")
@@ -62,10 +66,14 @@ class TouchWriteHarness(Harness):
 
     def knob_scalars(self, dial_name: str) -> dict[str, Any]:
         values = self.dbg("read", objectName=dial_name, properties=[
-            "value", "automatedValue", "baseValue", "dragging", "pending", "automationWrite",
+            "value", "automationReadValue", "hasAutomationReadValue", "baseValue",
+            "modulationMinimum", "modulationMaximum", "rangeDetails",
+            "dragging", "pending", "automationWrite",
         ]).get("values", {})
         require(all(key in values for key in
-                    ("value", "automatedValue", "baseValue", "dragging", "pending", "automationWrite")),
+                    ("value", "automationReadValue", "hasAutomationReadValue", "baseValue",
+                     "modulationMinimum", "modulationMaximum", "rangeDetails",
+                     "dragging", "pending", "automationWrite")),
                 f"knob readback omitted required scalar properties: {values!r}")
         return values
 
@@ -76,8 +84,9 @@ class TouchWriteHarness(Harness):
         require(values.get("automationWrite") is True,
                 f"{label}: armed target no longer exposes its automation read: {values!r}")
         dial_value = float(values["value"])
-        automation_value = float(values["automatedValue"])
+        automation_value = float(values["automationReadValue"])
         require(math.isfinite(dial_value) and math.isfinite(automation_value) and
+                values.get("hasAutomationReadValue") is True and
                 CUTOFF_MIN_HZ <= automation_value <= CUTOFF_MAX_HZ,
                 f"{label}: automation read is not finite/in the supported cutoff span: {values!r}")
         require(abs(dial_value - automation_value) <= 1.0,
@@ -138,20 +147,29 @@ class TouchWriteHarness(Harness):
                 f"automation editor omitted viewport coordinates: {values!r}")
         return values
 
-    def pan_automation_to_zero(self) -> dict[str, Any]:
-        view = self.automation_view()
-        for _ in range(24):
-            start = float(view["visibleStartQuarterNotes"])
-            if start <= 1e-6:
-                break
-            self.dbg("click", objectName="automationPanel", x=433.0, y=18.0)
-            moved = self.automation_view()
-            require(float(moved["visibleStartQuarterNotes"]) < start - 1e-6,
-                    f"actual left-pan UI click did not move the automation viewport: {view!r}")
-            view = moved
-        require(abs(float(view["visibleStartQuarterNotes"])) < 1e-6,
-                f"could not pan automation view to include QN 0: {view!r}")
-        return view
+    def show_automation_range(self, start_qn: float, end_qn: float) -> dict[str, Any]:
+        for _ in range(48):
+            view = self.automation_view()
+            panel = self.dbg("bounds", objectName="automationPanel")
+            time_origin = float(view["timeOrigin"])
+            visible_start = float(view["visibleStartQuarterNotes"])
+            pixels_per_quarter = float(view["pixelsPerQuarter"])
+            require(pixels_per_quarter > 0 and float(panel.get("width", 0.0)) > time_origin,
+                    f"automation timeline mapping is invalid: {view!r}, {panel!r}")
+            visible_end = visible_start + (float(panel["width"]) - time_origin) / pixels_per_quarter
+            margin = 8.0 / pixels_per_quarter
+            if (start_qn >= visible_start - 1e-6 and
+                    end_qn + margin <= visible_end):
+                return view
+            if visible_end - visible_start < end_qn - start_qn + 2 * margin:
+                self.dbg("click", objectName="automation.zoomOut")
+            elif start_qn < visible_start - 1e-6:
+                self.dbg("click", objectName="automation.panLeft")
+            else:
+                self.dbg("click", objectName="automation.panRight")
+        raise AssertionError(
+            f"could not expose automation range [{start_qn}, {end_qn}] QN; "
+            f"last mapping {self.automation_view()!r}")
 
     def create_full_lane(self) -> tuple[str, dict[str, Any], float]:
         # The device shortcut opens the editor for this exact selected knob; create is a real GUI transaction.
@@ -185,7 +203,8 @@ class TouchWriteHarness(Harness):
         require(len(points) == 2 and abs(points[0][0]) < 1e-8 and
                 abs(points[-1][0] - 4.0) < 1e-8,
                 f"new lane did not start at QN 0 with its expected first-bar endpoint: {points!r}")
-        view = self.pan_automation_to_zero()
+        # Preserve the editor's pre-roll; only require QN 0 through the target endpoint visible.
+        view = self.show_automation_range(0.0, LANE_END_QN)
 
         # Extend its existing endpoint through real AutomationPoint drag so the whole recording stays in-range.
         endpoint_name = "automationPoint:" + format(points[-1][0], "g")
@@ -231,7 +250,48 @@ class TouchWriteHarness(Harness):
                 abs(extended_points[-1][0] - LANE_END_QN) < 1e-8 and
                 abs(extended_points[-1][1] - points[-1][1]) <= pixel_tolerance + 1e-6,
                 f"endpoint drag changed more than pointer precision or altered the lane start: {extended_points!r}")
-        return lane_id, lane, base_value(project)
+        before_vertical_summary, before_vertical_project = self.snapshot()
+        base_before_vertical = base_value(before_vertical_project)
+        before_vertical_points = lane_points(lane_for(before_vertical_project, lane_id))
+        before_vertical_history = self.history_count()
+        endpoint_name = "automationPoint:" + format(LANE_END_QN, "g")
+        endpoint = self.wait_for("extended endpoint handle visible for value edit", lambda: (
+            bounds if (bounds := self.dbg("bounds", objectName=endpoint_name)).get("visible") is True
+            else None))
+        center = {"objectName": endpoint_name, "x": float(endpoint["width"]) / 2,
+                  "y": float(endpoint["height"]) / 2}
+        vertical_end = {**center, "y": center["y"] - 10.0}
+        self.real_drag(center, vertical_end, steps=8)
+        def vertical_point_changed() -> dict[str, Any] | None:
+            candidate = self.snapshot()[1]
+            current_points = lane_points(lane_for(candidate, lane_id))
+            return candidate if (len(current_points) == 2 and
+                abs(current_points[-1][0] - LANE_END_QN) < 1e-8 and
+                abs(current_points[-1][1] - before_vertical_points[-1][1]) > 1e-6) else None
+        vertical_project = self.wait_for("vertical point drag commits a value-only curve edit",
+                                         vertical_point_changed)
+        vertical_points = lane_points(lane_for(vertical_project, lane_id))
+        after_vertical_summary, _ = self.snapshot()
+        after_vertical_history = self.history_count()
+        require(vertical_points[0] == before_vertical_points[0] and
+                abs(vertical_points[-1][0] - before_vertical_points[-1][0]) < 1e-8 and
+                abs(vertical_points[-1][1] - before_vertical_points[-1][1]) > 1e-6,
+                f"vertical drag moved time or failed to edit the selected point value: {vertical_points!r}")
+        require(base_value(vertical_project) == base_before_vertical,
+                f"automation point drag changed the device base parameter: {base_value(vertical_project)}")
+        require(after_vertical_summary.get("revision") != before_vertical_summary.get("revision") and
+                after_vertical_history == before_vertical_history + 1,
+                f"one vertical point drag must publish one CAS-protected history entry: "
+                f"{before_vertical_history} -> {after_vertical_history}")
+        self.record("automation_point_vertical_drag_cas", {
+            "lane_id": lane_id, "before_points": before_vertical_points,
+            "after_points": vertical_points, "base_value": base_value(vertical_project),
+            "revision_before": before_vertical_summary.get("revision"),
+            "revision_after": after_vertical_summary.get("revision"),
+            "history_count_before_after": [before_vertical_history, after_vertical_history],
+        })
+        lane = lane_for(vertical_project, lane_id)
+        return lane_id, lane, base_value(vertical_project)
 
     def workflow(self) -> None:
         require(self.client is not None, "workflow SDK is not connected")
@@ -244,6 +304,14 @@ class TouchWriteHarness(Harness):
                                 properties=["checked", "enabled", "hint"]).get("values", {})
         require(initial_read.get("checked") is False and "读取模式" in str(initial_read.get("hint", "")),
                 f"automation Write did not default to Read/disarmed: {initial_read!r}")
+        knob_range = self.knob_scalars(dial_name)
+        range_values = [float(knob_range["modulationMinimum"]),
+                        float(knob_range["modulationMaximum"])]
+        require(all(math.isfinite(value) for value in range_values) and
+                range_values[0] <= range_values[1] and
+                "基础" in str(knob_range.get("rangeDetails", "")) and
+                "调制范围" in str(knob_range.get("rangeDetails", "")),
+                f"Cutoff knob did not expose the base and valid modulation range: {knob_range!r}")
 
         lane_id, lane, original_base = self.create_full_lane()
         summary_before, project_before = self.snapshot()
@@ -390,6 +458,8 @@ class TouchWriteHarness(Harness):
         qhd = screen_w >= 2560 and screen_h >= 1440
         self.record("touch_write_cancel_record_undo", {
             "target": TARGET, "lane_id": lane_id, "lane_span_qn": [original_points[0][0], original_points[-1][0]],
+            "knob_range_details": knob_range.get("rangeDetails"),
+            "knob_modulation_range": range_values,
             "initial_read_disarmed": True, "read_hint": initial_read.get("hint"),
             "read_after_lane_before_play": read_control, "play_started": bool(playing.get("playing")),
             "explicit_arm_checked": bool(armed.get("checked")),
@@ -426,6 +496,72 @@ class TouchWriteHarness(Harness):
             "revision_after_undo": undo_summary.get("revision"),
             "completed_write_revision": written_summary.get("revision"),
         })
+
+        self.dbg("click", objectName="workspace.mix")
+        fader_name = "mixer.faderSlider:" + TRACK
+        fader_bounds = self.wait_for("Mixer chord-bus fader becomes visible", lambda: (
+            bounds if (bounds := self.dbg("bounds", objectName=fader_name)).get("visible") is True
+            and bounds.get("enabled") is True else None))
+        mixer_before_summary, mixer_before_project = self.snapshot()
+        mixer_track = track_for(mixer_before_project, TRACK)
+        require(mixer_track is not None, f"mixer target track disappeared: {TRACK}")
+        fader_before = float(mixer_track.get("fader_db", 0.0))
+        slider_height = float(fader_bounds["height"])
+        start_y = round((12.0 - fader_before) / 72.0 * (slider_height - 12.0)) + 6.0
+        direction = 1.0 if fader_before <= -45.0 else -1.0
+        end_y = max(6.0, min(slider_height - 6.0, start_y + direction * 10.0))
+        require(abs(end_y - start_y) > 1.0,
+                f"Mixer fader has insufficient travel for a real drag: {fader_bounds!r}")
+        fader_expected = round(10.0 * max(-60.0, min(12.0,
+            fader_before + (start_y - end_y) * 72.0 / max(slider_height, 120.0)))) / 10.0
+        mixer_history_before = self.history_count()
+        fader_start = {"objectName": fader_name, "x": 26.0, "y": start_y}
+        fader_end = {"objectName": fader_name, "x": 26.0, "y": end_y}
+        pressed = self.dbg("mousePress", **fader_start)
+        moved_before_key = self.dbg("mouseMove", objectName=fader_name, x=26.0, y=start_y + 2.0)
+        dragging_state = self.dbg("read", objectName=fader_name, properties=["dragging"]).get("values", {})
+        require(dragging_state.get("dragging") is True,
+                f"Mixer fader did not retain ownership during a held drag: {dragging_state!r}")
+        arrow = self.dbg("key", objectName=fader_name, key="Up")
+        moved_after_key = self.dbg("mouseMove", **fader_end)
+        released = self.dbg("mouseRelease", **fader_end)
+        fader_drag = {
+            "pressed": pressed, "moved_before_key": moved_before_key,
+            "arrow_during_drag": arrow, "moved_after_key": moved_after_key,
+            "released": released,
+        }
+        def mixer_fader_committed() -> dict[str, Any] | None:
+            project = self.snapshot()[1]
+            track = track_for(project, TRACK)
+            return project if track and abs(float(track.get("fader_db", fader_before)) -
+                                            fader_expected) <= 0.11 else None
+        mixer_after_project = self.wait_for("Mixer fader CAS gesture commits", mixer_fader_committed)
+        fader_after = float(track_for(mixer_after_project, TRACK)["fader_db"])
+        mixer_after_summary = self.snapshot()[0]
+        mixer_history_after = self.history_count()
+        require(mixer_after_summary.get("revision") != mixer_before_summary.get("revision") and
+                mixer_history_after == mixer_history_before + 1,
+                f"one Mixer fader drag must publish one lease-protected history entry: "
+                f"{mixer_history_before} -> {mixer_history_after}")
+        self.record("mixer_fader_drag_cas", {
+            "track_id": TRACK, "fader_db_before": fader_before,
+            "fader_db_after": fader_after,
+            "revision_before": mixer_before_summary.get("revision"),
+            "revision_after": mixer_after_summary.get("revision"),
+            "history_count_before_after": [mixer_history_before, mixer_history_after],
+            "drag": fader_drag,
+        })
+        self.wait_for("Mixer fader Undo becomes available", lambda: (
+            bounds if (bounds := self.dbg("bounds", objectName="edit.undo")).get("enabled") is True else None))
+        self.dbg("click", objectName="edit.undo")
+        def mixer_fader_undone() -> dict[str, Any] | None:
+            project = self.snapshot()[1]
+            track = track_for(project, TRACK)
+            return project if track and abs(float(track.get("fader_db", float("nan"))) -
+                                            fader_before) <= 1e-8 else None
+        mixer_undone_project = self.wait_for("Mixer fader Undo restores base gain", mixer_fader_undone)
+        require(abs(float(track_for(mixer_undone_project, TRACK)["fader_db"]) - fader_before) <= 1e-8,
+                f"Undo failed to restore the original Mixer fader: {mixer_undone_project!r}")
 
 
 def main() -> int:

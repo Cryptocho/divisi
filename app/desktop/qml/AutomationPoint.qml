@@ -6,6 +6,7 @@ import "Style.js" as S
 Item {
     id: root
     required property var studio
+    required property string automationId
     property real densityScale: 1
     required property real pointAt
     required property real value
@@ -103,6 +104,12 @@ Item {
             root.pressY = event.y
             root.initialHead = root.studio.revisionId
             root.initialBranch = root.studio.branchName
+            root.studio.beginEditGesture("automation.point", {
+                automation_id: root.automationId,
+                expected_head: root.initialHead,
+                branch: root.initialBranch,
+                unit: root.unit
+            }, {at: root.pointAt, value: root.value})
         }
         onPositionChanged: event => {
             if (!root.dragging) return
@@ -112,6 +119,7 @@ Item {
             const nextValue = Math.max(root.minValue, Math.min(root.maxValue, root.valueAtY(p.y)))
             root.previewAt = nextAt
             root.previewValue = nextValue
+            root.studio.updateEditGesture({at: nextAt, value: nextValue})
             if (Math.abs(event.x - root.pressX) + Math.abs(event.y - root.pressY) > 1) root.movedDuringDrag = true
         }
         onReleased: {
@@ -119,6 +127,8 @@ Item {
             root.dragging = false
             if (root.movedDuringDrag)
                 root.moved(root.pointAt, root.previewAt, root.previewValue, root.initialHead, root.initialBranch, false)
+            else
+                root.studio.cancelEditGesture()
             root.movedDuringDrag = false
         }
         onCanceled: root.cancelDrag()

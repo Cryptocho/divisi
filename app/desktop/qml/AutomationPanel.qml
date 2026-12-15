@@ -271,30 +271,46 @@ Rectangle {
         selectedPointAt = -1
     }
     function editPoint(oldAt, newAt, value, expectedHead, branch, cancelled) {
-        if (cancelled) { feedback = "拖动已取消，曲线未更改"; return }
-        if (!canEdit) { feedback = "目标已变化，曲线点未提交"; return }
+        if (cancelled) {
+            studio.cancelEditGesture()
+            feedback = "拖动已取消，曲线未更改"
+            return
+        }
+        if (!canEdit) {
+            studio.cancelEditGesture()
+            feedback = "目标已变化，曲线点未提交"
+            return
+        }
         if (expectedHead !== studio.revisionId || branch !== studio.branchName) {
+            studio.cancelEditGesture()
             feedback = "工程版本或分支在拖动期间已变化；已取消此点编辑，请重新拖动"
             return
         }
-        const from = rational(oldAt), to = rational(newAt)
         const points = lane.points || []
         const oldPoint = points.find(item => Math.abs(qn(item.at) - oldAt) < 1e-8)
-        if (!oldPoint) { feedback = "拖动起点已过期；未提交更改"; return }
-        const collision = points.find(item => item !== oldPoint && Math.abs(qn(item.at) - newAt) < 1e-8)
-        if (collision) { feedback = "目标时间已有另一个点；未移动曲线点"; return }
-        const nextValue = validValue(targetSpec, value)
-        if (Math.abs(newAt - oldAt) < 1e-8) {
-            if (Math.abs(nextValue - Number(oldPoint.value)) < 1e-10) return
-            studio.dispatchOperation("automation.point.set", {
-                automation_id: lane.id, at: from, value: nextValue, unit: targetSpec.unit
-            })
+        if (!oldPoint) {
+            studio.cancelEditGesture()
+            feedback = "拖动起点已过期；未提交更改"
             return
         }
-        studio.dispatchBatch([
-            {op: "automation.point.remove", automation_id: lane.id, at: from},
-            {op: "automation.point.add", automation_id: lane.id, at: to, value: nextValue, unit: targetSpec.unit}
-        ], "移动自动化点", expectedHead, branch)
+        const collision = points.find(item => item !== oldPoint && Math.abs(qn(item.at) - newAt) < 1e-8)
+        if (collision) {
+            studio.cancelEditGesture()
+            feedback = "目标时间已有另一个点；未移动曲线点"
+            return
+        }
+        const nextValue = validValue(targetSpec, value)
+        if (Math.abs(newAt - oldAt) < 1e-8) {
+            if (Math.abs(nextValue - Number(oldPoint.value)) < 1e-10) {
+                studio.cancelEditGesture()
+                return
+            }
+            studio.updateEditGesture({at: oldAt, value: nextValue})
+            studio.endEditGesture()
+            return
+        }
+        studio.updateEditGesture({at: newAt, value: nextValue})
+        studio.endEditGesture()
         selectedPointAt = newAt
     }
     function requestZoom(factor) {
@@ -398,6 +414,7 @@ Rectangle {
             visible: root.canEdit
             enabled: root.canEdit
             pointAt: root.qn(modelData.at); value: Number(modelData.value)
+            automationId: root.lane.id
             minValue: Number(root.targetSpec?.min ?? 0)
             maxValue: Number(root.targetSpec?.max ?? 1)
             unit: root.targetSpec?.unit ?? ""
@@ -584,15 +601,15 @@ Rectangle {
             text: root.targetSpec ? root.targetSpec.name + "  ·  " + root.targetSpec.unit : "请选择自动化参数"
             color: S.sub; font.pixelSize: 11; elide: Text.ElideRight
         }
-        Pad { width: 28; height: 28; icon: "left"; hint: "向左平移视口"; flat: true; onClicked: root.pan(-1) }
-        Pad { width: 28; height: 28; icon: "minus"; hint: "缩小时间比例"; flat: true; onClicked: root.requestZoom(0.8) }
+        Pad { objectName: "automation.panLeft"; width: 28; height: 28; icon: "left"; hint: "向左平移视口"; flat: true; onClicked: root.pan(-1) }
+        Pad { objectName: "automation.zoomOut"; width: 28; height: 28; icon: "minus"; hint: "缩小时间比例"; flat: true; onClicked: root.requestZoom(0.8) }
         Ink {
             width: 112; height: parent.height; horizontalAlignment: Text.AlignHCenter
             text: "游标  " + Number(root.studio.playheadQuarterNotes).toFixed(3) + " QN"
             color: S.amber; numeric: true; font.pixelSize: 11
         }
-        Pad { width: 28; height: 28; icon: "plus"; hint: "放大时间比例"; flat: true; onClicked: root.requestZoom(1.25) }
-        Pad { width: 28; height: 28; icon: "right"; hint: "向右平移视口"; flat: true; onClicked: root.pan(1) }
+        Pad { objectName: "automation.zoomIn"; width: 28; height: 28; icon: "plus"; hint: "放大时间比例"; flat: true; onClicked: root.requestZoom(1.25) }
+        Pad { objectName: "automation.panRight"; width: 28; height: 28; icon: "right"; hint: "向右平移视口"; flat: true; onClicked: root.pan(1) }
     }
 
     Ink {

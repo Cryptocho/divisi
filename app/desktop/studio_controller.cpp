@@ -1245,7 +1245,10 @@ struct StudioController::Worker {
     QJsonObject gestureValues;
     std::string timelineGestureLeaseToken;
     QString timelineGestureLeaseBranch;
+    QString timelineGestureLeaseHead;
     std::uint64_t timelineGestureProjectEpoch{};
+    std::uint64_t nextTrackFaderGestureGeneration{1};
+    std::optional<divisi::LiveTrackFaderGesture> liveTrackFaderGesture;
     std::string parameterGestureToken;
     divisi::ParameterAddress parameterGestureAddress;
     bool parameterGestureActive{};
@@ -7711,6 +7714,53 @@ struct StudioController::Worker {
         applyOperations(operations, QStringLiteral("复制所选内容"));
     }
 
+    void cancelLiveTrackFaderGesture() noexcept {
+        if (live && liveTrackFaderGesture)
+            (void)live->track_fader_gesture_cancel(*liveTrackFaderGesture);
+        liveTrackFaderGesture.reset();
+    }
+
+    void beginLiveTrackFaderGesture(const QString& projectId, const QString& branch,
+                                    const QString& revision, const QString& trackId,
+                                    double value) {
+        if (!live || liveTrackFaderGesture || !std::isfinite(value)) return;
+        divisi::LiveTrackFaderGesture gesture;
+        gesture.projectId = projectId.toStdString();
+        gesture.branch = branch.toStdString();
+        gesture.revision = revision.toStdString();
+        gesture.trackId = trackId.toStdString();
+        gesture.generation = nextTrackFaderGestureGeneration++;
+        if (gesture.generation == 0) gesture.generation = nextTrackFaderGestureGeneration++;
+        gesture.value = value;
+        if (live->track_fader_gesture_begin(gesture))
+            liveTrackFaderGesture = std::move(gesture);
+    }
+
+    bool changeLiveTrackFaderGesture(double value) {
+        if (!live || !liveTrackFaderGesture) return true;
+        if (!std::isfinite(value)) return false;
+        auto gesture = *liveTrackFaderGesture;
+        gesture.value = value;
+        if (!live->track_fader_gesture_change(gesture)) {
+            cancelLiveTrackFaderGesture();
+            return false;
+        }
+        liveTrackFaderGesture = std::move(gesture);
+        return true;
+    }
+
+    void endLiveTrackFaderGesture(double value) {
+        if (!live || !liveTrackFaderGesture || !std::isfinite(value)) {
+            liveTrackFaderGesture.reset();
+            return;
+        }
+        auto gesture = *liveTrackFaderGesture;
+        gesture.value = value;
+        liveTrackFaderGesture.reset();
+        if (!live->track_fader_gesture_end(gesture))
+            fail(QStringLiteral("推子已提交，但 Live 未确认活动图与新基值的无跳变交接"));
+    }
+
     void beginEditGesture(const QString& kind, const QJsonObject& target, const QJsonObject& initial) {
         if (audioRecordingActive()) {
             fail(QStringLiteral("音频录制期间不能开始编辑手势"));
@@ -7721,6 +7771,8 @@ struct StudioController::Worker {
 
         std::vector<std::string> clipIds;
         std::vector<std::string> noteIds;
+        std::vector<std::string> trackIds;
+        std::vector<std::string> automationIds;
         const auto idsFrom = [](const QJsonObject& object, const QString& arrayKey,
                                 const QString& singleKey, const QString& fallbackKey) {
             QStringList ids;
@@ -7748,11 +7800,16 @@ struct StudioController::Worker {
         const bool noteGesture = kind == QStringLiteral("note.move") ||
             kind == QStringLiteral("note.resize") || kind == QStringLiteral("note.velocity") ||
             kind == QStringLiteral("note-resize");
+        const bool trackFaderGesture = kind == QStringLiteral("track.fader");
+        const bool automationPointGesture = kind == QStringLiteral("automation.point");
         if (clipGesture) clipIds = idsFrom(target, QStringLiteral("clip_ids"),
                                            QStringLiteral("clip_id"), QStringLiteral("id"));
         if (noteGesture) noteIds = idsFrom(target, QStringLiteral("note_ids"),
                                            QStringLiteral("note_id"), QStringLiteral("id"));
-        if (clipGesture || noteGesture) {
+        if (trackFaderGesture) trackIds = idsFrom(target, {}, QStringLiteral("track_id"), {});
+        if (automationPointGesture)
+            automationIds = idsFrom(target, {}, QStringLiteral("automation_id"), {});
+        if (clipGesture || noteGesture || trackFaderGesture || automationPointGesture) {
             if (cachedProject.isEmpty() || cachedBranch.isEmpty() || cachedRevision.isEmpty()) {
                 fail(QStringLiteral("时间线工程尚未同步，无法开始拖动"));
                 return;
@@ -7763,6 +7820,14 @@ struct StudioController::Worker {
                 fail(QStringLiteral("时间线目标已更新，请重新开始拖动"));
                 return;
             }
+            const QString requestedBranch = target.value(QStringLiteral("branch"))
+                .toString(cachedBranch);
+            const QString requestedHead = target.value(QStringLiteral("expected_head"))
+                .toString(cachedRevision);
+            if (requestedBranch != cachedBranch || requestedHead != cachedRevision) {
+                fail(QStringLiteral("手势分支或 expected head 已过期，请重新开始拖动"));
+                return;
+            }
             const std::string branch = cachedBranch.toStdString();
             const std::string expectedHead = cachedRevision.toStdString();
             const QString noteClipId = noteGesture
@@ -7771,11 +7836,18 @@ struct StudioController::Worker {
                 ? target.value(QStringLiteral("pattern_id")).toString() : QString{};
             auto [lease, result] = session->beginTimelineObjectLease(
                 client, branch, expectedHead, clipIds, noteClipId.toStdString(),
-                patternId.toStdString(), noteIds);
+                patternId.toStdString(), noteIds, trackIds, automationIds);
             if (!result.ok) { fail(errorMessage(result)); return; }
             timelineGestureLeaseToken = std::move(lease);
             timelineGestureLeaseBranch = qString(result.branch);
+            timelineGestureLeaseHead = cachedRevision;
             timelineGestureProjectEpoch = projectEpoch;
+            if (trackFaderGesture) {
+                beginLiveTrackFaderGesture(qString(service.projectId), cachedBranch,
+                    cachedRevision, target.value(QStringLiteral("track_id")).toString(),
+                    initial.value(QStringLiteral("fader_db")).toDouble(
+                        std::numeric_limits<double>::quiet_NaN()));
+            }
         }
         gestureKind = kind;
         gestureTarget = target;
@@ -7785,6 +7857,15 @@ struct StudioController::Worker {
 
     void updateEditGesture(const QJsonObject& values) {
         if (gestureKind.isEmpty()) return;
+        if (gestureKind == QStringLiteral("track.fader") &&
+            values.contains(QStringLiteral("fader_db"))) {
+            if (!changeLiveTrackFaderGesture(values.value(QStringLiteral("fader_db")).toDouble(
+                    std::numeric_limits<double>::quiet_NaN()))) {
+                cancelEditGesture();
+                fail(QStringLiteral("Live 拒绝推子手势预览；手势已回滚且未提交"));
+                return;
+            }
+        }
         for (auto it = values.begin(); it != values.end(); ++it) gestureValues.insert(it.key(), it.value());
     }
     void moveClipGesture(const QJsonObject& args) {
@@ -7946,10 +8027,14 @@ struct StudioController::Worker {
             return;
         }
         const QString kind = gestureKind;
-        QJsonObject args = gestureTarget;
+        const QJsonObject target = gestureTarget;
+        QJsonObject args = target;
         for (auto it = gestureValues.begin(); it != gestureValues.end(); ++it) args.insert(it.key(), it.value());
+        const QJsonObject initial = gestureInitial;
+        const QJsonObject values = gestureValues;
         const std::string leaseToken = timelineGestureLeaseToken;
         const QString leaseBranch = timelineGestureLeaseBranch;
+        const QString leaseHead = timelineGestureLeaseHead;
         const std::uint64_t leaseEpoch = timelineGestureProjectEpoch;
         gestureKind.clear();
         gestureTarget = {};
@@ -7957,20 +8042,39 @@ struct StudioController::Worker {
         gestureValues = {};
         timelineGestureLeaseToken.clear();
         timelineGestureLeaseBranch.clear();
+        timelineGestureLeaseHead.clear();
         timelineGestureProjectEpoch = 0;
         if (!leaseToken.empty()) {
-            if (!session) { fail(QStringLiteral("时间线手势失去工程会话，未提交")); return; }
+            if (!session) {
+                cancelLiveTrackFaderGesture();
+                fail(QStringLiteral("时间线手势失去工程会话，未提交"));
+                return;
+            }
             try {
                 const auto service = session->state(client);
                 if (leaseEpoch != projectEpoch || leaseBranch != qString(service.activeBranch)) {
                     (void)session->endTimelineObjectLease(client, leaseToken);
+                    cancelLiveTrackFaderGesture();
                     fail(QStringLiteral("分支或工程已切换，时间线手势已取消"));
                     return;
                 }
+                if ((kind == QStringLiteral("track.fader") ||
+                     kind == QStringLiteral("automation.point")) &&
+                    leaseHead != qString(service.headRevision)) {
+                    (void)session->endTimelineObjectLease(client, leaseToken);
+                    cancelLiveTrackFaderGesture();
+                    fail(QStringLiteral("工程版本在手势期间已变化；请重新拖动"));
+                    return;
+                }
                 const auto released = session->endTimelineObjectLease(client, leaseToken);
-                if (!released.ok) { fail(errorMessage(released)); return; }
+                if (!released.ok) {
+                    cancelLiveTrackFaderGesture();
+                    fail(errorMessage(released));
+                    return;
+                }
             } catch (const std::exception& error) {
                 try { (void)session->endTimelineObjectLease(client, leaseToken); } catch (...) {}
+                cancelLiveTrackFaderGesture();
                 fail(QStringLiteral("释放时间线手势编辑权失败：%1")
                          .arg(QString::fromUtf8(error.what())));
                 return;
@@ -7980,6 +8084,61 @@ struct StudioController::Worker {
             moveClipGesture(args);
         } else if (kind == QStringLiteral("clip.resize") || kind == QStringLiteral("clip-resize")) {
             resizeClipGesture(args);
+        } else if (kind == QStringLiteral("track.fader")) {
+            const QString trackId = target.value(QStringLiteral("track_id")).toString();
+            const double faderDb = values.value(QStringLiteral("fader_db"))
+                .toDouble(std::numeric_limits<double>::quiet_NaN());
+            if (trackId.isEmpty() || !std::isfinite(faderDb)) {
+                cancelLiveTrackFaderGesture();
+                fail(QStringLiteral("推子手势目标无效"));
+                return;
+            }
+            const bool committed = dispatchBatch(QJsonArray{QJsonObject{
+                {QStringLiteral("op"), QStringLiteral("track.update")},
+                {QStringLiteral("track_id"), trackId},
+                {QStringLiteral("fields"), QJsonObject{{QStringLiteral("fader_db"), faderDb}}}}},
+                QStringLiteral("调整混音推子"), leaseHead, leaseBranch);
+            if (committed) endLiveTrackFaderGesture(faderDb);
+            else cancelLiveTrackFaderGesture();
+        } else if (kind == QStringLiteral("automation.point")) {
+            const QString automationId = target.value(QStringLiteral("automation_id")).toString();
+            const QString unit = target.value(QStringLiteral("unit")).toString();
+            const double oldAt = initial.value(QStringLiteral("at"))
+                .toDouble(std::numeric_limits<double>::quiet_NaN());
+            const double oldValue = initial.value(QStringLiteral("value"))
+                .toDouble(std::numeric_limits<double>::quiet_NaN());
+            const double newAt = values.value(QStringLiteral("at"))
+                .toDouble(std::numeric_limits<double>::quiet_NaN());
+            const double newValue = values.value(QStringLiteral("value"))
+                .toDouble(std::numeric_limits<double>::quiet_NaN());
+            if (automationId.isEmpty() || !std::isfinite(oldAt) ||
+                !std::isfinite(oldValue) || !std::isfinite(newAt) ||
+                !std::isfinite(newValue)) {
+                fail(QStringLiteral("自动化点手势目标无效"));
+                return;
+            }
+            QJsonArray operations;
+            if (std::abs(oldAt - newAt) <= 1e-8) {
+                if (std::abs(oldValue - newValue) <= 1e-10) return;
+                operations.append(QJsonObject{
+                    {QStringLiteral("op"), QStringLiteral("automation.point.set")},
+                    {QStringLiteral("automation_id"), automationId},
+                    {QStringLiteral("at"), toQJsonObject(rationalTime(oldAt))},
+                    {QStringLiteral("value"), newValue},
+                    {QStringLiteral("unit"), unit}});
+            } else {
+                operations.append(QJsonObject{
+                    {QStringLiteral("op"), QStringLiteral("automation.point.remove")},
+                    {QStringLiteral("automation_id"), automationId},
+                    {QStringLiteral("at"), toQJsonObject(rationalTime(oldAt))}});
+                operations.append(QJsonObject{
+                    {QStringLiteral("op"), QStringLiteral("automation.point.add")},
+                    {QStringLiteral("automation_id"), automationId},
+                    {QStringLiteral("at"), toQJsonObject(rationalTime(newAt))},
+                    {QStringLiteral("value"), newValue},
+                    {QStringLiteral("unit"), unit}});
+            }
+            dispatchBatch(operations, QStringLiteral("编辑自动化点"), leaseHead, leaseBranch);
         } else if (kind == QStringLiteral("clip.create")) {
             dispatchOperation(QStringLiteral("clip.create"), args);
         } else if (kind == QStringLiteral("note.create")) {
@@ -7993,9 +8152,11 @@ struct StudioController::Worker {
     }
 
     void cancelEditGesture() {
+        cancelLiveTrackFaderGesture();
         const std::string leaseToken = timelineGestureLeaseToken;
         timelineGestureLeaseToken.clear();
         timelineGestureLeaseBranch.clear();
+        timelineGestureLeaseHead.clear();
         timelineGestureProjectEpoch = 0;
         gestureKind.clear();
         gestureTarget = {};

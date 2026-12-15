@@ -217,6 +217,7 @@ Item {
                 }
                 Item {
                     id: slider
+                    objectName: 'mixer.faderSlider:' + channel.modelData.id
                     width: Math.min(118, channel.width - 10)
                     y: controls.y + controls.height + (channel.compact ? 5 : 9)
                     anchors.horizontalCenter: parent.horizontalCenter
@@ -225,10 +226,32 @@ Item {
                     property bool dragging: false
                     readonly property real value: dragging ? preview : channel.modelData.fader_db
                     function at(db) { return Math.round((12 - S.clamp(db,-60,12)) / 72 * (height - 12)) }
+                    function editTo(db) {
+                        if (dragging) return
+                        const next = S.clamp(Math.round(db * 10) / 10, -60, 12)
+                        if (next === channel.modelData.fader_db) return
+                        root.studio.beginEditGesture("track.fader", {
+                            track_id: channel.modelData.id,
+                            expected_head: String(root.studio.revisionId || ''),
+                            branch: String(root.studio.branchName || '')
+                        }, {fader_db: channel.modelData.fader_db})
+                        root.studio.updateEditGesture({fader_db: next})
+                        root.studio.endEditGesture()
+                    }
+                    onVisibleChanged: {
+                        if (!visible && dragging) {
+                            root.studio.cancelEditGesture()
+                            dragging = false
+                        }
+                    }
+                    Component.onDestruction: if (dragging) root.studio.cancelEditGesture()
                     activeFocusOnTab: true
-                    Keys.onEscapePressed: dragging = false
-                    Keys.onUpPressed: channel.set({fader_db:Math.min(12,value+0.5)})
-                    Keys.onDownPressed: channel.set({fader_db:Math.max(-60,value-0.5)})
+                    Keys.onEscapePressed: {
+                        if (dragging) root.studio.cancelEditGesture()
+                        dragging = false
+                    }
+                    Keys.onUpPressed: slider.editTo(value + 0.5)
+                    Keys.onDownPressed: slider.editTo(value - 0.5)
                     Rectangle { x: 22; width: 5; height: parent.height; color: S.edge; radius: 3 }
                     Repeater {
                         model: slider.height >= 166 ? [12,6,0,-6,-12,-24,-36,-48,-60]
@@ -251,16 +274,31 @@ Item {
                         onPressed: event => {
                             slider.forceActiveFocus(); startY = event.y
                             slider.preview = slider.value; slider.dragging = true
+                            root.studio.beginEditGesture("track.fader", {
+                                track_id: channel.modelData.id,
+                                expected_head: String(root.studio.revisionId || ''),
+                                branch: String(root.studio.branchName || '')
+                            }, {fader_db: slider.preview})
                         }
                         onPositionChanged: event => {
-                            if (slider.dragging)
+                            if (slider.dragging) {
                                 slider.preview = S.clamp(Math.round(10 * (channel.modelData.fader_db + (startY-event.y) * 72 / Math.max(slider.height,120))) / 10,-60,12)
+                                root.studio.updateEditGesture({fader_db: slider.preview})
+                            }
                         }
                         onReleased: {
-                            if (slider.dragging && slider.preview !== channel.modelData.fader_db) channel.set({fader_db:slider.preview})
+                            if (slider.dragging && slider.preview !== channel.modelData.fader_db) {
+                                root.studio.updateEditGesture({fader_db: slider.preview})
+                                root.studio.endEditGesture()
+                            } else if (slider.dragging) {
+                                root.studio.cancelEditGesture()
+                            }
                             slider.dragging = false
                         }
-                        onCanceled: slider.dragging = false
+                        onCanceled: {
+                            if (slider.dragging) root.studio.cancelEditGesture()
+                            slider.dragging = false
+                        }
                     }
                     PeakMeter { width: 19; x: parent.width - 24; y: 6; height: parent.height - 12; ceiling: 12; peaks: channel.peaks }
                 }

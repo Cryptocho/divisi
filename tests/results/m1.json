@@ -2,8 +2,8 @@
   "schema_version": 1,
   "language": "zh-CN",
   "report": "SPEC.md §§14–15 · M1 候选验收证据",
-  "record_status": "当前 join 核验绑定 source commit 70783cd1b53d1c4ec2a66d21ddc891018f7b5105：full CTest 41/41、desktop-dev CTest 43/43 均通过。5265b22 的 M1 验收记录保留为历史候选；新增 QHD 10 Hz 实际像素与 100k Canvas 数据按各自运行环境单列。30min realtime 仍是 3c128e1 历史软件 null-sink 结果，最终 benchmark 仍待补；100k 测量使用软件 llvmpipe 且与 Git 发布并行，不代表无竞争或物理 GPU 性能。Wayland/实体硬件与本轮主观试听未测；不是最终 release。",
-  "source_snapshot": "前一轮 M1 候选应用源为 5265b22d347ac8f78c3e758c7d7f068bfac4fce9（位于 long-socket driver 修复 e2eafac69dde11d94fcb2830bba93fb2bf1f862c 与 test-only f063465 之后）；其常规 headless/full、reference/offline、MCP/A14 与 GUI 证据仍按该源及 e2e9945 test-only driver 分开记录。本次 join 的 full/desktop-dev 验证另绑定 70783cd1。30min realtime 与冷构建仍为 3c128e1 历史基线；较早 100k QHD Canvas 报告未含整套 app Git SHA，只能确认 Canvas source 与 dca54da 对应。5265b22 performance JSON 标记 tracked_worktree_dirty=true；不推广为整个 worktree clean。当前无最终 release SHA。",
+  "record_status": "当前 join 核验绑定 source commit 70783cd1b53d1c4ec2a66d21ddc891018f7b5105：full CTest 41/41、desktop-dev CTest 43/43 均通过；另有 06c25dc3932cf9d11951c0668bae82195e4ba7d3 的最终 30min private null-sink realtime run，通过且零 overrun/xrun/render failure。5265b22 的 M1 验收记录保留为历史候选；QHD 10 Hz 实际像素与 100k Canvas 数据按各自运行环境单列。100k 测量使用软件 llvmpipe 且与 Git 发布并行，不代表无竞争或物理 GPU 性能。Wayland/实体硬件与本轮主观试听未测；不是最终 release。",
+  "source_snapshot": "前一轮 M1 候选应用源为 5265b22d347ac8f78c3e758c7d7f068bfac4fce9（位于 long-socket driver 修复 e2eafac69dde11d94fcb2830bba93fb2bf1f862c 与 test-only f063465 之后）；其常规 headless/full、reference/offline、MCP/A14 与 GUI 证据仍按该源及 e2e9945 test-only driver 分开记录。本次 join full/desktop-dev 验证另绑定 70783cd1；当前最终 30min realtime 全量测量独立绑定 06c25dc3932cf9d11951c0668bae82195e4ba7d3。较早 3c128e1 realtime run 保留作历史基线，冷构建仍只有 3c128e1 历史数据；较早 100k QHD Canvas 报告未含整套 app Git SHA，只能确认 Canvas source 与 dca54da 对应。5265b22 performance JSON 标记 tracked_worktree_dirty=true；不推广为整个 worktree clean。当前无最终 release SHA。",
   "latest_join_source_commit": "70783cd1b53d1c4ec2a66d21ddc891018f7b5105",
   "latest_join_source_note": "该 source commit 对应本次 full/desktop-dev CTest 与 10 Hz UI evidence；旧 5265b22、3c128e1、dca54da 数据仍按历史来源区分。100k run 的 CMake context 单独记为 3df29f94915747a97365277f2be03b819a9afac9，不推断整个应用工作树 clean。",
   "evidence_policy": "验收期望来自 SPEC；每项当前结果必须绑定明确的 proof、夹具、应用/driver 版本和环境。build/ 路径是本机 ignored 证据。保留早前已签记的听音与私人工程/交付记录为历史，不改写、不混作标准 demo。人工截图/听音核验与自动化结果分开记录。不记录凭证或秘密。",
@@ -218,7 +218,7 @@
     }
   ],
   "performance": {
-    "status": "5265b22 的 600s observation-core、100-resource 与当时验证继续作为历史候选记录；本次 join 另绑定 70783cd1b53d1c4ec2a66d21ddc891018f7b5105 的 full/desktop-dev CTest 与 10 Hz Xvfb 像素测量。30min realtime 仍只有 3c128e1 历史 null-sink 数据，最终 benchmark 待补。最新 100k Canvas 是独立软件渲染测量：两后端几何覆盖通过、p95 性能目标均失败；因运行与发布并行，不声称无竞争或硬件加速。所有显示/设备数据只限私有 Xvfb/PipeWire 软件环境。",
+    "status": "5265b22 的 600s observation-core、100-resource 与当时验证继续作为历史候选记录；本次 join 绑定 70783cd1 的 full/desktop-dev CTest 与 10 Hz Xvfb 像素测量。最终源 06c25dc 的 30min private null-sink realtime 已通过，细节见 realtime_48k_128_30min.current_source_run；3c128e1 30min 数据仍保留为历史。最新 100k Canvas 是独立软件渲染测量：两后端几何覆盖通过、p95 性能目标均失败；因运行与发布并行，不声称无竞争或硬件加速。所有显示/设备数据只限私有 Xvfb/PipeWire 软件环境。",
     "large_view": {
       "expected": "100000 音符、2560×1440 连续平移缩放 60 秒；帧间隔 p95 ≤16.7 ms。",
       "observed": "历史独立 60s QHD Canvas 测量仍保留：报告没有整套 application Git SHA，Canvas source 对应 dca54da，不能归为完整 3c128e1 应用。最新 join 的 100k 测量见 final_join_run：OpenGL 与 Vulkan 实际均为 llvmpipe CPU 软件后端；二者几何覆盖均为 0 mismatch，但 frame-p95 33.682/66.807 ms，均未达到 16.7 ms 目标。新运行与 background Git publication 并行，CMake 配置 revision 为 3df29f94915747a97365277f2be03b819a9afac9；不声称 uncontended 或 physically accelerated。该次 100k run 的依据是比较 JSON 中的后端实测字段，不是空 wrapper 输出。所有数据仅是 Xvfb/xcb 软件测量。",
@@ -284,7 +284,7 @@
         "pre_5265_baseline": {"status": "3c128e1 先前正式 600s run，保留作历史，不替代当前 observation-code 运行。", "observed": "600.000032997 s；7867 completed/verified renders、2 canceled、0 failed；225002 callbacks；p99/p99.9/max=0.727039/0.903167/1.153059 ms；36k events、p95=3.563465 ms。", "local_evidence": ["build/R2-QA/freeze/performance/concurrent.json"]}
       },
       "realtime_30min": {
-        "status": "3c128e1 30min private PipeWire software null sink 基线通过；5265b22 未重跑",
+        "status": "该对象记录的是历史 3c128e1 private null-sink run；当时 5265b22 未重跑。最终 current-source run 06c25dc 单独记录于 performance.realtime_48k_128_30min.current_source_run。",
         "actual_seconds": 1800.000078812,
         "warmup_seconds": 60,
         "sample_rate": 48000,
@@ -344,7 +344,35 @@
     "realtime_48k_128_30min": {
       "expected": "应用 xrun=0；预热 60 秒后 30 分钟回调 p99 <1.867 ms，并报告 p99.9/max。",
       "observed": "历史 3c128e1 private PipeWire null-sink 完整 30min 基线：1800.000078812 s（60 s warmup），48 kHz/128 frames、675000 callbacks、86400000 stereo frames；callback overrun、local/PipeWire xrun、unavailable buffer 与 render failure 均为0；p99/p99.9=0.778239/0.921599 ms，max=1.293839 ms。API 报告0 ms delay仅指虚拟 null sink。",
-      "status": "通过（3c128e1 历史软件 null-sink 基线；不是硬件延迟验收）"
+      "status": "最终源 06c25dc 的 30min private null-sink realtime run 通过；历史 3c128e1 基线数据仍保留，二者不混并。不是硬件延迟验收。",
+      "current_source_run": {
+        "source_commit": "06c25dc3932cf9d11951c0668bae82195e4ba7d3",
+        "evidence": "build/findings/realtime-1800s.json",
+        "binary": "build/full/divisi-performance",
+        "binary_sha256": "8f008f384ddaa23ad49593dbb9ab347e2961f59e4b982ef3ded57c00b0053019",
+        "tracked_worktree_dirty": false,
+        "execution": "success; full preset; exit_code=0",
+        "requested_measurement_seconds": 1800,
+        "actual_measurement_seconds": 1800.000083665,
+        "warmup_seconds": 60,
+        "sample_rate_hz": 48000,
+        "quantum_frames": 128,
+        "callbacks": 675000,
+        "stereo_frames": 86400000,
+        "private_pipewire": {"enabled": true, "runtime_is_private": true, "sink": "divisi-test-sink"},
+        "faults": {"callback_overruns": 0, "local_xruns": 0, "pipewire_xruns": 0, "unavailable_buffers": 0, "render_failures": 0, "xrun_events": 0},
+        "live_graph_adoptions": 0,
+        "callback_timing_ms": {"p99": 0.964607, "p99_9": 1.142783, "max": 2.489789},
+        "p99_below_70_percent_budget": true,
+        "reported_output_delay_scope": "The 0 ms reported delay is from a private null sink; not a physical device/round-trip measurement.",
+        "replay_command": "env -u GIT_PAT DIVISI_PERF_LONG_RUN=1 .venv/bin/python -B tests/performance/run.py --mode realtime --preset full --binary build/full/divisi-performance --warmup-seconds 60 --duration-seconds 1800"
+      },
+      "historical_3c128e1_run": {
+        "ledger_record": "performance.headless_core_benchmarks.realtime_30min",
+        "source_evidence": "build/R2-QA/freeze/performance/realtime.json",
+        "source_commit": "3c128e18d040478131ad6fd311fab016f4bd3ad2",
+        "note": "The earlier null-sink baseline and its original metrics remain unchanged in that nested historical record."
+      }
     },
     "background_concurrency": {
       "expected": "播放中排队两个离线渲染并持续拖动参数 10 分钟。实时路径不等待后台；过载时可观察到后台限流。",
@@ -650,7 +678,7 @@
   },
   "pending_final_qa": [
     "5265b22 当前候选已完成 full/headless CTest、生产 --phase all、strict A14/MCP、Compare 人工截图复核、A12 标准示例、真实 22-revision/9-asset package reopen、100-resource 与 actual observation 600s；新增同一 5265 app 上的 e2e9945 test-only driver 证明 take-switch 48 步、take-disconnect 54 步均零 gaps。早期 3c128e1 standalone take-switch raw `NOT_PASSED` gap 保留为历史，不覆盖或改写；不是当前 5265 app 的未通过结论。",
-    "30min realtime 仍只有 3c128e1 私有 null-sink 历史结果，最终源 30min benchmark 仍待补；冷构建也仍是 3c128e1 基线。10 Hz GUI→Xvfb 像素测量已另以 source 70783cd1 记录于 build/findings/display-120.json。100k QHD Canvas 的最新软件双后端测量见 build/findings/view-100k-final/comparison.json：几何匹配为0 mismatch，但两个 p95 帧间隔均未达到16.7 ms；运行与 Git 发布并行，不作无竞争或物理加速声明。Wayland 用户会话与实体硬件未测。",
+    "历史 3c128e1 的 30min null-sink 数值仍原样保留；最终 source 06c25dc 的 30min run 已在 performance.realtime_48k_128_30min.current_source_run 独立记录（private null sink，非硬件）。冷构建仍是 3c128e1 历史基线。10 Hz GUI→Xvfb 像素测量另绑定 source 70783cd1，见 build/findings/display-120.json。100k QHD Canvas 的最新软件双后端测量见 build/findings/view-100k-final/comparison.json：几何匹配为0 mismatch，但两个 p95 帧间隔均未达到16.7 ms；运行与 Git 发布并行，不作无竞争或物理加速声明。Wayland 用户会话与实体硬件未测。",
     "雾港私人 A/B package/GUI Original-only 交付是独立历史 collateral，不是当前 A12 标准示例门槛；若未来需要宣称该私人交付仍可用，应对新源单独复核。5265b22 不是最终 M1 release sign-off。",
     "旧 p2c-core/Testing/Temporary/LastTest.log 仍是失败的滚动历史日志：unit 274 cases 中 1 失败、3 assertions failed；旧 qmllint.log 为 0 bytes。两者均排除，不代表当前 source 失败或 lint 通过。当前 70783cd1 的 CTest 与 12-file qmllint 结果见 candidate_verification.current_join_70783；本轮没有 Wayland、实体音频/显示硬件或新听音验收。"
   ]

@@ -379,6 +379,24 @@ TEST_CASE("delivery ignores a missing asset used only by an excluded reference c
     }
 }
 
+TEST_CASE("delivery manifest excludes reference-track solo from additive stem reasons") {
+    TemporaryDirectory directory;
+    Project project = audio_project(directory.root());
+    Track* reference = findTrack(project, "track.reference");
+    REQUIRE(reference != nullptr);
+    reference->solo = true;
+
+    ExportPlan plan;
+    plan.destination = directory.root() / "reference-solo";
+    plan.endFrame = 2'048;
+    plan.blockFrames = 128;
+    const auto exported = export_snapshot(project, directory.root(), plan);
+    REQUIRE(exported);
+    CHECK(std::find(exported->manifest.nonAdditiveReasons.begin(),
+                    exported->manifest.nonAdditiveReasons.end(),
+                    "solo_isolation") == exported->manifest.nonAdditiveReasons.end());
+}
+
 TEST_CASE("delivery ignores corrupt media used only by an excluded reference clip") {
     TemporaryDirectory directory;
     Project project = audio_project(directory.root());

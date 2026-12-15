@@ -913,7 +913,9 @@ void report_render_progress(void* opaque, const OfflineProgress& progress) {
         }
     }
     if (std::any_of(project.tracks.begin(), project.tracks.end(),
-                    [](const Track& track) { return track.solo; })) add("solo_isolation");
+                    [](const Track& track) {
+                        return track.kind != TrackKind::reference && track.solo;
+                    })) add("solo_isolation");
 
     std::size_t audibleSources = 0;
     std::size_t selectedSources = 0;

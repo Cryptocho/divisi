@@ -45,9 +45,11 @@ std::vector<Stereo> make_program(std::uint32_t sampleRate, double seconds,
 ReferenceSegment selected(std::string id, std::span<const Stereo> samples,
                           std::uint32_t sampleRate,
                           std::optional<std::uint64_t> firstDownbeat = std::nullopt,
-                          std::optional<BeatRange> beatRange = std::nullopt) {
+                          std::optional<BeatRange> beatRange = std::nullopt,
+                          std::optional<std::int64_t> alignmentAdjustment = std::nullopt,
+                          double gain = 1.0) {
     return ReferenceSegment{std::move(id), AudioView{samples, sampleRate},
-                            firstDownbeat, beatRange};
+                            firstDownbeat, beatRange, alignmentAdjustment, gain};
 }
 
 std::vector<Stereo> scaled(std::span<const Stereo> input, double gain) {
@@ -77,11 +79,16 @@ TEST_CASE("Reference search normalizes gain and ranks equal timbre first") {
 
     const auto result = match_reference(reference, candidates);
     REQUIRE(result);
+    CHECK(result->algorithmVersion == 2);
     REQUIRE(result->rankedCandidates.size() == 2);
     CHECK(result->rankedCandidates.front().candidateId == "equal-quiet");
     CHECK(result->rankedCandidates.front().score > 0.95);
+    CHECK(result->rankedCandidates.front().confidence > 0.0);
+    CHECK(result->rankedCandidates.front().confidence <= 1.0);
     CHECK(result->rankedCandidates.front().components.frequencyEnvelope > 0.98);
     CHECK(result->rankedCandidates.front().usableForTimbreProposal);
+    CHECK_FALSE(has_uncertainty(result->rankedCandidates.front(),
+                                ReferenceUncertainty::ambiguousAlignment));
     CHECK(result->rankedCandidates.front().timbreProposal.proposalOnly);
     CHECK_FALSE(result->rankedCandidates.front().timbreProposal.automaticallyApplied);
     CHECK(result->rankedCandidates.front().timbreProposal.bands.size() <= 3);
@@ -178,6 +185,57 @@ TEST_CASE("Reference ties are deterministically ranked by candidate ID") {
     CHECK(result->rankedCandidates[0].score == result->rankedCandidates[1].score);
 }
 
+TEST_CASE("Reference loop-period aliases are flagged despite small floating-point score drift") {
+    const auto repeated = make_program(kRate, 14.4);
+    const ReferenceSegment reference = selected("ref", repeated, kRate);
+    const std::array candidates{selected("looping", repeated, kRate)};
+    ReferenceMatchOptions options;
+    options.maximumAlignmentOffsetMs = 3'000;
+
+    const auto result = match_reference(reference, candidates, options);
+    REQUIRE(result);
+    REQUIRE(result->rankedCandidates.size() == 1);
+    const auto& match = result->rankedCandidates.front();
+    CHECK(has_uncertainty(match, ReferenceUncertainty::ambiguousAlignment));
+    CHECK_FALSE(match.usableForTimbreProposal);
+    CHECK(match.confidence <= 0.1);
+}
+
+TEST_CASE("Manual reference alignment shifts the final reported candidate offset") {
+    const auto pcm = make_program(kRate, 2.4);
+    const ReferenceSegment reference = selected("ref", pcm, kRate);
+    const std::array candidates{
+        selected("adjusted", pcm, kRate, std::nullopt, std::nullopt,
+                 static_cast<std::int64_t>(kRate / 10))};
+
+    const auto result = match_reference(reference, candidates);
+    REQUIRE(result);
+    REQUIRE(result->rankedCandidates.size() == 1);
+    const auto& match = result->rankedCandidates.front();
+    REQUIRE(match.alignment);
+    CHECK(match.alignment->candidateMinusReferenceFrames ==
+          static_cast<std::int64_t>(kRate / 10));
+}
+
+TEST_CASE("Explicit and sub-hop zero adjustments reuse the best alignment") {
+    const auto pcm = make_program(kRate, 1.2);
+    ReferenceMatchOptions options;
+    options.maximumAlignmentOffsetMs = 0;
+    options.maxPairEvaluations = 60;
+
+    for (const std::int64_t adjustment : {0, 100}) {
+        const std::array candidates{
+            selected(adjustment == 0 ? "zero" : "sub-hop", pcm, kRate,
+                     std::nullopt, std::nullopt, adjustment)};
+        const auto result = match_reference(selected("ref", pcm, kRate),
+                                            candidates, options);
+        REQUIRE(result);
+        REQUIRE(result->rankedCandidates.size() == 1);
+        REQUIRE(result->rankedCandidates.front().alignment);
+        CHECK(result->rankedCandidates.front().alignment->candidateMinusReferenceFrames == 0);
+    }
+}
+
 TEST_CASE("Silence and short selections are retained with explicit uncertainty") {
     const std::vector<Stereo> silence(kRate, Stereo{});
     const auto full = make_program(kRate, 1.2);
@@ -185,13 +243,24 @@ TEST_CASE("Silence and short selections are retained with explicit uncertainty")
     const ReferenceSegment silentReference = selected("silent-ref", silence, kRate);
     const std::array silentCandidates{
         selected("silent-b", silence, kRate)};
-    const auto silentResult = match_reference(silentReference, silentCandidates);
+    ReferenceMatchOptions silentOptions;
+    silentOptions.maxPairEvaluations = 1;
+    const auto silentResult = match_reference(silentReference, silentCandidates, silentOptions);
     REQUIRE(silentResult);
     REQUIRE(silentResult->rankedCandidates.size() == 1);
     CHECK(silentResult->rankedCandidates[0].score == 0.0);
     CHECK_FALSE(silentResult->rankedCandidates[0].usableForTimbreProposal);
     CHECK(has_uncertainty(silentResult->rankedCandidates[0], ReferenceUncertainty::lowSignal));
     CHECK(silentResult->rankedCandidates[0].timbreProposal.bands.empty());
+
+    const ReferenceSegment mutedCandidate = selected("muted", full, kRate,
+        std::nullopt, std::nullopt, std::nullopt, 0.0);
+    const ReferenceSegment audibleReference = selected("audible-ref", full, kRate);
+    const std::array mutedCandidates{mutedCandidate};
+    const auto mutedResult = match_reference(audibleReference, mutedCandidates, silentOptions);
+    REQUIRE(mutedResult);
+    CHECK(has_uncertainty(mutedResult->rankedCandidates.front(), ReferenceUncertainty::lowSignal));
+    CHECK(mutedResult->rankedCandidates.front().confidence == 0.0);
 
     const ReferenceSegment fullReference = selected("full-ref", full, kRate);
     const std::array shortCandidates{
@@ -203,6 +272,40 @@ TEST_CASE("Silence and short selections are retained with explicit uncertainty")
     CHECK_FALSE(shortMatch.usableForTimbreProposal);
     CHECK(has_uncertainty(shortMatch, ReferenceUncertainty::shortOverlap));
     CHECK_FALSE(has_uncertainty(shortMatch, ReferenceUncertainty::lowSignal));
+}
+
+TEST_CASE("Nonzero PCM outside every FFT window is marked low signal") {
+    std::vector<Stereo> windowGaps(static_cast<std::size_t>(kRate) * 6U / 5U);
+    for (std::size_t frame = 3'000; frame < windowGaps.size(); frame += kRate / 10U) {
+        windowGaps[frame] = {0.5F, -0.25F};
+    }
+    const auto active = make_program(kRate, 1.2);
+    ReferenceMatchOptions options;
+    options.fftSize = 2048;
+    options.featureHopMs = 100;
+    options.maximumAlignmentOffsetMs = 0;
+
+    const ReferenceSegment sparseReference = selected("sparse-ref", windowGaps, kRate);
+    const std::array activeCandidates{selected("active", active, kRate)};
+    const auto silentReferenceResult = match_reference(
+        sparseReference, activeCandidates, options);
+    REQUIRE(silentReferenceResult);
+    const auto& silentReferenceMatch = silentReferenceResult->rankedCandidates.front();
+    CHECK(has_uncertainty(silentReferenceMatch, ReferenceUncertainty::lowSignal));
+    CHECK(silentReferenceMatch.score == 0.0);
+    CHECK(silentReferenceMatch.confidence == 0.0);
+    CHECK_FALSE(silentReferenceMatch.alignment);
+
+    const ReferenceSegment activeReference = selected("active-ref", active, kRate);
+    const std::array sparseCandidates{selected("sparse", windowGaps, kRate)};
+    const auto silentCandidateResult = match_reference(
+        activeReference, sparseCandidates, options);
+    REQUIRE(silentCandidateResult);
+    const auto& silentCandidateMatch = silentCandidateResult->rankedCandidates.front();
+    CHECK(has_uncertainty(silentCandidateMatch, ReferenceUncertainty::lowSignal));
+    CHECK(silentCandidateMatch.score == 0.0);
+    CHECK(silentCandidateMatch.confidence == 0.0);
+    CHECK_FALSE(silentCandidateMatch.alignment);
 }
 
 TEST_CASE("Reference search rejects unsupported rate conversion and bounds requests") {

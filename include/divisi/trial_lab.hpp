@@ -8,6 +8,7 @@
 #include <optional>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <memory>
 #include <span>
 #include <stop_token>
@@ -140,12 +141,25 @@ private:
     const FaustTrialRequest& request, std::stop_token stop = {},
     TrialProgressCallback progress = {});
 
+struct ReferenceClipAlignment {
+    std::optional<std::uint64_t> firstDownbeatFrame;
+    std::optional<analysis::BeatRange> beatRange;
+    /// Signed frame adjustment from the best automatic/anchored alignment;
+    /// positive moves this candidate later. Limited to ±60 seconds.
+    std::optional<std::int64_t> alignmentAdjustmentFrames;
+};
+
 struct ReferenceTrialRequest {
     std::string branch;
     std::string expectedHead;
     std::string referenceClipId;
     /// Exactly the explicit candidate clips to rank; never discovers candidates.
     std::vector<std::string> candidateClipIds;
+    /// Frame coordinates are relative to each selected clip's source slice.
+    std::optional<std::uint64_t> referenceFirstDownbeatFrame;
+    std::optional<analysis::BeatRange> referenceBeatRange;
+    /// Optional controls keyed only by candidateClipIds.
+    std::map<std::string, ReferenceClipAlignment, std::less<>> candidateAlignments;
     analysis::ReferenceMatchOptions options{};
 };
 
@@ -182,7 +196,9 @@ private:
 };
 
 /// Worker-only, local analysis of the explicitly selected existing audio clips.
-/// Rejects clip transforms/time ambiguity and verifies managed PCM provenance.
+/// Static finite clip gains in [0,64] are included; loops, offsets, masks, and
+/// transpose remain rejected because this service does not render clip playback.
+/// Verifies managed PCM provenance and treats alignment frames as slice-relative.
 [[nodiscard]] std::expected<PreparedReferenceTrial, TrialLabError> prepare_reference_trial(
     const Project& snapshot, const std::filesystem::path& projectRoot,
     const ReferenceTrialRequest& request, std::stop_token stop = {},

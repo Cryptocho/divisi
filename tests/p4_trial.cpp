@@ -252,6 +252,11 @@ void testPreparationGuards(divisi::Session& session, const divisi::ClientContext
     searchRequest.referenceClipId = referenceImport.clipId;
     searchRequest.candidateClipIds = {candidateImport.clipId};
     searchRequest.options.maximumAlignmentOffsetMs = 0;
+    const divisi::analysis::BeatRange firstBeat{0.0, 1.0, 24'000.0};
+    searchRequest.referenceFirstDownbeatFrame = 0;
+    searchRequest.referenceBeatRange = firstBeat;
+    searchRequest.candidateAlignments[candidateImport.clipId] =
+        divisi::ReferenceClipAlignment{0, firstBeat, std::nullopt};
     changeProjectTempo(session, client, 240.0);
     createBranch(session, client, "trial-reference-bpm");
     const divisi::Project bpmSnapshot = session.snapshot(client, "trial-reference-bpm");
@@ -269,15 +274,45 @@ void testPreparationGuards(divisi::Session& session, const divisi::ClientContext
         bpmSnapshot, session.projectRoot(), bpmRequest);
     require(bpmSearch.has_value(),
             "absolute imported clips must remain analyzable after a BPM change");
+    divisi::Project gainedSnapshot = referenceSnapshot;
+    divisi::findClip(gainedSnapshot, referenceImport.clipId)->gain = 0.75;
+    divisi::findClip(gainedSnapshot, candidateImport.clipId)->gain = 0.5;
+    const auto gainedSearch = divisi::prepare_reference_trial(
+        gainedSnapshot, session.projectRoot(), searchRequest);
+    require(gainedSearch.has_value(),
+            "reference analysis must honor finite static clip gains without rejecting selection");
+    const auto& gainedMatch = gainedSearch->report().search.rankedCandidates.front();
+    require(gainedMatch.alignment && gainedMatch.alignment->downbeatAnchored &&
+            gainedMatch.alignment->candidateMinusReferenceFrames == 0 &&
+            gainedMatch.confidence > 0.0,
+            "reference anchors and beat-range controls must reach analysis with gained clips");
+    divisi::Project loopedSnapshot = referenceSnapshot;
+    divisi::findClip(loopedSnapshot, candidateImport.clipId)->loop = true;
+    const auto loopedSearch = divisi::prepare_reference_trial(
+        loopedSnapshot, session.projectRoot(), searchRequest);
+    require(!loopedSearch &&
+            loopedSearch.error().code == divisi::TrialLabErrorCode::unsupportedSelection,
+            "looped clips must remain rejected until playback-duration loop rendering is modeled");
+    auto adjustedRequest = searchRequest;
+    adjustedRequest.options.maximumAlignmentOffsetMs = 1'000;
+    adjustedRequest.candidateAlignments[candidateImport.clipId].alignmentAdjustmentFrames = 960;
+    const auto adjustedSearch = divisi::prepare_reference_trial(
+        referenceSnapshot, session.projectRoot(), adjustedRequest);
+    require(adjustedSearch.has_value(),
+            "explicit manual alignment adjustment must be accepted on selected candidates");
+    const auto& adjustedMatch = adjustedSearch->report().search.rankedCandidates.front();
+    require(adjustedMatch.alignment &&
+            adjustedMatch.alignment->candidateMinusReferenceFrames == 960,
+            "manual alignment adjustment must change the returned candidate frame offset");
     auto search = divisi::prepare_reference_trial(
         referenceSnapshot, session.projectRoot(), searchRequest);
     require(search.has_value(), "explicit reference selection failed to analyze");
     auto& forgedReport = const_cast<divisi::ReferenceTrialReport&>(search->report());
-    forgedReport.search.referenceId = "forged";
+    forgedReport.search.rankedCandidates.front().confidence += 0.01;
     const auto forgedApply = session.applyReferenceTrial(client, std::move(*search),
         candidateImport.clipId, candidateImport.trackId, referenceSnapshot.revisionId);
     require(!forgedApply.ok && forgedApply.code == "INVALID_TRIAL",
-            "forged prepared reference report must not grant proposal authority");
+            "forged reference confidence must not grant proposal authority");
 
     createBranch(session, client, "trial-reference-stale");
     const divisi::Project staleReferenceSnapshot = session.snapshot(client, "trial-reference-stale");
@@ -300,6 +335,7 @@ void testPreparationGuards(divisi::Session& session, const divisi::ClientContext
     require(verifiedSearch.has_value(), "explicit reference selection could not be repeated");
     const auto& report = verifiedSearch->report();
     require(report.search.referenceId == referenceImport.clipId &&
+            report.search.algorithmVersion == 2 &&
             report.search.rankedCandidates.size() == 1U &&
             report.search.rankedCandidates.front().candidateId == candidateImport.clipId,
             "reference report escaped the explicit selected clip IDs");
@@ -308,6 +344,8 @@ void testPreparationGuards(divisi::Session& session, const divisi::ClientContext
             "fixed synthetic fixture must report exact zero-offset selection alignment");
     require(match.usableForTimbreProposal && !match.timbreProposal.bands.empty(),
             "deterministic aligned synthetic fixture must yield a bounded mastering proposal");
+    require(match.confidence > 0.0 && match.confidence <= 1.0,
+            "reference match must expose a bounded evidence confidence");
     require(std::all_of(match.timbreProposal.bands.begin(), match.timbreProposal.bands.end(),
         [](const divisi::analysis::TimbreBandSuggestion& band) {
             return band.centerHz >= 20.0 && band.centerHz <= 20'000.0 &&

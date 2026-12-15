@@ -13,6 +13,9 @@
 
 namespace divisi::analysis {
 
+/// Increment when ranking, uncertainty, or confidence semantics change.
+inline constexpr std::uint32_t kReferenceMatchAlgorithmVersion = 2;
+
 /// Explicit beat-coordinate window inside a selected segment. Frame positions
 /// are derived from that segment's first-downbeat anchor and framesPerBeat.
 struct BeatRange {
@@ -29,6 +32,13 @@ struct ReferenceSegment {
     AudioView audio;
     std::optional<std::uint64_t> firstDownbeatFrame;
     std::optional<BeatRange> beatRange;
+    /// Manual candidate-only displacement from the automatic/anchored alignment.
+    /// Positive values move the candidate later; quantized to featureHopFrames
+    /// and bounded to ±60 seconds.
+    std::optional<std::int64_t> alignmentAdjustmentFrames;
+    /// Linear clip gain [0,64]. Uniform gain is normalized by the similarity
+    /// features, but zero gain is still silence and must not be treated as a match.
+    double gain{1.0};
 };
 
 struct ReferenceMatchOptions {
@@ -89,6 +99,8 @@ struct TimbreFitProposal {
 struct ReferenceCandidateMatch {
     std::string candidateId;
     double score{}; ///< Weighted component similarity in [0,1].
+    /// Heuristic evidence confidence in [0,1], not a calibrated probability.
+    double confidence{};
     std::optional<ReferenceAlignment> alignment;
     ReferenceMatchComponents components;
     std::vector<ReferenceUncertainty> uncertainty;
@@ -97,6 +109,7 @@ struct ReferenceCandidateMatch {
 };
 
 struct ReferenceSearchResult {
+    std::uint32_t algorithmVersion{kReferenceMatchAlgorithmVersion};
     std::string referenceId;
     std::uint32_t sampleRate{};
     std::uint64_t featureHopFrames{};

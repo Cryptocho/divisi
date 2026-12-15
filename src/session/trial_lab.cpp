@@ -200,7 +200,8 @@ struct ClipAudioSelection {
 
 [[nodiscard]] std::expected<ClipAudioSelection, TrialLabError> selectAudioClip(
     const Project& project, std::string_view clipId,
-    std::optional<TrackKind> requiredTrackKind = std::nullopt) {
+    std::optional<TrackKind> requiredTrackKind = std::nullopt,
+    bool allowClipGain = false) {
     const Clip* clip = findClipById(project, clipId);
     if (clip == nullptr) {
         return std::unexpected(trialError(TrialLabErrorCode::unsupportedSelection,
@@ -213,9 +214,11 @@ struct ClipAudioSelection {
             "selected clip must belong to the required audio/reference track"));
     }
     if (clip->assetId.empty() || !clip->patternId.empty() || clip->loop || clip->transpose != 0 ||
-        clip->gain != 1.0 || !clip->playbackMask.empty() || clip->sourceOffset != MusicalTime{}) {
+        !std::isfinite(clip->gain) || clip->gain < 0.0 || clip->gain > 64.0 ||
+        (!allowClipGain && clip->gain != 1.0) ||
+        !clip->playbackMask.empty() || clip->sourceOffset != MusicalTime{}) {
         return std::unexpected(trialError(TrialLabErrorCode::unsupportedSelection,
-            "selected clip has an unsupported transform, loop, offset, or playback mask"));
+            "selected clip has an unsupported loop, gain, offset, transpose, or playback mask"));
     }
     const Asset* asset = findAssetById(project, clip->assetId);
     if (asset == nullptr || !validHash(asset->contentHash) ||
@@ -419,7 +422,7 @@ struct ClipPin {
 
 [[nodiscard]] std::expected<ClipAudioSelection, TrialLabError> revalidatePin(
     const Project& project, const ClipPin& pin, std::optional<TrackKind> requiredKind = {}) {
-    auto selection = selectAudioClip(project, pin.clip.id, requiredKind);
+    auto selection = selectAudioClip(project, pin.clip.id, requiredKind, true);
     const auto prepared = pinnedSelection(pin);
     if (!selection) return std::unexpected(selection.error());
     if (!sameSelection(*selection, prepared) || selection->track->id != pin.trackId ||
@@ -537,6 +540,7 @@ struct ClipPin {
                     {"candidate_power", band.candidateRelativePower}});
             }
             ranked.push_back({{"candidate", match.candidateId}, {"score", match.score},
+                {"confidence", match.confidence},
                 {"frequency", match.components.frequencyEnvelope},
                 {"brightness", match.components.temporalBrightness},
                 {"pulse", match.components.pulseShape}, {"transients", match.components.transients},
@@ -551,6 +555,7 @@ struct ClipPin {
             {"branch", report.branch}, {"head", report.expectedHead},
             {"reference_clip", report.referenceClipId},
             {"candidate_clips", report.candidateClipIds},
+            {"algorithm_version", report.search.algorithmVersion},
             {"reference_id", report.search.referenceId},
             {"sample_rate", report.search.sampleRate},
             {"feature_hop", report.search.featureHopFrames},
@@ -876,7 +881,16 @@ std::expected<PreparedReferenceTrial, TrialLabError> prepare_reference_trial(
             return std::unexpected(trialError(TrialLabErrorCode::invalidRequest,
                 "reference analysis requires an exact non-main snapshot and explicit bounded clip IDs"));
         }
-        const auto reference = selectAudioClip(snapshot, request.referenceClipId, TrackKind::reference);
+        for (const auto& [candidateId, alignment] : request.candidateAlignments) {
+            (void)alignment;
+            if (std::find(request.candidateClipIds.begin(), request.candidateClipIds.end(),
+                          candidateId) == request.candidateClipIds.end()) {
+                return std::unexpected(trialError(TrialLabErrorCode::invalidRequest,
+                    "candidate alignment controls may only target explicitly selected candidates"));
+            }
+        }
+        const auto reference = selectAudioClip(snapshot, request.referenceClipId,
+                                               TrackKind::reference, true);
         if (!reference) return std::unexpected(reference.error());
         std::vector<ClipAudioSelection> selections;
         selections.reserve(request.candidateClipIds.size() + 1U);
@@ -894,7 +908,7 @@ std::expected<PreparedReferenceTrial, TrialLabError> prepare_reference_trial(
                 return std::unexpected(trialError(TrialLabErrorCode::invalidRequest,
                     "reference and candidate clip IDs must be non-empty and unique"));
             }
-            const auto candidate = selectAudioClip(snapshot, candidateId, TrackKind::audio);
+            const auto candidate = selectAudioClip(snapshot, candidateId, TrackKind::audio, true);
             if (!candidate) return std::unexpected(candidate.error());
             const auto segmentLimit = std::min(request.options.maxFramesPerSegment,
                                                kMaxReferenceSegmentFrames);
@@ -949,6 +963,19 @@ std::expected<PreparedReferenceTrial, TrialLabError> prepare_reference_trial(
             segment.id = selection.clip->id;
             segment.audio = analysis::AudioView{
                 std::span<const Stereo>(first, static_cast<std::size_t>(count)), snapshot.sampleRate};
+            segment.gain = selection.clip->gain;
+            if (index == 0U) {
+                segment.firstDownbeatFrame = request.referenceFirstDownbeatFrame;
+                segment.beatRange = request.referenceBeatRange;
+            } else {
+                const auto alignment = request.candidateAlignments.find(selection.clip->id);
+                if (alignment != request.candidateAlignments.end()) {
+                    segment.firstDownbeatFrame = alignment->second.firstDownbeatFrame;
+                    segment.beatRange = alignment->second.beatRange;
+                    segment.alignmentAdjustmentFrames =
+                        alignment->second.alignmentAdjustmentFrames;
+                }
+            }
             segments.push_back(std::move(segment));
             pins.push_back(pinSelection(selection));
             progress(progressCallback, TrialProgressPhase::loadingAudio, index + 1U, selections.size());

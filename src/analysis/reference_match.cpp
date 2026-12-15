@@ -25,6 +25,13 @@ constexpr std::uint64_t kMaximumTotalFrames = 64'000'000;
 constexpr std::size_t kMaximumFeatureFrames = 8192;
 constexpr std::uint64_t kMaximumPairEvaluations = 20'000'000;
 constexpr double kSilenceRms = 1e-8;
+constexpr double kSilencePower = kSilenceRms * kSilenceRms;
+// Distinct temporal peaks this close in normalized score are not trustworthy
+// enough to nominate a unique alignment, especially for repeated loop material.
+constexpr double kAmbiguousAlignmentScoreDelta = 0.015;
+constexpr std::uint32_t kAmbiguousAlignmentSeparationMs = 250;
+constexpr std::uint64_t kMinimumAlternativeOverlapPercent = 80;
+constexpr std::size_t kMaximumAlignmentPeaks = 25'000;
 constexpr std::array<double, kBandCount + 1> kBandEdges{
     20.0, 60.0, 120.0, 250.0, 500.0, 1'000.0, 2'000.0, 4'000.0, 8'000.0, 24'000.0};
 
@@ -52,6 +59,11 @@ struct FeatureSet {
     SelectedRange range;
     double rms{};
 };
+
+bool has_signal_features(const FeatureSet& features) noexcept {
+    return std::any_of(features.frames.begin(), features.frames.end(),
+        [](const FeatureFrame& frame) { return frame.spectralPower > kSilencePower; });
+}
 
 struct ComponentsAccumulator {
     double frequency{};
@@ -86,7 +98,8 @@ bool valid_rate(std::uint32_t rate) noexcept {
 
 bool valid_segment(const ReferenceSegment& segment) noexcept {
     return !segment.id.empty() && valid_rate(segment.audio.sampleRate) &&
-           !segment.audio.samples.empty() &&
+           !segment.audio.samples.empty() && std::isfinite(segment.gain) &&
+           segment.gain >= 0.0 && segment.gain <= 64.0 &&
            (!segment.firstDownbeatFrame ||
             *segment.firstDownbeatFrame < segment.audio.samples.size());
 }
@@ -126,6 +139,23 @@ Result<SelectedRange> selected_range(const ReferenceSegment& segment) {
             "beat-range selection is shorter than one sample"));
     }
     return SelectedRange{start, end};
+}
+
+Result<double> selected_rms(const ReferenceSegment& segment, SelectedRange range,
+                            const ReferenceMatchOptions& options) {
+    long double squares = 0.0L;
+    for (std::uint64_t frame = range.start; frame < range.end; ++frame) {
+        if (((frame - range.start) & 4095U) == 0U && cancelled(options)) {
+            return std::unexpected(make_error(Error::Code::cancelled,
+                "reference matching cancelled during silence check"));
+        }
+        const Stereo sample = segment.audio.samples[static_cast<std::size_t>(frame)];
+        const long double left = static_cast<long double>(sample.l) * segment.gain;
+        const long double right = static_cast<long double>(sample.r) * segment.gain;
+        squares += (left * left + right * right) * 0.5L;
+    }
+    const std::uint64_t count = range.end - range.start;
+    return count == 0 ? 0.0 : std::sqrt(static_cast<double>(squares / count));
 }
 
 bool finite_audio(AudioView audio, const ReferenceMatchOptions& options) {
@@ -199,8 +229,8 @@ Result<FeatureSet> extract_features(const ReferenceSegment& segment,
         for (std::uint64_t sampleIndex = 0; sampleIndex < available; ++sampleIndex) {
             const Stereo sample = segment.audio.samples[
                 static_cast<std::size_t>(frameStart + sampleIndex)];
-            const double l = sample.l;
-            const double r = sample.r;
+            const double l = static_cast<double>(sample.l) * segment.gain;
+            const double r = static_cast<double>(sample.r) * segment.gain;
             const double win = window[static_cast<std::size_t>(sampleIndex)];
             left[static_cast<std::size_t>(sampleIndex)] = l * win;
             right[static_cast<std::size_t>(sampleIndex)] = r * win;
@@ -384,6 +414,17 @@ void add_uncertainty(std::vector<ReferenceUncertainty>& values,
     if (std::find(values.begin(), values.end(), value) == values.end()) values.push_back(value);
 }
 
+struct AlignmentPeak {
+    std::int64_t lag{};
+    double score{};
+    std::uint64_t overlapFrames{}; ///< Sample frames, matching ReferenceAlignment.
+};
+
+std::uint64_t lag_distance(std::int64_t left, std::int64_t right) noexcept {
+    return left >= right ? static_cast<std::uint64_t>(left - right)
+                         : static_cast<std::uint64_t>(right - left);
+}
+
 } // namespace
 
 Result<ReferenceSearchResult> match_reference(
@@ -415,6 +456,16 @@ Result<ReferenceSearchResult> match_reference(
         })) {
         return std::unexpected(make_error(Error::Code::invalid_argument,
             "all selected candidates must be valid and use the reference project rate"));
+    }
+    const long double maximumManualAdjustment =
+        static_cast<long double>(sampleRate) * 60.0L;
+    if (std::any_of(candidates.begin(), candidates.end(), [&](const auto& candidate) {
+            return candidate.alignmentAdjustmentFrames &&
+                std::abs(static_cast<long double>(*candidate.alignmentAdjustmentFrames)) >
+                    maximumManualAdjustment;
+        })) {
+        return std::unexpected(make_error(Error::Code::invalid_argument,
+            "manual alignment adjustment exceeds the 60-second bound"));
     }
     if (std::any_of(candidates.begin(), candidates.end(), [&](const auto& candidate) {
             return candidate.id == reference.id;
@@ -484,10 +535,19 @@ Result<ReferenceSearchResult> match_reference(
         static_cast<std::uint64_t>(options.maxFeatureFrames) - 2U) /
         (static_cast<std::uint64_t>(options.maxFeatureFrames) - 1U);
     const std::uint64_t featureHop = std::max(nominalHop, maximumHop);
-    auto referenceFeatures = extract_features(reference, *referenceSelection, featureHop, options);
-    if (!referenceFeatures) return std::unexpected(referenceFeatures.error());
+    const auto referenceLevel = selected_rms(reference, *referenceSelection, options);
+    if (!referenceLevel) return std::unexpected(referenceLevel.error());
+    std::optional<FeatureSet> referenceFeatures;
+    if (*referenceLevel > kSilenceRms) {
+        auto extracted = extract_features(reference, *referenceSelection, featureHop, options);
+        if (!extracted) return std::unexpected(extracted.error());
+        referenceFeatures = std::move(*extracted);
+    }
+    const bool referenceFeatureSignal = referenceFeatures &&
+        has_signal_features(*referenceFeatures);
 
     ReferenceSearchResult result;
+    result.algorithmVersion = kReferenceMatchAlgorithmVersion;
     result.referenceId = reference.id;
     result.sampleRate = sampleRate;
     result.featureHopFrames = featureHop;
@@ -506,18 +566,44 @@ Result<ReferenceSearchResult> match_reference(
                 "reference matching cancelled between candidate selections"));
         }
         const ReferenceSegment& candidate = candidates[candidateIndex];
-        auto candidateFeatures = extract_features(candidate, candidateRanges[candidateIndex],
-                                                  featureHop, options);
-        if (!candidateFeatures) return std::unexpected(candidateFeatures.error());
         ReferenceCandidateMatch match;
         match.candidateId = candidate.id;
-        const bool silent = referenceFeatures->rms <= kSilenceRms ||
-                            candidateFeatures->rms <= kSilenceRms;
+        const auto candidateLevel = selected_rms(candidate, candidateRanges[candidateIndex], options);
+        if (!candidateLevel) return std::unexpected(candidateLevel.error());
+        const bool silent = !referenceFeatureSignal || *candidateLevel <= kSilenceRms;
+        if (silent) {
+            match.score = 0.0;
+            match.confidence = 0.0;
+            add_uncertainty(match.uncertainty, ReferenceUncertainty::lowSignal);
+            add_uncertainty(match.uncertainty, ReferenceUncertainty::shortOverlap);
+            add_uncertainty(match.uncertainty,
+                            ReferenceUncertainty::possibleMixedMaterialInterference);
+            result.rankedCandidates.push_back(std::move(match));
+            continue;
+        }
+        auto candidateFeatureResult = extract_features(candidate, candidateRanges[candidateIndex],
+                                                       featureHop, options);
+        if (!candidateFeatureResult) return std::unexpected(candidateFeatureResult.error());
+        FeatureSet candidateFeatures = std::move(*candidateFeatureResult);
+        if (!has_signal_features(candidateFeatures)) {
+            match.score = 0.0;
+            match.confidence = 0.0;
+            add_uncertainty(match.uncertainty, ReferenceUncertainty::lowSignal);
+            add_uncertainty(match.uncertainty, ReferenceUncertainty::shortOverlap);
+            add_uncertainty(match.uncertainty,
+                            ReferenceUncertainty::possibleMixedMaterialInterference);
+            result.rankedCandidates.push_back(std::move(match));
+            continue;
+        }
         std::optional<AlignmentEvaluation> best;
-        bool ambiguous = false;
         bool anchored = reference.firstDownbeatFrame.has_value() &&
                         candidate.firstDownbeatFrame.has_value();
         std::int64_t anchoredLag = 0;
+        std::int64_t manualAdjustmentHops = 0;
+        if (candidate.alignmentAdjustmentFrames) {
+            manualAdjustmentHops = static_cast<std::int64_t>(std::llround(
+                static_cast<long double>(*candidate.alignmentAdjustmentFrames) / featureHop));
+        }
         if (anchored) {
             const long double referenceAnchor =
                 static_cast<long double>(*reference.firstDownbeatFrame) -
@@ -533,8 +619,21 @@ Result<ReferenceSearchResult> match_reference(
             }
             anchoredLag = static_cast<std::int64_t>(std::llround(value));
         }
+        if (anchored) anchoredLag += manualAdjustmentHops;
         const std::int64_t firstLag = anchored ? anchoredLag : -maximumLag;
         const std::int64_t lastLag = anchored ? anchoredLag : maximumLag;
+        const std::uint64_t peakSeparation = std::max<std::uint64_t>(1,
+            (static_cast<std::uint64_t>(sampleRate) * kAmbiguousAlignmentSeparationMs +
+             999U) / (1000U * featureHop));
+        const std::uint64_t lagCount = static_cast<std::uint64_t>(lastLag - firstLag) + 1U;
+        if (!anchored && lagCount > kMaximumAlignmentPeaks) {
+            return std::unexpected(make_error(Error::Code::resource_limit,
+                "alignment peak storage exceeds its bounded lag limit"));
+        }
+        std::vector<AlignmentPeak> localPeaks;
+        if (!anchored) localPeaks.reserve(static_cast<std::size_t>(lagCount));
+        std::optional<AlignmentPeak> previousPeak;
+        std::optional<AlignmentPeak> beforePreviousPeak;
         for (std::int64_t lag = firstLag; lag <= lastLag; ++lag) {
             if (((static_cast<std::uint64_t>(lag - firstLag)) & 31U) == 0U && cancelled(options)) {
                 return std::unexpected(make_error(Error::Code::cancelled,
@@ -543,10 +642,10 @@ Result<ReferenceSearchResult> match_reference(
             const std::uint64_t refStart = lag < 0 ? static_cast<std::uint64_t>(-lag) : 0U;
             const std::uint64_t candStart = lag > 0 ? static_cast<std::uint64_t>(lag) : 0U;
             if (refStart >= referenceFeatures->frames.size() ||
-                candStart >= candidateFeatures->frames.size()) continue;
+                candStart >= candidateFeatures.frames.size()) continue;
             const std::uint64_t overlap = std::min<std::uint64_t>(
                 referenceFeatures->frames.size() - refStart,
-                candidateFeatures->frames.size() - candStart);
+                candidateFeatures.frames.size() - candStart);
             if (overlap < minimumFeatureOverlap) continue;
             if (overlap > options.maxPairEvaluations - pairEvaluations) {
                 return std::unexpected(make_error(Error::Code::resource_limit,
@@ -554,20 +653,83 @@ Result<ReferenceSearchResult> match_reference(
             }
             pairEvaluations += overlap;
             AlignmentEvaluation evaluation = evaluate_alignment(
-                *referenceFeatures, *candidateFeatures, lag, featureHop);
+                *referenceFeatures, candidateFeatures, lag, featureHop);
             evaluation.alignment.downbeatAnchored = anchored;
+            if (!anchored) {
+                const AlignmentPeak current{
+                    lag, evaluation.score, evaluation.alignment.overlapFrames};
+                if (!previousPeak) {
+                    previousPeak = current;
+                } else if (!beforePreviousPeak) {
+                    if (previousPeak->score >= current.score) {
+                        localPeaks.push_back(*previousPeak);
+                    }
+                    beforePreviousPeak = previousPeak;
+                    previousPeak = current;
+                } else {
+                    if (previousPeak->score >= beforePreviousPeak->score &&
+                        previousPeak->score >= current.score) {
+                        localPeaks.push_back(*previousPeak);
+                    }
+                    beforePreviousPeak = previousPeak;
+                    previousPeak = current;
+                }
+            }
             if (!best || better_alignment(evaluation, *best)) {
-                if (best && std::abs(evaluation.score - best->score) <= 1e-9 &&
-                    evaluation.lag != best->lag) ambiguous = true;
-                else ambiguous = false;
                 best = std::move(evaluation);
-            } else if (!anchored && std::abs(evaluation.score - best->score) <= 1e-9 &&
-                       evaluation.lag != best->lag) {
-                ambiguous = true;
             }
             if (anchored) break;
         }
-        if (best && !silent) {
+        if (!anchored && previousPeak &&
+            (!beforePreviousPeak || previousPeak->score >= beforePreviousPeak->score)) {
+            localPeaks.push_back(*previousPeak);
+        }
+        std::optional<AlignmentPeak> independentRunnerUp;
+        if (!anchored && best) {
+            for (const AlignmentPeak& peak : localPeaks) {
+                if (lag_distance(peak.lag, best->lag) < peakSeparation) continue;
+                // A short crop can coincidentally resemble a full selection.
+                // Only compare alternatives with substantial evidence against
+                // the final winner, not against an earlier provisional peak.
+                if (peak.overlapFrames * 100U <
+                    best->alignment.overlapFrames * kMinimumAlternativeOverlapPercent)
+                    continue;
+                if (!independentRunnerUp || peak.score > independentRunnerUp->score)
+                    independentRunnerUp = peak;
+            }
+        }
+        const bool ambiguous = !anchored && best && independentRunnerUp &&
+            best->score - independentRunnerUp->score <= kAmbiguousAlignmentScoreDelta;
+        if (best && candidate.alignmentAdjustmentFrames && !anchored &&
+            manualAdjustmentHops != 0) {
+            const std::int64_t adjustedLag = best->lag + manualAdjustmentHops;
+            const std::uint64_t refStart = adjustedLag < 0
+                ? static_cast<std::uint64_t>(-adjustedLag) : 0U;
+            const std::uint64_t candStart = adjustedLag > 0
+                ? static_cast<std::uint64_t>(adjustedLag) : 0U;
+            if (refStart < referenceFeatures->frames.size() &&
+                candStart < candidateFeatures.frames.size()) {
+                const std::uint64_t overlap = std::min<std::uint64_t>(
+                    referenceFeatures->frames.size() - refStart,
+                    candidateFeatures.frames.size() - candStart);
+                if (overlap > options.maxPairEvaluations - pairEvaluations) {
+                    return std::unexpected(make_error(Error::Code::resource_limit,
+                        "manual alignment exceeds the bounded comparison budget"));
+                }
+                pairEvaluations += overlap;
+                if (overlap >= 2U) {
+                    AlignmentEvaluation adjusted = evaluate_alignment(
+                        *referenceFeatures, candidateFeatures, adjustedLag, featureHop);
+                    adjusted.alignment.downbeatAnchored = anchored;
+                    best = adjusted;
+                } else {
+                    best.reset();
+                }
+            } else {
+                best.reset();
+            }
+        }
+        if (best) {
             match.score = best->score;
             match.components = best->components;
             match.alignment = best->alignment;
@@ -586,8 +748,15 @@ Result<ReferenceSearchResult> match_reference(
         // The routine cannot separate stems or infer the role of full-mix material.
         add_uncertainty(match.uncertainty,
                         ReferenceUncertainty::possibleMixedMaterialInterference);
-        match.usableForTimbreProposal = !silent && !ambiguous &&
-                                        enoughOverlap && best.has_value();
+        match.usableForTimbreProposal = !ambiguous && enoughOverlap && best.has_value();
+        if (best) {
+            const double overlapEvidence = std::clamp(
+                static_cast<double>(best->alignment.overlapFrames) /
+                    (2.0 * static_cast<double>(minimumOverlapFrames)),
+                0.0, 1.0);
+            match.confidence = std::clamp(match.score * overlapEvidence *
+                (ambiguous ? 0.1 : 1.0), 0.0, 1.0);
+        }
         if (best) {
             match.timbreProposal.bands = make_suggestions(*best,
                 match.usableForTimbreProposal, sampleRate);

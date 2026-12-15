@@ -1,4 +1,5 @@
 #include <divisi/delivery.hpp>
+#include <divisi/external.hpp>
 #include <divisi/freeze.hpp>
 #include <divisi/timeline_clock.hpp>
 
@@ -949,8 +950,118 @@ void report_render_progress(void* opaque, const OfflineProgress& progress) {
     }
     return result;
 }
+[[nodiscard]] std::string unresolved_external_summary(const Project& project) {
+    const ExternalDependencyInspection inspection = inspectExternalDependencies(project);
+    std::string summary;
+    for (const ExternalDeviceImpact& device : inspection.devices) {
+        for (const std::string& trackId : device.trackIds) {
+            if (!summary.empty()) summary += ", ";
+            summary += "device '" + device.deviceId + "' on track '" + trackId + "'";
+        }
+        if (device.trackIds.empty()) {
+            if (!summary.empty()) summary += ", ";
+            summary += "device '" + device.deviceId + "' (unattached)";
+        }
+    }
+    return summary;
+}
 
 } // namespace
+ExportExternalSourceReadiness inspect_external_frozen_source_readiness(
+    const Project& project, const std::filesystem::path& projectRoot,
+    std::uint32_t sampleRate, std::uint64_t seed,
+    std::optional<std::uint64_t> exclusiveEnd, bool forceOriginalSources) {
+    ExportExternalSourceReadiness readiness;
+    try {
+        NonReferenceAudioProjection projection = make_non_reference_audio_projection(project);
+        const Project& renderProject = projection.project ? *projection.project : project;
+        const ExternalDependencyInspection inspection = inspectExternalDependencies(renderProject);
+        std::set<std::string, std::less<>> deviceIds;
+        std::set<std::string, std::less<>> trackIds;
+        for (const ExternalDeviceImpact& device : inspection.devices) {
+            deviceIds.insert(device.deviceId);
+            trackIds.insert(device.trackIds.begin(), device.trackIds.end());
+        }
+        readiness.hasUnresolvedExternalDevices = !inspection.devices.empty();
+        readiness.affectedDeviceIds.assign(deviceIds.begin(), deviceIds.end());
+        readiness.affectedTrackIds.assign(trackIds.begin(), trackIds.end());
+        if (inspection.devices.empty()) {
+            readiness.ready = true;
+            return readiness;
+        }
+        const std::string affected = unresolved_external_summary(renderProject);
+        if (sampleRate == 0) sampleRate = renderProject.sampleRate;
+        if (sampleRate < 8'000U || sampleRate > 384'000U) {
+            readiness.reason = "sampleRate must be in [8000,384000]";
+            return readiness;
+        }
+        if (forceOriginalSources || requiresOriginalFreezeSources(
+                renderProject, sampleRate, seed, exclusiveEnd, forceOriginalSources)) {
+            readiness.reason = "original-source rendering is required for " + affected +
+                "; external source execution is unavailable";
+            return readiness;
+        }
+        for (const ExternalDeviceImpact& device : inspection.devices) {
+            const Device* model = findDevice(renderProject, device.deviceId);
+            if (model == nullptr || !model->external ||
+                model->external->fallbackPolicy != ExternalFallbackPolicy::frozenOnly) {
+                readiness.reason = "external device '" + device.deviceId + "' on " + affected +
+                    " refuses frozen-only fallback";
+                return readiness;
+            }
+            for (const std::string& trackId : device.trackIds) {
+                if (std::find(device.currentFrozenTrackIds.begin(),
+                              device.currentFrozenTrackIds.end(), trackId) ==
+                    device.currentFrozenTrackIds.end()) {
+                    readiness.reason = "no current validated freeze is attached to track '" +
+                        trackId + "' for " + affected;
+                    return readiness;
+                }
+            }
+        }
+        if (!projectRoot.is_absolute()) {
+            readiness.reason = "project root must be an absolute directory";
+            return readiness;
+        }
+        std::error_code filesystemError;
+        const std::filesystem::path canonicalRoot =
+            std::filesystem::canonical(projectRoot, filesystemError);
+        if (filesystemError || !std::filesystem::is_directory(canonicalRoot, filesystemError) ||
+            filesystemError) {
+            readiness.reason = "project root must be an accessible directory";
+            return readiness;
+        }
+        AssetLoadOptions assetOptions;
+        assetOptions.targetSampleRate = 0;
+        auto loadedAssets = load_project_assets(
+            std::span<const Asset>(projection.assets), canonicalRoot, assetOptions);
+        if (!loadedAssets) {
+            readiness.reason = "could not verify frozen PCM for " + affected + ": " +
+                loadedAssets.error().message;
+            return readiness;
+        }
+        const std::vector<AudioAssetView> assetViews = make_audio_asset_views(*loadedAssets);
+        EngineCompileOptions compileOptions;
+        compileOptions.assets = assetViews;
+        compileOptions.externalDevicePolicy = ExternalDevicePolicy::validatedFrozenSources;
+        EngineConfig engineConfig{static_cast<double>(sampleRate), 512, seed};
+        std::string graphError;
+        if (!Engine::compile(renderProject, engineConfig, compileOptions, &graphError)) {
+            const std::string cause = graphError.empty()
+                ? "validated frozen external source graph did not compile" : std::move(graphError);
+            readiness.reason = "could not compile validated frozen graph for " +
+                affected + ": " + cause;
+            return readiness;
+        }
+        readiness.ready = true;
+    } catch (const std::exception& exception) {
+        readiness.reason = exception.what();
+    } catch (...) {
+        readiness.reason = "unknown frozen-source readiness failure";
+    }
+    return readiness;
+}
+
 
 ExportResultValue export_snapshot(const Project& project,
                                   const std::filesystem::path& projectRoot,
@@ -1068,6 +1179,48 @@ ExportResultValue export_snapshot(const Project& project,
         if (plan.midi && plan.destination.empty() && plan.groupName.empty()) {
             return error_result(DeliveryError::Code::invalidArgument, "groupName cannot be empty");
         }
+        NonReferenceAudioProjection exportProjection =
+            make_non_reference_audio_projection(project);
+        const Project& renderProject = exportProjection.project
+            ? *exportProjection.project : project;
+        const ExternalDependencyInspection externalInspection =
+            inspectExternalDependencies(renderProject);
+        const std::string affectedExternal = unresolved_external_summary(renderProject);
+        if (!externalInspection.devices.empty() && !plan.useFrozenExternalSources) {
+            return error_result(DeliveryError::Code::graphError,
+                "unresolved external device(s): " + affectedExternal +
+                "; export is cancelled by default; explicitly choose validated frozen sources or cancel");
+        }
+        if (plan.useFrozenExternalSources) {
+            std::string refusedExternal;
+            for (const ExternalDeviceImpact& device : externalInspection.devices) {
+                const Device* model = findDevice(renderProject, device.deviceId);
+                if (model != nullptr && model->external &&
+                    model->external->fallbackPolicy == ExternalFallbackPolicy::frozenOnly) continue;
+                for (const std::string& trackId : device.trackIds) {
+                    if (!refusedExternal.empty()) refusedExternal += ", ";
+                    refusedExternal += "device '" + device.deviceId + "' on track '" + trackId + "'";
+                }
+                if (device.trackIds.empty()) {
+                    if (!refusedExternal.empty()) refusedExternal += ", ";
+                    refusedExternal += "device '" + device.deviceId + "'";
+                }
+            }
+            if (!refusedExternal.empty()) {
+                return error_result(DeliveryError::Code::graphError,
+                    "external device(s) refuse frozen-only fallback: " + refusedExternal);
+            }
+        }
+        const std::optional<std::uint64_t> exclusiveEnd = hasAudio
+            ? std::optional<std::uint64_t>{plan.endFrame} : std::nullopt;
+        const bool useOriginalSources = requiresOriginalFreezeSources(
+            renderProject, sampleRate, plan.seed, exclusiveEnd, hasAudio && plan.dryStems);
+        if (!externalInspection.devices.empty() && useOriginalSources) {
+            return error_result(DeliveryError::Code::graphError,
+                "original-source rendering is unavailable for unresolved external device(s): " +
+                    affectedExternal +
+                "; dry stems, this range/rate/seed, or the selected policy requires original sources");
+        }
         std::filesystem::path target;
         auto parentResult = resolve_output_parent(canonicalRoot, plan, target);
         if (!parentResult) return std::unexpected(parentResult.error());
@@ -1090,14 +1243,16 @@ ExportResultValue export_snapshot(const Project& project,
             return error_result(DeliveryError::Code::cancelled, "export cancelled before asset loading");
         }
 
-        NonReferenceAudioProjection exportProjection =
-            make_non_reference_audio_projection(project);
         AssetLoadOptions assetOptions;
         assetOptions.targetSampleRate = 0; // Keep clip source-frame indices in original asset coordinates.
         auto loadedAssets = load_project_assets(std::span<const Asset>(exportProjection.assets),
                                                canonicalRoot, assetOptions);
         if (!loadedAssets) {
-            return error_result(DeliveryError::Code::mediaError, loadedAssets.error().message);
+            const std::string message = externalInspection.devices.empty()
+                ? loadedAssets.error().message
+                : "could not verify frozen PCM for unresolved external device(s): " +
+                    affectedExternal + "; " + loadedAssets.error().message;
+            return error_result(DeliveryError::Code::mediaError, message);
         }
         if (stopToken.stop_requested()) {
             return error_result(DeliveryError::Code::cancelled, "export cancelled during asset loading");
@@ -1106,20 +1261,20 @@ ExportResultValue export_snapshot(const Project& project,
         EngineCompileOptions compileOptions;
         compileOptions.includeReferenceTracks = false;
         compileOptions.assets = assetViews;
+        compileOptions.externalDevicePolicy = plan.useFrozenExternalSources
+            ? ExternalDevicePolicy::validatedFrozenSources
+            : ExternalDevicePolicy::rejectUnresolved;
         const std::uint64_t seed = plan.seed;
         EngineConfig engineConfig{static_cast<double>(sampleRate), plan.blockFrames, seed};
-        const Project& renderProject = exportProjection.project
-            ? *exportProjection.project : project;
-        const std::optional<std::uint64_t> exclusiveEnd = hasAudio
-            ? std::optional<std::uint64_t>{plan.endFrame} : std::nullopt;
-        const bool useOriginalSources = requiresOriginalFreezeSources(
-            renderProject, sampleRate, seed, exclusiveEnd, hasAudio && plan.dryStems);
         compileOptions.renderOriginalSources = useOriginalSources;
         std::string graphError;
         auto engine = Engine::compile(renderProject, engineConfig, compileOptions, &graphError);
         if (!engine) {
-            return error_result(DeliveryError::Code::graphError,
-                                graphError.empty() ? "could not compile export graph" : graphError);
+            const std::string cause = graphError.empty() ? "could not compile export graph" : graphError;
+            const std::string message = externalInspection.devices.empty()
+                ? cause : "could not compile validated frozen graph for " +
+                    affectedExternal + ": " + cause;
+            return error_result(DeliveryError::Code::graphError, message);
         }
         if (stopToken.stop_requested()) {
             return error_result(DeliveryError::Code::cancelled, "export cancelled during graph preparation");

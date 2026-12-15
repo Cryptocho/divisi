@@ -7,6 +7,7 @@
 #include <expected>
 #include <filesystem>
 #include <functional>
+#include <optional>
 #include <stop_token>
 #include <string>
 #include <vector>
@@ -64,6 +65,9 @@ struct ExportPlan {
     bool midi{false};
     std::vector<std::string> trackIds;
     ExportTail tail{};
+    /// Explicit user consent to render only validated current frozen PCM for
+    /// unresolved external devices. Never authorizes source execution or bypass.
+    bool useFrozenExternalSources{false};
 };
 
 struct ExportArtifact {
@@ -147,6 +151,23 @@ struct DeliveryError {
     } code{Code::ioError};
     std::string message;
 };
+
+/// Read-only preflight for the opt-in control. `ready` is true only after the
+/// selected external devices' current freeze metadata and managed PCM have been
+/// validated by the normal asset loader and Engine compiler.
+struct ExportExternalSourceReadiness {
+    bool hasUnresolvedExternalDevices{};
+    bool ready{};
+    std::vector<std::string> affectedDeviceIds;
+    std::vector<std::string> affectedTrackIds;
+    std::string reason;
+};
+
+[[nodiscard]] ExportExternalSourceReadiness inspect_external_frozen_source_readiness(
+    const Project& project, const std::filesystem::path& projectRoot,
+    std::uint32_t sampleRate, std::uint64_t seed,
+    std::optional<std::uint64_t> exclusiveEnd,
+    bool forceOriginalSources = false);
 
 struct ExportResult {
     std::filesystem::path directory;

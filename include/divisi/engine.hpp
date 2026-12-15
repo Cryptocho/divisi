@@ -35,6 +35,14 @@ struct AudioAssetView {
     std::uint32_t sampleRate{};
 };
 
+/// No production backend is available for external devices. Even with a
+/// current frozen print they remain unresolved until a caller explicitly
+/// chooses the frozen-source path.
+enum class ExternalDevicePolicy : std::uint8_t {
+    rejectUnresolved,
+    validatedFrozenSources,
+};
+
 struct EngineCompileOptions {
     /// Solo these tracks while retaining their detector dependencies. Empty = no solo.
     std::span<const std::string_view> soloTrackIds{};
@@ -54,6 +62,10 @@ struct EngineCompileOptions {
     /// a carry loop, source-only probes or different sample rate/seed. Verify
     /// bindings, but execute the original graph instead of frozen PCM.
     bool renderOriginalSources{};
+    /// External instances are never executed. Default refuses every unresolved
+    /// external even when a freeze record exists; validatedFrozenSources must be
+    /// an explicit caller choice and still requires byte-verified current PCM.
+    ExternalDevicePolicy externalDevicePolicy{ExternalDevicePolicy::rejectUnresolved};
 };
 
 /// Quiescent-owner inspection only. Counts include worker preroll and are

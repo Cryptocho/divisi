@@ -824,6 +824,7 @@ std::unique_ptr<Engine::Impl> Engine::Impl::create(const Project& source, Engine
         impl->options.includeReferenceTracks = requestedOptions.includeReferenceTracks;
         impl->options.monitorOnly = requestedOptions.monitorOnly;
         impl->options.renderOriginalSources = requestedOptions.renderOriginalSources;
+        impl->options.externalDevicePolicy = requestedOptions.externalDevicePolicy;
         impl->soloIds.reserve(requestedOptions.soloTrackIds.size());
         for (const std::string_view id : requestedOptions.soloTrackIds) impl->soloIds.emplace_back(id);
         impl->mutedIds.reserve(requestedOptions.mutedTrackIds.size());
@@ -1552,21 +1553,52 @@ bool Engine::Impl::buildDevices(std::string& error) {
         return false;
     }
     masterTrack = masterTracks.front();
+    std::map<std::string, const Device*, std::less<>> modelDevices;
+    for (const Device& device : project.devices) {
+        if (device.id.empty() || !modelDevices.emplace(device.id, &device).second) {
+            error = "device IDs must be nonempty and globally unique";
+            return false;
+        }
+    }
+    std::map<std::string, std::vector<std::string>, std::less<>> externalByTrack;
+    for (const RuntimeTrack& track : tracks) {
+        for (const std::string& id : track.model.deviceIds) {
+            const auto device = modelDevices.find(id);
+            if (device != modelDevices.end() && device->second->kind == "external")
+                externalByTrack[track.model.id].push_back(id);
+        }
+    }
+    auto externalDetails = [&](std::string_view trackId) {
+        std::string details;
+        const auto found = externalByTrack.find(trackId);
+        if (found == externalByTrack.end()) return details;
+        for (const std::string& id : found->second) {
+            if (!details.empty()) details += ", ";
+            details += "device '" + id + "' on track '" + std::string(trackId) + "'";
+        }
+        return details;
+    };
     for (auto& track : tracks) {
         if (!track.model.preFaderFreeze) continue;
         hasFreezeBindings = true;
         const auto& binding = *track.model.preFaderFreeze;
         const auto status = checkFreezeBinding(project, track.model.id, binding);
         if (!status.current || binding.algorithmVersion != 1) {
-            error = "invalid pre-fader freeze on " + track.model.id + ": " +
-                (status.current ? "unsupported algorithm version" : status.reason);
+            const std::string details = externalDetails(track.model.id);
+            const std::string reason = status.current ? "unsupported algorithm version" : status.reason;
+            error = details.empty()
+                ? "invalid pre-fader freeze on " + track.model.id + ": " + reason
+                : "invalid frozen source for " + details + ": " + reason;
             return false;
         }
         const auto view = assets.find(binding.assetId);
         if (view == assets.end() || !view->second.samples ||
             view->second.sampleRate != binding.sampleRate ||
             view->second.frames != binding.programEndFrame + binding.tailFrames) {
-            error = "missing or incompatible frozen PCM: " + track.model.id + "/" + binding.assetId;
+            const std::string details = externalDetails(track.model.id);
+            error = details.empty()
+                ? "missing or incompatible frozen PCM: " + track.model.id + "/" + binding.assetId
+                : "missing or incompatible frozen PCM for " + details + ": " + binding.assetId;
             return false;
         }
         for (const auto& id : status.sourceTrackIds) {
@@ -1579,8 +1611,12 @@ bool Engine::Impl::buildDevices(std::string& error) {
         }
         if (options.renderOriginalSources) continue;
         if (config.sampleRate != binding.sampleRate || config.seed != binding.seed) {
-            error = "frozen track " + track.model.id +
-                " requires its original rate and seed or rendering original sources";
+            const std::string details = externalDetails(track.model.id);
+            error = details.empty()
+                ? "frozen track " + track.model.id +
+                    " requires its original rate and seed or rendering original sources"
+                : "frozen source for " + details +
+                    " does not match the requested rate/seed; original-source rendering is prohibited";
             return false;
         }
         track.stats.frozen = true;
@@ -1589,14 +1625,46 @@ bool Engine::Impl::buildDevices(std::string& error) {
         frozenProgramEnd = std::max(frozenProgramEnd, binding.programEndFrame);
         frozenDevices.insert(track.model.deviceIds.begin(), track.model.deviceIds.end());
     }
-
-    std::map<std::string, const Device*, std::less<>> modelDevices;
-    for (const Device& device : project.devices) {
-        if (device.id.empty() || !modelDevices.emplace(device.id, &device).second) {
-            error = "device IDs must be nonempty and globally unique";
+    if (!externalByTrack.empty()) {
+        std::string affected;
+        bool hasUnfrozen = false;
+        for (const auto& [trackId, deviceIds] : externalByTrack) {
+            for (const std::string& id : deviceIds) {
+                if (!affected.empty()) affected += ", ";
+                affected += "device '" + id + "' on track '" + trackId + "'";
+            }
+            const auto found = trackIndex.find(trackId);
+            if (found == trackIndex.end() || !tracks[found->second].stats.frozen)
+                hasUnfrozen = true;
+        }
+        if (options.externalDevicePolicy == ExternalDevicePolicy::rejectUnresolved) {
+            error = "unresolved external device(s): " + affected +
+                "; choose validated frozen sources explicitly or cancel";
             return false;
         }
+        if (options.renderOriginalSources) {
+            error = "original-source rendering is prohibited for unresolved external device(s): " +
+                affected;
+            return false;
+        }
+        if (hasUnfrozen) {
+            error = "external device(s) have no valid current frozen PCM source: " + affected +
+                "; repair the freeze and its managed PCM before choosing frozen sources";
+            return false;
+        }
+        for (const auto& [trackId, deviceIds] : externalByTrack) {
+            for (const std::string& id : deviceIds) {
+                const Device* device = modelDevices.at(id);
+                if (!device->external ||
+                    device->external->fallbackPolicy != ExternalFallbackPolicy::frozenOnly) {
+                    error = "external device '" + id + "' on track '" + trackId +
+                        "' refuses frozen-only fallback";
+                    return false;
+                }
+            }
+        }
     }
+
 
     std::map<std::string, std::size_t, std::less<>> runtimeById;
     devices.reserve(project.devices.size() - std::min(project.devices.size(), frozenDevices.size()));
@@ -4997,6 +5065,7 @@ bool Engine::Impl::prepareCheckpoint(LoopRegion requested) noexcept {
         checkpointOptions.mutedTrackIds = mutedViews;
         checkpointOptions.includeReferenceTracks = options.includeReferenceTracks;
         checkpointOptions.renderOriginalSources = options.renderOriginalSources;
+        checkpointOptions.externalDevicePolicy = options.externalDevicePolicy;
         checkpointOptions.assets = assetViews;
         std::string error;
         auto checkpoint = create(project, config, checkpointOptions, error, true);

@@ -27,6 +27,9 @@ struct LiveCompileOptions {
     bool includeReferenceTracks{false};
     std::vector<AudioAssetView> assets;
     std::shared_ptr<const void> assetOwner;
+    /// Default refuses unresolved external devices; this explicit Live-only
+    /// choice permits playback only from validated, current frozen PCM.
+    ExternalDevicePolicy externalDevicePolicy{ExternalDevicePolicy::rejectUnresolved};
 };
 
 struct LiveCommittedSnapshot {

@@ -231,7 +231,8 @@ struct ParameterValueChange {
         a.engine.seed != b.engine.seed || a.engine.controlEventCapacity != b.engine.controlEventCapacity ||
         a.engine.performanceEventCapacity != b.engine.performanceEventCapacity ||
         a.soloTrackIds != b.soloTrackIds || a.mutedTrackIds != b.mutedTrackIds ||
-        a.includeReferenceTracks != b.includeReferenceTracks || a.assets.size() != b.assets.size())
+        a.includeReferenceTracks != b.includeReferenceTracks ||
+        a.externalDevicePolicy != b.externalDevicePolicy || a.assets.size() != b.assets.size())
         return false;
     for (std::size_t i = 0; i < a.assets.size(); ++i) {
         const AudioAssetView& x = a.assets[i];
@@ -265,6 +266,7 @@ struct ParameterValueChange {
     combine(options.engine.controlEventCapacity);
     combine(options.engine.performanceEventCapacity);
     combine(options.includeReferenceTracks ? 1U : 0U);
+    combine(static_cast<std::uint64_t>(options.externalDevicePolicy));
     for (const std::string& id : options.soloTrackIds) combine(hashText(id));
     for (const std::string& id : options.mutedTrackIds) combine(hashText(id));
     for (const AudioAssetView& asset : options.assets) {
@@ -1866,6 +1868,7 @@ struct LiveRuntime::Impl {
             options.includeReferenceTracks = config.includeReferenceTracks;
             options.assets = assetViews;
             options.probeSources = probeViews;
+            options.externalDevicePolicy = config.externalDevicePolicy;
             options.renderOriginalSources = graph->renderingOriginalSources;
             EngineCompileOptions monitorOptions = options;
             monitorOptions.monitorOnly = true;

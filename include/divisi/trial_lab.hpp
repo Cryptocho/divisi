@@ -75,6 +75,7 @@ struct FaustTrialRecipe {
     std::string dependencyHash;
     std::string faustVersion;
     std::string cxxVersion;
+    std::string bubblewrapVersion;
     std::string frozenAssetSha256;
     std::string originalAssetId;
     FaustLabPreset preset;
@@ -96,6 +97,7 @@ struct FaustTrialReport {
     std::string dependencyHash;
     std::string faustVersion;
     std::string cxxVersion;
+    std::string bubblewrapVersion;
     std::uint32_t sampleRate{};
     std::uint64_t frames{};
     FaustLabDependencyStatus dependencies;

@@ -291,6 +291,7 @@ struct ClipAudioSelection {
                                          std::string_view sourceHash,
                                          std::string_view faustVersion,
                                          std::string_view cxxVersion,
+                                         std::string_view bubblewrapVersion,
                                          std::string_view serializedPreset) {
     const Json binding{
         {"project_id", project.id}, {"source_revision", project.revisionId},
@@ -301,7 +302,8 @@ struct ClipAudioSelection {
         {"source_end_frame", selection.clip->sourceEndFrame},
         {"frame_count", selection.frameCount}, {"project_rate", project.sampleRate},
         {"source_hash", sourceHash}, {"faust_version", faustVersion},
-        {"cxx_version", cxxVersion}, {"preset", serializedPreset},
+        {"cxx_version", cxxVersion}, {"bubblewrap_version", bubblewrapVersion},
+        {"preset", serializedPreset},
     };
     return digestString(binding.dump());
 }
@@ -441,6 +443,7 @@ struct ClipPin {
         {"source_revision", recipe.sourceRevision}, {"source", recipe.source},
         {"source_sha256", recipe.sourceSha256}, {"dependency_hash", recipe.dependencyHash},
         {"faust_version", recipe.faustVersion}, {"cxx_version", recipe.cxxVersion},
+        {"bubblewrap_version", recipe.bubblewrapVersion},
         {"dependencies", dependencies}, {"preset", serializeFaustLabPreset(recipe.preset)},
         {"state_roundtrip_verified", recipe.stateRoundTripVerified},
         {"original_asset_id", recipe.originalAssetId},
@@ -504,6 +507,7 @@ struct ClipPin {
             {"track", report.trackId}, {"clip", report.clipId},
             {"source", report.sourceSha256}, {"dependencies", report.dependencyHash},
             {"faust_version", report.faustVersion}, {"cxx_version", report.cxxVersion},
+            {"bubblewrap_version", report.bubblewrapVersion},
             {"sample_rate", report.sampleRate}, {"frames", report.frames},
             {"lab_dependencies", dependencies}, {"roundtrip", report.stateRoundTripVerified},
             {"parameters", std::move(parameters)},
@@ -701,8 +705,9 @@ std::expected<PreparedFaustTrial, TrialLabError> prepare_faust_trial(
         labRequest.limits = request.limits;
         const FaustLabResult tested = runFaustLab(labRequest, stop);
         if (!tested.ok()) return std::unexpected(mapFaustError(tested));
-        if (!tested.preset || tested.sourceSha256.empty() || tested.output.size() != input.size() ||
-            tested.parameters.empty()) {
+        if (!tested.preset || tested.sourceSha256.empty() || tested.faustVersion.empty() ||
+            tested.cxxVersion.empty() || tested.bubblewrapVersion.empty() ||
+            tested.output.size() != input.size() || tested.parameters.empty()) {
             return std::unexpected(trialError(TrialLabErrorCode::faustFailure,
                 "Faust worker returned incomplete source, state, parameters, or audio"));
         }
@@ -737,7 +742,10 @@ std::expected<PreparedFaustTrial, TrialLabError> prepare_faust_trial(
         replayRequest.limits = request.limits;
         const FaustLabResult replayed = runFaustLab(replayRequest, stop);
         if (!replayed.ok()) return std::unexpected(mapFaustError(replayed));
-        if (replayed.sourceSha256 != tested.sourceSha256 || !replayed.preset ||
+        if (replayed.sourceSha256 != tested.sourceSha256 ||
+            replayed.faustVersion != tested.faustVersion ||
+            replayed.cxxVersion != tested.cxxVersion ||
+            replayed.bubblewrapVersion != tested.bubblewrapVersion || !replayed.preset ||
             !parameterEqual(*replayed.preset, *roundTripPreset) ||
             !sameParameters(tested.parameters, replayed.parameters) ||
             !matchingAudio(tested.output, replayed.output)) {
@@ -754,7 +762,8 @@ std::expected<PreparedFaustTrial, TrialLabError> prepare_faust_trial(
                 "Faust trial was cancelled after worker verification"));
         }
         const std::string dependency = dependencyHash(snapshot, *selected,
-            tested.sourceSha256, tested.faustVersion, tested.cxxVersion, serializedPreset);
+            tested.sourceSha256, tested.faustVersion, tested.cxxVersion,
+            tested.bubblewrapVersion, serializedPreset);
         if (!validHash(dependency)) {
             return std::unexpected(trialError(TrialLabErrorCode::artifactFailure,
                 "could not bind the verified trial to its source dependencies"));
@@ -811,6 +820,7 @@ std::expected<PreparedFaustTrial, TrialLabError> prepare_faust_trial(
         prepared->report.dependencyHash = dependency;
         prepared->report.faustVersion = tested.faustVersion;
         prepared->report.cxxVersion = tested.cxxVersion;
+        prepared->report.bubblewrapVersion = tested.bubblewrapVersion;
         prepared->report.sampleRate = snapshot.sampleRate;
         prepared->report.frames = tested.output.size();
         prepared->report.dependencies = dependencies;
@@ -1002,6 +1012,10 @@ std::optional<FaustTrialRecipe> read_faust_trial_recipe(const Clip& clip) noexce
             found->second.size() > 32U * 1024U) return std::nullopt;
         const Json value = Json::parse(found->second);
         if (!value.is_object() || value.value("schema_version", 0U) != 1U ||
+            (value.contains("bubblewrap_version") &&
+             (!value["bubblewrap_version"].is_string() ||
+              value["bubblewrap_version"].get_ref<const std::string&>().empty() ||
+              value["bubblewrap_version"].get_ref<const std::string&>().size() > 64U)) ||
             !value.contains("source") || !value["source"].is_string() ||
             !value.contains("source_sha256") || !value["source_sha256"].is_string() ||
             !value.contains("dependency_hash") || !value["dependency_hash"].is_string() ||
@@ -1021,6 +1035,7 @@ std::optional<FaustTrialRecipe> read_faust_trial_recipe(const Clip& clip) noexce
         recipe.dependencyHash = value.at("dependency_hash").get<std::string>();
         recipe.faustVersion = value.value("faust_version", std::string{});
         recipe.cxxVersion = value.value("cxx_version", std::string{});
+        recipe.bubblewrapVersion = value.value("bubblewrap_version", std::string{});
         recipe.originalAssetId = value.at("original_asset_id").get<std::string>();
         recipe.frozenAssetSha256 = value.at("frozen_asset_sha256").get<std::string>();
         recipe.stateRoundTripVerified = value.at("state_roundtrip_verified").get<bool>();
@@ -1078,6 +1093,7 @@ SessionResult Session::commitFaustTrial(const ClientContext& client,
             !value->report.stateRoundTripVerified || !value->report.dependencies.ready() ||
             !validHash(value->report.dependencyHash) || !validHash(value->artifactHash) ||
             value->report.faustVersion.empty() || value->report.cxxVersion.empty() ||
+            value->report.bubblewrapVersion.empty() ||
             value->report.preset.sourceSha256 != value->report.sourceSha256 ||
             value->reportSeal.empty() || faustReportSeal(value->report) != value->reportSeal) {
             return finish(fail("INVALID_TRIAL", "prepared Faust identity or verified state is invalid", branch));
@@ -1121,7 +1137,8 @@ SessionResult Session::commitFaustTrial(const ClientContext& client,
         if (!roundTrip || !parameterEqual(*roundTrip, value->report.preset) ||
             dependencyHash(before, *selection, value->report.sourceSha256,
                            value->report.faustVersion, value->report.cxxVersion,
-                           serializedPreset) != value->report.dependencyHash) {
+                           value->report.bubblewrapVersion, serializedPreset) !=
+                value->report.dependencyHash) {
             return finish(fail("INVALID_TRIAL", "prepared Faust source, preset, or input dependency binding failed",
                                branch, currentHead));
         }
@@ -1189,6 +1206,7 @@ SessionResult Session::commitFaustTrial(const ClientContext& client,
         recipe.dependencyHash = value->report.dependencyHash;
         recipe.faustVersion = value->report.faustVersion;
         recipe.cxxVersion = value->report.cxxVersion;
+        recipe.bubblewrapVersion = value->report.bubblewrapVersion;
         recipe.frozenAssetSha256 = imported.sha256;
         recipe.originalAssetId = value->originalAssetId;
         recipe.preset = *roundTrip;

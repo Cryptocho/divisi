@@ -16,7 +16,16 @@
 #include <unistd.h>
 #include <vector>
 
+#include "internal.hpp"
+
 namespace {
+bool resetSigpipe() {
+  struct sigaction action {};
+  action.sa_handler = SIG_DFL;
+  return sigemptyset(&action.sa_mask) == 0 &&
+         sigaction(SIGPIPE, &action, nullptr) == 0;
+}
+
 struct Reader {
   std::string_view bytes;
   std::size_t at{};
@@ -125,6 +134,8 @@ int launch(const char *path, char *const argv[]) {
   if (p < 0)
     return -1;
   if (p == 0) {
+    if (!resetSigpipe())
+      _exit(126);
     int null = open("/dev/null", O_RDWR | O_CLOEXEC);
     if (null < 0)
       _exit(126);
@@ -189,9 +200,13 @@ std::string workerPrefix = R"WPFX(
 #include <faust/dsp/dsp.h>
 #include <faust/gui/UI.h>
 #include <faust/gui/meta.h>
+#include <linux/audit.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <string>
@@ -199,6 +214,7 @@ std::string workerPrefix = R"WPFX(
 #include <vector>
 #include <cerrno>
 #include <ctime>
+#include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -344,6 +360,45 @@ std::string workerSuffix = R"WSFX(
       value.append(buffer.data(), static_cast<std::size_t>(n));
     }
   }
+  bool installNoForkExecFilter() {
+#if defined(__x86_64__)
+    constexpr std::uint32_t kNativeAuditArch = AUDIT_ARCH_X86_64;
+#elif defined(__aarch64__)
+    constexpr std::uint32_t kNativeAuditArch = AUDIT_ARCH_AARCH64;
+#else
+#error Unsupported architecture for the isolated Faust DSP worker
+#endif
+    sock_filter filter[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(seccomp_data, arch)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, kNativeAuditArch, 1, 0),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL),
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(seccomp_data, nr)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_clone, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA)),
+#ifdef __NR_fork
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_fork, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA)),
+#endif
+#ifdef __NR_vfork
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_vfork, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA)),
+#endif
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_execve, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA)),
+#ifdef __NR_clone3
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_clone3, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA)),
+#endif
+#ifdef __NR_execveat
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_execveat, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA)),
+#endif
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+    sock_fprog program{static_cast<unsigned short>(sizeof(filter) / sizeof(filter[0])), filter};
+    return prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0 &&
+           prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &program) == 0;
+  }
   } // namespace
   int main() {
     rlimit z{};
@@ -357,7 +412,10 @@ std::string workerSuffix = R"WSFX(
     if (setrlimit(RLIMIT_FSIZE, &z) || setrlimit(RLIMIT_CORE, &z))
       return 70;
     z = {8, 8};
-    if (setrlimit(RLIMIT_NOFILE, &z) || setrlimit(RLIMIT_NPROC, &z))
+    if (setrlimit(RLIMIT_NOFILE, &z))
+      return 70;
+    z = {0, 0};
+    if (setrlimit(RLIMIT_NPROC, &z))
       return 70;
     z = {8U * 1024U * 1024U, 8U * 1024U * 1024U};
     if (setrlimit(RLIMIT_STACK, &z))
@@ -368,6 +426,8 @@ std::string workerSuffix = R"WSFX(
 #else
     return 70;
 #endif
+    if (!installNoForkExecFilter())
+      return 70;
     std::string in;
     if (!readWorkerInput(in, 16U * 1024U * 1024U))
       return 71;
@@ -517,6 +577,8 @@ void envelope(std::uint32_t status, std::string_view faust,
 }
 } // namespace
 int main() {
+  if (!divisi::faust_lab_detail::ignoreSigpipe())
+    return 70;
   if (!limit(RLIMIT_CPU, 12) || !limit(RLIMIT_AS, 512U * 1024U * 1024U) ||
       !limit(RLIMIT_FSIZE, 32U * 1024U * 1024U) || !limit(RLIMIT_CORE, 0) ||
       !limit(RLIMIT_NOFILE, 16) || !limit(RLIMIT_STACK, 16U * 1024U * 1024U))
@@ -644,6 +706,8 @@ int main() {
     return 0;
   }
   if (child == 0) {
+    if (!resetSigpipe())
+      _exit(126);
     dup2(inputPipe[0], 0);
     dup2(outputPipe[1], 1);
     int null = open("/dev/null", O_WRONLY | O_CLOEXEC);

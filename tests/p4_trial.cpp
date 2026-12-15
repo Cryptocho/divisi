@@ -25,6 +25,39 @@ void require(bool value, std::string_view message) {
     if (!value) throw std::runtime_error(std::string(message));
 }
 
+[[nodiscard]] std::string_view trialErrorCodeName(divisi::TrialLabErrorCode code) noexcept {
+    using divisi::TrialLabErrorCode;
+    switch (code) {
+    case TrialLabErrorCode::invalidRequest: return "invalidRequest";
+    case TrialLabErrorCode::unsupportedSelection: return "unsupportedSelection";
+    case TrialLabErrorCode::missingAsset: return "missingAsset";
+    case TrialLabErrorCode::staleSnapshot: return "staleSnapshot";
+    case TrialLabErrorCode::notAuthorized: return "notAuthorized";
+    case TrialLabErrorCode::faustFailure: return "faustFailure";
+    case TrialLabErrorCode::referenceFailure: return "referenceFailure";
+    case TrialLabErrorCode::cancelled: return "cancelled";
+    case TrialLabErrorCode::resourceLimit: return "resourceLimit";
+    case TrialLabErrorCode::artifactFailure: return "artifactFailure";
+    }
+    return "unknown";
+}
+
+[[nodiscard]] std::string safeTrialErrorSummary(const divisi::TrialLabError& error) {
+    std::string summary(trialErrorCodeName(error.code));
+    // These Faust messages are fixed status text; omit other free-form diagnostics
+    // which could contain project paths or identifiers.
+    if (error.code != divisi::TrialLabErrorCode::faustFailure &&
+        error.code != divisi::TrialLabErrorCode::resourceLimit) return summary;
+    if (error.message.size() > 160U ||
+        error.message.find_first_of("/\\\r\n") != std::string::npos) return summary;
+    if (std::any_of(error.message.begin(), error.message.end(), [](unsigned char c) {
+            return c < 0x20U || c == 0x7fU;
+        })) return summary;
+    summary += ": ";
+    summary += error.message;
+    return summary;
+}
+
 struct Scratch {
     std::filesystem::path root;
     std::filesystem::path sourceShort;
@@ -320,11 +353,17 @@ void testPreparedFlow(divisi::Session& session, const divisi::ClientContext& cli
     if (runtimeReady) {
         auto stalePrepared = divisi::prepare_faust_trial(
             staleSnapshot, session.projectRoot(), request);
-        require(stalePrepared.has_value(), "verified Faust test could not prepare on a trial branch");
+        if (!stalePrepared) {
+            throw std::runtime_error("verified Faust test could not prepare on a trial branch [" +
+                safeTrialErrorSummary(stalePrepared.error()) + "]");
+        }
         require(stalePrepared->report().stateRoundTripVerified &&
                 stalePrepared->report().sourceSha256 == stalePrepared->report().preset.sourceSha256 &&
+                !stalePrepared->report().faustVersion.empty() &&
+                !stalePrepared->report().cxxVersion.empty() &&
+                !stalePrepared->report().bubblewrapVersion.empty() &&
                 !stalePrepared->report().parameters.empty() && !stalePrepared->preview().empty(),
-                "successful Faust prepare must expose only source/preset round-trip verified controls");
+                "successful Faust prepare must expose source, dependency versions, and state-round-trip verified controls");
         auto decimalPreset = stalePrepared->report().preset;
         require(!decimalPreset.parameters.empty(), "verified source preset has no parameters");
         decimalPreset.parameters.front().value = 1.2;
@@ -344,7 +383,10 @@ void testPreparedFlow(divisi::Session& session, const divisi::ClientContext& cli
         request.branch = "trial-print";
         request.expectedHead = printSnapshot.revisionId;
         auto prepared = divisi::prepare_faust_trial(printSnapshot, session.projectRoot(), request);
-        require(prepared.has_value(), "verified Faust print could not prepare");
+        if (!prepared) {
+            throw std::runtime_error("verified Faust print could not prepare [" +
+                safeTrialErrorSummary(prepared.error()) + "]");
+        }
         require(!prepared->report().preset.parameters.empty() &&
                 prepared->report().preset.parameters.front().value == *canonicalOnePointTwo,
                 "decimal 1.2 preset must be canonicalized to the verified float32 state");
@@ -358,9 +400,19 @@ void testPreparedFlow(divisi::Session& session, const divisi::ClientContext& cli
         const auto recipe = divisi::read_faust_trial_recipe(clipById(printedSnapshot, imported.clipId));
         require(recipe && recipe->stateRoundTripVerified && recipe->originalAssetId == originalAssetId &&
                 recipe->frozenAssetSha256 == printed.contentHash && recipe->source == request.source &&
+                !recipe->faustVersion.empty() && !recipe->cxxVersion.empty() &&
+                !recipe->bubblewrapVersion.empty() &&
                 !recipe->preset.parameters.empty() &&
                 recipe->preset.parameters.front().value == *canonicalOnePointTwo,
-                "printed clip must retain the verified canonical 1.2 preset and inert source metadata");
+                "printed clip must retain verified tool versions, canonical preset, and inert source metadata");
+        divisi::Clip legacyClip = clipById(printedSnapshot, imported.clipId);
+        Json legacyRecipe = Json::parse(legacyClip.extensions.rawValues.at("trial_faust"));
+        legacyRecipe.erase("bubblewrap_version");
+        legacyClip.extensions.rawValues["trial_faust"] = legacyRecipe.dump();
+        const auto legacyDecoded = divisi::read_faust_trial_recipe(legacyClip);
+        require(legacyDecoded && legacyDecoded->bubblewrapVersion.empty() &&
+                legacyDecoded->source == recipe->source,
+                "legacy Faust recipe without newly recorded bubblewrap version must remain readable and inert");
         const auto undone = session.undo(client, "trial-print");
         require(undone.ok && clipById(session.snapshot(client, "trial-print"), imported.clipId).assetId == originalAssetId,
                 "undo of printed trial must restore the original managed clip");
@@ -405,7 +457,9 @@ int main() {
         const auto reopenedSnapshot = session->snapshot(client, "trial-print");
         const auto reopenedRecipe = divisi::read_faust_trial_recipe(
             clipById(reopenedSnapshot, imported.clipId));
-        require(reopenedRecipe && reopenedRecipe->source.find("process =") != std::string::npos,
+        require(reopenedRecipe && reopenedRecipe->source.find("process =") != std::string::npos &&
+                !reopenedRecipe->faustVersion.empty() && !reopenedRecipe->cxxVersion.empty() &&
+                !reopenedRecipe->bubblewrapVersion.empty(),
                 "reopening must recover inert Faust recipe data without compiling it");
         divisi::PackOptions packOptions;
         packOptions.branches = {"trial-print"};
@@ -421,8 +475,11 @@ int main() {
         const auto packedRecipe = divisi::read_faust_trial_recipe(
             clipById(packedSnapshot, imported.clipId));
         require(packedRecipe && packedRecipe->source == reopenedRecipe->source &&
-                packedRecipe->frozenAssetSha256 == reopenedRecipe->frozenAssetSha256,
-                "pack/reopen must preserve frozen print and inert source/state recipe");
+                packedRecipe->frozenAssetSha256 == reopenedRecipe->frozenAssetSha256 &&
+                packedRecipe->faustVersion == reopenedRecipe->faustVersion &&
+                packedRecipe->cxxVersion == reopenedRecipe->cxxVersion &&
+                packedRecipe->bubblewrapVersion == reopenedRecipe->bubblewrapVersion,
+                "pack/reopen must preserve frozen print, tool-version provenance, and inert recipe data");
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "P4 trial flow failed: " << error.what() << '\n';

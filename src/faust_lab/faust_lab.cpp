@@ -48,7 +48,6 @@ namespace {
 using Json = nlohmann::json;
 using Clock = std::chrono::steady_clock;
 constexpr std::string_view kBubblewrapPath = "/usr/bin/bwrap";
-constexpr std::string_view kExpectedFaustVersion = "2.95.5";
 constexpr std::size_t kHardMaxSourceBytes = 4096U;
 constexpr std::size_t kHardMaxFrames = 960'000U;
 constexpr std::size_t kHardMaxWorkerBytes = 32U * 1024U * 1024U;
@@ -59,6 +58,25 @@ constexpr std::chrono::microseconds kHardMaxCpuBudget{1'000'000};
 constexpr std::size_t kSandboxMemoryBytes = 512U * 1024U * 1024U;
 constexpr std::size_t kStderrCap = 16U * 1024U;
 
+[[nodiscard]] std::optional<FaustLabStatus> stopStatus(
+    Clock::time_point deadline, const std::stop_token& stop) noexcept {
+    switch (faust_lab_detail::stopReason(stop.stop_requested(), Clock::now() >= deadline)) {
+    case faust_lab_detail::FaustLabStopReason::none:
+        return std::nullopt;
+    case faust_lab_detail::FaustLabStopReason::cancelled:
+        return FaustLabStatus::cancelled;
+    case faust_lab_detail::FaustLabStopReason::timedOut:
+        return FaustLabStatus::timedOut;
+    }
+    return FaustLabStatus::launchFailed;
+}
+
+[[nodiscard]] int pollTimeoutMilliseconds(Clock::time_point deadline) noexcept {
+    const auto remaining = deadline - Clock::now();
+    if (remaining <= Clock::duration::zero()) return 0;
+    const auto rounded = std::chrono::ceil<std::chrono::milliseconds>(remaining);
+    return static_cast<int>(std::min<std::int64_t>(rounded.count(), 10));
+}
 
 class FileDescriptor {
 public:
@@ -195,13 +213,18 @@ private:
                 if (errno == EACCES) {
                     struct stat owner{};
                     if (fstatat(proc.get(), entry->d_name, &owner, 0) == 0 &&
-                        owner.st_uid != targetUid) continue;
+                        faust_lab_detail::inaccessibleProcEntryIsForeign(owner.st_uid, targetUid)) continue;
                 }
                 return std::nullopt;
             }
             FileDescriptor status(openat(process.get(), "status", O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
             if (!status) {
                 if (errno == ENOENT || errno == ESRCH) continue;
+                if (errno == EACCES) {
+                    struct stat owner{};
+                    if (fstatat(proc.get(), entry->d_name, &owner, 0) == 0 &&
+                        faust_lab_detail::inaccessibleProcEntryIsForeign(owner.st_uid, targetUid)) continue;
+                }
                 return std::nullopt;
             }
             std::array<char, kMaxStatusBytes> buffer{};
@@ -296,7 +319,12 @@ private:
 }
 
 [[nodiscard]] std::optional<FileDescriptor> sourceMemfd(std::string_view data) {
-    FileDescriptor fd(anonymousFile("divisi-faust-source", MFD_ALLOW_SEALING));
+    FileDescriptor fd(anonymousFile("divisi-faust-source", MFD_ALLOW_SEALING | MFD_CLOEXEC));
+    if (fd && fd.get() < faust_lab_detail::kFaustLabFirstSourceFd) {
+        const int safeFd = faust_lab_detail::duplicateSourceFdForSandbox(fd.get());
+        if (safeFd < 0) return std::nullopt;
+        fd.reset(safeFd);
+    }
     if (!fd || !writeFd(fd.get(), data)) return std::nullopt;
 #if defined(F_ADD_SEALS) && defined(F_SEAL_SEAL)
     if (fcntl(fd.get(), F_ADD_SEALS, F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_WRITE | F_SEAL_SEAL) != 0)
@@ -327,7 +355,8 @@ private:
     constexpr char kSupervisorName[] = "divisi-faust-supervisor";
     struct stat before{};
     if (fstatat(parent.get(), kSupervisorName, &before, AT_SYMLINK_NOFOLLOW) != 0 ||
-        !S_ISREG(before.st_mode) || before.st_uid != geteuid() ||
+        !S_ISREG(before.st_mode) ||
+        !faust_lab_detail::trustedSupervisorOwner(before.st_uid, geteuid()) ||
         (before.st_mode & (S_IWGRP | S_IWOTH)) != 0 || (before.st_mode & S_IXUSR) == 0 ||
         before.st_size < 4 || static_cast<std::uint64_t>(before.st_size) > kHardMaxWorkerBytes)
         return std::nullopt;
@@ -401,7 +430,8 @@ void childExec(const std::vector<char*>& argv, int inputRead, int outputWrite, i
         !setLimit(RLIMIT_NPROC, static_cast<rlim_t>(processLimit)) ||
         !setLimit(RLIMIT_STACK, 16U * 1024U * 1024U)) _exit(126);
     if (dup2(inputRead, STDIN_FILENO) < 0 || dup2(outputWrite, STDOUT_FILENO) < 0 ||
-        dup2(errorWrite, STDERR_FILENO) < 0 || sourceFd < 0 || dup2(sourceFd, 3) < 0) _exit(126);
+        dup2(errorWrite, STDERR_FILENO) < 0 ||
+        sourceFd < faust_lab_detail::kFaustLabFirstSourceFd || dup2(sourceFd, 3) < 0) _exit(126);
 #if defined(SYS_close_range)
     if (syscall(SYS_close_range, 4U, std::numeric_limits<unsigned int>::max(), 0U) != 0) _exit(126);
 #else
@@ -426,20 +456,183 @@ void killAndReap(pid_t child, bool& reaped, int& status) noexcept {
     }
 }
 
+struct BubblewrapVersionProbe {
+    FaustLabStatus status{FaustLabStatus::launchFailed};
+    std::string version;
+};
+
+[[nodiscard]] BubblewrapVersionProbe queryBubblewrapVersion(
+    std::uint64_t processLimit, Clock::time_point deadline, const std::stop_token& stop) {
+    BubblewrapVersionProbe result;
+    if (const auto stopped = stopStatus(deadline, stop)) {
+        result.status = *stopped;
+        return result;
+    }
+    int pipeFds[2]{-1, -1};
+    if (pipe2(pipeFds, O_CLOEXEC) != 0) {
+        if (const auto stopped = stopStatus(deadline, stop)) result.status = *stopped;
+        return result;
+    }
+    for (int* fd : {&pipeFds[0], &pipeFds[1]}) {
+        if (*fd < 3) {
+            const int replacement = fcntl(*fd, F_DUPFD_CLOEXEC, 3);
+            if (replacement < 0) {
+                for (int value : pipeFds) if (value >= 0) (void)close(value);
+                if (const auto stopped = stopStatus(deadline, stop)) result.status = *stopped;
+                return result;
+            }
+            (void)close(*fd);
+            *fd = replacement;
+        }
+    }
+    FileDescriptor outputRead(pipeFds[0]), outputWrite(pipeFds[1]);
+    if (const auto stopped = stopStatus(deadline, stop)) {
+        result.status = *stopped;
+        return result;
+    }
+    const pid_t parent = getpid();
+    const pid_t child = fork();
+    if (child < 0) {
+        if (const auto stopped = stopStatus(deadline, stop)) result.status = *stopped;
+        return result;
+    }
+    if (child == 0) {
+        if (setpgid(0, 0) != 0 || prctl(PR_SET_PDEATHSIG, SIGKILL) != 0 ||
+            getppid() != parent || !setLimit(RLIMIT_CPU, 1) ||
+            !setLimit(RLIMIT_AS, 64U * 1024U * 1024U) ||
+            !setLimit(RLIMIT_FSIZE, 0) || !setLimit(RLIMIT_CORE, 0) ||
+            !setLimit(RLIMIT_NOFILE, 8) ||
+            !setLimit(RLIMIT_NPROC, static_cast<rlim_t>(processLimit)) ||
+            !setLimit(RLIMIT_STACK, 8U * 1024U * 1024U)) _exit(126);
+        if (dup2(outputWrite.get(), STDOUT_FILENO) < 0) _exit(126);
+#if defined(SYS_close_range)
+        if (syscall(SYS_close_range, 3U, std::numeric_limits<unsigned int>::max(), 0U) != 0)
+            _exit(126);
+#else
+        _exit(126);
+#endif
+        const int nullFd = open("/dev/null", O_RDWR | O_CLOEXEC);
+        if (nullFd < 0 || dup2(nullFd, STDIN_FILENO) < 0 ||
+            dup2(nullFd, STDERR_FILENO) < 0) _exit(126);
+        if (nullFd > STDERR_FILENO) (void)close(nullFd);
+        const std::array<char*, 3> environment{
+            const_cast<char*>("LANG=C"), const_cast<char*>("LC_ALL=C"), nullptr};
+        char* const argv[] = {const_cast<char*>(kBubblewrapPath.data()),
+                              const_cast<char*>("--version"), nullptr};
+        execve(argv[0], argv, const_cast<char* const*>(environment.data()));
+        _exit(127);
+    }
+    (void)setpgid(child, child);
+    outputWrite.reset();
+    const int flags = fcntl(outputRead.get(), F_GETFL, 0);
+    if (flags < 0 || fcntl(outputRead.get(), F_SETFL, flags | O_NONBLOCK) != 0) {
+        bool reaped = false;
+        int status{};
+        killAndReap(child, reaped, status);
+        if (const auto stopped = stopStatus(deadline, stop)) result.status = *stopped;
+        return result;
+    }
+    constexpr std::size_t kVersionOutputCap = 128U;
+    std::string output;
+    output.reserve(kVersionOutputCap);
+    bool eof = false;
+    bool reaped = false;
+    bool failed = false;
+    int status{};
+    while (!eof || !reaped) {
+        if (const auto stopped = stopStatus(deadline, stop)) {
+            result.status = *stopped;
+            failed = true;
+            killAndReap(child, reaped, status);
+            break;
+        }
+        pollfd descriptor{outputRead.get(), POLLIN | POLLHUP, 0};
+        const int polled = poll(&descriptor, 1U, pollTimeoutMilliseconds(deadline));
+        if (polled < 0 && errno != EINTR) {
+            failed = true;
+            killAndReap(child, reaped, status);
+            break;
+        }
+        if (descriptor.revents & (POLLIN | POLLHUP | POLLERR)) {
+            std::array<char, 64> buffer{};
+            for (;;) {
+                const ssize_t count = read(outputRead.get(), buffer.data(), buffer.size());
+                if (count > 0) {
+                    const auto bytes = static_cast<std::size_t>(count);
+                    if (bytes > kVersionOutputCap - output.size()) {
+                        failed = true;
+                        killAndReap(child, reaped, status);
+                        break;
+                    }
+                    output.append(buffer.data(), bytes);
+                    continue;
+                }
+                if (count == 0) {
+                    eof = true;
+                    outputRead.reset();
+                } else if (errno != EAGAIN && errno != EINTR) {
+                    failed = true;
+                    eof = true;
+                    outputRead.reset();
+                    killAndReap(child, reaped, status);
+                }
+                break;
+            }
+        }
+        if (failed) break;
+        if (!reaped) {
+            const pid_t waited = waitpid(child, &status, WNOHANG);
+            if (waited == child) reaped = true;
+            else if (waited < 0 && errno == ECHILD) {
+                reaped = true;
+                failed = true;
+            }
+            else if (waited < 0 && errno != EINTR) {
+                failed = true;
+                killAndReap(child, reaped, status);
+            }
+        }
+        if (failed) break;
+    }
+    if (outputRead) outputRead.reset();
+    if (const auto stopped = stopStatus(deadline, stop)) {
+        result.status = *stopped;
+        return result;
+    }
+    if (failed || !reaped || !eof || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        result.status = FaustLabStatus::launchFailed;
+        return result;
+    }
+    const auto parsed = faust_lab_detail::bubblewrapVersionFromOutput(output);
+    if (!parsed) {
+        result.status = FaustLabStatus::missingDependency;
+        return result;
+    }
+    result.status = FaustLabStatus::ok;
+    result.version = *parsed;
+    return result;
+}
+
 [[nodiscard]] SandboxReply runSandbox(int sourceFd,
                                       std::string_view input, std::size_t outputCap,
                                       std::uint32_t cpuSeconds, std::size_t memoryBytes,
                                       std::uint64_t processLimit,
-                                      std::chrono::milliseconds wallTime,
+                                      Clock::time_point deadline,
                                       const std::stop_token& stop) {
     SandboxReply reply;
+    if (const auto stopped = stopStatus(deadline, stop)) {
+        reply.stopStatus = *stopped;
+        return reply;
+    }
     if (outputCap > kHardMaxPacketBytes) { reply.ioFailed = true; return reply; }
     int inputPipe[2]{-1,-1}, outputPipe[2]{-1,-1}, errorPipe[2]{-1,-1};
     if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, inputPipe) != 0 ||
         pipe2(outputPipe, O_CLOEXEC) != 0 || pipe2(errorPipe, O_CLOEXEC) != 0) {
         for (int fd : {inputPipe[0],inputPipe[1],outputPipe[0],outputPipe[1],errorPipe[0],errorPipe[1]})
             if (fd >= 0) (void)close(fd);
-        reply.ioFailed = true; return reply;
+        reply.ioFailed = true;
+        if (const auto stopped = stopStatus(deadline, stop)) reply.stopStatus = *stopped;
+        return reply;
     }
     for (int* fd : {&inputPipe[0],&inputPipe[1],&outputPipe[0],&outputPipe[1],&errorPipe[0],&errorPipe[1]}) {
         if (*fd < 3) {
@@ -451,6 +644,7 @@ void killAndReap(pid_t child, bool& reaped, int& status) noexcept {
     if (reply.ioFailed) {
         for (int fd : {inputPipe[0],inputPipe[1],outputPipe[0],outputPipe[1],errorPipe[0],errorPipe[1]})
             if (fd >= 0) (void)close(fd);
+        if (const auto stopped = stopStatus(deadline, stop)) reply.stopStatus = *stopped;
         return reply;
     }
     FileDescriptor inputRead(inputPipe[0]), inputWrite(inputPipe[1]);
@@ -461,9 +655,17 @@ void killAndReap(pid_t child, bool& reaped, int& status) noexcept {
     argv.reserve(arguments.size() + 1U);
     for (auto& arg : arguments) argv.push_back(arg.data());
     argv.push_back(nullptr);
+    if (const auto stopped = stopStatus(deadline, stop)) {
+        reply.stopStatus = *stopped;
+        return reply;
+    }
     const pid_t parent = getpid();
     const pid_t child = fork();
-    if (child < 0) { reply.ioFailed = true; return reply; }
+    if (child < 0) {
+        reply.ioFailed = true;
+        if (const auto stopped = stopStatus(deadline, stop)) reply.stopStatus = *stopped;
+        return reply;
+    }
     if (child == 0)
         childExec(argv, inputRead.get(), outputWrite.get(), errorWrite.get(), sourceFd,
                   cpuSeconds, memoryBytes, processLimit, parent);
@@ -473,15 +675,16 @@ void killAndReap(pid_t child, bool& reaped, int& status) noexcept {
         const int flags = fcntl(fd,F_GETFL,0); return flags >= 0 && fcntl(fd,F_SETFL,flags|O_NONBLOCK) == 0;
     };
     if (!nonBlocking(inputWrite.get()) || !nonBlocking(outputRead.get()) || !nonBlocking(errorRead.get())) {
-        reply.ioFailed = true; killAndReap(child,reply.reaped,reply.waitStatus); return reply;
+        reply.ioFailed = true;
+        killAndReap(child,reply.reaped,reply.waitStatus);
+        if (const auto stopped = stopStatus(deadline, stop)) reply.stopStatus = *stopped;
+        return reply;
     }
-    const auto deadline = Clock::now()+wallTime;
     std::size_t inputOffset=0U; bool outputEof=false,errorEof=false;
     while (!reply.reaped || !outputEof || !errorEof) {
-        if (stop.stop_requested()) {
-            reply.stopStatus=FaustLabStatus::cancelled; killAndReap(child,reply.reaped,reply.waitStatus);
-        } else if (Clock::now() >= deadline) {
-            reply.stopStatus=FaustLabStatus::timedOut; killAndReap(child,reply.reaped,reply.waitStatus);
+        if (const auto stopped = stopStatus(deadline, stop)) {
+            reply.stopStatus = *stopped;
+            killAndReap(child,reply.reaped,reply.waitStatus);
         }
         if (reply.stopStatus != FaustLabStatus::ok || reply.reaped || inputOffset==input.size()) inputWrite.reset();
         std::array<pollfd,3> fds{}; nfds_t count=0;
@@ -489,7 +692,7 @@ void killAndReap(pid_t child, bool& reaped, int& status) noexcept {
         if (!outputEof) fds[count++]={outputRead.get(),POLLIN|POLLHUP,0};
         if (!errorEof) fds[count++]={errorRead.get(),POLLIN|POLLHUP,0};
         if (count) {
-            const int pollResult=poll(fds.data(),count,10);
+            const int pollResult=poll(fds.data(),count,pollTimeoutMilliseconds(deadline));
             if (pollResult<0 && errno!=EINTR) { reply.ioFailed=true; killAndReap(child,reply.reaped,reply.waitStatus); }
             for (nfds_t index=0; index<count; ++index) {
                 if (!fds[index].revents) continue;
@@ -536,14 +739,17 @@ void killAndReap(pid_t child, bool& reaped, int& status) noexcept {
                 }
             }
         } else {
-            (void)poll(nullptr,0U,10);
+            (void)poll(nullptr,0U,pollTimeoutMilliseconds(deadline));
         }
         if (!reply.reaped) {
             const pid_t waited=waitpid(child,&reply.waitStatus,WNOHANG);
             if (waited==child) reply.reaped=true;
-            else if (waited<0 && errno==ECHILD) reply.reaped=true;
+            else if (waited<0 && errno==ECHILD) { reply.reaped=true; reply.ioFailed=true; }
             else if (waited<0 && errno!=EINTR) { reply.ioFailed=true; killAndReap(child,reply.reaped,reply.waitStatus); }
         }
+    }
+    if (reply.stopStatus == FaustLabStatus::ok) {
+        if (const auto stopped = stopStatus(deadline, stop)) reply.stopStatus = *stopped;
     }
     inputWrite.reset();
     return reply;
@@ -851,14 +1057,30 @@ private:std::string_view data_;std::size_t at_{};
     const auto wallTime = std::min(request.limits.wallTime, kHardMaxWallTime);
     const auto cpuBudget = std::min(request.limits.cpuBudget, kHardMaxCpuBudget);
     if (wallTime.count() <= 0 || cpuBudget.count() <= 0) return failure(FaustLabStatus::invalidAudio);
+    const auto deadline = Clock::now() + wallTime;
+    if (const auto stopped = stopStatus(deadline, stop)) return failure(*stopped);
     const auto processLimit = currentUidNprocLimit();
-    if (!processLimit) return failure(FaustLabStatus::resourceLimit);
+    if (!processLimit) {
+        if (const auto stopped = stopStatus(deadline, stop)) return failure(*stopped);
+        return failure(FaustLabStatus::resourceLimit);
+    }
     const auto dependencies = inspectFaustLabDependencies();
     if (!dependencies.faustCompiler || !dependencies.cxxCompiler || !dependencies.bubblewrap ||
-        !trustedSystemFile("/etc/ld.so.cache")) return failure(FaustLabStatus::missingDependency);
-    if (!dependencies.userNamespaces) return failure(FaustLabStatus::isolationUnavailable);
+        !trustedSystemFile("/etc/ld.so.cache")) {
+        if (const auto stopped = stopStatus(deadline, stop)) return failure(*stopped);
+        return failure(FaustLabStatus::missingDependency);
+    }
+    if (!dependencies.userNamespaces) {
+        if (const auto stopped = stopStatus(deadline, stop)) return failure(*stopped);
+        return failure(FaustLabStatus::isolationUnavailable);
+    }
+    const auto versionProbe = queryBubblewrapVersion(*processLimit, deadline, stop);
+    if (versionProbe.status != FaustLabStatus::ok) return failure(versionProbe.status);
     auto supervisor = loadSupervisorSibling();
-    if (!supervisor) return failure(FaustLabStatus::missingDependency);
+    if (!supervisor) {
+        if (const auto stopped = stopStatus(deadline, stop)) return failure(*stopped);
+        return failure(FaustLabStatus::missingDependency);
+    }
 
     const std::size_t audioBytes = request.input.size() * 2U * sizeof(float);
     std::string inputPacket;
@@ -881,11 +1103,14 @@ private:std::string_view data_;std::size_t at_{};
         appendFloat(inputPacket, sample.left);
         appendFloat(inputPacket, sample.right);
     }
-    if (inputPacket.size() > kHardMaxPacketBytes) return failure(FaustLabStatus::resourceLimit);
+    if (inputPacket.size() > kHardMaxPacketBytes) {
+        if (const auto stopped = stopStatus(deadline, stop)) return failure(*stopped);
+        return failure(FaustLabStatus::resourceLimit);
+    }
     const std::size_t outputCap = std::min(kHardMaxPacketBytes,
         audioBytes + 2048U + parsed->params.size() * 256U);
     auto worker = runSandbox(supervisor->get(), inputPacket, outputCap, 12U,
-                             kSandboxMemoryBytes, *processLimit, wallTime, stop);
+                             kSandboxMemoryBytes, *processLimit, deadline, stop);
     if (worker.stopStatus != FaustLabStatus::ok) return failure(worker.stopStatus);
     if (worker.ioFailed || !worker.reaped || !WIFEXITED(worker.waitStatus) ||
         WEXITSTATUS(worker.waitStatus) != 0) return failure(FaustLabStatus::launchFailed);
@@ -904,7 +1129,8 @@ private:std::string_view data_;std::size_t at_{};
         payloadLength != envelope.remaining()) return failure(FaustLabStatus::launchFailed);
     if (stageStatus == 1U || stageStatus == 2U) return failure(FaustLabStatus::compileFailed);
     if (stageStatus != 0U) return failure(FaustLabStatus::launchFailed);
-    if (faustVersion != kExpectedFaustVersion) return failure(FaustLabStatus::missingDependency);
+    if (!faust_lab_detail::validFaustVersionToken(faustVersion))
+        return failure(FaustLabStatus::launchFailed);
     std::string payload(static_cast<std::size_t>(payloadLength), '\0');
     if (!envelope.bytes(payload.data(), payload.size())) return failure(FaustLabStatus::launchFailed);
 
@@ -932,6 +1158,7 @@ private:std::string_view data_;std::size_t at_{};
     result.sourceSha256 = hash;
     result.faustVersion = std::move(faustVersion);
     result.cxxVersion = std::move(cxxVersion);
+    result.bubblewrapVersion = versionProbe.version;
     result.cpuTime = std::chrono::microseconds(cpuNs / 1000U);
     result.cpuBudget = cpuBudget;
     result.parameters.reserve(parsed->params.size());

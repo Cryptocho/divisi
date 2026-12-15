@@ -5,13 +5,18 @@
 #include <doctest/doctest.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <fcntl.h>
 #include <limits>
+#include <signal.h>
 #include <string>
 #include <thread>
 #include <vector>
+#include <sys/wait.h>
+#include <unistd.h>
 
 namespace {
 using namespace divisi;
@@ -44,16 +49,85 @@ constexpr std::string_view kCrossfeedSource =
 } // namespace
 
 TEST_CASE("P4 Faust lab: per-UID process budget includes existing threads without raising limits") {
+    CHECK(faust_lab_detail::kFaustLabWorkerTaskReserve == 16U);
+    CHECK(faust_lab_detail::kFaustLabDesktopChurnReserve == 256U);
+    CHECK(faust_lab_detail::kFaustLabTaskReserve == 272U);
     const auto highTaskBudget = faust_lab_detail::nprocLimitForTaskCount(
         1'151U, 63'316U, 63'316U);
     REQUIRE(highTaskBudget.has_value());
-    CHECK(*highTaskBudget == 1'167U);
+    CHECK(*highTaskBudget == 1'423U);
+    CHECK(*highTaskBudget - 1'151U - faust_lab_detail::kFaustLabDesktopChurnReserve ==
+          faust_lab_detail::kFaustLabWorkerTaskReserve);
     CHECK(*highTaskBudget < 63'316U);
 
     CHECK_FALSE(faust_lab_detail::nprocLimitForTaskCount(1'151U, 1'024U, 1'024U).has_value());
-    CHECK_FALSE(faust_lab_detail::nprocLimitForTaskCount(4'081U, 63'316U, 63'316U).has_value());
+    CHECK_FALSE(faust_lab_detail::nprocLimitForTaskCount(1'151U, 1'422U, 2'000U).has_value());
+    CHECK_FALSE(faust_lab_detail::nprocLimitForTaskCount(1'151U, 2'000U, 1'422U).has_value());
+    const auto exactInheritedBudget =
+        faust_lab_detail::nprocLimitForTaskCount(1'151U, 1'423U, 1'423U);
+    REQUIRE(exactInheritedBudget.has_value());
+    CHECK(*exactInheritedBudget == 1'423U);
+    CHECK_FALSE(faust_lab_detail::nprocLimitForTaskCount(63'301U, 63'316U, 63'316U).has_value());
     CHECK_FALSE(faust_lab_detail::nprocLimitForTaskCount(
         UINT64_MAX - 4U, 63'316U, 63'316U).has_value());
+    const auto highDesktopTaskBudget = faust_lab_detail::nprocLimitForTaskCount(
+        5'000U, UINT64_MAX, UINT64_MAX);
+    REQUIRE(highDesktopTaskBudget.has_value());
+    CHECK(*highDesktopTaskBudget == 5'272U);
+    CHECK_FALSE(faust_lab_detail::nprocLimitForTaskCount(
+        65'521U, UINT64_MAX, UINT64_MAX).has_value());
+}
+
+TEST_CASE("P4 Faust lab: version provenance accepts trusted current compiler output without a stale pin") {
+    CHECK(faust_lab_detail::stopReason(false, false) == faust_lab_detail::FaustLabStopReason::none);
+    CHECK(faust_lab_detail::stopReason(false, true) == faust_lab_detail::FaustLabStopReason::timedOut);
+    CHECK(faust_lab_detail::stopReason(true, false) == faust_lab_detail::FaustLabStopReason::cancelled);
+    CHECK(faust_lab_detail::stopReason(true, true) == faust_lab_detail::FaustLabStopReason::cancelled);
+    CHECK(faust_lab_detail::validFaustVersionToken("2.95.5"));
+    CHECK(faust_lab_detail::validFaustVersionToken("2.96.0"));
+    CHECK_FALSE(faust_lab_detail::validFaustVersionToken(""));
+    CHECK_FALSE(faust_lab_detail::validFaustVersionToken("2.96.0 untrusted"));
+    const auto bwrapVersion = faust_lab_detail::bubblewrapVersionFromOutput("bubblewrap 0.10.0\n");
+    REQUIRE(bwrapVersion.has_value());
+    CHECK(*bwrapVersion == "0.10.0");
+    CHECK_FALSE(faust_lab_detail::bubblewrapVersionFromOutput("not bubblewrap 0.10.0").has_value());
+    CHECK(faust_lab_detail::trustedSupervisorOwner(0U, 1000U));
+    CHECK(faust_lab_detail::trustedSupervisorOwner(1000U, 1000U));
+    CHECK_FALSE(faust_lab_detail::trustedSupervisorOwner(1001U, 1000U));
+    CHECK(faust_lab_detail::inaccessibleProcEntryIsForeign(1001U, 1000U));
+    CHECK_FALSE(faust_lab_detail::inaccessibleProcEntryIsForeign(1000U, 1000U));
+}
+
+TEST_CASE("P4 Faust lab: low source descriptors are promoted and SIGPIPE is contained") {
+    const pid_t descriptorChild = fork();
+    REQUIRE(descriptorChild >= 0);
+    if (descriptorChild == 0) {
+        for (int fd = 0; fd <= 3; ++fd) (void)close(fd);
+        const int lowFd = open("/dev/null", O_RDONLY);
+        const int safeFd = faust_lab_detail::duplicateSourceFdForSandbox(lowFd);
+        const int flags = safeFd >= 0 ? fcntl(safeFd, F_GETFD) : -1;
+        _exit(lowFd == 0 && safeFd >= faust_lab_detail::kFaustLabFirstSourceFd &&
+              (flags & FD_CLOEXEC) != 0 ? 0 : 1);
+    }
+    int descriptorStatus{};
+    REQUIRE(waitpid(descriptorChild, &descriptorStatus, 0) == descriptorChild);
+    REQUIRE(WIFEXITED(descriptorStatus));
+    CHECK(WEXITSTATUS(descriptorStatus) == 0);
+
+    const pid_t pipeChild = fork();
+    REQUIRE(pipeChild >= 0);
+    if (pipeChild == 0) {
+        int pipeFds[2]{-1, -1};
+        if (!faust_lab_detail::ignoreSigpipe() || pipe(pipeFds) != 0) _exit(2);
+        (void)close(pipeFds[0]);
+        errno = 0;
+        const ssize_t written = write(pipeFds[1], "x", 1U);
+        _exit(written < 0 && errno == EPIPE ? 0 : 1);
+    }
+    int pipeStatus{};
+    REQUIRE(waitpid(pipeChild, &pipeStatus, 0) == pipeChild);
+    REQUIRE(WIFEXITED(pipeStatus));
+    CHECK(WEXITSTATUS(pipeStatus) == 0);
 }
 
 TEST_CASE("P4 Faust lab: explicit authorization and missing dependencies fail closed") {
@@ -98,8 +172,9 @@ TEST_CASE("P4 Faust lab: safe source compiles and processes two seconds of synth
     CHECK(result.parameters[0].maximum == doctest::Approx(2.0));
     CHECK(result.parameters[0].step == doctest::Approx(0.01));
     CHECK(result.parameters[0].value == *canonicalGain);
-    CHECK(result.faustVersion == "2.95.5");
+    CHECK(faust_lab_detail::validFaustVersionToken(result.faustVersion));
     CHECK_FALSE(result.cxxVersion.empty());
+    CHECK(faust_lab_detail::validFaustVersionToken(result.bubblewrapVersion));
     CHECK(result.cpuTime.count() <= result.cpuBudget.count());
     CHECK(result.sourceSha256.size() == 64U);
     for (std::size_t i = 0; i < audio.size(); ++i) {

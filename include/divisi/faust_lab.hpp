@@ -83,6 +83,7 @@ struct FaustLabResult {
     std::string sourceSha256;
     std::string faustVersion;
     std::string cxxVersion;
+    std::string bubblewrapVersion;
     std::chrono::microseconds cpuTime{};
     std::chrono::microseconds cpuBudget{};
     std::vector<FaustParameterDescription> parameters;

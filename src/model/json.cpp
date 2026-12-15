@@ -435,10 +435,14 @@ Json toJson(const Device& value) {
         for (const auto& pad : value.pads) pads.push_back(toJson(pad)); // vector order is explicit pad reorder state
         out["pads"] = std::move(pads);
     }
+    if (value.external) {
+        rejectExtensionCollision(value.extensions, "external");
+        out["external"] = externalBindingToJson(*value.external);
+    }
     mergeExtensions(out, value.extensions);
     return out;
 }
-Device readDevice(const Json& value, std::string_view path) {
+Device readDevice(const Json& value, std::string_view path, std::uint32_t onWireSchemaVersion) {
     requireObject(value, path);
     Device result;
     result.id = required<Id>(value, "id", path);
@@ -453,7 +457,22 @@ Device readDevice(const Json& value, std::string_view path) {
         requireArray(value.at("pads"), std::string(path) + ".pads");
         for (std::size_t i = 0; i < value.at("pads").size(); ++i) result.pads.push_back(readSamplePad(value.at("pads")[i], std::string(path) + ".pads[" + std::to_string(i) + "]"));
     }
-    result.extensions = readExtensions(value, {"id", "kind", "algorithm_version", "seed", "parameters", "asset_ids", "sidechain_track_id", "sidechain_pre_fader", "pads"}, path);
+    if (result.kind == "external") {
+        if (onWireSchemaVersion != 3)
+            throw ModelError("external device requires snapshot schema_version 3");
+        if (!value.contains("external"))
+            throw ModelError("invalid project JSON at " + std::string(path) + ".external: missing binding");
+        try {
+            result.external = externalBindingFromJson(value.at("external"));
+        } catch (const std::exception& error) {
+            throw ModelError("invalid project JSON at " + std::string(path) + ".external: " + error.what());
+        }
+        result.extensions = readExtensions(value, {"id", "kind", "algorithm_version", "seed", "parameters", "asset_ids", "sidechain_track_id", "sidechain_pre_fader", "pads", "external"}, path);
+    } else {
+        // A non-external device may still carry an opaque legacy extension
+        // named "external", including in a mixed schema-v3 snapshot.
+        result.extensions = readExtensions(value, {"id", "kind", "algorithm_version", "seed", "parameters", "asset_ids", "sidechain_track_id", "sidechain_pre_fader", "pads"}, path);
+    }
     return result;
 }
 
@@ -785,8 +804,8 @@ Project fromJson(const nlohmann::json& json) {
         result.id = required<Id>(json, "id", "$");
         result.name = withDefault<std::string>(json, "name", {}, "$");
         const auto onWireSchemaVersion = exactUnsignedInteger(
-            required<Json>(json, "schema_version", "$"), 2, "$.schema_version");
-        if (onWireSchemaVersion != 1 && onWireSchemaVersion != 2) {
+            required<Json>(json, "schema_version", "$"), 3, "$.schema_version");
+        if (onWireSchemaVersion != 1 && onWireSchemaVersion != 2 && onWireSchemaVersion != 3) {
             throw ModelError("unsupported snapshot schema_version");
         }
         result.schemaVersion = currentSchemaVersion;
@@ -798,7 +817,8 @@ Project fromJson(const nlohmann::json& json) {
         result.timeSignatureMap = readArray<TimeSignaturePoint>(json, "time_signature_map", "$", readTimeSignaturePoint);
         result.outputs = readArray<NamedOutput>(json, "outputs", "$", readOutput);
         result.tracks = readArray<Track>(json, "tracks", "$", readTrack);
-        result.devices = readArray<Device>(json, "devices", "$", readDevice);
+        result.devices = readArray<Device>(json, "devices", "$",
+            [&](const Json& item, std::string_view path) { return readDevice(item, path, static_cast<std::uint32_t>(onWireSchemaVersion)); });
         result.patterns = readArray<Pattern>(json, "patterns", "$", readPattern);
         result.clips = readArray<Clip>(json, "clips", "$", readClip);
         result.automation = readArray<Automation>(json, "automation", "$", readAutomation);
@@ -806,7 +826,7 @@ Project fromJson(const nlohmann::json& json) {
         result.assets = readArray<Asset>(json, "assets", "$", readAsset);
         result.extensions = readExtensions(json, {"id", "name", "schema_version", "sample_rate", "revision_id", "parent_revision_id", "tempo_map", "time_signature_map", "outputs", "tracks", "devices", "patterns", "clips", "automation", "modulations", "assets"}, "$");
         if (onWireSchemaVersion != snapshotSchemaVersion(result)) {
-            throw ModelError("snapshot schema_version does not match playback-mask/freeze fields");
+            throw ModelError("snapshot schema_version does not match playback-mask, freeze, or external binding fields");
         }
         const auto valid = validate(result);
         if (!valid.ok()) {

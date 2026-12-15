@@ -1,5 +1,7 @@
 #pragma once
 
+#include <divisi/external.hpp>
+
 #include <nlohmann/json_fwd.hpp>
 
 #include <compare>
@@ -138,6 +140,8 @@ struct Device {
     std::vector<SamplePad> pads; // explicit, user-reorderable pad-slot order
     // Asset IDs are included in assetIds; an alternate bus receives the pad
     // output exclusively, never in addition to the owning device chain.
+    /// Present only for kind "external"; metadata remains inert on read.
+    std::optional<ExternalBinding> external;
 };
 
 struct NamedOutput {

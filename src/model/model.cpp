@@ -239,6 +239,9 @@ MusicalTime MusicalTime::operator-(const MusicalTime& other) const {
 }
 
 std::uint32_t snapshotSchemaVersion(const Project& project) noexcept {
+    const bool hasExternalBinding = std::any_of(project.devices.begin(), project.devices.end(),
+        [](const Device& device) { return device.external.has_value(); });
+    if (hasExternalBinding) return 3U;
     const bool hasPlaybackMask = std::any_of(project.clips.begin(), project.clips.end(),
         [](const Clip& clip) { return !clip.playbackMask.empty(); });
     const bool hasFreeze = std::any_of(project.tracks.begin(), project.tracks.end(),
@@ -508,7 +511,36 @@ ValidationResult validate(const Project& project) {
         deviceIds.insert(device.id);
         const bool hasUppercase = std::any_of(device.kind.begin(), device.kind.end(), [](unsigned char c) { return c >= 'A' && c <= 'Z'; });
         if (device.kind.empty() || device.kind.find('/') != std::string::npos || hasUppercase) issue(result, path + ".kind", "invalid_device_kind", "device kind must be a non-empty lowercase slash-free string");
+        if (device.kind == "external" && !device.external) {
+            issue(result, path + ".external", "missing_external_binding", "external devices require a typed schema-v3 binding");
+        }
         if (!device.algorithmVersion) issue(result, path + ".algorithmVersion", "invalid_algorithm_version", "algorithm version must be positive");
+        if (device.external) {
+            if (device.kind != "external")
+                issue(result, path + ".external", "unexpected_external_binding", "only kind external may contain an external binding");
+            if (device.algorithmVersion != 1U)
+                issue(result, path + ".algorithmVersion", "unsupported_external_algorithm", "external device algorithm version must be 1");
+            try {
+                validateExternalBinding(*device.external);
+            } catch (const std::exception& error) {
+                issue(result, path + ".external", "invalid_external_binding", error.what());
+            }
+            if (device.parameters.size() > maxExternalParameterDescriptors) {
+                issue(result, path + ".parameters", "too_many_external_parameters", "external parameter values exceed the supported bound");
+            }
+            std::map<std::string, const ExternalParameterDescriptor*, std::less<>> descriptors;
+            for (const auto& descriptor : device.external->parameters)
+                descriptors.emplace(descriptor.key, &descriptor);
+            for (const auto& [key, value] : device.parameters) {
+                const auto descriptor = descriptors.find(key);
+                if (descriptor == descriptors.end()) {
+                    issue(result, path + ".parameters." + key, "unknown_external_parameter", "external parameter values require a stable descriptor");
+                } else if (finite(value) &&
+                           (value < descriptor->second->minimum || value > descriptor->second->maximum)) {
+                    issue(result, path + ".parameters." + key, "external_parameter_out_of_range", "external parameter value is outside its declared range");
+                }
+            }
+        }
         for (const auto& [key, value] : device.parameters) {
             if (key.empty() || key.find('/') != std::string::npos) issue(result, path + ".parameters." + key, "invalid_parameter_key", "parameter key must be non-empty and slash-free");
             if (!finite(value)) issue(result, path + ".parameters." + key, "non_finite", "parameter value must be finite");

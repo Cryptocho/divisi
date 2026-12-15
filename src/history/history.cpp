@@ -908,7 +908,9 @@ void addPlaybackMaskRaceConflicts(const std::vector<Change>& candidateChanges,
 }
 
 // Trusted merge patching only: public decode remains strict and never repairs a supplied version.
-void deriveSnapshotSchemaVersion(Json& root) {
+void deriveSnapshotSchemaVersion(Json& root, const Project& current,
+                                 const Project& candidate,
+                                 const std::vector<ChangeSelector>& appliedChanges) {
     bool hasFeatures = false;
     if (root.contains("clips") && root.at("clips").is_array()) {
         for (const auto& clip : root.at("clips")) {
@@ -928,7 +930,30 @@ void deriveSnapshotSchemaVersion(Json& root) {
             }
         }
     }
-    root["schema_version"] = hasFeatures ? 2 : 1;
+    std::map<Id, bool, std::less<>> typedExternalDevices;
+    for (const Device& device : current.devices)
+        if (device.external) typedExternalDevices[device.id] = true;
+    for (const ChangeSelector& change : appliedChanges) {
+        const bool bindingChanged = change.entity == ChangeEntity::device &&
+            (change.field == "$entity" ||
+             (change.field == "$extensions" && change.key == "external"));
+        if (!bindingChanged) continue;
+        const Device* candidateDevice = findDevice(candidate, change.id);
+        typedExternalDevices[change.id] = candidateDevice != nullptr && candidateDevice->external.has_value();
+    }
+    bool hasExternalBinding = false;
+    if (root.contains("devices") && root.at("devices").is_array()) {
+        for (const auto& device : root.at("devices")) {
+            if (!device.is_object() || !device.contains("external") ||
+                !device.contains("id") || !device.at("id").is_string()) continue;
+            const auto typed = typedExternalDevices.find(device.at("id").get<Id>());
+            if (typed != typedExternalDevices.end() && typed->second) {
+                hasExternalBinding = true;
+                break;
+            }
+        }
+    }
+    root["schema_version"] = hasExternalBinding ? 3 : (hasFeatures ? 2 : 1);
 }
 
 void addValidationErrors(MergeResult& result, const ValidationResult& validation) {
@@ -1498,7 +1523,7 @@ MergeResult merge(const Project& base, const Project& current, const Project& ca
 
 
     try {
-        deriveSnapshotSchemaVersion(merged);
+        deriveSnapshotSchemaVersion(merged, current, candidate, result.applied);
         Project applied = divisi::fromJson(merged);
         const auto validation = validate(applied);
         if (!validation.ok()) {

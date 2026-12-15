@@ -57,7 +57,7 @@ using UWide = __uint128_t;
 bool validFreezeDeviceKind(std::string_view kind) noexcept {
     if (kind == "synth" || kind == "modular" ||
         kind == "sampler" || kind == "drums") return true;
-    return kind == "envelope" || kind == "filter" || kind == "gain" ||
+    return kind == "external" || kind == "envelope" || kind == "filter" || kind == "gain" ||
            kind == "saturation" || kind == "reverb" || kind == "equalizer" ||
            kind == "compressor" || kind == "delay" || kind == "limiter" ||
            kind == "stereo_width" || kind == "lfo" || kind == "macro" ||
@@ -65,6 +65,8 @@ bool validFreezeDeviceKind(std::string_view kind) noexcept {
 }
 
 bool validFreezeDeviceVersion(const Device& device) noexcept {
+    if (device.kind == "external")
+        return device.algorithmVersion == 1U && device.external.has_value();
     if (device.kind == "synth")
         return device.algorithmVersion == 1U || device.algorithmVersion == 2U;
     return device.algorithmVersion == 1U;
@@ -844,6 +846,15 @@ private:
                 fail("source device algorithm version is unsupported for freeze", {device->id});
                 continue;
             }
+            if (device->kind == "external") {
+                try {
+                    if (!device->external) throw std::invalid_argument("external binding is missing");
+                    validateExternalBinding(*device->external);
+                } catch (const std::exception&) {
+                    fail("source external binding is invalid or incomplete", {device->id});
+                    continue;
+                }
+            }
             if (device->kind == "modular") {
                 try {
                     (void)modularPatchValue(*device);
@@ -942,8 +953,8 @@ private:
                 pads.push_back(padValue(*pad, routeIncluded));
             }
         }
-        // Preserve the M2 canonical device shape for every legacy kind. Only
-        // modular's validated, signal-bearing graph extends that identity.
+        // Preserve the M2 canonical device shape for every legacy kind.
+        // Modular signal data and external inert identity extend the digest.
         Json result{{"id", device.id}, {"kind", device.kind},
                     {"algorithm_version", device.algorithmVersion}, {"seed", device.seed},
                     {"parameters", std::move(parameters)}, {"asset_ids", std::move(assets)},
@@ -952,6 +963,8 @@ private:
                     {"sidechain_pre_fader", consumesSidechain(device) &&
                                                   !device.sidechainTrackId.empty() && device.sidechainPreFader}};
         if (device.kind == "modular") result["modular_patch"] = modularPatchValue(device);
+        if (device.kind == "external" && device.external)
+            result["external"] = externalBindingToJson(*device.external);
         return result;
     }
 

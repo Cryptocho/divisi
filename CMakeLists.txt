@@ -30,7 +30,7 @@ function(divisi_library name)
     divisi_target_options(divisi_${name})
 endfunction()
 
-divisi_library(model src/model/model.cpp src/model/json.cpp src/model/timeline_clock.cpp src/model/freeze.cpp)
+divisi_library(model src/model/model.cpp src/model/external.cpp src/model/json.cpp src/model/timeline_clock.cpp src/model/freeze.cpp)
 target_link_libraries(divisi_model PUBLIC nlohmann_json::nlohmann_json PRIVATE OpenSSL::Crypto)
 
 divisi_library(synth

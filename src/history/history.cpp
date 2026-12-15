@@ -1,7 +1,9 @@
 #include <divisi/history.hpp>
+#include <divisi/timeline_clock.hpp>
 
 #include <algorithm>
 #include <charconv>
+#include <limits>
 #include <map>
 #include <set>
 #include <stdexcept>
@@ -45,6 +47,28 @@ std::optional<MusicalTime> jsonTime(const Json& value) {
 
 Json timeJson(const MusicalTime& time) {
     return Json{{"denominator", time.denominator}, {"numerator", time.numerator}};
+}
+
+void refreshAbsoluteClipDisplayFields(Project& project) {
+    const bool hasAbsoluteClip = std::any_of(project.clips.begin(), project.clips.end(),
+        [](const Clip& clip) { return clip.timebase == ClipTimebase::absolute; });
+    if (!hasAbsoluteClip) return;
+
+    const TimelineClock clock(project, 0);
+    for (auto& clip : project.clips) {
+        if (clip.timebase != ClipTimebase::absolute) continue;
+        if (clip.absoluteDurationFrames == 0)
+            throw std::invalid_argument("absolute-time clips require a positive frame duration");
+        if (clip.absoluteDurationFrames >
+            std::numeric_limits<std::uint64_t>::max() - clip.absoluteFrameAnchor)
+            throw std::overflow_error("absolute clip frame interval overflows uint64");
+        const auto start = clock.time_at_frame(clip.absoluteFrameAnchor);
+        const auto end = clock.time_at_frame(clip.absoluteFrameAnchor + clip.absoluteDurationFrames);
+        if (!start || !end || !(*start < *end))
+            throw std::invalid_argument("absolute clip frame interval cannot be represented on the merged timeline");
+        clip.start = *start;
+        clip.length = *end - *start;
+    }
 }
 
 std::string itemId(const Json& item, std::string_view key = "id") {
@@ -232,9 +256,14 @@ void diffCollection(std::vector<Change>& changes, ChangeEntity entity, const std
 void diffObject(std::vector<Change>& changes, ChangeEntity entity, const std::string& id,
                 const std::string& parent, const Json& before, const Json& after) {
     const auto known = knownFields(entity);
+    const bool absoluteClipDisplay = entity == ChangeEntity::clip &&
+        before.value("timebase", std::string{}) == "absolute" &&
+        after.value("timebase", std::string{}) == "absolute";
     for (const auto& field : known) {
         if (field == "id" || field == "at" || field == "schema_version" ||
             field == "revision_id" || field == "parent_revision_id") continue;
+        // Frame anchor/duration are authoritative for absolute clips.
+        if (absoluteClipDisplay && (field == "start" || field == "length")) continue;
         if (entity == ChangeEntity::project &&
             (field == "tempo_map" || field == "time_signature_map" || field == "outputs" ||
              field == "tracks" || field == "devices" || field == "patterns" || field == "clips" ||
@@ -1525,6 +1554,7 @@ MergeResult merge(const Project& base, const Project& current, const Project& ca
     try {
         deriveSnapshotSchemaVersion(merged, current, candidate, result.applied);
         Project applied = divisi::fromJson(merged);
+        refreshAbsoluteClipDisplayFields(applied);
         const auto validation = validate(applied);
         if (!validation.ok()) {
             addValidationErrors(result, validation);

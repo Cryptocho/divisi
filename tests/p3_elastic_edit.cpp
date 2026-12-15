@@ -73,11 +73,11 @@ struct ElasticWorkspace {
     return samples;
 }
 
-[[nodiscard]] divisi::Project testProject() {
+[[nodiscard]] divisi::Project testProject(std::uint32_t sampleRate = 48'000) {
     using namespace divisi;
     Project project = make_demo_project(DemoVariant::dry);
     project.name = "P3 elastic edit fixture";
-    project.sampleRate = 48'000;
+    project.sampleRate = sampleRate;
     project.tempoMap = {
         {MusicalTime{0}, 120.0, {}},
         {MusicalTime{4}, 90.0, {}},
@@ -123,13 +123,14 @@ struct ElasticFixture {
                             divisi::MusicalTime start = divisi::MusicalTime{0},
                             std::uint64_t sourceStart = 1'000,
                             std::uint64_t sourceEnd = 49'000,
-                            bool compileEngine = false)
+                            bool compileEngine = false,
+                            std::uint32_t projectRate = 48'000)
         : workspace(label) {
         const auto samples = makeSignal(96'000, 48'000);
         const auto written = divisi::write_wav(workspace.source, samples, 48'000,
                                                 divisi::WavEncoding::float32);
         if (!written) throw std::runtime_error(written.error().message);
-        session = divisi::Session::createNew(workspace.repository, testProject(),
+        session = divisi::Session::createNew(workspace.repository, testProject(projectRate),
                                               testOptions(!compileEngine));
         divisi::AudioClipImportRequest import;
         import.sourcePath = workspace.source;
@@ -204,6 +205,23 @@ struct ElasticFixture {
     const auto staged = rpc(session, "edit", {
         {"branch", "main"}, {"base_revision", before.revisionId},
         {"idempotency_key", std::string(key) + "-edit"}, {"ops", Json::array({op})},
+    }, client, std::string(key) + "-stage");
+    if (!staged.contains("result")) return staged;
+    return rpc(session, "commit", {
+        {"branch", "main"},
+        {"transaction_id", staged.at("result").at("transaction_id")},
+        {"expected_head", staged.at("result").at("base_revision")},
+        {"idempotency_key", std::string(key) + "-commit"},
+    }, client, std::string(key) + "-commit-request");
+}
+[[nodiscard]] Json setTempoBpm(divisi::Session& session,
+                               const divisi::ClientContext& client,
+                               double bpm, std::string_view key) {
+    const divisi::Project before = session.snapshot(client, "main");
+    const auto staged = rpc(session, "edit", {
+        {"branch", "main"}, {"base_revision", before.revisionId},
+        {"idempotency_key", std::string(key) + "-edit"},
+        {"ops", Json::array({{{"op", "tempo.set"}, {"bpm", bpm}}})},
     }, client, std::string(key) + "-stage");
     if (!staged.contains("result")) return staged;
     return rpc(session, "commit", {
@@ -471,6 +489,153 @@ TEST_CASE("P3 elastic edit: verified bake is absolute, reversible, undoable, red
     CHECK(reopenedProject.revisionId == finalSnapshot.revisionId);
     CHECK(requireTestClip(reopenedProject, fixture.clipId).assetId == retainedSourceId);
     CHECK(requireTestClip(reopenedProject, fixture.clipId).sourceStartFrame == fixture.originalClip.sourceStartFrame);
+}
+
+TEST_CASE("P3 elastic edit: tempo commands preserve bake identity for restore and rebake") {
+    using namespace divisi;
+    ElasticFixture fixture("tempo-restore", MusicalTime{0}, 1'000, 49'000);
+    const auto converted = updateClipTimebaseToMusical(
+        *fixture.session, fixture.studio, fixture.clipId, "tempo-restore-musical");
+    REQUIRE(converted.contains("result"));
+    const Project beforeBake = fixture.session->snapshot(fixture.studio);
+    const Clip original = requireTestClip(beforeBake, fixture.clipId);
+    REQUIRE(original.timebase == ClipTimebase::musical);
+
+    ElasticEditRequest request = fixture.fixedRequest();
+    const auto prepared = prepare_elastic_edit(
+        beforeBake, fixture.session->projectRoot(), request);
+    REQUIRE(prepared.has_value());
+    CHECK(prepared->plan().identity);
+    CHECK_FALSE(prepared->no_op());
+    const auto baked = fixture.session->commitElasticEdit(fixture.studio, *prepared);
+    REQUIRE(baked.ok);
+
+    const Project beforeTempo = fixture.session->snapshot(fixture.studio);
+    const Clip& beforeTempoClip = requireTestClip(beforeTempo, fixture.clipId);
+    REQUIRE(beforeTempoClip.timebase == ClipTimebase::absolute);
+    const MusicalTime oldDisplayLength = beforeTempoClip.length;
+    const Json tempoEdit = setTempoBpm(*fixture.session, fixture.studio, 60.0,
+                                       "tempo-restore-set");
+    REQUIRE(tempoEdit.contains("result"));
+    const Project afterTempo = fixture.session->snapshot(fixture.studio);
+    const Clip& tempoClip = requireTestClip(afterTempo, fixture.clipId);
+    CHECK(afterTempo.tempoMap.front().bpm == doctest::Approx(60.0));
+    CHECK(tempoClip.length != oldDisplayLength);
+    CHECK(tempoClip.absoluteFrameAnchor == 0);
+    CHECK(tempoClip.absoluteDurationFrames == 48'000);
+
+    const auto recipe = read_elastic_edit_provenance(tempoClip);
+    REQUIRE(recipe.has_value());
+    const auto stale = elastic_edit_recipe_is_stale(afterTempo, tempoClip);
+    REQUIRE(stale.has_value());
+    CHECK(*stale);
+
+    Clip changedFrame = tempoClip;
+    ++changedFrame.absoluteFrameAnchor;
+    const auto frameMismatch = read_elastic_edit_provenance(changedFrame);
+    REQUIRE_FALSE(frameMismatch.has_value());
+    CHECK(frameMismatch.error().code == "ALTERED_ELASTIC_EDIT");
+    Clip changedSource = tempoClip;
+    ++changedSource.sourceStartFrame;
+    const auto sourceMismatch = read_elastic_edit_provenance(changedSource);
+    REQUIRE_FALSE(sourceMismatch.has_value());
+    CHECK(sourceMismatch.error().code == "ALTERED_ELASTIC_EDIT");
+
+    RestoreElasticEditRequest restore;
+    restore.branch = "main";
+    restore.expectedHead = afterTempo.revisionId;
+    restore.clipId = fixture.clipId;
+    const auto restored = fixture.session->restoreElasticSource(fixture.studio, restore);
+    REQUIRE(restored.ok);
+    const Project restoredProject = fixture.session->snapshot(fixture.studio);
+    const Clip& restoredClip = requireTestClip(restoredProject, fixture.clipId);
+    CHECK(restoredClip.timebase == original.timebase);
+    CHECK(restoredClip.sourceStartFrame == original.sourceStartFrame);
+    CHECK(restoredClip.sourceEndFrame == original.sourceEndFrame);
+
+    ElasticEditRequest rebakeRequest = fixture.fixedRequest();
+    const auto rebakePlan = plan_elastic_edit(restoredProject, rebakeRequest);
+    REQUIRE(rebakePlan.has_value());
+    CHECK(rebakePlan->identity);
+    CHECK_FALSE(rebakePlan->noOp);
+    const auto rebakePrepared = prepare_elastic_edit(
+        restoredProject, fixture.session->projectRoot(), rebakeRequest);
+    REQUIRE(rebakePrepared.has_value());
+    CHECK(rebakePrepared->plan().identity);
+    const auto rebaked = fixture.session->commitElasticEdit(fixture.studio, *rebakePrepared);
+    REQUIRE(rebaked.ok);
+    const Project rebakedProject = fixture.session->snapshot(fixture.studio);
+    const Clip& rebakedClip = requireTestClip(rebakedProject, fixture.clipId);
+    CHECK(rebakedClip.timebase == ClipTimebase::absolute);
+    CHECK(rebakedClip.absoluteFrameAnchor == 0);
+    CHECK(rebakedClip.absoluteDurationFrames == 48'000);
+    CHECK(rebakedClip.length == MusicalTime{1});
+    const auto rebakedRecipe = read_elastic_edit_provenance(rebakedClip);
+    REQUIRE(rebakedRecipe.has_value());
+    const auto fresh = elastic_edit_recipe_is_stale(rebakedProject, rebakedClip);
+    REQUIRE(fresh.has_value());
+    CHECK_FALSE(*fresh);
+}
+
+TEST_CASE("P3 elastic edit: restoring an absolute source refreshes its tempo display coordinates") {
+    using namespace divisi;
+    ElasticFixture fixture("absolute-restore-tempo", MusicalTime{0}, 1'000, 49'000,
+                           false, 44'100);
+    const Project sourceProject = fixture.session->snapshot(fixture.studio);
+    const Clip original = requireTestClip(sourceProject, fixture.clipId);
+    REQUIRE(original.timebase == ClipTimebase::absolute);
+    REQUIRE(original.absoluteDurationFrames == 44'100);
+
+    const ElasticEditRequest request = fixture.fixedRequest(44'100);
+    const auto plan = plan_elastic_edit(sourceProject, request);
+    REQUIRE(plan.has_value());
+    CHECK(plan->identity);
+    CHECK_FALSE(plan->noOp); // The managed source is 48 kHz; the project is 44.1 kHz.
+    const auto prepared = prepare_elastic_edit(
+        sourceProject, fixture.session->projectRoot(), request);
+    REQUIRE(prepared.has_value());
+    CHECK(prepared->plan().identity);
+    const auto baked = fixture.session->commitElasticEdit(fixture.studio, *prepared);
+    REQUIRE(baked.ok);
+    const Project bakedProject = fixture.session->snapshot(fixture.studio);
+    const Clip& bakedClip = requireTestClip(bakedProject, fixture.clipId);
+    REQUIRE(bakedClip.timebase == ClipTimebase::absolute);
+    CHECK(bakedClip.absoluteDurationFrames == original.absoluteDurationFrames);
+
+    const Json tempoEdit = setTempoBpm(*fixture.session, fixture.studio, 60.0,
+                                       "absolute-restore-tempo-set");
+    REQUIRE(tempoEdit.contains("result"));
+    const Project tempoChanged = fixture.session->snapshot(fixture.studio);
+    const Clip& tempoBakedClip = requireTestClip(tempoChanged, fixture.clipId);
+    CHECK(tempoChanged.tempoMap.front().bpm == doctest::Approx(60.0));
+    CHECK(tempoBakedClip.length == MusicalTime{1});
+
+    const Json provenance = Json::parse(
+        tempoBakedClip.extensions.rawValues.at("divisi.elastic_edit"));
+    const std::string retainedSourceId = provenance.at("source_asset_id").get<std::string>();
+    RestoreElasticEditRequest restore;
+    restore.branch = "main";
+    restore.expectedHead = tempoChanged.revisionId;
+    restore.clipId = fixture.clipId;
+    const auto restored = fixture.session->restoreElasticSource(fixture.studio, restore);
+    REQUIRE(restored.ok);
+
+    const Project restoredProject = fixture.session->snapshot(fixture.studio);
+    const Clip& restoredClip = requireTestClip(restoredProject, fixture.clipId);
+    CHECK(restoredClip.timebase == ClipTimebase::absolute);
+    CHECK(restoredClip.assetId == retainedSourceId);
+    CHECK(restoredClip.sourceStartFrame == original.sourceStartFrame);
+    CHECK(restoredClip.sourceEndFrame == original.sourceEndFrame);
+    CHECK(restoredClip.absoluteFrameAnchor == original.absoluteFrameAnchor);
+    CHECK(restoredClip.absoluteDurationFrames == original.absoluteDurationFrames);
+    CHECK(restoredClip.start == MusicalTime{0});
+    CHECK(restoredClip.length == MusicalTime{1});
+    const auto retainedSource = std::find_if(restoredProject.assets.begin(),
+        restoredProject.assets.end(), [&](const Asset& asset) {
+            return asset.id == retainedSourceId;
+        });
+    REQUIRE(retainedSource != restoredProject.assets.end());
+    CHECK(retainedSource->contentHash == fixture.sourceHash);
 }
 
 TEST_CASE("P3 elastic edit: R3 bake survives current-only pack and restores without original files") {

@@ -951,11 +951,11 @@ TEST_CASE("p3-audio-recording: absolute punch masks use the original frame ancho
     const Project afterTempoEdit = session->snapshot(user);
     REQUIRE(afterTempoEdit.tempoMap.size() == 1);
     CHECK(afterTempoEdit.tempoMap.front().bpm == doctest::Approx(240.0));
-    const auto& staleMusicalMetadata = afterTempoEdit.clips.front();
-    CHECK(staleMusicalMetadata.start == MusicalTime{1});
-    CHECK(staleMusicalMetadata.length == MusicalTime{1});
-    CHECK(staleMusicalMetadata.absoluteFrameAnchor == 24'000);
-    CHECK(staleMusicalMetadata.absoluteDurationFrames == 24'000);
+    const auto& absoluteClipAfterTempoEdit = afterTempoEdit.clips.front();
+    CHECK(absoluteClipAfterTempoEdit.start == MusicalTime{2});
+    CHECK(absoluteClipAfterTempoEdit.length == MusicalTime{2});
+    CHECK(absoluteClipAfterTempoEdit.absoluteFrameAnchor == 24'000);
+    CHECK(absoluteClipAfterTempoEdit.absoluteDurationFrames == 24'000);
 
     auto request = takeRequest(afterTempoEdit, "00000000-0000-4000-8000-000000000061",
         24'000, 60'000, {{"audio.main", 1, std::nullopt}}, AudioTakeMode::punch);

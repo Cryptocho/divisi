@@ -317,4 +317,5 @@ TEST_CASE("TimelineClock - rejects invalid input and reports bounded overflow") 
     dense.sampleRate = 1;
     dense.tempoMap = {{MusicalTime{0}, 120.0, {}}, {MusicalTime{1, 1'000'000}, 120.0, {}}};
     CHECK_THROWS_AS((TimelineClock{dense}), std::invalid_argument);
+    CHECK_FALSE(validate(dense).ok());
 }

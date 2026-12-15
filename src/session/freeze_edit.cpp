@@ -937,12 +937,15 @@ std::optional<std::string> playbackMaskMutationConflict(const Project& before,
             a->channels == b->channels && a->frames == b->frames;
     };
     const auto sameSource = [&](const Clip& left, const Clip& right) {
+        const bool samePlacement = left.timebase == ClipTimebase::absolute
+            ? left.absoluteFrameAnchor == right.absoluteFrameAnchor &&
+                  left.absoluteDurationFrames == right.absoluteDurationFrames
+            : left.length == right.length;
         return left.trackId == right.trackId && left.assetId == right.assetId &&
             left.patternId == right.patternId && left.timebase == right.timebase &&
             left.sourceStartFrame == right.sourceStartFrame &&
             left.sourceEndFrame == right.sourceEndFrame && left.loop == right.loop &&
-            left.length == right.length && left.sourceOffset == right.sourceOffset &&
-            left.absoluteDurationFrames == right.absoluteDurationFrames &&
+            samePlacement && left.sourceOffset == right.sourceOffset &&
             sameAssetBytes(before, after, left.assetId);
     };
     const auto provenCopy = [&](const Clip& clip) {

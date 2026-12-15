@@ -184,6 +184,56 @@ TEST_CASE("P3 time ops: edit bounds reject malformed maps while old readable val
     REQUIRE(!unexpected.issues.empty());
     CHECK(unexpected.issues.front().code == "unexpected_field");
 }
+
+TEST_CASE("P3 time ops: edited meter denominators are powers of two while legacy maps remain readable") {
+    Project legacy = fixture();
+    legacy.timeSignatureMap.front().numerator = 300;
+    legacy.timeSignatureMap.front().denominator = 3;
+    CHECK(validate(legacy).ok());
+
+    const auto invalidSet = applyOperations(fixture(), Json::array({
+        {{"op", "time_signature.set"}, {"numerator", 4}, {"denominator", 3}},
+    }));
+    REQUIRE_FALSE(invalidSet.ok());
+    CHECK(invalidSet.issues.front().code == "out_of_range");
+    const auto invalidAdd = applyOperations(fixture(), Json::array({
+        {{"op", "time_signature.point.add"}, {"at", qnTime(2)}, {"numerator", 4}, {"denominator", 6}},
+    }));
+    REQUIRE_FALSE(invalidAdd.ok());
+    CHECK(invalidAdd.issues.front().code == "out_of_range");
+    const auto invalidUpdate = applyOperations(fixture(), Json::array({
+        {{"op", "time_signature.point.update"}, {"at", qnTime(0)}, {"numerator", 4}, {"denominator", 12}},
+    }));
+    REQUIRE_FALSE(invalidUpdate.ok());
+    CHECK(invalidUpdate.issues.front().code == "out_of_range");
+
+    const auto valid = applyOperations(fixture(), Json::array({
+        {{"op", "time_signature.set"}, {"numerator", 3}, {"denominator", 2}},
+        {{"op", "time_signature.point.add"}, {"at", qnTime(2)}, {"numerator", 5}, {"denominator", 8}},
+        {{"op", "time_signature.point.update"}, {"at", qnTime(0)}, {"numerator", 7}, {"denominator", 16}},
+    }));
+    REQUIRE(valid.ok());
+    CHECK(valid.candidate->timeSignatureMap.front().denominator == 16);
+    CHECK(valid.candidate->timeSignatureMap.back().denominator == 8);
+}
+
+TEST_CASE("P3 time ops: reject timing-map boundaries that collapse to the same project frame") {
+    const auto collapsedTempo = applyOperations(fixture(48'000), Json::array({
+        {{"op", "tempo.point.add"}, {"at", qnTime(1, 1'000'000)}, {"bpm", 90.0}},
+    }));
+    CHECK_FALSE(collapsedTempo.ok());
+    REQUIRE(!collapsedTempo.issues.empty());
+    CHECK(collapsedTempo.issues.front().code == "unrepresentable_timeline_boundary");
+
+    const auto collapsedMeter = applyOperations(fixture(48'000), Json::array({
+        {{"op", "time_signature.point.add"}, {"at", qnTime(1, 1'000'000)},
+         {"numerator", 3}, {"denominator", 4}},
+    }));
+    CHECK_FALSE(collapsedMeter.ok());
+    REQUIRE(!collapsedMeter.issues.empty());
+    CHECK(collapsedMeter.issues.front().code == "unrepresentable_timeline_boundary");
+}
+
 TEST_CASE("P3 time ops: independent map points merge without map replacement conflicts") {
     const Project base = fixture();
     const auto ours = applyOperations(base, Json::array({
@@ -254,6 +304,58 @@ TEST_CASE("P3 time ops: shortened meter bars and 44.1 kHz frame mapping use abso
     const MusicalTime expectedDuration{3, 2};
     CHECK(movedClip->length == expectedDuration);
     CHECK(movedClip->absoluteDurationFrames == source.absoluteDurationFrames);
+}
+
+TEST_CASE("P3 time ops: absolute clip display follows tempo edits and survives undo, redo, and reopen") {
+    ScratchRoot scratch;
+    Project project = fixture(44'100);
+    const TimelineClock initialClock(project);
+    auto& absolute = project.clips.front();
+    absolute.timebase = ClipTimebase::absolute;
+    absolute.absoluteFrameAnchor = initialClock.frame_at(MusicalTime{2});
+    absolute.absoluteDurationFrames =
+        initialClock.frame_at(MusicalTime{4}) - absolute.absoluteFrameAnchor;
+    absolute.start = MusicalTime{2};
+    absolute.length = MusicalTime{2};
+
+    SessionOptions options;
+    options.compileCandidate = [](const Project&) -> std::optional<std::string> { return std::nullopt; };
+    auto session = Session::createNew(scratch.path, std::move(project), options);
+    const auto studio = ClientContext::trustedStudio();
+    const auto base = session->state(studio).headRevision;
+    const auto revision = commitOps(*session, studio, "main", base, Json::array({
+        {{"op", "tempo.set"}, {"bpm", 60.0}},
+    }), "p3.absolute.tempo");
+    REQUIRE_FALSE(revision.empty());
+
+    auto current = session->snapshot(studio);
+    REQUIRE(current.clips.size() == 1);
+    CHECK(current.clips.front().absoluteFrameAnchor == 44'100);
+    CHECK(current.clips.front().absoluteDurationFrames == 44'100);
+    CHECK(current.clips.front().start == MusicalTime{1});
+    CHECK(current.clips.front().length == MusicalTime{1});
+
+    REQUIRE(session->undo(studio, "main").ok);
+    current = session->snapshot(studio);
+    CHECK(current.clips.front().absoluteFrameAnchor == 44'100);
+    CHECK(current.clips.front().absoluteDurationFrames == 44'100);
+    CHECK(current.clips.front().start == MusicalTime{2});
+    CHECK(current.clips.front().length == MusicalTime{2});
+
+    REQUIRE(session->redo(studio, "main").ok);
+    current = session->snapshot(studio);
+    CHECK(current.clips.front().start == MusicalTime{1});
+    CHECK(current.clips.front().length == MusicalTime{1});
+    session.reset();
+
+    auto reopened = Session::open(scratch.path, options);
+    const auto persisted = reopened->snapshot(studio);
+    REQUIRE(persisted.clips.size() == 1);
+    CHECK(persisted.tempoMap.front().bpm == doctest::Approx(60.0));
+    CHECK(persisted.clips.front().absoluteFrameAnchor == 44'100);
+    CHECK(persisted.clips.front().absoluteDurationFrames == 44'100);
+    CHECK(persisted.clips.front().start == MusicalTime{1});
+    CHECK(persisted.clips.front().length == MusicalTime{1});
 }
 
 TEST_CASE("P3 time ops: branch diff and Session history preserve real timing undo and redo") {

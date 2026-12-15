@@ -399,6 +399,7 @@ ValidationResult validate(const Project& project) {
         issue(result, "parentRevisionId", "invalid_id", "parent revision ID must not contain '/'");
     }
 
+    const auto timingMapIssueCount = result.issues.size();
     if (project.tempoMap.empty()) issue(result, "tempoMap", "empty_tempo_map", "tempo map needs an initial point");
     MusicalTime previousTime{-1, 1};
     for (std::size_t i = 0; i < project.tempoMap.size(); ++i) {
@@ -413,7 +414,6 @@ ValidationResult validate(const Project& project) {
     if (!project.tempoMap.empty() && validTime(project.tempoMap.front().at) && !(project.tempoMap.front().at == MusicalTime{0, 1})) {
         issue(result, "tempoMap[0].at", "missing_initial_tempo", "first tempo point must be at quarter-note zero");
     }
-
     if (project.timeSignatureMap.empty()) issue(result, "timeSignatureMap", "empty_time_signature_map", "time-signature map needs an initial point");
     previousTime = MusicalTime{-1, 1};
     for (std::size_t i = 0; i < project.timeSignatureMap.size(); ++i) {
@@ -427,6 +427,15 @@ ValidationResult validate(const Project& project) {
     }
     if (!project.timeSignatureMap.empty() && validTime(project.timeSignatureMap.front().at) && !(project.timeSignatureMap.front().at == MusicalTime{0, 1})) {
         issue(result, "timeSignatureMap[0].at", "missing_initial_time_signature", "first time signature must be at quarter-note zero");
+    }
+    if (project.sampleRate != 0 && result.issues.size() == timingMapIssueCount) {
+        try {
+            (void)TimelineClock(project);
+        } catch (const std::exception& error) {
+            issue(result, "tempoMap/timeSignatureMap", "unrepresentable_timeline_boundary",
+                  std::string("tempo/meter map cannot be represented at the project sample rate: ") +
+                      error.what());
+        }
     }
 
     for (std::size_t i = 0; i < project.outputs.size(); ++i) {

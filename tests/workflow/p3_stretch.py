@@ -133,6 +133,71 @@ def clip_signature(clip: dict[str, Any] | None) -> dict[str, Any]:
     return {key: clip.get(key) for key in keys}
 
 
+def clip_identity_signature(clip: dict[str, Any] | None) -> dict[str, Any]:
+    """Keep real clip/audio identity while omitting absolute-tempo display fields."""
+    signature = clip_signature(clip)
+    if clip is not None and clip.get("timebase") == "absolute":
+        signature.pop("start", None)
+        signature.pop("length", None)
+    return signature
+
+
+def asset_identity_signatures(project: dict[str, Any]) -> list[tuple[Any, ...]]:
+    return sorted(
+        (
+            str(asset.get("id", "")), str(asset.get("uri", "")),
+            str(asset.get("content_hash", "")).lower(),
+            int(asset.get("sample_rate", 0)), int(asset.get("channels", 0)),
+            int(asset.get("frames", 0)),
+        )
+        for asset in project.get("assets", [])
+    )
+
+
+def absolute_display_matches_tempo(
+    project: dict[str, Any], clip: dict[str, Any] | None,
+) -> bool:
+    if clip is None:
+        return False
+    if clip.get("timebase") != "absolute":
+        return True
+    start_frame, end_frame = clip_interval(project, clip)
+    start_qn = qn(clip.get("start"))
+    end_qn = start_qn + qn(clip.get("length"))
+    tolerance = max(bpm for _at, bpm in tempo_points(project)) / (
+        60.0 * int(project.get("sample_rate", 0))
+    ) + 1e-8
+    return (
+        abs(start_qn - qn_at_frame(project, start_frame)) <= tolerance and
+        abs(end_qn - qn_at_frame(project, end_frame)) <= tolerance
+    )
+
+
+def absolute_interval_qn(project: dict[str, Any], clip: dict[str, Any]) -> float:
+    start_frame, end_frame = clip_interval(project, clip)
+    return qn_at_frame(project, end_frame) - qn_at_frame(project, start_frame)
+
+
+def recipe_target_qn_matches_interval(
+    recipe: Any, project: dict[str, Any], clip: dict[str, Any] | None,
+) -> bool:
+    if recipe is None:
+        return True
+    if not isinstance(recipe, dict) or clip is None:
+        return False
+    # Ratio/fixed-frame recipes derive this presentation value from the
+    # absolute interval. Explicit beat-duration requests must retain their
+    # requested QN even when the current tempo map makes them stale.
+    if recipe.get("mode") not in ("ratio", "fixed-duration") or \
+            clip.get("timebase") != "absolute" or recipe.get("target_qn") is None:
+        return True
+    try:
+        return abs(float(recipe["target_qn"]) -
+                   absolute_interval_qn(project, clip)) < 1e-8
+    except (TypeError, ValueError):
+        return False
+
+
 def elastic_restore_source_asset_id(clip: dict[str, Any] | None) -> str:
     require(clip is not None, "Restore 前 baked clip 缺失")
     provenance = clip.get("divisi.elastic_edit")
@@ -164,7 +229,8 @@ def restored_asset_matches(
 
 
 def restored_clip_matches_original_fields(
-    clip: dict[str, Any] | None, original_signature: dict[str, Any], expected_asset_id: str,
+    project: dict[str, Any], clip: dict[str, Any] | None,
+    original_signature: dict[str, Any], expected_asset_id: str,
 ) -> bool:
     if clip is None:
         return False
@@ -175,7 +241,13 @@ def restored_clip_matches_original_fields(
     for signature in (actual, expected):
         if signature.get("extensions") in (None, {}):
             signature["extensions"] = {}
-    return actual == expected
+    absolute_coordinates_valid = absolute_display_matches_tempo(project, clip)
+    if clip.get("timebase") == "absolute" and expected.get("timebase") == "absolute":
+        actual.pop("start", None)
+        actual.pop("length", None)
+        expected.pop("start", None)
+        expected.pop("length", None)
+    return absolute_coordinates_valid and actual == expected
 
 
 def set_entry(harness: ProductionHarness, object_name: str, text: str) -> None:
@@ -972,6 +1044,7 @@ class StretchHarness(ProductionHarness):
         require(before_clip is not None, "stale probe 开始前 public source clip 缺失")
         before_signature = clip_signature(before_clip)
         before_asset_ids = sorted(str(asset.get("id", "")) for asset in before_project.get("assets", []))
+        before_asset_signatures = asset_identity_signatures(before_project)
         before_state = self.stretch_state()
         require(before_state.get("available") is True,
                 f"stale probe 缺少受信任的离线处理器：{before_state!r}")
@@ -1050,6 +1123,7 @@ class StretchHarness(ProductionHarness):
                                   for marker in ("过期", "版本", "stale", "revision"))
                 current_asset_ids = sorted(str(asset.get("id", ""))
                                            for asset in outcome_project.get("assets", []))
+                current_asset_signatures = asset_identity_signatures(outcome_project)
                 outcome_recipe = outcome_state.get("recipe")
                 before_recipe = before_state.get("recipe")
                 recipe_fields = ("mode", "source_frames", "target_frames")
@@ -1058,13 +1132,22 @@ class StretchHarness(ProductionHarness):
                     (isinstance(outcome_recipe, dict) and isinstance(before_recipe, dict) and
                      all(outcome_recipe.get(key) == before_recipe.get(key) for key in recipe_fields))
                 )
+                recipe_target_qn_matches = (
+                    recipe_target_qn_matches_interval(before_recipe, before_project, before_clip) and
+                    recipe_target_qn_matches_interval(outcome_recipe, outcome_project, outcome_clip)
+                )
                 stale_checks = {
                     "clip_unchanged": outcome_clip is not None and
-                                      clip_signature(outcome_clip) == before_signature,
+                                      clip_identity_signature(outcome_clip) ==
+                                      clip_identity_signature(before_clip),
+                    "tempo_derived_display_matches":
+                        absolute_display_matches_tempo(outcome_project, outcome_clip),
                     "head_unchanged_since_tempo_commit":
                         outcome_summary.get("revision") == map_summary.get("revision"),
-                    "assets_unchanged": current_asset_ids == before_asset_ids,
+                    "assets_unchanged": current_asset_ids == before_asset_ids and
+                                        current_asset_signatures == before_asset_signatures,
                     "recipe_request_fields_preserved": recipe_base_preserved,
+                    "recipe_target_qn_matches_current_map": recipe_target_qn_matches,
                     "job_released": outcome_state.get("job_clip_id", "") == "",
                     "stale_error": stale_error,
                 }
@@ -1072,9 +1155,19 @@ class StretchHarness(ProductionHarness):
                 self.record("stale_result_public_guard_checks", {
                     "checks": stale_checks, "recipe_before": before_recipe,
                     "recipe_after": outcome_recipe,
+                    "clip_before": before_signature,
+                    "clip_after": clip_signature(outcome_clip),
+                    "asset_signatures_before": before_asset_signatures,
+                    "asset_signatures_after": current_asset_signatures,
                     "derived_target_qn_before_after": (
                         before_recipe.get("target_qn") if isinstance(before_recipe, dict) else None,
                         outcome_recipe.get("target_qn") if isinstance(outcome_recipe, dict) else None,
+                    ),
+                    "expected_target_qn_before_after": (
+                        absolute_interval_qn(before_project, before_clip)
+                        if before_clip.get("timebase") == "absolute" else None,
+                        absolute_interval_qn(outcome_project, outcome_clip)
+                        if outcome_clip is not None and outcome_clip.get("timebase") == "absolute" else None,
                     ),
                 })
                 if stale_rejected:
@@ -1140,7 +1233,7 @@ class StretchHarness(ProductionHarness):
                     require(restored_asset_matches(restored_project, restored_clip,
                                                    restore_source_id, source_asset) and
                             restored_clip_matches_original_fields(
-                                restored_clip, before_signature, restore_source_id),
+                                restored_project, restored_clip, before_signature, restore_source_id),
                             f"head-change race 后 Restore 未还原 clip 属性 / retained 源内容："
                             f"clip={restored_clip!r}, source_id={restore_source_id!r}")
                     self.close_stretch_dialog()
@@ -1183,7 +1276,7 @@ class StretchHarness(ProductionHarness):
             require(restored_asset_matches(restored_project, restored_clip,
                                            restore_source_id, source_asset) and
                     restored_clip_matches_original_fields(
-                        restored_clip, before_signature, restore_source_id),
+                        restored_project, restored_clip, before_signature, restore_source_id),
                     f"及时完成 stale probe 后 Restore 未还原 clip 属性 / retained 源内容："
                     f"clip={restored_clip!r}, source_id={restore_source_id!r}")
             self.record("stale_probe_finished_before_head_change_and_was_restored", {
@@ -1263,8 +1356,11 @@ class StretchHarness(ProductionHarness):
                    "reason": "私有处理器在可见 head 变更提交前完成；未捕获 stale 渲染窗口。"}
             self.evidence["evidence_gaps"].append(gap)
             self.record("stale_guard_unmeasured_gap", gap)
-        require(clip_signature(clip_by_id(project, str(clip.get("id", "")))) == original_clip,
-                "stale probe 后 source clip 未恢复到原始公开状态")
+        source_after_probe = clip_by_id(project, str(clip.get("id", "")))
+        require(clip_identity_signature(source_after_probe) ==
+                clip_identity_signature(clip_by_id(original_project, str(clip.get("id", "")))) and
+                absolute_display_matches_tempo(project, source_after_probe),
+                "stale probe 后 source clip 的音频身份或 tempo 派生坐标异常")
         ratio_end = start_frame + round(source_project_frames * RATIO)
         self.submit_bake(
             mode="ratio", value=str(RATIO), source_asset=source_asset,
@@ -1330,7 +1426,9 @@ class StretchHarness(ProductionHarness):
         require(abs(map_a_end - map_b_end) <= 1 and
                 (map_b_qn4, map_b_qn7) == (96_000, 240_000) and
                 map_b_qn7 != map_a_qn7 and
-                clip_signature(map_b_clip) == before_tempo_edit_signature and
+                clip_identity_signature(map_b_clip) ==
+                clip_identity_signature(beat_clip) and
+                absolute_display_matches_tempo(map_b, map_b_clip) and
                 clip_interval(map_b, map_b_clip) == before_tempo_edit_interval and
                 isinstance(map_b_recipe, dict) and map_b_recipe.get("stale") is True and
                 abs(float(map_b_recipe.get("target_qn", -1)) - TARGET_QN) < 1e-8,
@@ -1352,7 +1450,6 @@ class StretchHarness(ProductionHarness):
         # A second visible tempo edit makes the displayed old interval differ
         # from QN16 while the persisted request remains QN16.
         before_tempo_edit_summary = self.sdk_summary(self.client, branch="main")
-        before_tempo_edit_signature = clip_signature(map_b_clip)
         before_tempo_edit_interval = clip_interval(map_b, map_b_clip)
         self.close_stretch_dialog()
         project_after_tempo = self.update_tempo_point(4.0, INITIAL_TEMPO_AT_4)
@@ -1362,7 +1459,9 @@ class StretchHarness(ProductionHarness):
         tempo_clip = clip_by_id(project_after_tempo, str(clip.get("id", "")))
         require(tempo_clip is not None and
                 clip_interval(project_after_tempo, tempo_clip) == before_tempo_edit_interval and
-                clip_signature(tempo_clip) == before_tempo_edit_signature,
+                clip_identity_signature(tempo_clip) ==
+                clip_identity_signature(map_b_clip) and
+                absolute_display_matches_tempo(project_after_tempo, tempo_clip),
                 f"显式重拟合前速度编辑意外移动/重渲染了绝对片段：{tempo_clip!r}")
         stale_state = self.stretch_state()
         recipe = stale_state.get("recipe")
@@ -1447,6 +1546,8 @@ class StretchHarness(ProductionHarness):
         require(stale_clip_saved is not None and stale_clip_reopened is not None and
                 clip_signature(stale_clip_reopened) == clip_signature(stale_clip_saved) and
                 clip_interval(stale_reopened_project, stale_clip_reopened) == before_tempo_edit_interval and
+                absolute_display_matches_tempo(stale_saved_project, stale_clip_saved) and
+                absolute_display_matches_tempo(stale_reopened_project, stale_clip_reopened) and
                 stale_asset_saved is not None and stale_asset_reopened is not None and
                 stale_asset_reopened.get("content_hash") == stale_asset_saved.get("content_hash") and
                 int(stale_asset_reopened.get("frames", 0)) == beat_end_frame - start_frame and
@@ -1483,7 +1584,9 @@ class StretchHarness(ProductionHarness):
         tempo_clip = clip_by_id(after_tempo_project, str(clip.get("id", "")))
         require(tempo_clip is not None and
                 clip_interval(after_tempo_project, tempo_clip) == before_tempo_edit_interval and
-                clip_signature(tempo_clip) == before_tempo_edit_signature,
+                clip_identity_signature(tempo_clip) ==
+                clip_identity_signature(map_b_clip) and
+                absolute_display_matches_tempo(after_tempo_project, tempo_clip),
                 f"Save As/reopen 丢失 stale clip 绝对帧区间：{tempo_clip!r}")
         reopened_reference_qn = (
             qn_at_frame(after_tempo_project, before_tempo_edit_interval[1]) -
@@ -1761,7 +1864,8 @@ class StretchHarness(ProductionHarness):
         restored_asset = asset_by_id(restored_project, restore_source_id)
         restored_source = asset_by_id(restored_project, str(source_asset.get("id", "")))
         require(restored_asset_matches(restored_project, restored_clip, restore_source_id, source_asset) and
-                restored_clip_matches_original_fields(restored_clip, original_clip, restore_source_id),
+                restored_clip_matches_original_fields(
+                    restored_project, restored_clip, original_clip, restore_source_id),
                 f"Restore 未还原原始 clip 属性或 retained asset 内容："
                 f"expected_source_id={restore_source_id!r}, clip={restored_clip!r}, asset={restored_asset!r}")
         require(restored_source is not None and

@@ -100,6 +100,23 @@ struct EditFault final : std::runtime_error {
     };
 }
 
+[[nodiscard]] bool same_elastic_clip_identity(const Clip& clip,
+                                              const Json& persistedClip) {
+    Json current = clip_json(clip, false);
+    if (clip.timebase != ClipTimebase::absolute || !persistedClip.is_object() ||
+        persistedClip.value("timebase", std::string{}) != "absolute") {
+        return current == persistedClip;
+    }
+    Json expected = persistedClip;
+    // Absolute clips' musical display coordinates are derived from their fixed
+    // frame endpoints and may change when the tempo map changes.
+    current.erase("start");
+    current.erase("length");
+    expected.erase("start");
+    expected.erase("length");
+    return current == expected;
+}
+
 [[nodiscard]] Clip clip_from_json(const Json& json) {
     Clip clip;
     clip.id = json.at("id").get<std::string>();
@@ -192,7 +209,7 @@ struct SourceDescription {
             reject("INVALID_PROVENANCE", "elastic result is not a recognized current-relative tempo bake");
         }
         if (!provenance->contains("output_clip") ||
-            clip_json(current, false) != provenance->at("output_clip")) {
+            !same_elastic_clip_identity(current, provenance->at("output_clip"))) {
             reject("ALTERED_ELASTIC_EDIT", "elastic result clip was changed after baking; refusing to compound it");
         }
         const std::string recordedOutputHash =
@@ -610,7 +627,7 @@ read_elastic_edit_provenance(const Clip& clip) {
                 "NOT_AN_ELASTIC_BAKE", "clip has no reversible elastic-edit provenance"});
         }
         if (!provenance->contains("output_clip") ||
-            clip_json(clip, false) != provenance->at("output_clip")) {
+            !same_elastic_clip_identity(clip, provenance->at("output_clip"))) {
             reject("ALTERED_ELASTIC_EDIT", "elastic result clip no longer matches its persisted recipe");
         }
         ElasticEditProvenance recipe;
@@ -1050,7 +1067,7 @@ SessionResult Session::restoreElasticSource(const ClientContext& client,
             !provenance->contains("output_clip")) {
             return finish(failed("INVALID_PROVENANCE", "clip does not contain supported current-relative absolute-bake provenance"));
         }
-        if (clip_json(*current, false) != provenance->at("output_clip")) {
+        if (!same_elastic_clip_identity(*current, provenance->at("output_clip"))) {
             return finish(failed("ALTERED_ELASTIC_EDIT", "baked clip was altered; refusing an unsafe source restore"));
         }
         const std::string outputAssetId = provenance->at("output_asset_id").get<std::string>();
@@ -1091,6 +1108,26 @@ SessionResult Session::restoreElasticSource(const ClientContext& client,
             (original.sourceEndFrame != 0 && original.sourceEndFrame != sourceEnd) ||
             original.extensions.rawValues.contains(kProvenanceKey)) {
             return finish(failed("INVALID_PROVENANCE", "saved original clip does not match the verified source recipe"));
+        }
+        if (original.timebase == ClipTimebase::absolute) {
+            try {
+                const TimelineClock clock(before, before.sampleRate);
+                const std::uint64_t startFrame = original.absoluteFrameAnchor;
+                const std::uint64_t endFrame = current_end_frame(original, clock, startFrame);
+                const auto startQn = exact_time_at(clock, startFrame);
+                const auto endQn = exact_time_at(clock, endFrame);
+                if (!startQn || !endQn || !(*startQn < *endQn)) {
+                    return finish(failed("INVALID_CLIP_TIME",
+                        "restored absolute clip endpoints cannot be represented on the current tempo map"));
+                }
+                original.start = *startQn;
+                original.length = *endQn - *startQn;
+            } catch (const EditFault& fault) {
+                return finish(failed(fault.code, fault.what()));
+            } catch (const std::exception&) {
+                return finish(failed("INVALID_CLIP_TIME",
+                    "restored absolute clip endpoints cannot be mapped by the current tempo map"));
+            }
         }
 
         Project candidate = before;

@@ -1787,14 +1787,20 @@ OperationResult applyOperations(const Project& original, const nlohmann::json& o
     Project candidate = original;
     std::size_t lastRoutingOp = 0;
     std::size_t lastModulationOp = 0;
+    std::size_t lastTempoOperation = 0;
     bool routingChanged = false;
     bool modulationChanged = false;
+    bool tempoChanged = false;
     for (std::size_t i = 0; i < ops.size(); ++i) {
         try {
             const auto& op = ops[i];
             const std::string name = op.is_object() && op.contains("op") && op.at("op").is_string()
                 ? op.at("op").get<std::string>() : std::string{};
             applyOne(candidate, op);
+            if (name.rfind("tempo.", 0) == 0) {
+                tempoChanged = true;
+                lastTempoOperation = i;
+            }
             if (name.rfind("routing.", 0) == 0 || name.rfind("pad.", 0) == 0 || name.rfind("device.chain.", 0) == 0 || name == "track.output.set" || name == "routing.send.add" || name == "routing.send.update" || name == "routing.send.remove" || name == "send.add" || name == "send.update" || name == "send.remove" || name == "track.remove" || name == "track.delete" || name == "track.create" || name == "track.add" || name == "track.update" || name == "track.set" || name == "track.mixer.set" || name == "mixer.set" || name == "device.create" || name == "device.insert" || name == "device.remove" || name == "device.sidechain.set") {
                 routingChanged = true; lastRoutingOp = i;
             }
@@ -1804,6 +1810,26 @@ OperationResult applyOperations(const Project& original, const nlohmann::json& o
             return result;
         } catch (const std::exception& error) {
             result.issues.push_back({"ops[" + std::to_string(i) + "]", "invalid_operation", error.what(), i});
+            return result;
+        }
+    }
+    const bool hasAbsoluteClips = std::any_of(candidate.clips.begin(), candidate.clips.end(),
+        [](const Clip& clip) { return clip.timebase == ClipTimebase::absolute; });
+    if (tempoChanged && hasAbsoluteClips) {
+        try {
+            const TimelineClock clock(candidate, 0);
+            for (std::size_t i = 0; i < candidate.clips.size(); ++i) {
+                auto& clip = candidate.clips[i];
+                if (clip.timebase != ClipTimebase::absolute) continue;
+                setAbsoluteClipPosition(clip, clip.absoluteFrameAnchor, clock,
+                                        "clips[" + std::to_string(i) + "]");
+            }
+        } catch (const CommandError& error) {
+            result.issues.push_back({error.path, error.code, error.what(), lastTempoOperation});
+            return result;
+        } catch (const std::exception& error) {
+            result.issues.push_back({"tempoMap", "unrepresentable_timeline_clock",
+                                     error.what(), lastTempoOperation});
             return result;
         }
     }

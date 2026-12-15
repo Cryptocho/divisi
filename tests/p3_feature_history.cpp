@@ -1,4 +1,6 @@
+#include <divisi/commands.hpp>
 #include <divisi/history.hpp>
+#include <divisi/timeline_clock.hpp>
 
 #include <doctest/doctest.h>
 
@@ -49,7 +51,7 @@ Project historyFixture() {
     source.id = "clip.old";
     source.trackId = "track.audio";
     source.start = MusicalTime{0};
-    source.length = MusicalTime{4};
+    source.length = MusicalTime{1, 24};
     source.timebase = ClipTimebase::absolute;
     source.assetId = "asset.old";
     source.sourceStartFrame = 0;
@@ -74,8 +76,8 @@ Clip punchClip(std::string clipId = "clip.take", std::string assetId = "asset.ta
     Clip clip;
     clip.id = std::move(clipId);
     clip.trackId = "track.audio";
-    clip.start = MusicalTime{4};
-    clip.length = MusicalTime{1};
+    clip.start = MusicalTime{1, 24};
+    clip.length = MusicalTime{1, 240};
     clip.timebase = ClipTimebase::absolute;
     clip.assetId = std::move(assetId);
     clip.sourceStartFrame = 0;
@@ -243,6 +245,91 @@ TEST_CASE("mask additions conflict with concurrent source-bound changes but not 
     CHECK(unrelated.ok());
     CHECK(findTrack(unrelated.project, "track.audio")->faderDb == doctest::Approx(-2.0));
     CHECK(findClip(unrelated.project, "clip.old")->playbackMask.empty());
+}
+
+TEST_CASE("independent tempo branches merge without absolute-clip display conflicts") {
+    Project base = historyFixture();
+    Clip* absolute = findClip(base, "clip.old");
+    REQUIRE(absolute != nullptr);
+    constexpr std::uint64_t absoluteFrameAnchor = 192'000; // QN 8 at 120 BPM, 48 kHz
+    constexpr std::uint64_t absoluteDurationFrames = 48'000;
+    absolute->absoluteFrameAnchor = absoluteFrameAnchor;
+    absolute->absoluteDurationFrames = absoluteDurationFrames;
+    absolute->start = MusicalTime{8};
+    absolute->length = MusicalTime{2};
+
+    Clip musical;
+    musical.id = "clip.musical";
+    musical.trackId = "track.audio";
+    musical.start = MusicalTime{3};
+    musical.length = MusicalTime{1};
+    musical.assetId = "asset.old";
+    musical.sourceEndFrame = 1000;
+    base.clips.push_back(musical);
+    REQUIRE(validate(base).ok());
+
+    const auto currentEdit = applyOperations(base, Json::array({
+        {{"op", "tempo.point.add"}, {"at", {{"numerator", 4}, {"denominator", 1}}},
+         {"bpm", 60.0}},
+    }));
+    REQUIRE(currentEdit.ok());
+    const auto candidateEdit = applyOperations(base, Json::array({
+        {{"op", "tempo.point.add"}, {"at", {{"numerator", 2}, {"denominator", 1}}},
+         {"bpm", 90.0}},
+    }));
+    REQUIRE(candidateEdit.ok());
+    const Project current = *currentEdit.candidate;
+    const Project candidate = *candidateEdit.candidate;
+
+    const Clip* currentClip = findClip(current, "clip.old");
+    const Clip* candidateClip = findClip(candidate, "clip.old");
+    REQUIRE(currentClip != nullptr);
+    REQUIRE(candidateClip != nullptr);
+    CHECK(currentClip->start != candidateClip->start);
+    const auto candidateChanges = diff(base, candidate);
+    CHECK(findChange(candidateChanges, ChangeEntity::clip, "clip.old", "start") == nullptr);
+    CHECK(findChange(candidateChanges, ChangeEntity::clip, "clip.old", "length") == nullptr);
+
+    const auto merged = merge(base, current, candidate);
+    REQUIRE(merged.ok());
+    REQUIRE(merged.project.tempoMap.size() == 3);
+    const Clip* mergedClip = findClip(merged.project, "clip.old");
+    REQUIRE(mergedClip != nullptr);
+    CHECK(mergedClip->absoluteFrameAnchor == absoluteFrameAnchor);
+    CHECK(mergedClip->absoluteDurationFrames == absoluteDurationFrames);
+    const TimelineClock mergedClock(merged.project);
+    const auto expectedStart = mergedClock.time_at_frame(mergedClip->absoluteFrameAnchor);
+    const auto expectedEnd = mergedClock.time_at_frame(
+        mergedClip->absoluteFrameAnchor + mergedClip->absoluteDurationFrames);
+    REQUIRE(expectedStart.has_value());
+    REQUIRE(expectedEnd.has_value());
+    CHECK(mergedClip->start == *expectedStart);
+    CHECK(mergedClip->length == *expectedEnd - *expectedStart);
+    CHECK(mergedClock.frame_at(mergedClip->start) == mergedClip->absoluteFrameAnchor);
+    CHECK(mergedClock.frame_at(mergedClip->start + mergedClip->length) ==
+          mergedClip->absoluteFrameAnchor + mergedClip->absoluteDurationFrames);
+    CHECK(mergedClip->start.quarterNotes() == doctest::Approx(17.0 / 3.0));
+    CHECK(mergedClip->length.quarterNotes() == doctest::Approx(1.0));
+
+    const Clip* mergedMusical = findClip(merged.project, "clip.musical");
+    REQUIRE(mergedMusical != nullptr);
+    CHECK(mergedMusical->start == MusicalTime{3});
+    CHECK(mergedMusical->length == MusicalTime{1});
+
+    const auto undone = reverse(candidate, base, candidate);
+    REQUIRE(undone.ok());
+    const Clip* undoneClip = findClip(undone.project, "clip.old");
+    REQUIRE(undoneClip != nullptr);
+    CHECK(undoneClip->absoluteFrameAnchor == absoluteFrameAnchor);
+    CHECK(undoneClip->absoluteDurationFrames == absoluteDurationFrames);
+    CHECK(undoneClip->start == MusicalTime{8});
+    CHECK(undoneClip->length == MusicalTime{2});
+    const auto replayed = forward(undone.project, base, candidate);
+    REQUIRE(replayed.ok());
+    const Clip* replayedClip = findClip(replayed.project, "clip.old");
+    REQUIRE(replayedClip != nullptr);
+    CHECK(replayedClip->start == candidateClip->start);
+    CHECK(replayedClip->length == candidateClip->length);
 }
 
 TEST_CASE("freeze binding and managed material are dependencies for binding and whole-track restores") {

@@ -220,6 +220,31 @@ TEST_CASE("Project validation covers typed IDs, routing, assets, and parameter a
     }));
 }
 
+TEST_CASE("Project validation rejects distinct timing-map knots that collapse to one sample frame") {
+    using namespace divisi;
+    auto collapsedTempo = sampleProject();
+    collapsedTempo.tempoMap = {
+        {MusicalTime{0}, 120.0, {}},
+        {MusicalTime{1, 1'000'000}, 90.0, {}},
+    };
+    auto tempoResult = validate(collapsedTempo);
+    CHECK_FALSE(tempoResult.ok());
+    CHECK(std::any_of(tempoResult.issues.begin(), tempoResult.issues.end(), [](const ValidationIssue& issue) {
+        return issue.code == "unrepresentable_timeline_boundary";
+    }));
+
+    auto collapsedMeter = sampleProject();
+    collapsedMeter.timeSignatureMap = {
+        {MusicalTime{0}, 4, 4, {}},
+        {MusicalTime{1, 1'000'000}, 3, 4, {}},
+    };
+    auto meterResult = validate(collapsedMeter);
+    CHECK_FALSE(meterResult.ok());
+    CHECK(std::any_of(meterResult.issues.begin(), meterResult.issues.end(), [](const ValidationIssue& issue) {
+        return issue.code == "unrepresentable_timeline_boundary";
+    }));
+}
+
 TEST_CASE("SamplePad validation and asset dependency normalization use stable IDs") {
     using namespace divisi;
     auto project = sampleProject();

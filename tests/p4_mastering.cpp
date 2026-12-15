@@ -141,6 +141,58 @@ TEST_CASE("Mastering bypass is bit-exact for finite samples and isolates invalid
     CHECK(processor.band_gain_db(0) == 0.0F);
 }
 
+TEST_CASE("Mastering preserving settings retains crest and band-filter history") {
+    using namespace divisi;
+    MasteringSettings crest_settings;
+    crest_settings.threshold_dbfs = -24.0F;
+    crest_settings.ratio = 2.0F;
+    crest_settings.attack_ms = 5.0F;
+    crest_settings.maximum_reduction_db = 12.0F;
+    MasteringProcessor retained_envelope;
+    MasteringProcessor reset_envelope;
+    REQUIRE(retained_envelope.prepare(48000.0));
+    REQUIRE(reset_envelope.prepare(48000.0));
+    REQUIRE(retained_envelope.set_settings(crest_settings));
+    REQUIRE(reset_envelope.set_settings(crest_settings));
+    for (int i = 0; i < 512; ++i) {
+        (void)retained_envelope.process({0.8F, 0.8F});
+        (void)reset_envelope.process({0.8F, 0.8F});
+    }
+    auto changed_crest = crest_settings;
+    changed_crest.ratio = 3.0F;
+    auto invalid = changed_crest;
+    invalid.width = 3.0F;
+    CHECK_FALSE(retained_envelope.set_settings_preserving_state(invalid));
+    CHECK(retained_envelope.settings().ratio == crest_settings.ratio);
+    REQUIRE(retained_envelope.set_settings_preserving_state(changed_crest));
+    REQUIRE(reset_envelope.set_settings(changed_crest));
+    (void)retained_envelope.process({0.8F, 0.8F});
+    (void)reset_envelope.process({0.8F, 0.8F});
+    CHECK(retained_envelope.gain_reduction_db() > 8.0F);
+    CHECK(reset_envelope.gain_reduction_db() == 0.0F);
+
+    MasteringSettings eq_settings;
+    eq_settings.bands[0].enabled = true;
+    eq_settings.bands[0].center_hz = 1000.0F;
+    eq_settings.bands[0].gain_db = 6.0F;
+    MasteringProcessor retained_filter;
+    MasteringProcessor reset_filter;
+    REQUIRE(retained_filter.prepare(48000.0));
+    REQUIRE(reset_filter.prepare(48000.0));
+    REQUIRE(retained_filter.set_settings(eq_settings));
+    REQUIRE(reset_filter.set_settings(eq_settings));
+    (void)retained_filter.process({1.0F, 1.0F});
+    (void)reset_filter.process({1.0F, 1.0F});
+    eq_settings.bands[0].gain_db = -3.0F;
+    REQUIRE(retained_filter.set_settings_preserving_state(eq_settings));
+    REQUIRE(reset_filter.set_settings(eq_settings));
+    const Stereo retained_tail = retained_filter.process({});
+    const Stereo reset_tail = reset_filter.process({});
+    CHECK(std::abs(retained_tail.l) > 1.0e-5F);
+    CHECK(reset_tail.l == 0.0F);
+    CHECK(reset_tail.r == 0.0F);
+}
+
 TEST_CASE("Mastering M/S width and low-frequency mono protection are frequency selective") {
     using namespace divisi;
     MasteringSettings settings;

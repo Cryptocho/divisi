@@ -62,8 +62,12 @@ public:
     /// A successful prepare resets signal history; buffer size is not prepared
     /// or stored, so callers may process arbitrary block lengths.
     [[nodiscard]] bool prepare(double sample_rate) noexcept;
-    /// Rejects non-finite or out-of-range settings without changing state.
+    /// Validates settings and resets runtime history when they change.
     [[nodiscard]] bool set_settings(const MasteringSettings& settings) noexcept;
+    /// Validates and updates settings/coefficients without clearing detector,
+    /// low-mono, or band-filter history. Bounded and allocation-free for live
+    /// parameter batches; call before processing the corresponding frame.
+    [[nodiscard]] bool set_settings_preserving_state(const MasteringSettings& settings) noexcept;
     [[nodiscard]] MasteringSettings settings() const noexcept { return settings_; }
     [[nodiscard]] double sample_rate() const noexcept { return sample_rate_; }
 

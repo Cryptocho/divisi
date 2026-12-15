@@ -14,7 +14,7 @@ inline constexpr std::size_t kMaxNodes = 16;
 inline constexpr std::size_t kMaxConnections = 32;
 inline constexpr std::size_t kMaxVoices = 32;
 inline constexpr std::size_t kMaxChannels = 16;
-inline constexpr std::size_t kMaxEventsPerBlock = 512;
+inline constexpr std::size_t kMaxEventsPerBlock = 1152; // Live, arrangement, and transport events.
 inline constexpr std::uint32_t kMaxBlockFrames = 8192;
 
 enum class NodeKind : std::uint8_t { oscillator = 1, envelope = 2, filter = 3, mixer = 4, vca = 5, output = 6 };

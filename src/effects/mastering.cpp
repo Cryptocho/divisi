@@ -78,6 +78,15 @@ bool MasteringProcessor::set_settings(const MasteringSettings& settings) noexcep
     return true;
 }
 
+bool MasteringProcessor::set_settings_preserving_state(
+    const MasteringSettings& settings) noexcept {
+    if (!settings_valid(settings)) return false;
+    if (settings_equal(settings_, settings)) return true;
+    settings_ = settings;
+    update_coefficients();
+    return true;
+}
+
 bool MasteringProcessor::settings_equal(const MasteringSettings& a,
                                         const MasteringSettings& b) noexcept {
     if (a.threshold_dbfs != b.threshold_dbfs || a.ratio != b.ratio ||

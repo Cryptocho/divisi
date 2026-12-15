@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -41,6 +42,23 @@ struct AudioInputBlock {
     std::uint32_t channels{};
     std::uint64_t validChannelMask{};
 };
+
+namespace detail {
+
+/// Verifies that structurally valid SPA plane spans describe the stamped graph
+/// cycle. An empty span list means no PCM span was available to compare.
+[[nodiscard]] constexpr bool audio_input_frame_spans_match_cycle(
+    const AudioCycle& cycle, std::span<const std::uint32_t> frameSpans) noexcept {
+    if (!has_audio_cycle_flag(cycle, AudioCycleFlag::position_valid))
+        return true;
+    for (const std::uint32_t frames : frameSpans) {
+        if (frames != cycle.duration)
+            return false;
+    }
+    return true;
+}
+
+} // namespace detail
 
 using AudioInputCallback = bool (*)(void* context, const AudioInputBlock& block) noexcept;
 

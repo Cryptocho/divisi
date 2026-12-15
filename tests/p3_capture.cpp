@@ -3,8 +3,10 @@
 #include <doctest/doctest.h>
 #include <algorithm>
 
+#include <atomic>
 #include <chrono>
 #include <array>
+#include <condition_variable>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -29,11 +31,28 @@ struct WrittenSpan {
 
 struct MemoryStoreState {
     std::mutex mutex;
+    std::condition_variable changed;
     std::vector<WrittenSpan> spans;
     std::vector<AudioTakeGap> gaps;
     AudioTakeReport finalReport;
     std::uint64_t createCalls{};
+    bool holdFirstAppend{};
+    bool firstAppendEntered{};
+    bool releaseFirstAppend{};
     bool finished{};
+
+    bool wait_for_first_append() {
+        std::unique_lock lock(mutex);
+        return changed.wait_for(lock, std::chrono::seconds(2), [this] {
+            return firstAppendEntered;
+        });
+    }
+
+    void release_first_append() {
+        std::lock_guard lock(mutex);
+        releaseFirstAppend = true;
+        changed.notify_all();
+    }
 };
 
 class MemoryWriter final : public AudioTakeWriter {
@@ -52,8 +71,13 @@ public:
             span.firstLeft.push_back(track.left.empty() ? 0.0F : track.left.front());
             span.firstRight.push_back(track.right.empty() ? 0.0F : track.right.front());
         }
-        std::lock_guard lock(state_->mutex);
+        std::unique_lock lock(state_->mutex);
         state_->spans.push_back(std::move(span));
+        if (state_->holdFirstAppend && !state_->firstAppendEntered) {
+            state_->firstAppendEntered = true;
+            state_->changed.notify_all();
+            state_->changed.wait(lock, [this] { return state_->releaseFirstAppend; });
+        }
         return true;
     }
 
@@ -413,6 +437,7 @@ TEST_CASE("LiveAudioCapture maps early stop through the output watermark exactly
 
     // Latest output end is 1192; placementDelay=130 confirms input through 1062.
     REQUIRE(capture.stop());
+    CHECK(capture.poll().state == LiveAudioCaptureState::stopping);
     capture.on_output(cycle(10'256, 64), 1'192, 64, 62,
                       true, false, false, true, true);
     capture.on_output(cycle(10'320, 64), 1'256, 64, 62,
@@ -430,6 +455,164 @@ TEST_CASE("LiveAudioCapture maps early stop through the output watermark exactly
     CHECK(report.actualRange.endFrame == 1'062);
     CHECK(report.capturedFrames == 62);
     CHECK(report.gaps.empty());
+}
+
+TEST_CASE("LiveAudioCapture interrupts when the output clock changes during a take") {
+    Project project = audioProject();
+    auto state = std::make_shared<MemoryStoreState>();
+    MemoryStorage storage(state);
+    LiveAudioCapture capture;
+    const auto request = controllerRequest(project, "capture.clock-change", 63, 1'000, 2'000);
+    std::string error;
+    REQUIRE_MESSAGE(detail::LiveAudioCaptureTestAccess::begin(
+                        capture, request, project, storage, error), error);
+
+    capture.on_output(cycle(10'000, 64), 1'000, 64, 63, true,
+                      false, false, true, true);
+    capture.on_output(cycle(10'064, 64, 78), 1'064, 64, 63, true,
+                      false, false, true, true);
+    REQUIRE(wait_for_state(capture, LiveAudioCaptureState::interrupted));
+    const AudioTakeReport report = capture.drain();
+    CHECK(report.state == AudioTakeState::interrupted);
+    CHECK(report.reason == AudioTakeReason::clockMismatch);
+    CHECK(report.unknownResidual);
+    CHECK(report.capturedFrames == 0);
+}
+
+TEST_CASE("LiveAudioCapture seals the last in-flight output reader before finalizing stop PCM") {
+    Project project = audioProject();
+    auto state = std::make_shared<MemoryStoreState>();
+    state->holdFirstAppend = true;
+    MemoryStorage storage(state);
+    LiveAudioCapture capture;
+    const auto request = controllerRequest(project, "capture.stop-interleave", 64, 1'000, 2'000);
+    std::string error;
+    REQUIRE_MESSAGE(detail::LiveAudioCaptureTestAccess::begin(
+                        capture, request, project, storage, error), error);
+
+    std::array<float, 64> left{};
+    std::array<float, 64> right{};
+    left.fill(0.25F);
+    right.fill(-0.5F);
+    const float* planes[] = {left.data(), right.data()};
+    capture.on_output(cycle(10'000, 64), 1'000, 64, 64,
+                      true, false, false, true, true);
+    CHECK(detail::LiveAudioCaptureTestAccess::input(
+        capture, inputBlock(cycle(10'000, 64), 64, planes)));
+    const bool writerEntered = state->wait_for_first_append();
+    if (!writerEntered)
+        state->release_first_append();
+    REQUIRE(writerEntered);
+    const bool readerHeld = detail::LiveAudioCaptureTestAccess::hold_output_reader(capture);
+    if (!readerHeld)
+        state->release_first_append();
+    REQUIRE(readerHeld);
+
+    std::atomic<bool> stopReturned{false};
+    std::atomic<bool> stopSucceeded{false};
+    std::thread stopThread([&] {
+        stopSucceeded.store(capture.stop(), std::memory_order_release);
+        stopReturned.store(true, std::memory_order_release);
+    });
+    const auto gateDeadline = std::chrono::steady_clock::now() +
+                              std::chrono::milliseconds(25);
+    while (!detail::LiveAudioCaptureTestAccess::output_sealed(capture) &&
+           std::chrono::steady_clock::now() < gateDeadline)
+        std::this_thread::yield();
+    const bool gateClosed = detail::LiveAudioCaptureTestAccess::output_sealed(capture);
+    CHECK(gateClosed);
+
+    if (gateClosed) {
+        // This reader entered before stop sealed publication, then completes its
+        // cycle after the seal. Stop must wait and use its newer watermark.
+        detail::LiveAudioCaptureTestAccess::process_output_for_held_reader(
+            capture, cycle(10'064, 64), 1'064, 64, 64,
+            true, false, false, true, true);
+    }
+
+    bool releasedWriterEarly = false;
+    const auto completesWhileWriterHeld = [&](auto&& callback) {
+        std::atomic<bool> returned{false};
+        std::thread callbackThread([&] {
+            callback();
+            returned.store(true, std::memory_order_release);
+        });
+        const auto deadline = std::chrono::steady_clock::now() +
+                              std::chrono::milliseconds(5);
+        while (!returned.load(std::memory_order_acquire) &&
+               std::chrono::steady_clock::now() < deadline)
+            std::this_thread::yield();
+        const bool returnedInTime = returned.load(std::memory_order_acquire);
+        if (!returnedInTime) {
+            releasedWriterEarly = true;
+            state->release_first_append();
+        }
+        callbackThread.join();
+        return returnedInTime;
+    };
+
+    bool outputCallbackReturned = false;
+    bool nextInputAccepted = false;
+    bool trailingInputAccepted = false;
+    if (gateClosed) {
+        outputCallbackReturned = completesWhileWriterHeld([&] {
+            capture.on_output(cycle(10'128, 64), 1'128, 64, 64,
+                              true, false, false, true, true);
+        });
+        nextInputAccepted = completesWhileWriterHeld([&] {
+            nextInputAccepted = detail::LiveAudioCaptureTestAccess::input(
+                capture, inputBlock(cycle(10'064, 64), 64, planes));
+        });
+        trailingInputAccepted = completesWhileWriterHeld([&] {
+            trailingInputAccepted = detail::LiveAudioCaptureTestAccess::input(
+                capture, inputBlock(cycle(10'128, 64), 64, planes));
+        });
+    }
+    CHECK(outputCallbackReturned);
+    CHECK(nextInputAccepted);
+    CHECK(trailingInputAccepted);
+
+    detail::LiveAudioCaptureTestAccess::release_output_reader(capture);
+    const auto boundaryDeadline = std::chrono::steady_clock::now() +
+                                  std::chrono::milliseconds(15);
+    while (!detail::LiveAudioCaptureTestAccess::stop_boundary_valid(capture) &&
+           std::chrono::steady_clock::now() < boundaryDeadline)
+        std::this_thread::yield();
+    const bool boundaryPublished =
+        detail::LiveAudioCaptureTestAccess::stop_boundary_valid(capture);
+    CHECK(boundaryPublished);
+    const bool stopWaitsForInFlightWriter =
+        boundaryPublished && !stopReturned.load(std::memory_order_acquire);
+    CHECK(stopWaitsForInFlightWriter);
+    if (!stopWaitsForInFlightWriter) {
+        releasedWriterEarly = true;
+        state->release_first_append();
+    }
+    if (!releasedWriterEarly)
+        state->release_first_append();
+    stopThread.join();
+    CHECK(stopSucceeded.load(std::memory_order_acquire));
+
+    REQUIRE(wait_for_state(capture, LiveAudioCaptureState::complete));
+    const AudioTakeReport report = capture.drain();
+    CHECK(report.state == AudioTakeState::finalized);
+    CHECK(report.reason == AudioTakeReason::userStop);
+    CHECK(report.actualRange.startFrame == 1'000);
+    CHECK(report.actualRange.endFrame == 1'128);
+    CHECK(report.capturedFrames == 128);
+    CHECK(report.gaps.empty());
+    {
+        std::lock_guard lock(state->mutex);
+        REQUIRE(state->spans.size() == 2);
+        std::uint64_t written = 0;
+        for (const auto& span : state->spans) {
+            CHECK(span.projectFrame >= 1'000);
+            CHECK(span.projectFrame + span.frames <= 1'128);
+            written += span.frames;
+        }
+        CHECK(written == 128);
+        CHECK(state->finished);
+    }
 }
 
 TEST_CASE("LiveAudioCapture recorder clamps correlated input once to [S,E) and preserves placement delay") {

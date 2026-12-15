@@ -1760,10 +1760,11 @@ public:
                 report.actualRange.startFrame > report.actualRange.endFrame) {
                 fail("reported audio take range is outside the request");
             }
-            // The caller's exact stop boundary is the best authority for a final
-            // tail. Preserve explicit route-specific gaps and avoid inventing an
-            // exact boundary when the clock/anchor was lost.
-            if (!report.unknownResidual &&
+            // An unexpected, clock-confirmed early completion can be represented
+            // as an exact tail gap. A userStop boundary is the end of this take,
+            // not a missing suffix of the originally armed range.
+            if (report.reason != AudioTakeReason::userStop &&
+                !report.unknownResidual &&
                 report.actualRange.endFrame < manifest_.request.endFrame &&
                 report.actualRange.endFrame >= manifest_.request.startFrame &&
                 !exact_full_tail_known(manifest_, report.actualRange.endFrame)) {
@@ -2402,8 +2403,15 @@ bool AudioTakeStorageImpl::settle(std::string_view projectId, std::string_view t
                     [](const RunInfo& run) { return !run.complete || run.frames == 0; }),
                     pending.segment.runs.end());
                 if (!hasCompleteFrames) {
-                    write_pending_segment_descriptor(directory.get(), manifest, pending.segment, false);
-                    require(::fsync(directory.get()) == 0, "cannot sync empty interrupted segment");
+                    // Empty/truncated runs carry no independently recoverable PCM.
+                    // Remove the descriptor and directory now instead of leaving a
+                    // pendingSegment pointer that requires a second settle pass.
+                    directory.reset();
+                    safe_remove_segment_directory(takeFd.get(),
+                        segment_directory_name(index, true), manifest, pending.segment, true);
+                    manifest.pendingSegment.reset();
+                    recompute_actual_range(manifest);
+                    recompute_manifest_counters(manifest);
                     manifest.state = AudioTakeState::interrupted;
                     manifest.reason = AudioTakeReason::writerFailure;
                     const auto latestKnown = last_valid_data_end(manifest);

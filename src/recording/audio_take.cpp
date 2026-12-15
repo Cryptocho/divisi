@@ -125,6 +125,8 @@ struct AudioTakeRecorder::Impl {
     std::uint64_t lastCheckpointFrame{};
     bool writerFailed{};
     std::uint64_t selectedChannelsMask{};
+    // Serializes the non-RT writer's range snapshot with a control-side end().
+    std::mutex writerBoundaryMutex;
 
     void registerDrop(std::uint64_t sourceStart, std::uint64_t sourceEnd) noexcept {
         const std::uint64_t currentTail = dropTail.load(std::memory_order_acquire);
@@ -547,6 +549,7 @@ struct AudioTakeRecorder::Impl {
     }
 
     [[nodiscard]] bool processOneReady() {
+        std::lock_guard boundaryLock(writerBoundaryMutex);
         const std::uint64_t currentTail = tail.load(std::memory_order_relaxed);
         const std::uint64_t currentHead = head.load(std::memory_order_acquire);
         if (currentTail == currentHead || !anchorReady.load(std::memory_order_acquire) ||
@@ -776,12 +779,10 @@ struct AudioTakeRecorder::Impl {
                 report.reason = AudioTakeReason::writerFailure;
                 report.message = std::move(error);
             } else {
-                report.files = std::move(snapshot.files);
-                if (!snapshot.message.empty()) {
-                    report.message = std::move(snapshot.message);
-                }
-                report.state = snapshot.state;
-                report.reason = snapshot.reason;
+                // Storage finalization canonicalizes ranges, gaps and counters
+                // after sealing the last segment. Return that exact report from
+                // drain(), rather than only copying the file list.
+                report = std::move(snapshot);
             }
         }
         workerDone.store(true, std::memory_order_release);
@@ -1224,7 +1225,12 @@ void AudioTakeRecorder::end(AudioTakeReason reason,
         impl_->requestStop(reason, stopFrame, true);
         return;
     }
-    impl_->requestStop(reason, stopFrame, false);
+    {
+        // Never take this lock from push_input()/publish_output(). The worker
+        // holds it only while clipping and committing one bounded PCM segment.
+        std::lock_guard boundaryLock(impl_->writerBoundaryMutex);
+        impl_->requestStop(reason, stopFrame, false);
+    }
     impl_->maybeComplete();
 }
 

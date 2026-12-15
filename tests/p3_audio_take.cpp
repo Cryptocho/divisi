@@ -78,6 +78,8 @@ struct WriterState {
     bool holdFirstAppend{};
     bool firstAppendEntered{};
     bool releaseFirstAppend{};
+    std::optional<AudioTakeRange> finishRangeOverride;
+    std::vector<AudioTakeGap> finishGapOverrides;
     bool finished{};
     std::size_t activeWriters{};
     AudioTakeReport lastCheckpoint;
@@ -178,6 +180,10 @@ public:
                 last - first,
                 report.state == AudioTakeState::finalized});
         }
+        if (state_->finishRangeOverride)
+            report.actualRange = *state_->finishRangeOverride;
+        report.gaps.insert(report.gaps.end(), state_->finishGapOverrides.begin(),
+                           state_->finishGapOverrides.end());
         state_->finished = true;
         state_->lastReport = report;
         state_->changed.notify_all();
@@ -265,6 +271,35 @@ TEST_CASE("p3_audio_take_validation") {
     TestStorage recoveryStorage(recoveryState);
     CHECK(AudioTakeRecorder::recover(recoveryStorage, project.id, error).empty());
     CHECK(error.empty());
+}
+
+TEST_CASE("p3_audio_take_drain returns the writer's canonical finalized gaps and range") {
+    Project project = audioProject();
+    AudioTakeRequest request = takeRequest(project, 0, 8);
+    auto state = std::make_shared<WriterState>();
+    state->finishRangeOverride = AudioTakeRange{0, 4};
+    state->finishGapOverrides.push_back(
+        AudioTakeGap{0, 4, 3, AudioTakeGapReason::inputOverflow, true});
+    TestStorage storage(state);
+    AudioTakeRecorder recorder;
+    std::string error;
+    REQUIRE(recorder.begin(request, project, storage, error));
+    recorder.interrupt(AudioTakeReason::cancelled);
+    const AudioTakeReport report = recorder.drain();
+
+    CHECK(report.state == AudioTakeState::interrupted);
+    CHECK(report.actualRange.startFrame == 0);
+    CHECK(report.actualRange.endFrame == 4);
+    CHECK(std::any_of(report.gaps.begin(), report.gaps.end(), [](const auto& gap) {
+        return gap.startFrame == 0 && gap.endFrame == 4 && gap.routeMask == 3 &&
+               gap.reason == AudioTakeGapReason::inputOverflow && gap.exact;
+    }));
+    const auto recovered = AudioTakeRecorder::recover(storage, project.id, error);
+    CHECK(error.empty());
+    REQUIRE(recovered.size() == 1);
+    CHECK(recovered.front().actualRange.startFrame == report.actualRange.startFrame);
+    CHECK(recovered.front().actualRange.endFrame == report.actualRange.endFrame);
+    CHECK(recovered.front().gaps.size() == report.gaps.size());
 }
 
 TEST_CASE("p3_audio_take_timestamp_alignment_and_trim") {

@@ -86,6 +86,7 @@ struct LiveAudioCapture::Impl {
     AudioTakeRecorder* outputRecorder{};
     std::atomic<AudioTakeRecorder*> publishedRecorder{nullptr};
     std::atomic<std::uint32_t> outputReaders{0};
+    std::atomic<bool> outputSealed{false};
 
     mutable std::mutex controlMutex;
     std::condition_variable controlChanged;
@@ -127,6 +128,19 @@ struct LiveAudioCapture::Impl {
     std::atomic<std::uint64_t> inputFrameCount{0};
     std::atomic<AudioTakeReason> pendingReason{AudioTakeReason::none};
 
+    [[nodiscard]] bool enter_output_reader() noexcept {
+        outputReaders.fetch_add(1, std::memory_order_seq_cst);
+        if (outputSealed.load(std::memory_order_seq_cst)) {
+            outputReaders.fetch_sub(1, std::memory_order_seq_cst);
+            return false;
+        }
+        return true;
+    }
+
+    void leave_output_reader() noexcept {
+        outputReaders.fetch_sub(1, std::memory_order_seq_cst);
+    }
+
     void clear_realtime_state() noexcept {
         stagedValid = false;
         stagedPlanes.fill(nullptr);
@@ -148,6 +162,7 @@ struct LiveAudioCapture::Impl {
         confirmedOutputEndValid.store(false, std::memory_order_relaxed);
         stopBoundaryFrame.store(0, std::memory_order_relaxed);
         stopBoundaryValid.store(false, std::memory_order_relaxed);
+        outputSealed.store(false, std::memory_order_relaxed);
         beginNs.store(steady_nanoseconds(), std::memory_order_relaxed);
         lastInputNs.store(0, std::memory_order_relaxed);
         inputCallbackCount.store(0, std::memory_order_relaxed);
@@ -161,6 +176,7 @@ struct LiveAudioCapture::Impl {
         AudioTakeReason expected = AudioTakeReason::none;
         static_cast<void>(pendingReason.compare_exchange_strong(
             expected, reason, std::memory_order_release, std::memory_order_relaxed));
+        outputSealed.store(true, std::memory_order_seq_cst);
         acceptInput.store(false, std::memory_order_release);
         outputEnabled.store(false, std::memory_order_release);
     }
@@ -350,6 +366,7 @@ struct LiveAudioCapture::Impl {
             AudioTakeReport report = recorder->status();
             if (report_is_terminal(report)) {
                 active.store(false, std::memory_order_release);
+                outputSealed.store(true, std::memory_order_seq_cst);
                 outputEnabled.store(false, std::memory_order_release);
                 acceptInput.store(false, std::memory_order_release);
                 stop_source_locked();
@@ -396,6 +413,7 @@ struct LiveAudioCapture::Impl {
                 report = recorder->status();
                 if (report_is_terminal(report)) {
                     active.store(false, std::memory_order_release);
+                    outputSealed.store(true, std::memory_order_seq_cst);
                     outputEnabled.store(false, std::memory_order_release);
                     acceptInput.store(false, std::memory_order_release);
                     stop_source_locked();
@@ -404,6 +422,7 @@ struct LiveAudioCapture::Impl {
                     return;
                 }
                 active.store(false, std::memory_order_release);
+                outputSealed.store(true, std::memory_order_seq_cst);
                 outputEnabled.store(false, std::memory_order_release);
                 acceptInput.store(false, std::memory_order_release);
                 recorder->interrupt(reason);
@@ -486,7 +505,105 @@ struct LiveAudioCapture::Impl {
             result.message = reason_message(result.reason);
         return result;
     }
+
+    void process_output(const AudioCycle& cycle,
+                        std::uint64_t timelineStart,
+                        std::uint32_t frames,
+                        std::uint64_t graphRequest,
+                        bool playing,
+                        bool loopActive,
+                        bool audition,
+                        bool graphValid,
+                        bool renderSucceeded) noexcept;
 };
+
+void LiveAudioCapture::Impl::process_output(const AudioCycle& cycle,
+                                            std::uint64_t timelineStart,
+                                            std::uint32_t frames,
+                                            std::uint64_t graphRequest,
+                                            bool playing,
+                                            bool loopActive,
+                                            bool audition,
+                                            bool graphValid,
+                                            bool renderSucceeded) noexcept {
+    AudioTakeRecorder* recorder = publishedRecorder.load(std::memory_order_seq_cst);
+    if (recorder == nullptr || !outputEnabled.load(std::memory_order_acquire))
+        return;
+
+    if (!playing) {
+        transportReady.store(false, std::memory_order_release);
+        acceptInput.store(false, std::memory_order_release);
+        if (transportObserved.load(std::memory_order_acquire)) {
+            outputStopped.store(true, std::memory_order_release);
+            outputEnabled.store(false, std::memory_order_release);
+        }
+        return;
+    }
+    AudioTakeReason failure = AudioTakeReason::none;
+    if (!graphValid || !renderSucceeded || graphRequest != request.graphRequest) {
+        failure = graphRequest != request.graphRequest
+            ? AudioTakeReason::clockMismatch : AudioTakeReason::outputUnavailable;
+    } else if (loopActive || audition) {
+        failure = AudioTakeReason::outputUnavailable;
+    } else if (!has_audio_cycle_flag(cycle, AudioCycleFlag::position_valid) ||
+               cycle_has_timing_change(cycle) || frames == 0 || cycle.duration != frames) {
+        failure = AudioTakeReason::clockDiscontinuity;
+    } else if (!cycle_rate_matches(cycle, request.take.sampleRate)) {
+        failure = AudioTakeReason::sampleRateMismatch;
+    } else if (request.take.expectedClockId &&
+               cycle.clockId != *request.take.expectedClockId) {
+        failure = AudioTakeReason::clockMismatch;
+    }
+
+    if (failure == AudioTakeReason::none) {
+        if (outputClockSeen.load(std::memory_order_acquire)) {
+            if (outputClockId.load(std::memory_order_acquire) != cycle.clockId)
+                failure = AudioTakeReason::clockMismatch;
+        } else {
+            outputClockId.store(cycle.clockId, std::memory_order_relaxed);
+            outputClockSeen.store(true, std::memory_order_release);
+        }
+    }
+    if (failure != AudioTakeReason::none) {
+        request_interrupt(failure);
+        return;
+    }
+
+    if (add_overflows(timelineStart, frames)) {
+        request_interrupt(AudioTakeReason::clockDiscontinuity);
+        return;
+    }
+    const auto& range = request.take;
+    const bool observed = transportObserved.load(std::memory_order_acquire);
+    // Input frame E maps to an output watermark at E + placementDelayFrames.
+    const std::uint64_t captureEnd = stopBoundaryValid.load(std::memory_order_acquire)
+        ? stopBoundaryFrame.load(std::memory_order_relaxed) : range.endFrame;
+    std::uint64_t outputEndLimit{};
+    if (add_overflows(captureEnd, request.take.placementDelayFrames)) {
+        request_interrupt(AudioTakeReason::clockDiscontinuity);
+        return;
+    }
+    outputEndLimit = captureEnd + request.take.placementDelayFrames;
+    if (!observed && (timelineStart > range.startFrame || timelineStart >= range.endFrame)) {
+        request_interrupt(AudioTakeReason::outputUnavailable);
+        return;
+    }
+    if (timelineStart >= outputEndLimit)
+        return;
+
+    const std::uint64_t timelineEnd = timelineStart + frames;
+    recorder->publish_output(AudioTakeOutputCycle{cycle, timelineStart, true});
+    confirmedOutputEnd.store(timelineEnd, std::memory_order_release);
+    confirmedOutputEndValid.store(true, std::memory_order_release);
+    if (!observed) {
+        transportObserved.store(true, std::memory_order_release);
+        transportReady.store(true, std::memory_order_release);
+        if (sourcePrimed.load(std::memory_order_acquire) &&
+            outputEnabled.load(std::memory_order_acquire) &&
+            !outputStopped.load(std::memory_order_acquire))
+            acceptInput.store(true, std::memory_order_release);
+    }
+}
 
 LiveAudioCapture::LiveAudioCapture() : impl_(std::make_unique<Impl>()) {}
 
@@ -640,6 +757,7 @@ bool LiveAudioCapture::begin_internal(const LiveAudioCaptureRequest& request,
         inputConfig.channels = self.physicalChannels;
         inputConfig.sample_rate = request.take.sampleRate;
         if (!self.input.start(inputConfig, &Impl::input_callback, &self)) {
+            self.outputSealed.store(true, std::memory_order_seq_cst);
             self.publishedRecorder.store(nullptr, std::memory_order_seq_cst);
             while (self.outputReaders.load(std::memory_order_seq_cst) != 0)
                 std::this_thread::yield();
@@ -659,6 +777,7 @@ bool LiveAudioCapture::begin_internal(const LiveAudioCaptureRequest& request,
         self.watcher = std::jthread([&self](std::stop_token token) { self.watch(token); });
     } catch (...) {
         self.acceptInput.store(false, std::memory_order_release);
+        self.outputSealed.store(true, std::memory_order_seq_cst);
         self.publishedRecorder.store(nullptr, std::memory_order_seq_cst);
         while (self.outputReaders.load(std::memory_order_seq_cst) != 0)
             std::this_thread::yield();
@@ -693,6 +812,38 @@ bool LiveAudioCaptureTestAccess::input(LiveAudioCapture& capture,
     return LiveAudioCapture::Impl::input_callback(capture.impl_.get(), block);
 }
 
+bool LiveAudioCaptureTestAccess::hold_output_reader(LiveAudioCapture& capture) noexcept {
+    return capture.impl_ != nullptr && capture.impl_->enter_output_reader();
+}
+
+void LiveAudioCaptureTestAccess::process_output_for_held_reader(
+    LiveAudioCapture& capture, const AudioCycle& cycle,
+    std::uint64_t timelineStart, std::uint32_t frames,
+    std::uint64_t graphRequest, bool playing, bool loopActive,
+    bool audition, bool graphValid, bool renderSucceeded) noexcept {
+    if (capture.impl_ != nullptr) {
+        capture.impl_->process_output(cycle, timelineStart, frames, graphRequest,
+                                      playing, loopActive, audition,
+                                      graphValid, renderSucceeded);
+    }
+}
+
+void LiveAudioCaptureTestAccess::release_output_reader(LiveAudioCapture& capture) noexcept {
+    if (capture.impl_ != nullptr)
+        capture.impl_->leave_output_reader();
+}
+
+bool LiveAudioCaptureTestAccess::output_sealed(const LiveAudioCapture& capture) noexcept {
+    return capture.impl_ != nullptr &&
+           capture.impl_->outputSealed.load(std::memory_order_seq_cst);
+}
+
+bool LiveAudioCaptureTestAccess::stop_boundary_valid(
+    const LiveAudioCapture& capture) noexcept {
+    return capture.impl_ != nullptr &&
+           capture.impl_->stopBoundaryValid.load(std::memory_order_acquire);
+}
+
 } // namespace detail
 
 bool LiveAudioCapture::stop(std::optional<std::uint64_t> stopFrame) noexcept {
@@ -709,6 +860,12 @@ bool LiveAudioCapture::stop(std::optional<std::uint64_t> stopFrame) noexcept {
     if (self.stopRequested.exchange(true, std::memory_order_acq_rel))
         return true;
 
+    // A transport stop freezes future output publications. Callbacks which
+    // entered before this seal are counted and included in the final watermark.
+    // Explicit future stop frames keep the output stream live until that target.
+    if (!stopFrame)
+        self.outputSealed.store(true, std::memory_order_seq_cst);
+
     if (!self.confirmedOutputEndValid.load(std::memory_order_acquire)) {
         self.request_interrupt(AudioTakeReason::cancelled);
         self.state = LiveAudioCaptureState::stopping;
@@ -717,6 +874,8 @@ bool LiveAudioCapture::stop(std::optional<std::uint64_t> stopFrame) noexcept {
         return true;
     }
     const auto quiescenceDeadline = SteadyClock::now() + std::chrono::milliseconds(50);
+    // Keep publishing cycles until the output watermark is sealed below; skipping
+    // one here and accepting the next would turn a clean stop into a clock jump.
     while (self.outputReaders.load(std::memory_order_seq_cst) != 0 &&
            SteadyClock::now() < quiescenceDeadline)
         std::this_thread::yield();
@@ -770,6 +929,7 @@ AudioTakeReport LiveAudioCapture::drain() {
         return self.lastReport;
 
     self.acceptInput.store(false, std::memory_order_release);
+    self.outputSealed.store(true, std::memory_order_seq_cst);
     self.publishedRecorder.store(nullptr, std::memory_order_seq_cst);
     while (self.outputReaders.load(std::memory_order_seq_cst) != 0)
         std::this_thread::yield();
@@ -819,100 +979,14 @@ void LiveAudioCapture::on_output(const AudioCycle& cycle,
                                  bool graphValid,
                                  bool renderSucceeded) noexcept {
     auto& self = *impl_;
-    self.outputReaders.fetch_add(1, std::memory_order_seq_cst);
-    AudioTakeRecorder* recorder = self.publishedRecorder.load(std::memory_order_seq_cst);
-    if (recorder == nullptr || !self.outputEnabled.load(std::memory_order_acquire)) {
-        self.outputReaders.fetch_sub(1, std::memory_order_seq_cst);
+    if (!self.enter_output_reader())
         return;
-    }
-
-    if (!playing) {
-        self.transportReady.store(false, std::memory_order_release);
-        self.acceptInput.store(false, std::memory_order_release);
-        if (self.transportObserved.load(std::memory_order_acquire)) {
-            self.outputStopped.store(true, std::memory_order_release);
-            self.outputEnabled.store(false, std::memory_order_release);
-        }
-        self.outputReaders.fetch_sub(1, std::memory_order_seq_cst);
-        return;
-    }
-    if (self.stopRequested.load(std::memory_order_acquire) &&
-        !self.stopBoundaryValid.load(std::memory_order_acquire)) {
-        self.outputReaders.fetch_sub(1, std::memory_order_seq_cst);
-        return;
-    }
-
-    AudioTakeReason failure = AudioTakeReason::none;
-    if (!graphValid || !renderSucceeded || graphRequest != self.request.graphRequest) {
-        failure = graphRequest != self.request.graphRequest
-            ? AudioTakeReason::clockMismatch : AudioTakeReason::outputUnavailable;
-    } else if (loopActive || audition) {
-        failure = AudioTakeReason::outputUnavailable;
-    } else if (!has_audio_cycle_flag(cycle, AudioCycleFlag::position_valid) ||
-               cycle_has_timing_change(cycle) || frames == 0 || cycle.duration != frames) {
-        failure = AudioTakeReason::clockDiscontinuity;
-    } else if (!cycle_rate_matches(cycle, self.request.take.sampleRate)) {
-        failure = AudioTakeReason::sampleRateMismatch;
-    } else if (self.request.take.expectedClockId &&
-               cycle.clockId != *self.request.take.expectedClockId) {
-        failure = AudioTakeReason::clockMismatch;
-    }
-
-    if (failure == AudioTakeReason::none) {
-        if (self.outputClockSeen.load(std::memory_order_acquire)) {
-            if (self.outputClockId.load(std::memory_order_acquire) != cycle.clockId)
-                failure = AudioTakeReason::clockMismatch;
-        } else {
-            self.outputClockId.store(cycle.clockId, std::memory_order_relaxed);
-            self.outputClockSeen.store(true, std::memory_order_release);
-        }
-    }
-    if (failure != AudioTakeReason::none) {
-        self.request_interrupt(failure);
-        self.outputReaders.fetch_sub(1, std::memory_order_seq_cst);
-        return;
-    }
-
-    if (add_overflows(timelineStart, frames)) {
-        self.request_interrupt(AudioTakeReason::clockDiscontinuity);
-        self.outputReaders.fetch_sub(1, std::memory_order_seq_cst);
-        return;
-    }
-    const auto& range = self.request.take;
-    const bool observed = self.transportObserved.load(std::memory_order_acquire);
-    // Input frame E maps to an output watermark at E + placementDelayFrames.
-    const std::uint64_t captureEnd = self.stopBoundaryValid.load(std::memory_order_acquire)
-        ? self.stopBoundaryFrame.load(std::memory_order_relaxed) : range.endFrame;
-    std::uint64_t outputEndLimit{};
-    if (add_overflows(captureEnd, self.request.take.placementDelayFrames)) {
-        self.request_interrupt(AudioTakeReason::clockDiscontinuity);
-        self.outputReaders.fetch_sub(1, std::memory_order_seq_cst);
-        return;
-    }
-    outputEndLimit = captureEnd + self.request.take.placementDelayFrames;
-    if (!observed && (timelineStart > range.startFrame || timelineStart >= range.endFrame)) {
-        self.request_interrupt(AudioTakeReason::outputUnavailable);
-        self.outputReaders.fetch_sub(1, std::memory_order_seq_cst);
-        return;
-    }
-    if (timelineStart >= outputEndLimit) {
-        self.outputReaders.fetch_sub(1, std::memory_order_seq_cst);
-        return;
-    }
-
-    const std::uint64_t timelineEnd = timelineStart + frames;
-    recorder->publish_output(AudioTakeOutputCycle{cycle, timelineStart, true});
-    self.confirmedOutputEnd.store(timelineEnd, std::memory_order_release);
-    self.confirmedOutputEndValid.store(true, std::memory_order_release);
-    if (!observed) {
-        self.transportObserved.store(true, std::memory_order_release);
-        self.transportReady.store(true, std::memory_order_release);
-        if (self.sourcePrimed.load(std::memory_order_acquire) &&
-            self.outputEnabled.load(std::memory_order_acquire) &&
-            !self.outputStopped.load(std::memory_order_acquire))
-            self.acceptInput.store(true, std::memory_order_release);
-    }
-    self.outputReaders.fetch_sub(1, std::memory_order_seq_cst);
+    struct ReaderScope {
+        Impl& self;
+        ~ReaderScope() { self.leave_output_reader(); }
+    } readerScope{self};
+    self.process_output(cycle, timelineStart, frames, graphRequest, playing,
+                       loopActive, audition, graphValid, renderSucceeded);
 }
 
 } // namespace divisi

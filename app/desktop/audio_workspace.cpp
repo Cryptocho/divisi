@@ -1110,7 +1110,6 @@ struct AudioWorkspace::Impl {
         }
         captureStopRequested = true;
         transportStart = TransportStart::none;
-        stopOwnedTransport();
         setRecordingPhase(QStringLiteral("stopping"), true,
                           QStringLiteral("正在停止并写完已捕获音频；请等待安全收尾。"));
         return true;

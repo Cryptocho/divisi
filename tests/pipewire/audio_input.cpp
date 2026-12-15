@@ -22,6 +22,7 @@
 #include <cerrno>
 
 #include <spawn.h>
+#include <span>
 #include <string>
 #include <thread>
 #include <type_traits>
@@ -444,6 +445,24 @@ bool capture_timed_output(void* userdata, float* left, float* right,
 }
 
 } // namespace
+
+TEST_CASE("PipeWire audio input rejects timestamped cycles with mismatched SPA frame spans") {
+    const auto flags = static_cast<std::uint32_t>(divisi::AudioCycleFlag::position_valid);
+    const divisi::AudioCycle cycle{9, 1'024, 64, kSampleRate, 1, 0, flags};
+    const std::array<std::uint32_t, 2> matching{64, 64};
+    const std::array<std::uint32_t, 2> mismatching{64, 32};
+    CHECK(divisi::detail::audio_input_frame_spans_match_cycle(
+        cycle, std::span<const std::uint32_t>(matching)));
+    CHECK_FALSE(divisi::detail::audio_input_frame_spans_match_cycle(
+        cycle, std::span<const std::uint32_t>(mismatching)));
+    CHECK(divisi::detail::audio_input_frame_spans_match_cycle(
+        cycle, std::span<const std::uint32_t>{}));
+
+    auto untimed = cycle;
+    untimed.flags = 0;
+    CHECK(divisi::detail::audio_input_frame_spans_match_cycle(
+        untimed, std::span<const std::uint32_t>(mismatching)));
+}
 
 TEST_CASE("PipeWireAudioCapture: enumerates actual source serials and never falls back") {
     REQUIRE(private_graph_enabled());

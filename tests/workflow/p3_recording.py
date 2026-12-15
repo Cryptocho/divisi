@@ -1849,48 +1849,39 @@ class RecordingHarness(ProductionHarness):
                 f"transport.stop 后必须结束为原请求 [S,E) 的非活动 review："
                 f"state={state!r}, panel={self.panel_values()!r}, transport={self.transport()!r}")
         captured = int(take.get("captured_frames", 0))
-        actual_end = start_frame + captured
+        actual_start = int(take.get("start_frame", -1))
+        actual_end = int(take.get("end_frame", -1))
         gaps = take.get("gaps", [])
-        expected_tracks = set(self.recording_track_ids)
-        gaps_by_track: dict[str, list[dict[str, Any]]] = {
-            track_id: [] for track_id in self.recording_track_ids}
-        require(isinstance(gaps, list) and gaps,
-                f"transport.stop 截止 E 前必须显式报告未录尾段 gap，而非静默补为音频：{take!r}")
-        for gap in gaps:
-            require(isinstance(gap, dict),
-                    f"transport.stop gap 必须是可读的结构化区间：{gap!r}")
-            gap_tracks = set(str(track_id) for track_id in gap.get("tracks", []))
-            require(gap_tracks and gap_tracks.issubset(expected_tracks) and
-                    gap.get("exact") is True and gap.get("reason") == "interrupted" and
-                    int(gap.get("start_frame", -1)) == actual_end and
-                    int(gap.get("end_frame", -1)) == end_frame,
-                    f"transport.stop 只能报告每路精确尾部未捕获区间 "
-                    f"[{actual_end},{end_frame})，不得有前导/内部 gap：{gap!r}")
-            for track_id in gap_tracks:
-                gaps_by_track[track_id].append(gap)
+        require(isinstance(gaps, list) and not gaps,
+                f"干净 transport.stop 是 take 的实际终点，不得伪造请求终点前的尾部 gap：{take!r}")
         require(take.get("partial") is True and take.get("mode") == "record" and
                 take.get("state") == "finalized" and take.get("reason") == "userStop" and
                 take.get("unknown_residual") is False and
                 captured >= 2 * SAMPLE_RATE and captured < end_frame - start_frame and
                 int(take.get("dropped_frames", 0)) == 0 and
-                str(take.get("start_frame", "")) == str(start_frame) and
-                str(take.get("end_frame", "")) == str(end_frame) and
-                actual_end < end_frame and
-                all(len(track_gaps) == 1 for track_gaps in gaps_by_track.values()) and
-                set(gaps_by_track) == expected_tracks,
-                f"全局 transport.stop 必须结束于实际捕获终点，并为两路精确报告 [actual_end,E) gap："
-                f"actual_end={actual_end}; gaps={gaps!r}; take={take!r}")
+                actual_start == start_frame and
+                actual_end == actual_start + captured and
+                actual_end < end_frame,
+                f"全局 transport.stop 的 actualRange 必须严格等于连续实际 PCM "
+                f"[{start_frame},{actual_start + captured})，短于请求 E 且不合成尾部 gap："
+                f"actual=[{actual_start},{actual_end}); captured={captured}; "
+                f"requested=[{start_frame},{end_frame}); gaps={gaps!r}; take={take!r}")
         require(set(str(track) for track in take.get("tracks", [])) == set(self.recording_track_ids),
                 f"全局 stop 的多轨 partial take 路由不精确：{take!r}")
         valid_intervals = self.valid_take_intervals(take, self.recording_track_ids)
+        expected_intervals = {
+            track_id: [(actual_start, actual_end)] for track_id in self.recording_track_ids}
+        require(valid_intervals == expected_intervals,
+                f"无 gap 的 userStop 每轨有效 PCM 必须恰等于 take actualRange："
+                f"expected={expected_intervals!r}, actual={valid_intervals!r}")
         require(all(stop_end - stop_start >= SAMPLE_RATE // 2 + SAMPLE_RATE // 4
                     for ranges in valid_intervals.values() for stop_start, stop_end in ranges),
-                f"transport.stop partial 每轨须有足够实际 PCM 可验证：{valid_intervals!r}")
+                f"transport.stop actual PCM 每轨须有足够有效区间可验证：{valid_intervals!r}")
         self.record("global_transport_stop_early_finalizes_only_actual_pcm_before_E", {
             "captured_before_stop": progressed, "transport_before_stop": before_stop,
             "take": take, "requested_frames": [start_frame, end_frame],
-            "actual_stop_frame": actual_end, "gaps": take.get("gaps"),
-            "valid_track_intervals": valid_intervals,
+            "actual_pcm_range": [actual_start, actual_end], "gaps": take.get("gaps"),
+            "actual_pcm_track_intervals": valid_intervals,
             "transport_after_stop": self.transport(),
         })
         self.capture("recording-transport-stop-partial-review")

@@ -616,6 +616,13 @@ struct AudioInput::Impl {
         std::uint64_t valid_mask = 0;
         std::uint32_t frames = available_frames_from_cycle;
         std::array<std::uint32_t, kMaximumChannels> mapped_planes{};
+        std::array<std::uint32_t, kMaximumChannels> frame_spans{};
+        std::size_t frame_span_count = 0;
+        const bool cycle_frame_count_usable =
+            !has_audio_cycle_flag(cycle, AudioCycleFlag::position_valid) ||
+            (cycle.duration != 0 && cycle.duration <= kMaximumQuantum);
+        bool frame_span_matches_cycle = cycle_frame_count_usable &&
+            detail::audio_input_frame_spans_match_cycle(cycle, {});
         std::uint64_t mapping_version = self.mapping_sequence.load(std::memory_order_acquire);
         bool mapping_valid = mapping_version % 2 == 0 &&
                              self.format_valid.load(std::memory_order_acquire);
@@ -643,14 +650,21 @@ struct AudioInput::Impl {
                     continue;
                 }
                 const auto channel_frames = chunk.size / sizeof(float);
-                if (channel_frames == 0 || channel_frames > kMaximumQuantum)
+                if (channel_frames == 0)
+                    continue;
+                frame_spans[frame_span_count++] = channel_frames;
+                if (channel_frames > kMaximumQuantum)
                     continue;
                 if (inferred_frames == 0)
                     inferred_frames = channel_frames;
             }
             if (frames == 0)
                 frames = inferred_frames;
-            if (frames > 0 && frames <= kMaximumQuantum && mapping_valid) {
+            frame_span_matches_cycle = cycle_frame_count_usable &&
+                detail::audio_input_frame_spans_match_cycle(
+                    cycle, std::span<const std::uint32_t>(frame_spans.data(), frame_span_count));
+            if (frames > 0 && frames <= kMaximumQuantum && mapping_valid &&
+                frame_span_matches_cycle) {
                 for (std::uint32_t channel = 0; channel < self.selected_channel_count; ++channel) {
                     const std::uint32_t data_index = mapped_planes[channel];
                     if (data_index >= buffer->n_datas)
@@ -684,11 +698,13 @@ struct AudioInput::Impl {
             }
         }
 
-        if (available_frames_from_cycle != 0 && frames != available_frames_from_cycle) {
+        if (!frame_span_matches_cycle) {
             // Retain the actual SPA position for diagnostics, but mark its PCM/frame
             // mapping invalid when the chunk span does not match the stamped cycle.
             cycle.flags &= ~static_cast<std::uint32_t>(AudioCycleFlag::position_valid);
             cycle.flags |= static_cast<std::uint32_t>(AudioCycleFlag::discontinuity);
+            valid_mask = 0;
+            planes.fill(nullptr);
         }
         if (has_audio_cycle_flag(cycle, AudioCycleFlag::position_valid) &&
             !sample_rate_matches(cycle.rateNum, cycle.rateDen, self.config.sample_rate)) {

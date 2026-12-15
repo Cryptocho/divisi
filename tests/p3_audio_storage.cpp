@@ -135,6 +135,10 @@ constexpr std::string_view kTakeOne = "11111111-1111-4111-8111-111111111111";
 constexpr std::string_view kTakeTwo = "22222222-2222-4222-8222-222222222222";
 constexpr std::string_view kTakeThree = "33333333-3333-4333-8333-333333333333";
 constexpr std::string_view kTakeFour = "44444444-4444-4444-8444-444444444444";
+constexpr std::string_view kTakeFive = "55555555-5555-4555-8555-555555555555";
+constexpr std::string_view kTakeSix = "66666666-6666-4666-8666-666666666666";
+constexpr std::string_view kTakeSeven = "77777777-7777-4777-8777-777777777777";
+constexpr std::string_view kTakeEight = "88888888-8888-4888-8888-888888888888";
 
 } // namespace
 
@@ -215,7 +219,7 @@ TEST_CASE("P3 audio storage: multi-track blocks stay contiguous and expose valid
     CHECK(error.empty());
 }
 
-TEST_CASE("P3 audio storage: per-route gaps and exact final tail remain half-open") {
+TEST_CASE("P3 audio storage: per-route gaps remain exact and user stop has no synthetic tail") {
     PrivateProject project;
     AudioTakeStorageImpl storage(project.path());
     auto request = requestFor(project, std::string(kTakeTwo), 14);
@@ -256,7 +260,7 @@ TEST_CASE("P3 audio storage: per-route gaps and exact final tail remain half-ope
     CHECK(hasFile(final, "track.beta", 0, 4));
     CHECK(hasFile(final, "track.beta", 10, 12));
     CHECK_FALSE(hasFile(final, "track.beta", 0, 8));
-    REQUIRE(final.gaps.size() == 3);
+    REQUIRE(final.gaps.size() == 2);
     CHECK(final.gaps[0].startFrame == 4);
     CHECK(final.gaps[0].endFrame == 8);
     CHECK(final.gaps[0].routeMask == 2);
@@ -265,18 +269,101 @@ TEST_CASE("P3 audio storage: per-route gaps and exact final tail remain half-ope
     CHECK(final.gaps[1].startFrame == 8);
     CHECK(final.gaps[1].endFrame == 10);
     CHECK(final.gaps[1].routeMask == bothMask);
-    CHECK(final.gaps[2].startFrame == 12);
-    CHECK(final.gaps[2].endFrame == 14);
-    CHECK(final.gaps[2].routeMask == bothMask);
-    CHECK(final.gaps[2].exact);
     CHECK(final.actualRange.startFrame == 0);
-    CHECK(final.actualRange.endFrame == 14);
+    CHECK(final.actualRange.endFrame == 12);
     CHECK(final.droppedFrames == 2);
     for (const auto& file : final.files) {
         CHECK(file.frames == file.endFrame - file.startFrame);
         CHECK(file.complete);
         verifyWav(project.path() / file.relativePath, file.frames);
     }
+}
+
+TEST_CASE("P3 audio storage: clean early stop and empty user stop preserve their exact range") {
+    PrivateProject project;
+    AudioTakeStorageImpl storage(project.path());
+    std::string error;
+
+    auto request = requestFor(project, std::string(kTakeFive), 8);
+    auto writer = storage.create(request, error);
+    REQUIRE(writer);
+    const std::array<float, 4> left{0.1F, 0.2F, 0.3F, 0.4F};
+    const std::array<float, 4> right{-0.1F, -0.2F, -0.3F, -0.4F};
+    const std::array<AudioTakePcmTrack, 2> tracks{
+        monoTrack(request, 0, left), monoTrack(request, 1, right)};
+    REQUIRE(writer->append(AudioTakePcmBlock{0, 10, 9, 48'000, 4, tracks}, error));
+    auto stopped = reportFor(request, AudioTakeState::finalized, 0, 4,
+                             AudioTakeReason::userStop);
+    REQUIRE(writer->finish(stopped, error));
+    writer.reset();
+    CHECK(stopped.actualRange.startFrame == 0);
+    CHECK(stopped.actualRange.endFrame == 4);
+    CHECK(stopped.gaps.empty());
+    CHECK(stopped.capturedFrames == 4);
+
+    const auto recovered = storage.recover(request.projectId, error);
+    CHECK(error.empty());
+    REQUIRE(recovered.size() == 1);
+    CHECK(recovered.front().state == AudioTakeState::finalized);
+    CHECK(recovered.front().reason == AudioTakeReason::userStop);
+    CHECK(recovered.front().actualRange.endFrame == 4);
+    CHECK(recovered.front().gaps.empty());
+
+    auto emptyRequest = requestFor(project, std::string(kTakeSix), 8);
+    auto emptyWriter = storage.create(emptyRequest, error);
+    REQUIRE(emptyWriter);
+    auto empty = reportFor(emptyRequest, AudioTakeState::finalized, 0, 0,
+                           AudioTakeReason::userStop);
+    REQUIRE(emptyWriter->finish(empty, error));
+    emptyWriter.reset();
+    CHECK(empty.actualRange.startFrame == 0);
+    CHECK(empty.actualRange.endFrame == 0);
+    CHECK(empty.gaps.empty());
+    CHECK(empty.files.empty());
+    CHECK(empty.capturedFrames == 0);
+    const auto withEmpty = storage.recover(emptyRequest.projectId, error);
+    CHECK(error.empty());
+    REQUIRE(withEmpty.size() == 2);
+    const auto emptyRecovered = std::find_if(withEmpty.begin(), withEmpty.end(),
+        [&](const auto& item) { return item.takeId == emptyRequest.takeId; });
+    REQUIRE(emptyRecovered != withEmpty.end());
+    CHECK(emptyRecovered->state == AudioTakeState::finalized);
+    CHECK(emptyRecovered->reason == AudioTakeReason::userStop);
+    CHECK(emptyRecovered->actualRange.startFrame == 0);
+    CHECK(emptyRecovered->actualRange.endFrame == 0);
+    CHECK(emptyRecovered->gaps.empty());
+    CHECK(emptyRecovered->files.empty());
+
+    auto interruptedRequest = requestFor(project, std::string(kTakeEight), 8);
+    auto interruptedWriter = storage.create(interruptedRequest, error);
+    REQUIRE(interruptedWriter);
+    REQUIRE(interruptedWriter->append(
+        AudioTakePcmBlock{0, 30, 9, 48'000, 4, tracks}, error));
+    auto interrupted = reportFor(interruptedRequest, AudioTakeState::interrupted, 0, 4,
+                                 AudioTakeReason::clockMismatch);
+    interrupted.unknownResidual = true;
+    interrupted.residualFromFrame = 4;
+    REQUIRE(interruptedWriter->finish(interrupted, error));
+    interruptedWriter.reset();
+    CHECK(interrupted.state == AudioTakeState::interrupted);
+    CHECK(interrupted.reason == AudioTakeReason::clockMismatch);
+    CHECK(interrupted.actualRange.startFrame == 0);
+    CHECK(interrupted.actualRange.endFrame == 4);
+    CHECK(interrupted.capturedFrames == 4);
+    CHECK(interrupted.gaps.empty());
+    CHECK(interrupted.unknownResidual);
+    CHECK(interrupted.residualFromFrame == 4);
+    const auto withInterrupted = storage.recover(interruptedRequest.projectId, error);
+    CHECK(error.empty());
+    const auto interruptedRecovered = std::find_if(withInterrupted.begin(), withInterrupted.end(),
+        [&](const auto& item) { return item.takeId == interruptedRequest.takeId; });
+    REQUIRE(interruptedRecovered != withInterrupted.end());
+    CHECK(interruptedRecovered->actualRange.endFrame == 4);
+    CHECK(interruptedRecovered->capturedFrames == 4);
+    CHECK(interruptedRecovered->reason == AudioTakeReason::clockMismatch);
+    CHECK(interruptedRecovered->gaps.empty());
+    CHECK(interruptedRecovered->unknownResidual);
+    CHECK(interruptedRecovered->residualFromFrame == 4);
 }
 
 TEST_CASE("P3 audio storage: interrupted segment scan and idempotent settle preserve residual frames") {
@@ -363,6 +450,65 @@ TEST_CASE("P3 audio storage: interrupted segment scan and idempotent settle pres
     CHECK(onceMore[0].routes[0].trackId == request.routes[0].trackId);
     CHECK(onceMore[0].routes[1].trackId == request.routes[1].trackId);
     CHECK(onceMore[0].files.size() == settled.files.size());
+}
+
+TEST_CASE("P3 audio storage: settling a zero-frame interrupted run removes the empty pending segment") {
+    PrivateProject project;
+    AudioTakeStorageImpl storage(project.path());
+    auto request = requestFor(project, std::string(kTakeSeven), 8);
+    std::string error;
+    {
+        auto writer = storage.create(request, error);
+        REQUIRE(writer);
+        const std::array<float, 2> left{0.1F, 0.2F};
+        const std::array<float, 2> right{-0.1F, -0.2F};
+        const std::array<AudioTakePcmTrack, 2> tracks{
+            monoTrack(request, 0, left), monoTrack(request, 1, right)};
+        REQUIRE(writer->append(AudioTakePcmBlock{0, 20, 9, 48'000, 2, tracks}, error));
+        // Leaving the writer open simulates a crash while this segment is pending.
+    }
+
+    const auto takeDirectory = project.path() / "recordings" / request.takeId;
+    std::filesystem::path pendingDirectory;
+    for (const auto& entry : std::filesystem::directory_iterator(takeDirectory)) {
+        if (entry.path().filename().string().starts_with(".pending-")) {
+            pendingDirectory = entry.path();
+            break;
+        }
+    }
+    REQUIRE_FALSE(pendingDirectory.empty());
+    std::vector<std::filesystem::path> pendingRuns;
+    for (const auto& entry : std::filesystem::directory_iterator(pendingDirectory)) {
+        if (entry.path().filename().string().ends_with(".wav.part")) {
+            pendingRuns.push_back(entry.path());
+        }
+    }
+    REQUIRE(pendingRuns.size() == request.routes.size());
+    for (const auto& pendingRun : pendingRuns)
+        std::filesystem::resize_file(pendingRun, 44); // Every route has a header but no PCM.
+
+    AudioTakeReport settled;
+    REQUIRE(storage.settle(request.projectId, request.takeId, settled, error));
+    CHECK(error.empty());
+    CHECK(settled.state == AudioTakeState::interrupted);
+    CHECK(settled.reason == AudioTakeReason::writerFailure);
+    CHECK(settled.files.empty());
+    CHECK(settled.capturedFrames == 0);
+    CHECK(settled.actualRange.startFrame == 0);
+    CHECK(settled.actualRange.endFrame == 0);
+    CHECK(settled.unknownResidual);
+    CHECK(settled.residualFromFrame == 0);
+    CHECK_FALSE(std::filesystem::exists(pendingDirectory));
+
+    AudioTakeReport settledAgain;
+    REQUIRE(storage.settle(request.projectId, request.takeId, settledAgain, error));
+    CHECK(error.empty());
+    CHECK(settledAgain.state == settled.state);
+    CHECK(settledAgain.reason == settled.reason);
+    CHECK(settledAgain.actualRange.startFrame == settled.actualRange.startFrame);
+    CHECK(settledAgain.actualRange.endFrame == settled.actualRange.endFrame);
+    CHECK(settledAgain.unknownResidual == settled.unknownResidual);
+    CHECK_FALSE(std::filesystem::exists(pendingDirectory));
 }
 
 TEST_CASE("P3 audio storage: missing pending directory after checkpoint initialization settles safely") {

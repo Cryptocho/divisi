@@ -191,8 +191,8 @@ struct AudioTakeOutputCycle {
     bool timelineValid{};
 };
 
-/// Single-input-producer / worker-consumer recorder. begin/end/status/drain
-/// and output-anchor publication are control/output-side operations. push_input
+/// Single-input-producer / worker-consumer recorder. begin/end/status/drain are
+/// control-side operations; output-anchor publication is output-side. push_input
 /// is noexcept and bounded: it copies into preallocated ring slots only and
 /// performs no allocation, lock, I/O, logging, or exception propagation.
 class AudioTakeRecorder final {

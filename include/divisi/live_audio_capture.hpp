@@ -129,6 +129,17 @@ public:
                       AudioTakeStorage& storage,
                       std::string& error);
     static bool input(LiveAudioCapture& capture, const AudioInputBlock& block) noexcept;
+    /// Holds the same output-reader reference as an entered callback, for a
+    /// deterministic stop/interleaving regression.
+    static bool hold_output_reader(LiveAudioCapture& capture) noexcept;
+    static void process_output_for_held_reader(
+        LiveAudioCapture& capture, const AudioCycle& cycle,
+        std::uint64_t timelineStart, std::uint32_t frames,
+        std::uint64_t graphRequest, bool playing, bool loopActive,
+        bool audition, bool graphValid, bool renderSucceeded) noexcept;
+    static void release_output_reader(LiveAudioCapture& capture) noexcept;
+    static bool output_sealed(const LiveAudioCapture& capture) noexcept;
+    static bool stop_boundary_valid(const LiveAudioCapture& capture) noexcept;
 };
 } // namespace detail
 

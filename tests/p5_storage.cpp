@@ -10,6 +10,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <array>
 #include <iterator>
 #include <stdexcept>
 #include <functional>
@@ -201,6 +202,64 @@ void writePackEntries(const std::filesystem::path& path, const PackEntries& entr
 }
 
 void rewritePackManifest(const std::filesystem::path& path,
+void writePackEntriesWithLargeDeclaredMember(const std::filesystem::path& path,
+                                             const PackEntries& entries,
+                                             std::string_view target,
+                                             std::uint64_t declaredSize) {
+    archive* raw = archive_write_new();
+    if (!raw) throw std::runtime_error("could not allocate oversized synthetic pack writer");
+    std::unique_ptr<archive, decltype(&archive_write_free)> writer(raw, &archive_write_free);
+    if (archive_write_add_filter_zstd(writer.get()) != ARCHIVE_OK ||
+        archive_write_set_format_pax_restricted(writer.get()) != ARCHIVE_OK ||
+        archive_write_set_format_option(writer.get(), "pax", "hdrcharset", "BINARY") != ARCHIVE_OK ||
+        archive_write_open_filename(writer.get(), path.c_str()) != ARCHIVE_OK) {
+        throw std::runtime_error("could not open oversized synthetic pack writer");
+    }
+    for (const auto& [name, bytes] : entries) {
+        archive_entry* entry = archive_entry_new();
+        if (!entry) throw std::runtime_error("could not allocate oversized pack entry");
+        archive_entry_set_pathname(entry, name.c_str());
+        archive_entry_set_filetype(entry, AE_IFREG);
+        archive_entry_set_perm(entry, 0600);
+        const bool largeMember = std::string_view(name) == target;
+        archive_entry_set_size(entry, static_cast<la_int64_t>(
+            largeMember ? declaredSize : bytes.size()));
+        if (archive_write_header(writer.get(), entry) != ARCHIVE_OK) {
+            archive_entry_free(entry);
+            throw std::runtime_error("could not write oversized pack header");
+        }
+        if (largeMember) {
+            std::array<char, 64 * 1024> zeros{};
+            std::uint64_t remaining = declaredSize;
+            while (remaining > 0) {
+                const std::size_t amount = static_cast<std::size_t>(
+                    std::min<std::uint64_t>(remaining, zeros.size()));
+                const la_ssize_t count = archive_write_data(writer.get(), zeros.data(), amount);
+                if (count <= 0) {
+                    archive_entry_free(entry);
+                    throw std::runtime_error("could not write oversized pack payload");
+                }
+                remaining -= static_cast<std::uint64_t>(count);
+            }
+        } else {
+            std::size_t offset = 0;
+            while (offset < bytes.size()) {
+                const la_ssize_t count = archive_write_data(
+                    writer.get(), bytes.data() + offset, bytes.size() - offset);
+                if (count <= 0) {
+                    archive_entry_free(entry);
+                    throw std::runtime_error("could not write oversized pack member");
+                }
+                offset += static_cast<std::size_t>(count);
+            }
+        }
+        archive_entry_free(entry);
+    }
+    if (archive_write_close(writer.get()) != ARCHIVE_OK) {
+        throw std::runtime_error("could not close oversized synthetic pack writer");
+    }
+}
+
                          const std::function<void(nlohmann::json&)>& edit) {
     auto entries = readPackEntries(path);
     const auto manifest = std::find_if(entries.begin(), entries.end(), [](const auto& entry) {
@@ -369,6 +428,105 @@ TEST_CASE("P5 storage: immutable opaque state and historical references survive 
           std::string("user auxiliary bytes\0", 21));
 }
 TEST_CASE("P5 storage: legacy pack manifest sidecar extensions remain optional") {
+
+TEST_CASE("P5 storage: share packs ignore opaque state outside the selected snapshot and cap state blobs") {
+    using namespace divisi;
+    StorageWorkspace workspace;
+    auto repository = Repository::create(workspace.repository, test::p5::makeProject(false, false));
+    const std::string stateBytes = "state referenced only from another branch";
+    const auto stored = repository.storePluginState(stateBytes);
+    const auto mainHead = repository.head();
+    const auto other = repository.createBranch("other", mainHead.headRevision, "P5Storage");
+    auto otherProject = repository.loadRevision(other.headRevision);
+    otherProject.devices.front().external->stateHash = stored.sha256;
+    (void)repository.commit("other", other.headRevision, std::move(otherProject),
+        CommitInfo{"P5Storage", "Reference state from other branch", {}});
+    repository.close();
+
+    PackOptions omitSidecars;
+    omitSidecars.includeProjectFiles = false;
+    const auto packed = createPack(workspace.repository, workspace.pack, omitSidecars);
+    CHECK(packed.portable);
+    CHECK(packed.unbundledFiles.empty());
+    const auto members = readPackEntries(workspace.pack);
+    CHECK(std::none_of(members.begin(), members.end(), [](const auto& entry) {
+        return entry.first.starts_with("project-files/");
+    }));
+
+    StorageWorkspace oversizedWorkspace;
+    Project oversizedProject = test::p5::makeProject(false, false);
+    const std::string oversizedHash(64, 'a');
+    oversizedProject.devices.front().external->stateHash = oversizedHash;
+    auto oversizedRepository = Repository::create(
+        oversizedWorkspace.repository, std::move(oversizedProject));
+    oversizedRepository.close();
+    const auto oversizedState = oversizedWorkspace.repository / "plugin-states" / oversizedHash;
+    writeFile(oversizedState, "");
+    std::filesystem::permissions(oversizedState,
+        std::filesystem::perms::owner_read | std::filesystem::perms::owner_write,
+        std::filesystem::perm_options::replace);
+    std::filesystem::resize_file(oversizedState, 64ULL * 1024 * 1024 + 1);
+    bool rejectedForStateSize = false;
+    try {
+        (void)createPack(oversizedWorkspace.repository,
+            oversizedWorkspace.base / "oversized.divisipack");
+    } catch (const JournalError& error) {
+        rejectedForStateSize =
+            std::string(error.what()).find("plugin-state blob exceeds its configured size limit") !=
+            std::string::npos;
+    }
+    CHECK(rejectedForStateSize);
+
+    StorageWorkspace unpackWorkspace;
+    auto unpackRepository = Repository::create(
+        unpackWorkspace.repository, test::p5::makeProject(false, false));
+    const auto smallState = unpackRepository.storePluginState("small referenced state");
+    (void)commitStateReference(unpackRepository, smallState.sha256, "Attach small state");
+    unpackRepository.close();
+    (void)createPack(unpackWorkspace.repository, unpackWorkspace.pack);
+    auto maliciousEntries = readPackEntries(unpackWorkspace.pack);
+    auto manifestEntry = std::find_if(maliciousEntries.begin(), maliciousEntries.end(),
+        [](const auto& entry) { return entry.first == "manifest.json"; });
+    REQUIRE(manifestEntry != maliciousEntries.end());
+    auto manifestJson = nlohmann::json::parse(manifestEntry->second);
+    const std::string statePath = "plugin-states/" + smallState.sha256;
+    auto stateRecord = std::find_if(manifestJson["project_files"].begin(),
+                                    manifestJson["project_files"].end(),
+        [&](const auto& entry) { return entry.at("path") == statePath; });
+    REQUIRE(stateRecord != manifestJson["project_files"].end());
+    constexpr std::uint64_t tooLargeState = 64ULL * 1024 * 1024 + 1;
+    stateRecord->at("size") = tooLargeState;
+    manifestEntry->second = manifestJson.dump() + "\n";
+    const auto stateMember = "project-files/" + statePath;
+    const auto oversizedPack = unpackWorkspace.base / "oversized-unpack.divisipack";
+    writePackEntriesWithLargeDeclaredMember(
+        oversizedPack, maliciousEntries, stateMember, tooLargeState);
+    bool rejectedUnpackForStateSize = false;
+    try {
+        (void)unpackPack(oversizedPack, unpackWorkspace.unpacked);
+    } catch (const JournalError& error) {
+        rejectedUnpackForStateSize =
+            std::string(error.what()).find("configured per-entry size limit") !=
+            std::string::npos;
+    }
+    CHECK(rejectedUnpackForStateSize);
+    CHECK_FALSE(std::filesystem::exists(unpackWorkspace.unpacked));
+
+    StorageWorkspace saveAsWorkspace;
+    auto saveAsRepository = Repository::create(
+        saveAsWorkspace.repository, test::p5::makeProject(false, false));
+    saveAsRepository.close();
+    const std::string orphanHash(64, 'b');
+    const auto orphanState = saveAsWorkspace.repository / "plugin-states" / orphanHash;
+    writeFile(orphanState, "");
+    std::filesystem::permissions(orphanState,
+        std::filesystem::perms::owner_read | std::filesystem::perms::owner_write,
+        std::filesystem::perm_options::replace);
+    std::filesystem::resize_file(orphanState, 64ULL * 1024 * 1024 + 1);
+    cloneRepository(saveAsWorkspace.repository, saveAsWorkspace.clone);
+    CHECK_FALSE(std::filesystem::exists(saveAsWorkspace.clone / "plugin-states" / orphanHash));
+}
+
     using namespace divisi;
     StorageWorkspace workspace;
     Project legacy;

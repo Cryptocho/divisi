@@ -480,19 +480,28 @@ bool privateProjectPath(std::string_view path) {
 }
 
 bool pluginBinaryPath(std::string_view path) {
-    const std::string lower = lowerAscii(path);
     static constexpr std::array<std::string_view, 15> suffixes = {
         ".so", ".dll", ".dylib", ".exe", ".com", ".vst", ".vst3",
         ".component", ".aaxplugin", ".app", ".bundle", ".framework", ".wasm", ".o", ".lib"
     };
-    return std::any_of(suffixes.begin(), suffixes.end(), [&](std::string_view suffix) {
-        return lower.ends_with(suffix);
-    });
+    std::size_t start = 0;
+    while (start < path.size()) {
+        const std::size_t end = path.find('/', start);
+        const std::string component = lowerAscii(path.substr(
+            start, end == std::string_view::npos ? path.size() - start : end - start));
+        if (std::any_of(suffixes.begin(), suffixes.end(), [&](std::string_view suffix) {
+                return component.ends_with(suffix);
+            })) {
+            return true;
+        }
+        if (end == std::string_view::npos) break;
+        start = end + 1;
+    }
+    return false;
 }
 
 bool pluginBinarySignature(const unsigned char* bytes, std::size_t size) noexcept {
     if (size >= 4 && bytes[0] == 0x7f && bytes[1] == 'E' && bytes[2] == 'L' && bytes[3] == 'F') return true;
-    if (size >= 2 && bytes[0] == 'M' && bytes[1] == 'Z') return true;
     if (size >= 4) {
         const std::array<unsigned char, 4> prefix{bytes[0], bytes[1], bytes[2], bytes[3]};
         return prefix == std::array<unsigned char, 4>{0xfe, 0xed, 0xfa, 0xce} ||
@@ -503,6 +512,70 @@ bool pluginBinarySignature(const unsigned char* bytes, std::size_t size) noexcep
     }
     return false;
 }
+
+std::uint32_t peHeaderOffset(const unsigned char* dosHeader) noexcept {
+    return static_cast<std::uint32_t>(dosHeader[0x3c]) |
+           (static_cast<std::uint32_t>(dosHeader[0x3d]) << 8) |
+           (static_cast<std::uint32_t>(dosHeader[0x3e]) << 16) |
+           (static_cast<std::uint32_t>(dosHeader[0x3f]) << 24);
+}
+
+bool isPeSignature(const unsigned char* bytes) noexcept {
+    return bytes[0] == 'P' && bytes[1] == 'E' && bytes[2] == 0 && bytes[3] == 0;
+}
+
+class PluginSignatureProbe {
+public:
+    bool consume(const unsigned char* bytes, std::size_t size,
+                 std::uint64_t streamOffset, std::uint64_t advertised) noexcept {
+        if (streamOffset < firstBytes_.size()) {
+            const auto offset = static_cast<std::size_t>(streamOffset);
+            const std::size_t count = std::min<std::size_t>(
+                firstBytes_.size() - offset, size);
+            std::copy_n(bytes, count, firstBytes_.data() + offset);
+            firstBytesSize_ = std::max(firstBytesSize_,
+                offset + count);
+            if (firstBytesSize_ == firstBytes_.size() &&
+                pluginBinarySignature(firstBytes_.data(), firstBytesSize_)) return true;
+        }
+        if (streamOffset < dosHeader_.size()) {
+            const auto offset = static_cast<std::size_t>(streamOffset);
+            const std::size_t count = std::min<std::size_t>(
+                dosHeader_.size() - offset, size);
+            std::copy_n(bytes, count, dosHeader_.data() + offset);
+            dosHeaderSize_ = std::max(dosHeaderSize_,
+                offset + count);
+        }
+        if (!peOffsetChecked_ && dosHeaderSize_ == dosHeader_.size()) {
+            peOffsetChecked_ = true;
+            if (dosHeader_[0] == 'M' && dosHeader_[1] == 'Z') {
+                peOffset_ = peHeaderOffset(dosHeader_.data());
+                hasPeOffset_ = peOffset_ >= dosHeader_.size() &&
+                    peOffset_ <= advertised && advertised - peOffset_ >= peHeader_.size();
+            }
+        }
+        if (!hasPeOffset_) return false;
+        for (std::size_t index = 0; index < size; ++index) {
+            const std::uint64_t position = streamOffset + index;
+            if (position >= peOffset_ && position - peOffset_ < peHeader_.size() &&
+                position == peOffset_ + peHeaderBytes_) {
+                peHeader_[peHeaderBytes_++] = bytes[index];
+            }
+        }
+        return peHeaderBytes_ == peHeader_.size() && isPeSignature(peHeader_.data());
+    }
+
+private:
+    std::array<unsigned char, 4> firstBytes_{};
+    std::size_t firstBytesSize_{};
+    std::array<unsigned char, 0x40> dosHeader_{};
+    std::size_t dosHeaderSize_{};
+    bool peOffsetChecked_{};
+    bool hasPeOffset_{};
+    std::uint64_t peOffset_{};
+    std::array<unsigned char, 4> peHeader_{};
+    std::size_t peHeaderBytes_{};
+};
 
 bool possibleCredentialContent(std::string_view bytes) {
     const std::string lower = lowerAscii(bytes);
@@ -703,6 +776,10 @@ struct ProjectFileInventory {
     std::uint64_t expandedBytes{};
     std::size_t entries{};
 };
+struct PluginStateReferenceScope {
+    std::set<std::string> hashes;
+    bool hasExternalSnapshot{};
+};
 struct DirectoryCloser {
     void operator()(DIR* directory) const noexcept {
         if (directory) (void)::closedir(directory);
@@ -763,7 +840,9 @@ std::uint64_t countProjectFilesAt(int directory, std::string_view prefix,
 }
 
 void collectProjectFilesAt(int directory, std::string_view prefix,
-                           ProjectFileInventory& inventory, bool sharing, std::size_t depth = 0) {
+                           ProjectFileInventory& inventory, bool sharing,
+                           const PluginStateReferenceScope* stateScope = nullptr,
+                           std::size_t depth = 0) {
     if (depth > 256) fail("project file nesting exceeds the configured limit");
     const int duplicate = ::dup(directory);
     if (duplicate < 0) systemFail("duplicate project file directory");
@@ -799,6 +878,11 @@ void collectProjectFilesAt(int directory, std::string_view prefix,
         if (!S_ISDIR(status.st_mode) && !S_ISREG(status.st_mode)) {
             fail("project file directories contain an unsupported non-regular entry");
         }
+        if (stateScope && managedState && S_ISREG(status.st_mode) &&
+            !stateScope->hashes.contains(
+                path.substr(std::string_view("plugin-states/").size()))) {
+            continue;
+        }
         if (sharing && privateProjectPath(path)) {
             std::uint64_t count = 1;
             if (S_ISDIR(status.st_mode)) {
@@ -822,13 +906,16 @@ void collectProjectFilesAt(int directory, std::string_view prefix,
         }
         if (S_ISDIR(status.st_mode)) {
             Fd child = openDirectoryAt(directory, leaf.c_str());
-            collectProjectFilesAt(child.get(), path, inventory, sharing, depth + 1);
+            collectProjectFilesAt(child.get(), path, inventory, sharing, stateScope, depth + 1);
             continue;
         }
         if (status.st_size < 0 || static_cast<std::uint64_t>(status.st_size) > kMaxProjectFileBytes) {
             fail("project file exceeds its configured size limit");
         }
         const auto advertised = static_cast<std::uint64_t>(status.st_size);
+        if (managedState && advertised > kMaxPluginStateBytes) {
+            fail("plugin-state blob exceeds its configured size limit");
+        }
         if (inventory.expandedBytes > kMaxProjectFilesExpandedBytes - advertised) {
             fail("project files exceed their configured total size limit");
         }
@@ -842,29 +929,12 @@ void collectProjectFilesAt(int directory, std::string_view prefix,
         }
         const bool trustedState = !managedState ||
             (opened.st_uid == ::geteuid() && (opened.st_mode & 0077) == 0);
-        std::array<unsigned char, 8> prefixBytes{};
-        std::size_t prefixSize = 0;
-        while (prefixSize < prefixBytes.size()) {
-            const ssize_t count = ::pread(file.get(), prefixBytes.data() + prefixSize,
-                                          prefixBytes.size() - prefixSize,
-                                          static_cast<off_t>(prefixSize));
-            if (count < 0 && errno == EINTR) continue;
-            if (count < 0) systemFail("inspect project file signature");
-            if (count == 0) break;
-            prefixSize += static_cast<std::size_t>(count);
-        }
-        if (!managedState && pluginBinarySignature(prefixBytes.data(), prefixSize)) {
-            if (sharing) {
-                omitProjectFile(inventory, "plugin-binary");
-                continue;
-            }
-            fail("local Save As cannot copy plugin binary files");
-        }
         static thread_local std::array<unsigned char, 128 * 1024> buffer{};
         Digest digest;
         std::string tail;
         std::uint64_t total = 0;
         bool omitted = false;
+        PluginSignatureProbe signatureProbe;
         for (;;) {
             const ssize_t count = ::read(file.get(), buffer.data(), buffer.size());
             if (count < 0 && errno == EINTR) continue;
@@ -873,6 +943,15 @@ void collectProjectFilesAt(int directory, std::string_view prefix,
             const auto amount = static_cast<std::size_t>(count);
             if (total > advertised || amount > advertised - total) {
                 fail("project file grew beyond its inspected size");
+            }
+            if (!managedState &&
+                signatureProbe.consume(buffer.data(), amount, total, advertised)) {
+                if (sharing) {
+                    omitProjectFile(inventory, "plugin-binary");
+                    omitted = true;
+                    break;
+                }
+                fail("local Save As cannot copy plugin binary files");
             }
             total += static_cast<std::uint64_t>(amount);
             digest.add(buffer.data(), amount);
@@ -889,12 +968,14 @@ void collectProjectFilesAt(int directory, std::string_view prefix,
             }
         }
         if (omitted) continue;
+        if (total != advertised) fail("project file size differs from its inspected size");
         const std::string contentHash = digest.finish();
         inventory.files.push_back(ProjectFileRecord{path, contentHash, total, trustedState});
     }
 }
 
-ProjectFileInventory collectProjectFiles(int rootDirectory, bool sharing) {
+ProjectFileInventory collectProjectFiles(int rootDirectory, bool sharing,
+                                         const PluginStateReferenceScope* stateScope = nullptr) {
     ProjectFileInventory inventory;
     static constexpr std::array<std::string_view, 3> roots = {
         "notes", "scripts", "plugin-states"
@@ -908,12 +989,15 @@ ProjectFileInventory collectProjectFiles(int rootDirectory, bool sharing) {
         if (S_ISLNK(status.st_mode) || !S_ISDIR(status.st_mode)) {
             fail("project content root must be a real directory");
         }
-        if (root == "plugin-states" &&
-            (status.st_uid != ::geteuid() || (status.st_mode & 0077) != 0)) {
-            fail("plugin-states directory is not trusted local storage");
-        }
         Fd directory = openDirectoryAt(rootDirectory, std::string(root).c_str());
-        collectProjectFilesAt(directory.get(), root, inventory, sharing);
+        if (root == "plugin-states") {
+            struct stat opened{};
+            if (::fstat(directory.get(), &opened) != 0) systemFail("inspect plugin-state directory");
+            if (opened.st_uid != ::geteuid() || (opened.st_mode & 0077) != 0) {
+                fail("plugin-states directory is not trusted local storage");
+            }
+        }
+        collectProjectFilesAt(directory.get(), root, inventory, sharing, stateScope);
     }
     std::sort(inventory.files.begin(), inventory.files.end(),
               [](const ProjectFileRecord& a, const ProjectFileRecord& b) { return a.path < b.path; });
@@ -930,11 +1014,6 @@ void gatherPluginStateHashes(const Project& project, std::set<std::string>& hash
         hashes.insert(hash);
     }
 }
-
-struct PluginStateReferenceScope {
-    std::set<std::string> hashes;
-    bool hasExternalSnapshot{};
-};
 
 void gatherPluginStateReferences(const Project& project, PluginStateReferenceScope& scope) {
     if (snapshotSchemaVersion(project) == 3) scope.hasExternalSnapshot = true;
@@ -1383,7 +1462,11 @@ void extractProjectFileEntry(archive* reader, int root, const std::string& membe
     if (!isProjectFilePath(relative) || privateProjectPath(relative) || pluginBinaryPath(relative)) {
         fail("archive contains private or executable project content");
     }
-    if (advertised > limit || advertised > kMaxProjectFileBytes) {
+    const std::size_t pathDepth = static_cast<std::size_t>(
+        std::count(relative.begin(), relative.end(), '/')) - 1;
+    if (pathDepth > 256) fail("project file nesting exceeds the configured limit");
+    if (advertised > limit || advertised > kMaxProjectFileBytes ||
+        (managedState && advertised > kMaxPluginStateBytes)) {
         fail("project file exceeds its configured per-entry size limit");
     }
     Fd directory(::dup(root));
@@ -1404,8 +1487,7 @@ void extractProjectFileEntry(archive* reader, int root, const std::string& membe
     std::array<unsigned char, 128 * 1024> buffer{};
     std::string tail;
     std::uint64_t total = 0;
-    std::array<unsigned char, 8> prefix{};
-    std::size_t prefixSize = 0;
+    PluginSignatureProbe signatureProbe;
     for (;;) {
         const la_ssize_t count = archive_read_data(reader, buffer.data(), buffer.size());
         if (count < 0) fail(std::string("read project file archive member: ") +
@@ -1415,14 +1497,15 @@ void extractProjectFileEntry(archive* reader, int root, const std::string& membe
         if (amount > advertised - total || amount > limit - total) {
             fail("project file exceeds its declared or configured size");
         }
-        const std::size_t prefixCount = std::min(prefix.size() - prefixSize, amount);
-        std::copy_n(buffer.data(), prefixCount, prefix.data() + prefixSize);
-        prefixSize += prefixCount;
-        if (!managedState && pluginBinarySignature(prefix.data(), prefixSize)) {
+        if (!managedState &&
+            signatureProbe.consume(buffer.data(), amount, total, advertised)) {
             fail("archive contains plugin executable content");
         }
         std::string scan = tail;
         scan.append(reinterpret_cast<const char*>(buffer.data()), amount);
+        if (!managedState && possibleCredentialContent(scan)) {
+            fail("archive contains private or credential project content");
+        }
         constexpr std::size_t overlap = 64;
         tail.assign(scan.end() - static_cast<std::ptrdiff_t>(std::min(scan.size(), overlap)), scan.end());
         total += static_cast<std::uint64_t>(amount);
@@ -1974,10 +2057,6 @@ static PackReport createPackImpl(const std::filesystem::path& repositoryRoot,
         }
         ProjectFileInventory scannedProjectFiles;
         const ProjectFileInventory* projectFileInventory = preScannedProjectFiles;
-        if (!projectFileInventory) {
-            scannedProjectFiles = collectProjectFiles(projectRootDirectory.get(), options.includeProjectFiles);
-            projectFileInventory = &scannedProjectFiles;
-        }
 
         Manifest manifest;
         manifest.project = index.project;
@@ -1986,27 +2065,6 @@ static PackReport createPackImpl(const std::filesystem::path& repositoryRoot,
         manifest.portable = !options.allowMissingAssets;
         manifest.sourceRevisions = roots;
         manifest.excludedAssetHashes.assign(excludedHashes.begin(), excludedHashes.end());
-        if (options.includeProjectFiles) {
-            manifest.projectFiles = projectFileInventory->files;
-            for (const auto& [reason, count] : projectFileInventory->omissions) {
-                manifest.unbundledFiles.push_back(PackFileOmission{reason, count});
-            }
-        } else if (!projectFileInventory->files.empty()) {
-            manifest.unbundledFiles.push_back(PackFileOmission{
-                "project-files-not-included",
-                static_cast<std::uint64_t>(projectFileInventory->files.size())});
-        }
-        if (!manifest.unbundledFiles.empty()) {
-            manifest.portable = false;
-            const bool explicitlyExcludedProjectFiles = !options.includeProjectFiles &&
-                std::all_of(manifest.unbundledFiles.begin(), manifest.unbundledFiles.end(),
-                    [](const PackFileOmission& omission) {
-                        return omission.reason == "project-files-not-included";
-                    });
-            if (!options.allowMissingAssets && !explicitlyExcludedProjectFiles) {
-                fail("project files will be omitted; explicit non-portable consent is required");
-            }
-        }
 
         std::set<std::string> objectHashes;
         std::set<std::string> assetHashes;
@@ -2131,13 +2189,47 @@ static PackReport createPackImpl(const std::filesystem::path& repositoryRoot,
             manifest.branches = selectedBranches;
             manifest.objectHashes.assign(objectHashes.begin(), objectHashes.end());
         }
+        if (!projectFileInventory) {
+            // Shared packs always use the share policy, independent of whether
+            // sidecars are selected. Restrict opaque state blobs to the chosen
+            // snapshot/history before hashing or counting them.
+            scannedProjectFiles = collectProjectFiles(
+                projectRootDirectory.get(), true, &pluginStateScope);
+            projectFileInventory = &scannedProjectFiles;
+        }
+        std::vector<ProjectFileRecord> scopedProjectFiles = projectFileInventory->files;
+        filterManagedPluginStateFiles(scopedProjectFiles, pluginStateScope);
+        if (options.includeProjectFiles) {
+            manifest.projectFiles = std::move(scopedProjectFiles);
+        } else {
+            if (!scopedProjectFiles.empty()) {
+                manifest.unbundledFiles.push_back(PackFileOmission{
+                    "project-files-not-included",
+                    static_cast<std::uint64_t>(scopedProjectFiles.size())});
+            }
+        }
+        for (const auto& [reason, count] : projectFileInventory->omissions) {
+            manifest.unbundledFiles.push_back(PackFileOmission{reason, count});
+        }
+        if (!manifest.unbundledFiles.empty()) {
+            manifest.portable = false;
+            const bool explicitlyExcludedProjectFiles = !options.includeProjectFiles &&
+                std::all_of(manifest.unbundledFiles.begin(), manifest.unbundledFiles.end(),
+                    [](const PackFileOmission& omission) {
+                        return omission.reason == "project-files-not-included" ||
+                               omission.reason == "private-or-credential" ||
+                               omission.reason == "plugin-binary";
+                    });
+            if (!options.allowMissingAssets && !explicitlyExcludedProjectFiles) {
+                fail("project files will be omitted; explicit non-portable consent is required");
+            }
+        }
         for (const auto& hash : excludedHashes) {
             if (!excludedReferencedHashes.contains(hash)) {
                 fail("excluded asset hash is not referenced by the selected snapshot or history");
             }
         }
         manifest.assetHashes.assign(assetHashes.begin(), assetHashes.end());
-        filterManagedPluginStateFiles(manifest.projectFiles, pluginStateScope);
         const auto missingPluginStates = missingPluginStateHashes(
             pluginStateScope.hashes, manifest.projectFiles, options.includeProjectFiles);
         if (!missingPluginStates.empty()) {
@@ -2462,7 +2554,8 @@ void cloneRepository(const std::filesystem::path& sourceRoot,
             auto reader = SnapshotReader::open(sourceRoot);
             stateScope = collectCompleteHistoryPluginStateScope(reader);
         }
-        ProjectFileInventory sidecars = collectProjectFiles(sourceDirectory.get(), false);
+        ProjectFileInventory sidecars =
+            collectProjectFiles(sourceDirectory.get(), false, &stateScope);
         (void)missingPluginStateHashes(stateScope.hashes, sidecars.files, true);
         filterManagedPluginStateFiles(sidecars.files, stateScope);
         PackOptions options;

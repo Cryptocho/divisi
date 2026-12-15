@@ -5,6 +5,7 @@
 
 #include <archive.h>
 #include <archive_entry.h>
+#include <openssl/evp.h>
 #include <sqlite3.h>
 #include <doctest/doctest.h>
 #include <nlohmann/json.hpp>
@@ -51,6 +52,35 @@ std::filesystem::path writeAsset(const std::filesystem::path& path, std::string_
     file.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
     file.close();
     return path;
+}
+
+std::string peImageWithHeaderAt(std::uint32_t offset) {
+    std::string bytes(static_cast<std::size_t>(offset) + 4, '\0');
+    bytes[0] = 'M';
+    bytes[1] = 'Z';
+    bytes[0x3c] = static_cast<char>(offset & 0xffU);
+    bytes[0x3d] = static_cast<char>((offset >> 8) & 0xffU);
+    bytes[0x3e] = static_cast<char>((offset >> 16) & 0xffU);
+    bytes[0x3f] = static_cast<char>((offset >> 24) & 0xffU);
+    const auto signatureOffset = static_cast<std::size_t>(offset);
+    bytes[signatureOffset] = 'P';
+    bytes[signatureOffset + 1] = 'E';
+    return bytes;
+}
+
+std::string sha256Hex(std::string_view bytes) {
+    unsigned char digest[EVP_MAX_MD_SIZE]{};
+    unsigned int size = 0;
+    REQUIRE(EVP_Digest(bytes.data(), bytes.size(), digest, &size, EVP_sha256(), nullptr) == 1);
+    REQUIRE(size == 32);
+    static constexpr char hex[] = "0123456789abcdef";
+    std::string result;
+    result.reserve(64);
+    for (unsigned int index = 0; index < size; ++index) {
+        result.push_back(hex[digest[index] >> 4]);
+        result.push_back(hex[digest[index] & 0x0f]);
+    }
+    return result;
 }
 
 divisi::RevisionInfo addAssetRevision(divisi::Repository& repository,
@@ -136,6 +166,34 @@ std::vector<std::string> archivedNames(const std::filesystem::path& path) {
     REQUIRE(archive_read_close(reader) == ARCHIVE_OK);
     archive_read_free(reader);
     return names;
+}
+
+std::vector<std::pair<std::string, std::string>> rawPackEntries(const std::filesystem::path& path) {
+    archive* reader = archive_read_new();
+    REQUIRE(reader != nullptr);
+    REQUIRE(archive_read_support_filter_zstd(reader) == ARCHIVE_OK);
+    REQUIRE(archive_read_support_format_tar(reader) == ARCHIVE_OK);
+    REQUIRE(archive_read_open_filename(reader, path.c_str(), 64 * 1024) == ARCHIVE_OK);
+    std::vector<std::pair<std::string, std::string>> members;
+    archive_entry* entry = nullptr;
+    for (;;) {
+        const int status = archive_read_next_header(reader, &entry);
+        if (status == ARCHIVE_EOF) break;
+        REQUIRE(status == ARCHIVE_OK);
+        const char* rawName = archivePathname(entry);
+        REQUIRE(rawName != nullptr);
+        std::string contents;
+        char buffer[4096];
+        la_ssize_t count = 0;
+        while ((count = archive_read_data(reader, buffer, sizeof(buffer))) > 0) {
+            contents.append(buffer, static_cast<std::size_t>(count));
+        }
+        REQUIRE(count == 0);
+        members.emplace_back(rawName, std::move(contents));
+    }
+    REQUIRE(archive_read_close(reader) == ARCHIVE_OK);
+    archive_read_free(reader);
+    return members;
 }
 
 std::string archivedText(const std::filesystem::path& path, std::string_view targetName) {
@@ -254,6 +312,7 @@ TEST_CASE("Snapshot/history packs and Save As preserve nested Unicode project fi
 
     const std::vector<std::pair<std::string, std::string>> files = {
         {"notes/项目/规划.md", std::string("标题\0正文\n", 14)},
+        {"notes/MZ.txt", "MZ"},
         {"scripts/脚本/导出.lua", "-- inert source\nreturn 17\n"},
         {"plugin-states/合成器/状态.bin", std::string("\0\1\200\377", 4)},
     };
@@ -309,6 +368,111 @@ TEST_CASE("Snapshot/history packs and Save As preserve nested Unicode project fi
     CHECK_FALSE(std::filesystem::exists(damaged));
 }
 
+TEST_CASE("Unpack rejects nested plugin bundles and credential content in sidecar members") {
+    PackWorkspace workspace;
+    auto source = divisi::Repository::create(workspace.source, divisi::make_demo_project());
+    source.close();
+    std::filesystem::create_directories(workspace.source / "notes");
+    writeAsset(workspace.source / "notes" / "shareable.txt", "ordinary");
+    (void)divisi::createPack(workspace.source, workspace.pack);
+    const auto originalMembers = rawPackEntries(workspace.pack);
+
+    const auto rewriteSidecar = [&](std::string_view replacementPath,
+                                    std::string_view replacementBytes,
+                                    const std::filesystem::path& output) {
+        auto members = originalMembers;
+        auto manifest = std::find_if(members.begin(), members.end(), [](const auto& member) {
+            return member.first == "manifest.json";
+        });
+        REQUIRE(manifest != members.end());
+        auto json = nlohmann::json::parse(manifest->second);
+        REQUIRE(json.at("project_files").size() == 1);
+        const std::string oldPath = "project-files/notes/shareable.txt";
+        auto sidecar = std::find_if(members.begin(), members.end(), [&](const auto& member) {
+            return member.first == oldPath;
+        });
+        REQUIRE(sidecar != members.end());
+        sidecar->first = "project-files/" + std::string(replacementPath);
+        sidecar->second.assign(replacementBytes.data(), replacementBytes.size());
+        json["project_files"][0]["path"] = std::string(replacementPath);
+        manifest->second = json.dump() + "\n";
+        writeRawPackEntries(output, members);
+    };
+
+    const auto bundledPath = workspace.base / "nested-bundle.divisipack";
+    rewriteSidecar("notes/Evil.vst3/Contents/Info.plist", "ordinary", bundledPath);
+    const auto bundleDestination = workspace.base / "nested-bundle.divisi";
+    CHECK_THROWS((void)divisi::unpackPack(bundledPath, bundleDestination));
+    CHECK_FALSE(std::filesystem::exists(bundleDestination));
+
+    std::string deepPath = "notes";
+    for (int depth = 0; depth < 257; ++depth) deepPath += "/d";
+    deepPath += "/file.txt";
+    const auto deepArchive = workspace.base / "deep-sidecar.divisipack";
+    rewriteSidecar(deepPath, "ordinary", deepArchive);
+    const auto deepDestination = workspace.base / "deep-sidecar.divisi";
+    CHECK_THROWS((void)divisi::unpackPack(deepArchive, deepDestination));
+    CHECK_FALSE(std::filesystem::exists(deepDestination));
+
+    const auto credentialPath = workspace.base / "credential-sidecar.divisipack";
+    rewriteSidecar("notes/shareable.txt", "token=xy", credentialPath);
+    const auto credentialDestination = workspace.base / "credential-sidecar.divisi";
+    bool rejectedForCredential = false;
+    try {
+        (void)divisi::unpackPack(credentialPath, credentialDestination);
+    } catch (const divisi::JournalError& error) {
+        rejectedForCredential = std::string(error.what()).find("credential") != std::string::npos;
+    }
+    CHECK(rejectedForCredential);
+    CHECK_FALSE(std::filesystem::exists(credentialDestination));
+
+    const std::string largeOffsetPe = peImageWithHeaderAt(70'000);
+    auto largePeMembers = originalMembers;
+    auto largePeManifest = std::find_if(largePeMembers.begin(), largePeMembers.end(),
+        [](const auto& member) { return member.first == "manifest.json"; });
+    REQUIRE(largePeManifest != largePeMembers.end());
+    auto largePeJson = nlohmann::json::parse(largePeManifest->second);
+    REQUIRE(largePeJson.at("project_files").size() == 1);
+    largePeJson["project_files"][0]["sha256"] = sha256Hex(largeOffsetPe);
+    largePeJson["project_files"][0]["size"] = largeOffsetPe.size();
+    largePeManifest->second = largePeJson.dump() + "\n";
+    auto largePeMember = std::find_if(largePeMembers.begin(), largePeMembers.end(),
+        [](const auto& member) { return member.first == "project-files/notes/shareable.txt"; });
+    REQUIRE(largePeMember != largePeMembers.end());
+    largePeMember->second = largeOffsetPe;
+    const auto largePeArchive = workspace.base / "large-offset-pe.divisipack";
+    writeRawPackEntries(largePeArchive, largePeMembers);
+    const auto largePeDestination = workspace.base / "large-offset-pe.divisi";
+    bool rejectedLargePe = false;
+    try {
+        (void)divisi::unpackPack(largePeArchive, largePeDestination);
+    } catch (const divisi::JournalError& error) {
+        rejectedLargePe = std::string(error.what()).find("plugin executable") != std::string::npos;
+    }
+    CHECK(rejectedLargePe);
+    CHECK_FALSE(std::filesystem::exists(largePeDestination));
+}
+
+TEST_CASE("Project-file nesting limit permits a 256-directory pack and unpack roundtrip") {
+    PackWorkspace workspace;
+    auto source = divisi::Repository::create(workspace.source, divisi::make_demo_project());
+    source.close();
+    std::filesystem::path nested = workspace.source / "notes";
+    for (int depth = 0; depth < 256; ++depth) nested /= "d";
+    std::filesystem::create_directories(nested);
+    const auto sourceFile = nested / "deep.txt";
+    writeAsset(sourceFile, "depth boundary");
+    REQUIRE(std::filesystem::exists(sourceFile));
+    CHECK(readFileBytes(sourceFile) == "depth boundary");
+
+    CHECK(divisi::createPack(workspace.source, workspace.pack).portable);
+    const auto destination = workspace.base / "deep-valid.divisi";
+    CHECK(divisi::unpackPack(workspace.pack, destination).portable);
+    std::filesystem::path relative = "notes";
+    for (int depth = 0; depth < 256; ++depth) relative /= "d";
+    CHECK(readFileBytes(destination / relative / "deep.txt") == "depth boundary");
+}
+
 TEST_CASE("Pack omits credentials and plugin binaries explicitly, and rejects symlinks") {
     PackWorkspace workspace;
     auto source = divisi::Repository::create(workspace.source, divisi::make_demo_project());
@@ -318,7 +482,10 @@ TEST_CASE("Pack omits credentials and plugin binaries explicitly, and rejects sy
     std::filesystem::create_directories(workspace.source / "plugin-states");
     writeAsset(workspace.source / "notes" / "private_conversation.md", "private message");
     writeAsset(workspace.source / "scripts" / ".env", "API_KEY=do-not-share");
+    writeAsset(workspace.source / "notes" / "config.md", "refresh_token=must-not-share\n");
     writeAsset(workspace.source / "plugin-states" / "plugin.so", std::string("\x7f" "ELF\0binary", 10));
+    std::string peImage = peImageWithHeaderAt(70'000);
+    writeAsset(workspace.source / "notes" / "loader.data", peImage);
     const auto privateTree = workspace.source / "notes" / "private" / "nested";
     std::filesystem::create_directories(privateTree);
     writeAsset(privateTree / "first.md", "nested private payload one");
@@ -338,16 +505,18 @@ TEST_CASE("Pack omits credentials and plugin binaries explicitly, and rejects sy
     const auto privateOmission = std::find_if(omitted.unbundledFiles.begin(), omitted.unbundledFiles.end(),
         [](const divisi::PackFileOmission& item) { return item.reason == "private-or-credential"; });
     REQUIRE(privateOmission != omitted.unbundledFiles.end());
-    CHECK(privateOmission->count == 4);
+    CHECK(privateOmission->count == 5);
     const auto binaryOmission = std::find_if(omitted.unbundledFiles.begin(), omitted.unbundledFiles.end(),
         [](const divisi::PackFileOmission& item) { return item.reason == "plugin-binary"; });
     REQUIRE(binaryOmission != omitted.unbundledFiles.end());
-    CHECK(binaryOmission->count == 2);
+    CHECK(binaryOmission->count == 3);
     const auto members = archivedNames(workspace.pack);
     CHECK(std::find(members.begin(), members.end(),
                     "project-files/notes/private_conversation.md") == members.end());
     CHECK(std::find(members.begin(), members.end(), "project-files/scripts/.env") == members.end());
+    CHECK(std::find(members.begin(), members.end(), "project-files/notes/config.md") == members.end());
     CHECK(std::find(members.begin(), members.end(), "project-files/plugin-states/plugin.so") == members.end());
+    CHECK(std::find(members.begin(), members.end(), "project-files/notes/loader.data") == members.end());
     CHECK(std::find(members.begin(), members.end(),
                     "project-files/notes/private/nested/first.md") == members.end());
     CHECK(std::find(members.begin(), members.end(),
@@ -357,6 +526,7 @@ TEST_CASE("Pack omits credentials and plugin binaries explicitly, and rejects sy
     const std::string manifest = archivedText(workspace.pack, "manifest.json");
     CHECK(manifest.find("private_conversation") == std::string::npos);
     CHECK(manifest.find("do-not-share") == std::string::npos);
+    CHECK(manifest.find("must-not-share") == std::string::npos);
     CHECK(manifest.find("plugin.so") == std::string::npos);
     CHECK(manifest.find("notes/private/nested") == std::string::npos);
     CHECK(manifest.find("plugin-states/Plugin.vst3") == std::string::npos);
@@ -365,6 +535,43 @@ TEST_CASE("Pack omits credentials and plugin binaries explicitly, and rejects sy
     CHECK(std::find(members.begin(), members.end(), "project-files/notes/shareable.md") != members.end());
     CHECK(archivedText(workspace.pack, "project-files/notes/shareable.md") == "public project note");
 
+    divisi::PackOptions noProjectFiles;
+    noProjectFiles.includeProjectFiles = false;
+    const auto noProjectFilesPath = workspace.base / "explicit-no-sidecars.divisipack";
+    const auto noProjectFilesPack =
+        divisi::createPack(workspace.source, noProjectFilesPath, noProjectFiles);
+    CHECK_FALSE(noProjectFilesPack.portable);
+    REQUIRE(noProjectFilesPack.unbundledFiles.size() == 3);
+    const auto privateSuppression = std::find_if(
+        noProjectFilesPack.unbundledFiles.begin(), noProjectFilesPack.unbundledFiles.end(),
+        [](const divisi::PackFileOmission& item) {
+            return item.reason == "private-or-credential";
+        });
+    REQUIRE(privateSuppression != noProjectFilesPack.unbundledFiles.end());
+    CHECK(privateSuppression->count == 5);
+    const auto binarySuppression = std::find_if(
+        noProjectFilesPack.unbundledFiles.begin(), noProjectFilesPack.unbundledFiles.end(),
+        [](const divisi::PackFileOmission& item) { return item.reason == "plugin-binary"; });
+    REQUIRE(binarySuppression != noProjectFilesPack.unbundledFiles.end());
+    CHECK(binarySuppression->count == 3);
+    const auto explicitOmission = std::find_if(
+        noProjectFilesPack.unbundledFiles.begin(), noProjectFilesPack.unbundledFiles.end(),
+        [](const divisi::PackFileOmission& item) {
+            return item.reason == "project-files-not-included";
+        });
+    REQUIRE(explicitOmission != noProjectFilesPack.unbundledFiles.end());
+    CHECK(explicitOmission->count == 1);
+    const auto noProjectMembers = archivedNames(noProjectFilesPath);
+    CHECK(std::none_of(noProjectMembers.begin(), noProjectMembers.end(), [](const std::string& member) {
+        return member.starts_with("project-files/");
+    }));
+    const std::string noProjectManifest = archivedText(noProjectFilesPath, "manifest.json");
+    CHECK(noProjectManifest.find("private_conversation") == std::string::npos);
+    CHECK(noProjectManifest.find("must-not-share") == std::string::npos);
+    CHECK(noProjectManifest.find("do-not-share") == std::string::npos);
+
+    CHECK_THROWS((void)divisi::cloneRepository(workspace.source, workspace.clone));
+    CHECK_FALSE(std::filesystem::exists(workspace.clone));
     CHECK_THROWS((void)divisi::unpackPack(workspace.pack, workspace.unpacked));
     CHECK_FALSE(std::filesystem::exists(workspace.unpacked));
     divisi::UnpackOptions allowNonPortable;

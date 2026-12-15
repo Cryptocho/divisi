@@ -20,6 +20,8 @@
 #include <expected>
 
 namespace divisi {
+class PreparedFaustTrial;
+class PreparedReferenceTrial;
 struct PreparedElasticEdit;
 struct RestoreElasticEditRequest;
 
@@ -386,6 +388,18 @@ public:
     /// The prepared record pins its branch/head, project root and dependency hash.
     [[nodiscard]] SessionResult commitTrackFreeze(
         const ClientContext& client, PreparedTrackFreeze&& prepared);
+    /// Owner-thread commit of an opaque, verified offline Faust print. The
+    /// expected head must equal the prepared snapshot; only non-main trial
+    /// branches are eligible. Replaces exactly the selected clip's asset.
+    [[nodiscard]] SessionResult commitFaustTrial(
+        const ClientContext& client, PreparedFaustTrial&& prepared,
+        std::string_view expectedHead);
+    /// Explicitly applies a chosen reference proposal as an ordinary mastering
+    /// device.create operation on targetTrackId, at the same prepared head.
+    [[nodiscard]] SessionResult applyReferenceTrial(
+        const ClientContext& client, PreparedReferenceTrial&& prepared,
+        std::string_view candidateClipId, std::string_view targetTrackId,
+        std::string_view expectedHead);
     /// Explicitly restore the editable source. Only the current-track freeze
     /// binding and its now-unreferenced manifest entry are removed; old files
     /// and historical snapshots are never deleted.

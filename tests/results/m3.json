@@ -1,0 +1,118 @@
+{
+  "schema_version": 1,
+  "language": "zh-CN",
+  "report": "SPEC.md §§14–15 · P4 / M3 验收证据台账",
+  "record_status": "M3 发布证据已补齐：published GUI production c125376bc889919c18a5665c0c2322f44d854653；最终完整源码 308b1fbaa450378aee006537f77099501d310433，已上游确认。同源 QHD --slice all 在推送前通过；推送后 full/desktop-dev CTest 均通过。仍不代表硬件、听感或性能签收。",
+  "provenance": {
+    "scopes": [
+      {
+        "scope": "native modular/mastering/reference/freeze/Faust and sound features",
+        "commit_prefix": "0890f42",
+        "test_sources": [
+          "tests/p4_modular.cpp",
+          "tests/p4_mastering.cpp",
+          "tests/p4_reference_match.cpp",
+          "tests/p4_catalog.cpp",
+          "tests/p4_freeze.cpp",
+          "tests/p4_sound.cpp",
+          "tests/p4_faust_lab.cpp",
+          "tests/p4_trial.cpp",
+          "tests/p4_duo.cpp"
+        ]
+      },
+      {
+        "scope": "WAV proof / delivery",
+        "commit_prefix": "78d7f05",
+        "evidence": [
+          "build/desktop-dev/Testing/Temporary/LastTest.log",
+          "tests/p4_sound.cpp",
+          "tests/p4_freeze.cpp"
+        ]
+      }
+    ],
+    "published_m3_gui_production_commit": "c125376bc889919c18a5665c0c2322f44d854653",
+    "final_complete_source_commit": "308b1fbaa450378aee006537f77099501d310433",
+    "upstream_confirmed": true
+  },
+  "evidence_policy": "仅引用仓库相对路径与已检查的日志/evidence.json；不复制绝对路径、凭证或私有 session/home 信息。QHD counts are recorded workflow validation-step requests from evidence.json.steps, not subprocess counts. GUI/audio evidence used private Xvfb, private PipeWire/null sink, and synthetic assets. No listening claim is inferred from rendered audio or RMS metrics.",
+  "replay_setup": {
+    "working_directory": "从仓库根目录执行；CMake presets 将构建输出放在 build/ 下。",
+    "python_environment": "if [ ! -x .venv/bin/python ]; then uv venv .venv; fi",
+    "full_configure": "env -u GIT_PAT PATH=\"$PWD/.venv/bin:$PATH\" cmake --preset full -DDIVISI_BUILD_PRODUCTION_TESTS=ON",
+    "full_build": "env -u GIT_PAT PATH=\"$PWD/.venv/bin:$PATH\" cmake --build --preset full --parallel 4",
+    "full_ctest": "env -u GIT_PAT -u DISPLAY -u WAYLAND_DISPLAY -u XAUTHORITY -u PIPEWIRE_REMOTE -u PIPEWIRE_RUNTIME_DIR -u DIVISI_PRIVATE_PIPEWIRE -u DIVISI_PRIVATE_BUS PATH=\"$PWD/.venv/bin:$PATH\" DIVISI_REQUIRE_SCRIPT_SANDBOX=1 ctest --preset full --output-on-failure",
+    "desktop_dev_configure": "env -u GIT_PAT PATH=\"$PWD/.venv/bin:$PATH\" cmake --preset desktop-dev -DDIVISI_BUILD_PRODUCTION_TESTS=ON",
+    "desktop_dev_build": "env -u GIT_PAT PATH=\"$PWD/.venv/bin:$PATH\" cmake --build --preset desktop-dev --parallel 4",
+    "desktop_dev_ctest": "env -u GIT_PAT -u DISPLAY -u WAYLAND_DISPLAY -u XAUTHORITY -u PIPEWIRE_REMOTE -u PIPEWIRE_RUNTIME_DIR -u DIVISI_PRIVATE_PIPEWIRE -u DIVISI_PRIVATE_BUS PATH=\"$PWD/.venv/bin:$PATH\" DIVISI_REQUIRE_SCRIPT_SANDBOX=1 ctest --preset desktop-dev --output-on-failure",
+    "private_qhd_gui_all_replay": "env -u GIT_PAT -u DISPLAY -u WAYLAND_DISPLAY -u XAUTHORITY -u PIPEWIRE_REMOTE -u PIPEWIRE_RUNTIME_DIR -u DIVISI_PRIVATE_PIPEWIRE -u DIVISI_PRIVATE_BUS PATH=\"$PWD/.venv/bin:$PATH\" DIVISI_WORKFLOW_BINARY=\"$PWD/build/desktop-dev/divisi\" tests/workflow/p4_studio.py --slice all"
+  },
+  "evidence": [
+    {
+      "scope": "native P4 tests",
+      "paths": ["build/desktop-dev/p4-native.log", "tests/p4_*", "build/desktop-dev/m3-published-ctest.log"],
+      "result": "Targeted native subset p4.modular/mastering/catalog/freeze/sound passed 5/5 (0.24 s). The post-release desktop-dev CTest also passed modular, mastering, reference, catalog, freeze, sound and Faust-lab cases on the final complete source."
+    },
+    {
+      "scope": "published full CTest",
+      "path": "build/full/m3-published-ctest.log",
+      "source_commit": "308b1fbaa450378aee006537f77099501d310433",
+      "result": "Post-release run: 34/34 passed, 163.57 s; no skipped CTest cases reported. Includes delivery parity and cli.production. Source SHA is the final complete source; upstream confirmed."
+    },
+    {
+      "scope": "published desktop-dev CTest",
+      "path": "build/desktop-dev/m3-published-ctest.log",
+      "source_commit": "308b1fbaa450378aee006537f77099501d310433",
+      "result": "Post-release run: 35/35 passed, 174.36 s; no skipped CTest cases reported. Includes production.p4_duo and delivery parity / cli.production."
+    },
+    {
+      "scope": "SDK/MCP reconnect and actual two-client production acceptance",
+      "paths": ["build/desktop-dev/Testing/Temporary/LastTest.log", "tests/production/p4_duo.py", "build/desktop-dev/m3-published-ctest.log"],
+      "result": "Post-release production.p4_duo passed with two distinct authorized MCP stdio clients and a simulated live producer. Reconnect preserved client identity, recovered disconnect/event batch, disclosed the new session, made the pending transaction stale, and rejected stale commit; cross-client isolation and cleanup assertions passed. Render delivery reported stereo 48 kHz, 384000 frames; retained media bytes on disk: 0."
+    },
+    {
+      "scope": "freeze dependency digest / binding",
+      "paths": ["tests/p4_freeze.cpp", "build/desktop-dev/m3-published-ctest.log"],
+      "result": "p4.freeze passed in the post-release CTest. Pinned published-M2 dependency SHA-256 remains 9fc6f2b2ed7c4f4f5e6b9f10af0c9c9d266212ecce0d26d70ba5dfa6ae6083d7; legacy metadata leaves it unchanged. P4 modular-patch/mastering changes invalidate dependency binding; bind/undo/reopen renders are compared with the source."
+    },
+    {
+      "scope": "WAV delivery proof",
+      "paths": ["build/full/m3-published-ctest.log", "build/desktop-dev/m3-published-ctest.log", "build/desktop-dev/Testing/Temporary/LastTest.log", "tests/p4_sound.cpp"],
+      "result": "Both published post-release CTest runs passed delivery parity; cli.production passed in 4.89 s (full) and 4.99 s (desktop-dev). production.p4_duo separately verified a two-client stereo render delivery of 384000 frames at 48 kHz; no persistent media copy was retained."
+    },
+    {
+      "scope": "QHD P4 Studio all-slice UI workflow",
+      "path": "build/workflow/20261215T042130Z-317861/evidence.json",
+      "source_commit": "308b1fbaa450378aee006537f77099501d310433",
+      "status": "passed",
+      "validation_step_records": 68,
+      "evidence_gaps": 0,
+      "private_sockets_absent_after_cleanup": true,
+      "main_branch_unchanged": true,
+      "screenshots": [
+        "build/workflow/20261215T042130Z-317861/p4-modular-source-port-selected.png",
+        "build/workflow/20261215T042130Z-317861/p4-modular-applied.png",
+        "build/workflow/20261215T042130Z-317861/p4-mastering-redo.png",
+        "build/workflow/20261215T042130Z-317861/p4-reference-fit-applied.png",
+        "build/workflow/20261215T042130Z-317861/p4-faust-verified-controls.png",
+        "build/workflow/20261215T042130Z-317861/p4-reopened-inert-recipe.png"
+      ],
+      "ui_proofs": {
+        "modular": "Real UI clicks attempting a control→audio route received a typed rejection; connection count stayed 8 and stale Apply was disabled. A valid 16-step real drag committed route [3,0]→[4,1]; undo/redo completed. Reopened graph_equal was true and expected/reopened graph SHA-256 matched: 5daa4902284945c64aa9e4cd2128c25d7c94abf0142f47156f68c3ba0e0ee249.",
+        "mastering": "Applied width 1.4, low mono 180 Hz/1.0 and band-1 EQ. Applied-difference RMS 0.0233718; undo/redo verification deltas 0.0.",
+        "reference": "Proposal remained unapplied until explicit click; score 0.8425185 and fit-difference RMS 0.0380941.",
+        "faust": "Visible consent checkbox explicitly checked by real QtTest Space before both runs; visible Run clicks reached the isolated worker. Real pointer drag set gain to 1.2; controls gain/crossfeed verified. Managed print selected-track evidence matched the rendered Faust track (identifier omitted): 96000 frames at 48 kHz, stereo, asset SHA-256 d803ff3570d54e5c20e8668f4d58957ce1323f1d56a5638c2ea7db5d8e4e5e2e, output RMS 0.2105019. Save/open preserved 96000 frames with render delta RMS 0.0; run count stayed 2 and opening the saved recipe did not execute it."
+      }
+    }
+  ],
+  "limitations": [
+    "No physical audio/MIDI hardware validation, subjective listening result, performance benchmark, or release sign-off is claimed.",
+    "Faust implementation accepts a restricted parser subset (ASCII hslider declarations and bounded process expressions; the proven UI case used stereo output), not the full Faust language; opened external recipes remain inert.",
+    "Modular MIDI event API currently covers note-on, note-off and sustain pedal only (no CC or pitch-bend event type); bounded renderer limits are 32 voices, 16 channels, 1152 events per block, mono output.",
+    "The QHD all-slice GUI workflow is trial-only with private Xvfb/PipeWire and synthetic assets; it does not validate physical hardware or system audio."
+  ],
+  "pending_final_qa": [
+    "Hardware/audio-device and MIDI-device validation remains unmeasured.",
+    "Subjective production listening and SPEC performance benchmarks remain unmeasured.",
+    "This evidence ledger does not constitute a performance or release sign-off."
+  ]
+}

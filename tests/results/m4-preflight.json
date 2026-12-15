@@ -2,7 +2,7 @@
   "schema_version": 1,
   "language": "zh-CN",
   "report": "SPEC.md §§08、13–15 · P5 / M4 preflight",
-  "record_status": "仅为固定合成 worker 的 M4 预检证据，不是 M4 完成交付或发布签收。源码以已推送并核对的测试注册提交为准。",
+  "record_status": "包含固定合成 worker 的 M4 预检和独立 SDK-free 缺失设备恢复工作流证据；不是 M4 完成交付或发布签收。各证据分别绑定源码提交。",
   "source_commit": "1b6f942c6aadfb3a297278526510777eb31fc2ff",
   "source_commit_status": "已核对上游 main 上的 BUILD_TESTING 注册提交",
   "evidence_policy": "只引用仓库内相对路径与已存在的日志/源码；不含绝对个人路径、凭证或外部插件数据。时间数据来自本机合成测试，不能外推为硬件或产品性能。",
@@ -58,6 +58,34 @@
       "remaining_child_or_zombie_processes": 0
     }
   },
+  "missing_device_recovery": {
+    "source_commit": "df46224fb71f0050a792a756f95672e6ed0c9460",
+    "source_commit_status": "final source supplied by Main; both CTest logs use the same frozen source before push",
+    "workflow": "tests/workflow/p5_missing.py; SDK-independent UI/integration fixture",
+    "synthetic_fixture": {
+      "device_identity": "org.divisi.synthetic.missing-fixture",
+      "version": "1.0-fixture",
+      "audio_mode": "--no-audio",
+      "display": "private Xvfb 2560x1440x24; Qt scale 1.25; Studio 100%",
+      "input": "real visible UI interactions; temporary synthetic projects, frozen PCM assets, and exports"
+    },
+    "test_runs": [
+      {"preset": "full", "log": "build/full/p5-final.log", "result": "40/40 passed; 168.14 s; p5.missing passed"},
+      {"preset": "desktop-dev", "log": "build/desktop-dev/p5-latest.log", "result": "42/42 passed; 181.68 s; p5.missing.gui passed in 2.21 s"}
+    ],
+    "verified_behavior": [
+      "缺失设备以 inert typed identity/version、37.5% gain 参数值及 SHA-256 校验的原生 opaque state 显示；保持 chain slot、不可移除，相关工程编辑 fail closed。",
+      "Save As 保留设备参数、chain 位置、受管 frozen PCM assets 和状态引用，不使设备可执行。",
+      "导出默认拒绝；报错包含受影响 track/device ID，且不生成 Delivery。只有当前工程冻结音频校验通过并完成离线图编译后，显式勾选才允许 frozen-only 导出；同意单次有效并在用后复位。",
+      "切换到无可用冻结绑定的工程会清除旧同意、禁用冻结导出并显示状态数据缺失。"
+    ],
+    "scope_boundary": "仅验证合成缺失设备与冻结包的恢复/导出 UI 路径；没有安装、扫描、实例化或重新启用任何真实插件，不证明任何真实格式或插件兼容性。"
+  },
+  "companion_workflow": {
+    "log": "build/workflow/20261215T071444Z-449380/evidence.json",
+    "result": "68 steps passed; evidence_gaps=[]",
+    "scope": "P4 trial-only modular/mastering/reference/Faust Studio UI regression; not evidence for P5 missing-device or real-plugin compatibility."
+  },
   "compatibility_matrix": [
     {"target": "bundled synthetic isolated worker", "implementation": "fixed test fixture only", "test": "EXERCISED", "version": "1.0.0-test"},
     {"target": "CLAP", "implementation": "NOT IMPLEMENTED", "test": "NOT TESTED", "local_preflight": "pkg-config clap 与 CLAP system header 均未找到"},
@@ -68,7 +96,7 @@
   "scope_and_blockers": [
     "当前实现只启动固定合成 worker；不枚举或加载真实格式、插件库、脚本或用户路径，也不是任意插件 loader。",
     "§08/§13 要求插件、SDK/基础库、许可证、运行环境及音色库由宿主环境提供；缺失系统包由宿主补齐，本预检不下载或 vendoring SDK。",
-    "生产/M4 仍阻塞：实现真实 CLAP、VST3、LV2 适配器及 Wine+yabridge 桥接试验；针对真实插件精确版本逐项验证能力、扫描崩溃/超时、延迟变化、安全旁路、崩溃恢复和缺失插件恢复，并形成兼容矩阵。",
+    "生产/M4 仍阻塞：实现真实 CLAP、VST3、LV2 适配器及 Wine+yabridge 桥接试验；针对真实插件精确版本逐项验证能力、扫描崩溃/超时、延迟变化、安全旁路与崩溃恢复，并形成兼容矩阵。缺失设备恢复目前仅由 synthetic frozen fixture 覆盖，真实插件的缺失/重装/重启恢复仍未测试。",
     "未测实体音频/MIDI 硬件；不作硬件、shipping plugin 兼容性或发布支持声明。"
   ],
   "evidence": [

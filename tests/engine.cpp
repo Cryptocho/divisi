@@ -1,4 +1,5 @@
 #include <divisi/engine.hpp>
+#include <divisi/modular_codec.hpp>
 #include <divisi/synth.hpp>
 
 #include <doctest/doctest.h>
@@ -84,6 +85,40 @@ using namespace divisi;
     clip.length = MusicalTime{32, 1};
     clip.patternId = "test.pattern";
     project.clips.push_back(std::move(clip));
+    return project;
+}
+
+[[nodiscard]] Project makeModularProject() {
+    Project project = makeSynthProject(120.0, {});
+    project.tracks[1].deviceIds = {"test.modular"};
+    project.devices.clear();
+    Device device;
+    device.id = "test.modular";
+    device.kind = "modular";
+    device.seed = 0x1234;
+    device.parameters = {{"level", 1.0}};
+    device.extensions.rawValues["modular_patch"] =
+        modularPatchToJson(modular::PatchGraph::default_patch()).dump();
+    project.devices.push_back(std::move(device));
+    return project;
+}
+
+[[nodiscard]] Project makeLoopTailControlProject(bool withPdc) {
+    Note note = makeNote("test.loop.tail", MusicalTime{5, 4}, MusicalTime{3, 4}, 69);
+    Project project = makeSynthProject(120.0, {note});
+    project.devices.front().parameters["release_ms"] = 200.0;
+    project.patterns.front().midiControls.push_back(
+        {"test.cc7.initial", MusicalTime{0, 1}, MidiControlKind::controlChange, 0, 7, 0});
+    project.patterns.front().midiControls.push_back(
+        {"test.cc7.loud", MusicalTime{3, 2}, MidiControlKind::controlChange, 0, 7, 127});
+    if (withPdc) {
+        project.tracks.front().deviceIds = {"test.limiter"};
+        Device limiter;
+        limiter.id = "test.limiter";
+        limiter.kind = "limiter";
+        limiter.parameters = {{"lookahead_frames", 16.0}};
+        project.devices.push_back(std::move(limiter));
+    }
     return project;
 }
 
@@ -1773,6 +1808,223 @@ TEST_CASE("live pedal and panic release only live tokens, never same-channel arr
         return std::abs(value) > 0.001F;
     }));
 }
+
+TEST_CASE("modular same-token cross-channel retrigger releases the replaced voice") {
+    EngineConfig config;
+    config.maxFrames = 128;
+    auto engine = Engine::compile(makeModularProject(), config);
+    REQUIRE(engine);
+    const TrackHandle track = engine->find_track("test.voice");
+    REQUIRE(track);
+    const std::array<PerformanceEvent, 3> events{{
+        {0, track, 990, 1, PerformanceEventKind::noteOn, 1, 60, 0.9F, 0.0F},
+        {16, track, 990, 2, PerformanceEventKind::noteOn, 2, 60, 0.9F, 0.0F},
+        {32, track, 990, 3, PerformanceEventKind::noteOff, 2, 60, 0.0F, 0.0F},
+    }};
+    std::array<float, 128> left{}, right{};
+    REQUIRE(engine->render(left.data(), right.data(), 128, events));
+    CHECK(std::any_of(left.begin(), left.end(), [](float value) { return std::abs(value) > 1.0e-4F; }));
+    const auto tail = render(*engine, 12'000, config.maxFrames);
+    CHECK(residualRms(std::span<const Stereo>(tail.data() + 10'000, 2'000),
+                      std::vector<Stereo>(2'000)) < 1.0e-8);
+}
+
+TEST_CASE("modular token retriggers replace old channel voices and honor sustain reset") {
+    EngineConfig config;
+    config.maxFrames = 128;
+    auto engine = Engine::compile(makeModularProject(), config);
+    REQUIRE(engine);
+    const TrackHandle track = engine->find_track("test.voice");
+    REQUIRE(track);
+    const std::array<PerformanceEvent, 6> events{{
+        {0, track, 0, 1, PerformanceEventKind::sustain, 1, 0, 0.0F, 1.0F},
+        {0, track, 991, 2, PerformanceEventKind::noteOn, 1, 60, 0.9F, 0.0F},
+        {0, track, 992, 3, PerformanceEventKind::noteOn, 3, 72, 0.9F, 0.0F},
+        {16, track, 991, 4, PerformanceEventKind::noteOn, 2, 60, 0.9F, 0.0F},
+        {32, track, 991, 5, PerformanceEventKind::noteOff, 2, 60, 0.0F, 0.0F},
+        {48, track, 0, 6, PerformanceEventKind::controlChange, 1, 0, 0.0F, 0.0F, 121},
+    }};
+    std::array<float, 128> left{}, right{};
+    REQUIRE(engine->render(left.data(), right.data(), 128, events));
+    CHECK(std::any_of(left.begin(), left.end(), [](float value) { return std::abs(value) > 1.0e-4F; }));
+
+    const auto independentNote = render(*engine, 10'000, config.maxFrames);
+    CHECK(residualRms(std::span<const Stereo>(independentNote.data() + 9'000, 1'000),
+                      std::vector<Stereo>(1'000)) > 1.0e-4);
+    const PerformanceEvent independentOff{0, track, 992, 7, PerformanceEventKind::noteOff,
+                                          3, 72, 0.0F, 0.0F};
+    REQUIRE(engine->render(left.data(), right.data(), 128,
+                           std::span<const PerformanceEvent>(&independentOff, 1)));
+    const auto tail = render(*engine, 12'000, config.maxFrames);
+    CHECK(residualRms(std::span<const Stereo>(tail.data() + 10'000, 2'000),
+                      std::vector<Stereo>(2'000)) < 1.0e-8);
+    CHECK_FALSE(engine->has_live_performance_for_track(track));
+}
+
+TEST_CASE("internal CC121 control-bank restore preserves live modular sustain") {
+    EngineConfig config;
+    config.maxFrames = 128;
+    auto engine = Engine::compile(makeModularProject(), config);
+    REQUIRE(engine);
+    const TrackHandle track = engine->find_track("test.voice");
+    REQUIRE(track);
+    PerformanceEvent internalReset{32, track, 0, 4, PerformanceEventKind::controlChange,
+                                   1, 0, 0.0F, 0.0F, 121};
+    internalReset.internalControlReset = true;
+    const std::array<PerformanceEvent, 4> events{{
+        {0, track, 0, 1, PerformanceEventKind::sustain, 1, 0, 0.0F, 1.0F},
+        {0, track, 993, 2, PerformanceEventKind::noteOn, 1, 60, 0.9F, 0.0F},
+        {16, track, 993, 3, PerformanceEventKind::noteOff, 1, 60, 0.0F, 0.0F},
+        internalReset,
+    }};
+    std::array<float, 128> left{}, right{};
+    REQUIRE(engine->render(left.data(), right.data(), 128, events));
+    const auto held = render(*engine, 10'000, config.maxFrames);
+    CHECK(residualRms(std::span<const Stereo>(held.data() + 9'000, 1'000),
+                      std::vector<Stereo>(1'000)) > 1.0e-4);
+
+    const PerformanceEvent externalReset{0, track, 0, 5,
+        PerformanceEventKind::controlChange, 1, 0, 0.0F, 0.0F, 121};
+    REQUIRE(engine->render(left.data(), right.data(), 128,
+                           std::span<const PerformanceEvent>(&externalReset, 1)));
+    const auto tail = render(*engine, 12'000, config.maxFrames);
+    CHECK(residualRms(std::span<const Stereo>(tail.data() + 10'000, 2'000),
+                      std::vector<Stereo>(2'000)) < 1.0e-8);
+}
+
+TEST_CASE("PDC restart control-bank restoration preserves held modular pedal state") {
+    Project project = makeModularProject();
+    project.tracks.front().deviceIds = {"test.limiter"};
+    Device limiter;
+    limiter.id = "test.limiter";
+    limiter.kind = "limiter";
+    limiter.parameters = {{"lookahead_frames", 16.0}};
+    project.devices.push_back(std::move(limiter));
+    EngineConfig config;
+    config.maxFrames = 128;
+    auto engine = Engine::compile(project, config);
+    REQUIRE(engine);
+    REQUIRE(engine->latency_frames() > 0);
+    const TrackHandle track = engine->find_track("test.voice");
+    REQUIRE(track);
+    REQUIRE(engine->set_loop({0, 128, LoopMode::restartFromPreRoll}));
+    const std::array<PerformanceEvent, 3> start{{
+        {0, track, 0, 1, PerformanceEventKind::sustain, 6, 0, 0.0F, 1.0F},
+        {0, track, 996, 2, PerformanceEventKind::noteOn, 6, 60, 0.9F, 0.0F},
+        {64, track, 996, 3, PerformanceEventKind::noteOff, 6, 60, 0.0F, 0.0F},
+    }};
+    std::array<float, 128> left{}, right{};
+    REQUIRE(engine->render(left.data(), right.data(), 128, start));
+    const auto held = render(*engine, 10'000, config.maxFrames);
+    CHECK(residualRms(std::span<const Stereo>(held.data() + 9'000, 1'000),
+                      std::vector<Stereo>(1'000)) > 1.0e-4);
+
+    const PerformanceEvent externalReset{0, track, 0, 4,
+        PerformanceEventKind::controlChange, 6, 0, 0.0F, 0.0F, 121};
+    REQUIRE(engine->render(left.data(), right.data(), 128,
+                           std::span<const PerformanceEvent>(&externalReset, 1)));
+    const auto tail = render(*engine, 12'000, config.maxFrames);
+    CHECK(residualRms(std::span<const Stereo>(tail.data() + 10'000, 2'000),
+                      std::vector<Stereo>(2'000)) < 1.0e-8);
+}
+
+TEST_CASE("same-channel token retrigger under sustain replaces pending records and keeps new note held") {
+    EngineConfig config;
+    config.maxFrames = 128;
+    auto engine = Engine::compile(makeSynthProject(120.0, {}), config);
+    REQUIRE(engine);
+    const TrackHandle track = engine->find_track("test.voice");
+    REQUIRE(track);
+    const std::array<PerformanceEvent, 4> events{{
+        {0, track, 994, 1, PerformanceEventKind::sustain, 4, 0, 0.0F, 1.0F},
+        {0, track, 994, 2, PerformanceEventKind::noteOn, 4, 60, 0.9F, 0.0F},
+        {16, track, 994, 3, PerformanceEventKind::noteOff, 4, 60, 0.0F, 0.0F},
+        {32, track, 994, 4, PerformanceEventKind::noteOn, 4, 67, 0.9F, 0.0F},
+    }};
+    std::array<float, 128> left{}, right{};
+    REQUIRE(engine->render(left.data(), right.data(), 128, events));
+    const PerformanceEvent pedalUp{0, track, 0, 5, PerformanceEventKind::sustain,
+                                   4, 0, 0.0F, 0.0F};
+    REQUIRE(engine->render(left.data(), right.data(), 128,
+                           std::span<const PerformanceEvent>(&pedalUp, 1)));
+    const auto held = render(*engine, 1'024, config.maxFrames);
+    CHECK(residualRms(held, std::vector<Stereo>(held.size())) > 1.0e-4);
+
+    const PerformanceEvent noteOff{0, track, 994, 6, PerformanceEventKind::noteOff,
+                                   4, 67, 0.0F, 0.0F};
+    REQUIRE(engine->render(left.data(), right.data(), 128,
+                           std::span<const PerformanceEvent>(&noteOff, 1)));
+    const auto tail = render(*engine, 12'000, config.maxFrames);
+    CHECK(residualRms(std::span<const Stereo>(tail.data() + 10'000, 2'000),
+                      std::vector<Stereo>(2'000)) < 1.0e-8);
+}
+
+TEST_CASE("same-channel held token retriggers do not accumulate modular performance records") {
+    EngineConfig config;
+    config.maxFrames = 128;
+    config.performanceEventCapacity = 64;
+    auto engine = Engine::compile(makeModularProject(), config);
+    REQUIRE(engine);
+    const TrackHandle track = engine->find_track("test.voice");
+    REQUIRE(track);
+    std::array<PerformanceEvent, 64> repeated{};
+    repeated[0] = {0, track, 0, 1, PerformanceEventKind::sustain, 5, 0, 0.0F, 1.0F};
+    for (std::size_t i = 1; i < repeated.size(); ++i)
+        repeated[i] = {0, track, 995, i + 1, PerformanceEventKind::noteOn,
+                       5, 60, 0.9F, 0.0F};
+    std::array<float, 128> left{}, right{};
+    for (std::size_t block = 0; block < 66; ++block)
+        REQUIRE(engine->render(left.data(), right.data(), 128, repeated));
+    CHECK(engine->dropped_performance_starts() == 0);
+
+    const PerformanceEvent noteOff{0, track, 995, 128, PerformanceEventKind::noteOff,
+                                   5, 60, 0.0F, 0.0F};
+    REQUIRE(engine->render(left.data(), right.data(), 128,
+                           std::span<const PerformanceEvent>(&noteOff, 1)));
+    const PerformanceEvent pedalUp{0, track, 0, 129, PerformanceEventKind::sustain,
+                                   5, 0, 0.0F, 0.0F};
+    REQUIRE(engine->render(left.data(), right.data(), 128,
+                           std::span<const PerformanceEvent>(&pedalUp, 1)));
+    const auto tail = render(*engine, 12'000, config.maxFrames);
+    CHECK(residualRms(std::span<const Stereo>(tail.data() + 10'000, 2'000),
+                      std::vector<Stereo>(2'000)) < 1.0e-8);
+}
+
+TEST_CASE("modular hard stop clears voices immediately instead of leaving release tails") {
+    EngineConfig config;
+    config.maxFrames = 128;
+    auto engine = Engine::compile(makeModularProject(), config);
+    REQUIRE(engine);
+    const TrackHandle track = engine->find_track("test.voice");
+    REQUIRE(track);
+    const PerformanceEvent on{0, track, 992, 1, PerformanceEventKind::noteOn,
+                              0, 60, 1.0F, 0.0F};
+    std::array<float, 128> left{}, right{};
+    REQUIRE(engine->render(left.data(), right.data(), 128,
+                           std::span<const PerformanceEvent>(&on, 1)));
+    CHECK(std::any_of(left.begin(), left.end(), [](float value) { return std::abs(value) > 1.0e-4F; }));
+    engine->stop(false);
+    REQUIRE(engine->render(left.data(), right.data(), 128));
+    CHECK(std::all_of(left.begin(), left.end(), [](float value) { return value == 0.0F; }));
+    CHECK(std::all_of(right.begin(), right.end(), [](float value) { return value == 0.0F; }));
+}
+
+TEST_CASE("carry-tail loop control latching survives ordinary and PDC wraps") {
+    for (const bool withPdc : {false, true}) {
+        EngineConfig config;
+        config.maxFrames = 256;
+        auto engine = Engine::compile(makeLoopTailControlProject(withPdc), config);
+        REQUIRE(engine);
+        if (withPdc) CHECK(engine->latency_frames() > 0);
+        REQUIRE(engine->set_loop({24'000, 48'000, LoopMode::carryEffectTails}));
+        const std::uint64_t wrapOutputFrame = 48'000ULL + engine->latency_frames();
+        const auto samples = render(*engine, wrapOutputFrame + 128, config.maxFrames);
+        const auto postWrap = std::span<const Stereo>(samples.data() + wrapOutputFrame, 128);
+        const double tailLevel = residualRms(postWrap, std::vector<Stereo>(postWrap.size()));
+        CHECK_MESSAGE(tailLevel > 1.0e-4, "carry-tail controls must be latched at loop wraps");
+    }
+}
+
 TEST_CASE("live token overflow drops starts diagnostically but honors panic and recovers") {
     EngineConfig config;
     config.maxFrames = 128;

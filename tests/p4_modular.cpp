@@ -229,6 +229,79 @@ TEST_CASE("modular channel all-notes-off releases only its channel") {
     CHECK(renderer.active_voices() == 0);
 }
 
+TEST_CASE("modular source-scoped sustain keeps arrangement and performance voices independent") {
+    const CompileResult compiled = compile(envelope_patch(), {48000.0, 2048, 2, 458});
+    REQUIRE(compiled);
+    Renderer renderer{};
+    REQUIRE(renderer.prepare(compiled.patch));
+    std::array<float, 128> first{};
+    const std::array<MidiEvent, 6> held{{
+        {EventType::note_on, 0, 912, 0, 60, 1.0F, false},
+        {EventType::note_on, 0, 912, 0, 60, 1.0F, true},
+        {EventType::sustain_pedal, 0, 0, 0, 0, 1.0F, false},
+        {EventType::sustain_pedal, 0, 0, 0, 0, 1.0F, true},
+        {EventType::note_off, 64, 912, 0, 60, 0.0F, false},
+        {EventType::note_off, 64, 912, 0, 60, 0.0F, true},
+    }};
+    REQUIRE(renderer.render(first.data(), first.size(), held));
+    CHECK(renderer.active_voices() == 2);
+
+    std::array<float, 128> block{};
+    const std::array<MidiEvent, 1> arrangementUp{{
+        {EventType::sustain_pedal, 0, 0, 0, 0, 0.0F, false},
+    }};
+    REQUIRE(renderer.render(block.data(), block.size(), arrangementUp));
+    std::array<float, 1024> release{};
+    REQUIRE(renderer.render(release.data(), release.size()));
+    CHECK(renderer.active_voices() == 1);
+    const std::array<MidiEvent, 1> performanceUp{{
+        {EventType::sustain_pedal, 0, 0, 0, 0, 0.0F, true},
+    }};
+    REQUIRE(renderer.render(release.data(), release.size(), performanceUp));
+    CHECK(renderer.active_voices() == 0);
+}
+
+TEST_CASE("modular polyphony normalization changes are smoothed without block dependence") {
+    const CompileResult compiled = compile(envelope_patch(), {48000.0, 2048, 2, 459});
+    REQUIRE(compiled);
+    Renderer single{};
+    Renderer paired{};
+    REQUIRE(single.prepare(compiled.patch));
+    REQUIRE(paired.prepare(compiled.patch));
+    Renderer partitioned{};
+    REQUIRE(partitioned.prepare(compiled.patch));
+    constexpr std::uint32_t frames = 2048;
+    std::array<float, frames> soloOutput{};
+    std::array<float, frames> pairedOutput{};
+    std::array<float, frames> partitionedOutput{};
+    const std::array<MidiEvent, 1> soloOn{{note_on(0, 913)}};
+    const std::array<MidiEvent, 2> pairedOn{{
+        note_on(0, 913),
+        {EventType::note_on, 0, 913, 0, 60, 1.0F, true},
+    }};
+    REQUIRE(single.render(soloOutput.data(), frames, soloOn));
+    REQUIRE(paired.render(pairedOutput.data(), frames, pairedOn));
+    REQUIRE(partitioned.render(partitionedOutput.data(), 73, pairedOn));
+    for (std::uint32_t offset = 73; offset < frames;) {
+        const std::uint32_t amount = std::min<std::uint32_t>(frames - offset, 73);
+        REQUIRE(partitioned.render(partitionedOutput.data() + offset, amount));
+        offset += amount;
+    }
+    CHECK(std::equal(pairedOutput.begin(), pairedOutput.end(), partitionedOutput.begin()));
+    std::size_t loudest = 0;
+    for (std::size_t i = 1; i < 8; ++i)
+        if (std::abs(soloOutput[i]) > std::abs(soloOutput[loudest])) loudest = i;
+    const float initialGain = pairedOutput[loudest] / soloOutput[loudest];
+    CHECK(initialGain > 1.98F);
+    CHECK(initialGain < 2.0F);
+
+    const float soloTail = rms(soloOutput.data() + 1024, 1024);
+    const float pairedTail = rms(pairedOutput.data() + 1024, 1024);
+    const float tailGain = pairedTail / soloTail;
+    CHECK(tailGain > 1.40F);
+    CHECK(tailGain < 1.45F);
+}
+
 
 
 TEST_CASE("modular rendering is seed-stable and independent of block boundaries") {
@@ -311,6 +384,7 @@ TEST_CASE("modular PolyBLEP oscillator suppresses folded high-harmonic energy an
     CHECK(std::all_of(output.begin(), output.end(), [](float value) {
         return std::isfinite(value) && std::abs(value) <= 1.01F;
     }));
+    CHECK_FALSE(renderer.consume_non_finite_fault());
 }
 
 TEST_CASE("modular compiler rejects unsafe sizes, bad ports and types, disconnected paths, and feedback") {

@@ -427,6 +427,11 @@ struct MidiInput::Impl {
             panic_channels = 0xffffU;
             reset_parser();
         };
+        bool malformed = false;
+        const auto report_malformed = [&]() noexcept {
+            malformed = true;
+            mark_malformed();
+        };
         for (std::uint32_t index = 0; index < size; ++index) {
             const std::uint8_t byte = bytes[index];
             if (byte >= 0xf8U) {
@@ -434,7 +439,7 @@ struct MidiInput::Impl {
                 // leave parser state intact; malformed reserved bytes reset it
                 // while reporting capture loss.
                 if (byte == 0xf9U || byte == 0xfdU) {
-                    mark_malformed();
+                    report_malformed();
                     break;
                 }
                 unsupported_packets.fetch_add(1, std::memory_order_relaxed);
@@ -443,7 +448,7 @@ struct MidiInput::Impl {
             if ((byte & 0x80U) != 0) {
                 if (byte == 0xf7U) {
                     if (pending_status != 0 || !in_sysex) {
-                        mark_malformed();
+                        report_malformed();
                         break;
                     }
                     unsupported_packets.fetch_add(1, std::memory_order_relaxed);
@@ -455,11 +460,11 @@ struct MidiInput::Impl {
                     continue;
                 }
                 if (in_sysex) {
-                    mark_malformed();
+                    report_malformed();
                     break;
                 }
                 if (pending_status != 0) {
-                    mark_malformed();
+                    report_malformed();
                     break;
                 }
                 if (byte == 0xf0U) {
@@ -487,10 +492,11 @@ struct MidiInput::Impl {
                         unsupported_packets.fetch_add(1, std::memory_order_relaxed);
                         break;
                     default:
-                        mark_malformed();
+                        report_malformed();
                         break;
                     }
-                    if (cycle_loss.present && cycle_loss.reason != MidiCaptureLossReason::eventLimit)
+                    if (malformed || (cycle_loss.present &&
+                                      cycle_loss.reason != MidiCaptureLossReason::eventLimit))
                         break;
                     continue;
                 }
@@ -505,7 +511,7 @@ struct MidiInput::Impl {
                 continue;
             if (pending_status == 0) {
                 if (running_status == 0) {
-                    mark_malformed();
+                    report_malformed();
                     break;
                 }
                 pending_status = running_status;

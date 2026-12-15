@@ -645,6 +645,66 @@ TEST_CASE("PipeWireMidi: event cap publishes exact loss before panic and waterma
     }));
 }
 
+TEST_CASE("PipeWireMidi: reserved MIDI bytes terminate parsing after event saturation") {
+    const char* private_server = std::getenv("DIVISI_PRIVATE_PIPEWIRE");
+    REQUIRE(private_server != nullptr);
+    REQUIRE(std::strcmp(private_server, "1") == 0);
+    const char* sender_path = std::getenv("DIVISI_PRIVATE_MIDI_SENDER");
+    REQUIRE(sender_path != nullptr);
+    REQUIRE(sender_path[0] != '\0');
+
+    struct Fixture {
+        const char* nodeName;
+        const char* pattern;
+        std::uint32_t sourceSlot;
+    };
+    for (const auto& fixture : std::array{
+             Fixture{"divisi-test-midi-saturated-f4-source", "saturated-f4", 17},
+             Fixture{"divisi-test-midi-saturated-f5-source", "saturated-f5", 18}}) {
+        ChildProcess sender;
+        REQUIRE(start_midi_sender(sender, sender_path, fixture.nodeName, 257, 1'000, fixture.pattern));
+        std::vector<divisi::MidiInputSource> sources;
+        REQUIRE(wait_for_midi_source(sources, fixture.nodeName));
+        const auto source = std::find_if(sources.begin(), sources.end(), [&](const auto& item) {
+            return item.name == fixture.nodeName;
+        });
+        REQUIRE(source != sources.end());
+
+        EventCapture capture;
+        divisi::MidiInput input;
+        const divisi::MidiInputConfig config{
+            .source_id = source->name,
+            .source_slot = fixture.sourceSlot,
+        };
+        REQUIRE_MESSAGE(input.start(config, capture_event, &capture), input.last_error());
+
+        std::vector<divisi::MidiInputEvent> events;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+        while (std::chrono::steady_clock::now() < deadline) {
+            events = captured_events(capture);
+            if (std::any_of(events.begin(), events.end(), [](const auto& event) {
+                    return event.kind == divisi::MidiInputKind::captureLoss;
+                }))
+                break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        const auto loss = std::find_if(events.begin(), events.end(), [](const auto& event) {
+            return event.kind == divisi::MidiInputKind::captureLoss;
+        });
+        REQUIRE(loss != events.end());
+        CHECK(loss->lossReason == divisi::MidiCaptureLossReason::eventLimit);
+        CHECK(input.stats().malformed_packets == 1);
+        // Tune Request (0xf6) follows the reserved byte in the fixture. It must
+        // remain unparsed; otherwise the parser continued after the malformed status.
+        CHECK(input.stats().unsupported_packets == 0);
+        CHECK(std::count_if(events.begin(), events.end(), [](const auto& event) {
+            return event.kind == divisi::MidiInputKind::noteOn;
+        }) == 256);
+        input.stop();
+        sender.stop();
+    }
+}
+
 TEST_CASE("PipeWireMidi: source removal emits loss, panic, terminal boundary and final watermark") {
     const char* private_server = std::getenv("DIVISI_PRIVATE_PIPEWIRE");
     REQUIRE(private_server != nullptr);

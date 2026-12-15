@@ -1360,6 +1360,108 @@ TEST_CASE("external CC121 releases sustained voices but preserves held keys and 
     CHECK(cc121Events == 1);
 }
 
+TEST_CASE("CC121 clears every routed sustain source with monitoring on or off") {
+    for (const bool monitor : {true, false}) {
+        LiveRuntime live;
+        Project project = makeProject();
+        REQUIRE(live.publish_committed_snapshot(snapshot(
+            project, monitor ? "r2-cc121-multi-on-r1" : "r2-cc121-multi-off-r1")));
+        REQUIRE(waitForActive(live,
+            monitor ? "r2-cc121-multi-on-r1" : "r2-cc121-multi-off-r1"));
+        REQUIRE(live.set_active_input_track("r2.midiperform.voice"));
+        if (!monitor) REQUIRE(live.set_midi_monitor_enabled(false));
+        REQUIRE(live.play());
+
+        std::array<float, kBlock> left{};
+        std::array<float, kBlock> right{};
+        REQUIRE(processBlock(live, left, right));
+        const std::uint64_t firstFrame = live.transport().monotonicFrame;
+        for (const std::uint32_t source : {0U, 1U}) {
+            REQUIRE(live.submit_midi_input(input(firstFrame, 0, 1,
+                MidiInputKind::sustain, 2, 64, 127, source)));
+            REQUIRE(live.submit_midi_input(input(firstFrame, kBlock, 2,
+                MidiInputKind::watermark, 0, 0, 0, source)));
+        }
+        REQUIRE(processBlock(live, left, right));
+
+        const std::uint64_t resetFrame = live.transport().monotonicFrame;
+        REQUIRE(live.submit_midi_input(input(resetFrame, 0, 3,
+            MidiInputKind::controlChange, 2, 121, 0, 0)));
+        REQUIRE(live.submit_midi_input(input(resetFrame, kBlock, 4,
+            MidiInputKind::watermark, 0, 0, 0, 0)));
+        REQUIRE(processBlock(live, left, right));
+
+        if (!monitor) REQUIRE(live.set_midi_monitor_enabled(true));
+        REQUIRE(live.pause());
+        REQUIRE(processBlock(live, left, right));
+        REQUIRE(live.transport().state == LiveTransportSnapshot::State::paused);
+
+        std::uint64_t frame = live.transport().monotonicFrame;
+        REQUIRE(live.submit_midi_input(input(frame, 0, 3,
+            MidiInputKind::noteOn, 2, 60, 100, 1)));
+        REQUIRE(live.submit_midi_input(input(frame, kBlock, 4,
+            MidiInputKind::watermark, 0, 0, 0, 1)));
+        REQUIRE(processBlock(live, left, right));
+        frame = live.transport().monotonicFrame;
+        REQUIRE(live.submit_midi_input(input(frame, 0, 5,
+            MidiInputKind::noteOff, 2, 60, 0, 1)));
+        REQUIRE(live.submit_midi_input(input(frame, kBlock, 6,
+            MidiInputKind::watermark, 0, 0, 0, 1)));
+        REQUIRE(processBlock(live, left, right));
+        REQUIRE(live.stats().midiActiveNotes == 0);
+
+        double lateEnergy = 0.0;
+        for (int block = 0; block < 80; ++block) {
+            REQUIRE(processBlock(live, left, right));
+            if (block >= 70) lateEnergy += energy(left, right);
+        }
+        CHECK(lateEnergy < 1.0e-10);
+    }
+}
+
+TEST_CASE("full MIDI control queue retries a control reset without faking source disconnect") {
+    Project project = makeProject();
+    LiveCommittedSnapshot committed = snapshot(project, "r2-reset-retry-r1");
+    committed.compileOptions.engine.performanceEventCapacity = 512;
+    LiveRuntime live;
+    REQUIRE(live.publish_committed_snapshot(std::move(committed)));
+    REQUIRE(waitForActive(live, "r2-reset-retry-r1"));
+    REQUIRE(live.set_active_input_track("r2.midiperform.voice"));
+    REQUIRE(live.play());
+
+    std::array<float, kBlock> left{};
+    std::array<float, kBlock> right{};
+    REQUIRE(processBlock(live, left, right));
+    std::uint64_t frame = live.transport().monotonicFrame;
+    REQUIRE(live.submit_midi_input(input(frame, 0, 1,
+        MidiInputKind::controlChange, 2, 1, 64)));
+    REQUIRE(live.submit_midi_input(input(frame, kBlock, 2,
+        MidiInputKind::watermark)));
+    REQUIRE(processBlock(live, left, right));
+
+    frame = live.transport().monotonicFrame;
+    for (std::uint64_t index = 0; index < 512; ++index) {
+        REQUIRE(live.submit_midi_input(input(frame, 0, 3 + index,
+            MidiInputKind::controlChange, 2, 1,
+            static_cast<std::uint8_t>(index % 128U))));
+    }
+    MidiInputEvent loss = input(frame, 0, 515, MidiInputKind::captureLoss, 2);
+    loss.droppedEventCount = 1;
+    REQUIRE(live.submit_midi_input(loss));
+    REQUIRE(live.submit_midi_input(input(frame, kBlock, 516,
+        MidiInputKind::watermark)));
+    REQUIRE(processBlock(live, left, right));
+
+    REQUIRE(processBlock(live, left, right));
+    frame = live.transport().monotonicFrame;
+    REQUIRE(live.submit_midi_input(input(frame, 0, 517,
+        MidiInputKind::noteOn, 2, 60, 100)));
+    REQUIRE(live.submit_midi_input(input(frame, kBlock, 518,
+        MidiInputKind::watermark)));
+    REQUIRE(processBlock(live, left, right));
+    CHECK(live.stats().midiActiveNotes == 1);
+}
+
 TEST_CASE("MIDI loss ownership counts direct, upstream, and full-critical rejection once") {
     const MidiLossResult direct = runMidiLossScenario(false, false, 9101);
     const MidiLossResult upstream = runMidiLossScenario(true, false, 9102);

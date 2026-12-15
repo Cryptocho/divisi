@@ -108,7 +108,7 @@ constexpr ParameterSpec kOutputSpecs[]{{"out.level", "ratio", 0.0, 2.0, 0.7}};
 
 template <typename State>
 [[nodiscard]] float advance_envelope(State& state, const EnvelopeParameters& parameters,
-                                     double sampleRate) noexcept {
+                                     double sampleRate, bool& nonFiniteFault) noexcept {
     switch (state.envelopeStage) {
     case EnvelopeStage::idle:
         state.envelope = 0.0F;
@@ -174,6 +174,7 @@ template <typename State>
         break;
     }
     if (!std::isfinite(state.envelope)) {
+        nonFiniteFault = true;
         state.envelope = 0.0F;
         state.envelopeStage = EnvelopeStage::idle;
     }
@@ -182,7 +183,7 @@ template <typename State>
 
 template <typename State>
 [[nodiscard]] float safe_filter(float input, float cutoff, float q, double sampleRate,
-                                State& state) noexcept {
+                                State& state, bool& nonFiniteFault) noexcept {
     constexpr float pi = std::numbers::pi_v<float>;
     const float g = std::tan(pi * cutoff / static_cast<float>(sampleRate));
     const float k = 1.0F / q;
@@ -195,10 +196,15 @@ template <typename State>
     state.filterIc1 = 2.0F * v1 - state.filterIc1;
     state.filterIc2 = 2.0F * v2 - state.filterIc2;
     if (!std::isfinite(state.filterIc1) || !std::isfinite(state.filterIc2) || !std::isfinite(v2)) {
+        nonFiniteFault = true;
         state.filterIc1 = 0.0F;
         state.filterIc2 = 0.0F;
         return 0.0F;
     }
+    constexpr float denormalFloor = 1.0e-20F;
+    if (std::abs(state.filterIc1) < denormalFloor) state.filterIc1 = 0.0F;
+    if (std::abs(state.filterIc2) < denormalFloor) state.filterIc2 = 0.0F;
+    if (std::abs(v2) < denormalFloor) return 0.0F;
     return v2;
 }
 
@@ -569,6 +575,8 @@ bool Renderer::prepare(const CompiledPatch& patch) noexcept {
         return false;
     }
     patch_ = validated.patch;
+    gainSmoothingCoefficient_ = static_cast<float>(
+        std::exp(-1.0 / (0.01 * patch_.sampleRate)));
     prepared_ = true;
     reset();
     return true;
@@ -578,6 +586,8 @@ void Renderer::reset() noexcept {
     voices_ = {};
     sustainPedal_ = {};
     ageCounter_ = 0;
+    gainNormalization_ = 1.0F;
+    nonFiniteFault_ = false;
 }
 void Renderer::all_notes_off() noexcept {
     sustainPedal_ = {};
@@ -587,10 +597,26 @@ void Renderer::all_notes_off() noexcept {
 }
 void Renderer::all_notes_off(std::uint8_t channel) noexcept {
     if (channel >= kMaxChannels) return;
-    sustainPedal_[channel] = false;
+    sustainPedal_[0][channel] = false;
+    sustainPedal_[1][channel] = false;
     for (std::uint8_t i = 0; i < patch_.maxVoices; ++i) {
         if (voices_[i].active && voices_[i].channel == channel) begin_release(voices_[i]);
     }
+}
+void Renderer::all_notes_off(std::uint8_t channel, bool performanceSource) noexcept {
+    if (channel >= kMaxChannels) return;
+    const std::size_t source = performanceSource ? 1U : 0U;
+    sustainPedal_[source][channel] = false;
+    for (std::uint8_t i = 0; i < patch_.maxVoices; ++i) {
+        VoiceState& voice = voices_[i];
+        if (voice.active && voice.channel == channel &&
+            voice.performanceSource == performanceSource) begin_release(voice);
+    }
+}
+bool Renderer::consume_non_finite_fault() noexcept {
+    const bool fault = nonFiniteFault_;
+    nonFiniteFault_ = false;
+    return fault;
 }
 
 std::uint32_t Renderer::active_voices() const noexcept {
@@ -646,12 +672,14 @@ void Renderer::begin_release(VoiceState& voice) noexcept {
 
 void Renderer::note_on(const MidiEvent& event) noexcept {
     if (event.value == 0.0F) {
-        note_off(event.noteId, event.channel);
+        note_off(event.noteId, event.channel, event.performanceSource);
         return;
     }
     VoiceState* selected = nullptr;
     for (std::uint8_t i = 0; i < patch_.maxVoices; ++i) {
-        if (voices_[i].active && voices_[i].noteId == event.noteId && voices_[i].channel == event.channel) {
+        if (voices_[i].active && voices_[i].noteId == event.noteId &&
+            voices_[i].channel == event.channel &&
+            voices_[i].performanceSource == event.performanceSource) {
             selected = &voices_[i];
             break;
         }
@@ -668,6 +696,7 @@ void Renderer::note_on(const MidiEvent& event) noexcept {
     selected->channel = event.channel;
     selected->midiNote = event.note;
     selected->velocity = event.value;
+    selected->performanceSource = event.performanceSource;
     selected->active = true;
     selected->keyDown = true;
     if (ageCounter_ == std::numeric_limits<std::uint64_t>::max()) {
@@ -684,11 +713,12 @@ void Renderer::note_on(const MidiEvent& event) noexcept {
     trigger_envelopes(*selected);
 }
 
-void Renderer::note_off(NoteId noteId, std::uint8_t channel) noexcept {
+void Renderer::note_off(NoteId noteId, std::uint8_t channel, bool performanceSource) noexcept {
     for (std::uint8_t i = 0; i < patch_.maxVoices; ++i) {
         VoiceState& voice = voices_[i];
-        if (!voice.active || !voice.keyDown || voice.noteId != noteId || voice.channel != channel) continue;
-        if (sustainPedal_[channel]) {
+        if (!voice.active || !voice.keyDown || voice.noteId != noteId ||
+            voice.channel != channel || voice.performanceSource != performanceSource) continue;
+        if (sustainPedal_[performanceSource ? 1U : 0U][channel]) {
             voice.keyDown = false;
             voice.sustained = true;
         } else {
@@ -698,13 +728,16 @@ void Renderer::note_off(NoteId noteId, std::uint8_t channel) noexcept {
     }
 }
 
-void Renderer::pedal(std::uint8_t channel, bool down) noexcept {
-    if (sustainPedal_[channel] == down) return;
-    sustainPedal_[channel] = down;
+void Renderer::pedal(std::uint8_t channel, bool down, bool performanceSource) noexcept {
+    const std::size_t source = performanceSource ? 1U : 0U;
+    if (sustainPedal_[source][channel] == down) return;
+    sustainPedal_[source][channel] = down;
     if (down) return;
     for (std::uint8_t i = 0; i < patch_.maxVoices; ++i) {
         VoiceState& voice = voices_[i];
-        if (voice.active && voice.channel == channel && voice.sustained && !voice.keyDown) begin_release(voice);
+        if (voice.active && voice.channel == channel &&
+            voice.performanceSource == performanceSource &&
+            voice.sustained && !voice.keyDown) begin_release(voice);
     }
 }
 
@@ -745,15 +778,19 @@ float Renderer::render_voice(VoiceState& voice) noexcept {
                          state.envelopeStage == EnvelopeStage::release ||
                          state.envelopeStage == EnvelopeStage::attack ||
                          state.envelopeStage == EnvelopeStage::decay
-                ? advance_envelope(state, node.envelope, patch_.sampleRate) : state.envelope;
+                ? advance_envelope(state, node.envelope, patch_.sampleRate, nonFiniteFault_)
+                : state.envelope;
             break;
         case NodeKind::filter: {
             const float envelope = source_control(1);
             const float modulated = node.filter.cutoffHz * std::exp2(envelope * node.filter.envelopeOctaves);
             const float maximum = static_cast<float>(patch_.sampleRate * 0.45);
-            const float cutoff = std::clamp(std::isfinite(modulated) ? modulated : node.filter.cutoffHz,
-                                           5.0F, maximum);
-            audio[i] = safe_filter(source_audio(0), cutoff, node.filter.q, patch_.sampleRate, state);
+            const bool finiteCutoff = std::isfinite(modulated);
+            if (!finiteCutoff) nonFiniteFault_ = true;
+            const float cutoff = std::clamp(finiteCutoff ? modulated : node.filter.cutoffHz,
+                                            5.0F, maximum);
+            audio[i] = safe_filter(source_audio(0), cutoff, node.filter.q, patch_.sampleRate,
+                                   state, nonFiniteFault_);
             break;
         }
         case NodeKind::mixer:
@@ -768,8 +805,14 @@ float Renderer::render_voice(VoiceState& voice) noexcept {
             audio[i] = source_audio(0) * node.output.level;
             break;
         }
-        if (!std::isfinite(audio[i])) audio[i] = 0.0F;
-        if (!std::isfinite(control[i])) control[i] = 0.0F;
+        if (!std::isfinite(audio[i])) {
+            nonFiniteFault_ = true;
+            audio[i] = 0.0F;
+        }
+        if (!std::isfinite(control[i])) {
+            nonFiniteFault_ = true;
+            control[i] = 0.0F;
+        }
     }
     bool envelopeActive = false;
     bool hasEnvelope = false;
@@ -811,8 +854,11 @@ bool Renderer::render(float* output, std::uint32_t frames, std::span<const MidiE
             eventsValid = false;
         if (event.type == EventType::sustain_pedal && event.value != 0.0F && event.value != 1.0F)
             eventsValid = false;
+        if (event.type == EventType::all_notes_off && event.value != 0.0F)
+            eventsValid = false;
         if (event.type != EventType::note_on && event.type != EventType::note_off &&
-            event.type != EventType::sustain_pedal) eventsValid = false;
+            event.type != EventType::sustain_pedal && event.type != EventType::all_notes_off)
+            eventsValid = false;
         if (!eventsValid) break;
         first = false;
         previousOffset = event.sampleOffset;
@@ -827,8 +873,15 @@ bool Renderer::render(float* output, std::uint32_t frames, std::span<const MidiE
             const MidiEvent& event = events[eventIndex++];
             switch (event.type) {
             case EventType::note_on: note_on(event); break;
-            case EventType::note_off: note_off(event.noteId, event.channel); break;
-            case EventType::sustain_pedal: pedal(event.channel, event.value != 0.0F); break;
+            case EventType::note_off:
+                note_off(event.noteId, event.channel, event.performanceSource);
+                break;
+            case EventType::sustain_pedal:
+                pedal(event.channel, event.value != 0.0F, event.performanceSource);
+                break;
+            case EventType::all_notes_off:
+                all_notes_off(event.channel, event.performanceSource);
+                break;
             }
         }
         float sum = 0.0F;
@@ -838,9 +891,17 @@ bool Renderer::render(float* output, std::uint32_t frames, std::span<const MidiE
             sum += render_voice(voices_[i]);
             if (voices_[i].active) ++activeCount;
         }
-        const float normalization = activeCount > 1 ? 1.0F / std::sqrt(static_cast<float>(activeCount)) : 1.0F;
-        const float sample = sum * normalization;
-        output[frame] = std::isfinite(sample) ? sample : 0.0F;
+        const float targetNormalization =
+            activeCount > 1 ? 1.0F / std::sqrt(static_cast<float>(activeCount)) : 1.0F;
+        gainNormalization_ +=
+            (targetNormalization - gainNormalization_) * (1.0F - gainSmoothingCoefficient_);
+        const float sample = sum * gainNormalization_;
+        if (!std::isfinite(sample)) {
+            nonFiniteFault_ = true;
+            output[frame] = 0.0F;
+        } else {
+            output[frame] = sample;
+        }
     }
     return true;
 }

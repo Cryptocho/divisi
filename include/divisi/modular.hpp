@@ -158,7 +158,7 @@ struct CompileResult {
 // Compile/validate off the realtime thread; every failure identifies the offending graph node.
 [[nodiscard]] CompileResult compile(const PatchGraph& graph, const CompileOptions& options = {}) noexcept;
 
-enum class EventType : std::uint8_t { note_on, note_off, sustain_pedal };
+enum class EventType : std::uint8_t { note_on, note_off, sustain_pedal, all_notes_off };
 struct MidiEvent {
     EventType type{EventType::note_on};
     std::uint32_t sampleOffset{}; // offset within this render call, in [0, frameCount)
@@ -166,6 +166,7 @@ struct MidiEvent {
     std::uint8_t channel{};
     std::uint8_t note{};
     float value{};                // note-on velocity [0,1]; sustain pedal is 0 or 1
+    bool performanceSource{};     // keep live performance controls separate from arrangement
 };
 
 // Stateful fixed-polyphony renderer. prepare() is a non-realtime operation; render() does not
@@ -177,6 +178,8 @@ public:
     void all_notes_off() noexcept;
     // Channel-scoped MIDI all-notes-off; channels outside [0, 15] are ignored.
     void all_notes_off(std::uint8_t channel) noexcept;
+    // Source-scoped channel all-notes-off, preserving the other source's held voices.
+    void all_notes_off(std::uint8_t channel, bool performanceSource) noexcept;
     void reset() noexcept;
     // Events must be sorted by sampleOffset. An invalid event list within the compiled block bound
     // zeroes output and returns false; callers must discard any output when render() fails.
@@ -184,6 +187,7 @@ public:
     [[nodiscard]] bool render(float* output, std::uint32_t frames,
                               std::span<const MidiEvent> events = {}) noexcept;
     [[nodiscard]] std::uint32_t active_voices() const noexcept;
+    [[nodiscard]] bool consume_non_finite_fault() noexcept;
     [[nodiscard]] bool prepared() const noexcept { return prepared_; }
 
 private:
@@ -204,14 +208,15 @@ private:
         std::uint8_t channel{};
         std::uint8_t midiNote{};
         float velocity{};
+        bool performanceSource{};
         bool active{};
         bool keyDown{};
         bool sustained{};
     };
 
     void note_on(const MidiEvent& event) noexcept;
-    void note_off(NoteId noteId, std::uint8_t channel) noexcept;
-    void pedal(std::uint8_t channel, bool down) noexcept;
+    void note_off(NoteId noteId, std::uint8_t channel, bool performanceSource) noexcept;
+    void pedal(std::uint8_t channel, bool down, bool performanceSource) noexcept;
     void begin_release(VoiceState& voice) noexcept;
     void trigger_envelopes(VoiceState& voice) noexcept;
     void release_envelopes(VoiceState& voice) noexcept;
@@ -219,8 +224,11 @@ private:
 
     CompiledPatch patch_{};
     std::array<VoiceState, kMaxVoices> voices_{};
-    std::array<bool, kMaxChannels> sustainPedal_{};
+    std::array<std::array<bool, kMaxChannels>, 2> sustainPedal_{};
     std::uint64_t ageCounter_{};
+    float gainNormalization_{1.0F};
+    float gainSmoothingCoefficient_{};
+    bool nonFiniteFault_{};
     bool prepared_{};
 };
 

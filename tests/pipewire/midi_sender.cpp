@@ -27,7 +27,9 @@ volatile std::sig_atomic_t stop_requested = 0;
 
 void on_signal(int) { stop_requested = 1; }
 
-enum class Pattern : std::uint8_t { legacy, mixed, ump, malformed, truncatedUmp, controls };
+enum class Pattern : std::uint8_t {
+    legacy, mixed, ump, malformed, truncatedUmp, controls, saturatedF4, saturatedF5
+};
 
 struct Sender {
     std::string node_name{"divisi-test-midi-source"};
@@ -35,7 +37,7 @@ struct Sender {
     std::uint32_t duration_ms{};
     std::uint32_t flood_count{};
     Pattern pattern{Pattern::legacy};
-    std::array<std::uint8_t, 3 * 1024> flood_bytes{};
+    std::array<std::uint8_t, 3 * 1024 + 2> flood_bytes{};
     std::uint64_t next_send_frame{};
     std::uint64_t fallback_frames{};
     std::uint64_t messages_sent{};
@@ -157,9 +159,17 @@ struct Sender {
                 };
                 bool success = false;
                 if (self.flood_count != 0) {
+                    const std::size_t suffix = self.pattern == Pattern::saturatedF4 ||
+                                               self.pattern == Pattern::saturatedF5 ? 2U : 0U;
+                    if (self.pattern == Pattern::saturatedF4)
+                        self.flood_bytes[static_cast<std::size_t>(self.flood_count) * 3U] = 0xf4U;
+                    if (self.pattern == Pattern::saturatedF5)
+                        self.flood_bytes[static_cast<std::size_t>(self.flood_count) * 3U] = 0xf5U;
+                    if (suffix != 0)
+                        self.flood_bytes[static_cast<std::size_t>(self.flood_count) * 3U + 1U] = 0xf6U;
                     success = spa_pod_builder_control(&builder, 4, SPA_CONTROL_Midi) >= 0 &&
                         spa_pod_builder_bytes(&builder, self.flood_bytes.data(),
-                                              static_cast<std::size_t>(self.flood_count) * 3U) >= 0;
+                                              static_cast<std::size_t>(self.flood_count) * 3U + suffix) >= 0;
                 } else if (self.pattern == Pattern::mixed) {
                     success = append(4, SPA_CONTROL_Midi, self.partial_note) &&
                         append(8, SPA_CONTROL_Midi, self.finish_running) &&
@@ -364,13 +374,18 @@ int main(int argc, char** argv) {
                 sender.pattern = Pattern::truncatedUmp;
             else if (name == "controls")
                 sender.pattern = Pattern::controls;
+            else if (name == "saturated-f4")
+                sender.pattern = Pattern::saturatedF4;
+            else if (name == "saturated-f5")
+                sender.pattern = Pattern::saturatedF5;
             else {
                 std::fprintf(stderr, "unknown MIDI pattern: %s\n", name.c_str());
                 return 2;
             }
         } else if (argument == "--help") {
             std::printf("usage: %s [--node-name NAME] [--duration-ms N] [--interval-ms N] "
-                        "[--flood-count N] [--pattern mixed|ump|malformed|truncated-ump|controls]\n", argv[0]);
+                        "[--flood-count N] [--pattern mixed|ump|malformed|truncated-ump|controls|"
+                        "saturated-f4|saturated-f5]\n", argv[0]);
             std::printf("run under tests/pipewire/run-private.sh; emits MIDI on a silent source node\n");
             return 0;
         } else {

@@ -261,10 +261,10 @@ void Engine::Impl::stageMidi(std::size_t id, const PdcTag& tag) noexcept {
     livePerformanceVoices.swap(midi.voices);
     if (tag.release || (tag.wrap && !tag.restart)) {
         if (auto* synth = std::get_if<Synthesizer>(&device.state)) {
-            if (tag.release) synth->latch_tail_controls();
+            synth->latch_tail_controls();
             synth->allNotesOff(false);
         } else if (auto* rack = std::get_if<DrumRack>(&device.state)) {
-            if (tag.release) rack->latch_tail_controls();
+            rack->latch_tail_controls();
             rack->allNotesOff(false);
         } else if (auto* state = std::get_if<ModularState>(&device.state)) {
             if (state->renderer) state->renderer->all_notes_off();

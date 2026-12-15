@@ -197,6 +197,7 @@ struct PerformanceEvent {
     float controlValue{};
     std::uint8_t controller{}; // 7-bit MIDI CC number; zero for pitch bend
     std::uint16_t value{}; // 7-bit CC value or raw 14-bit pitch bend
+    bool internalControlReset{}; // valid only for internally generated CC121, not external MIDI
 };
 
 

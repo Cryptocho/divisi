@@ -231,7 +231,9 @@ Item {
         Ink {
             visible: detail.height > 230; y: dial.y + dial.height + 3
             width: parent.width; horizontalAlignment: Text.AlignHCenter; color: S.sub; font.pixelSize: 11
-            text: (root.selectedSource?.[3] || '') + (root.destination.includes('_level') ? '  ·  单极  0 到 1' : '  ·  双极  −1 到 +1')
+            text: (root.selectedSource?.[3] || '') + '  ·  ' +
+                (root.polarityHint(root.source, root.destination) ||
+                 (root.destination.includes('_level') ? '单极 0…1' : '双极 −1…1'))
         }
         Pad {
             objectName: 'synth.matrix.clear'

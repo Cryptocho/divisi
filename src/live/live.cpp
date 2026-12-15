@@ -3332,6 +3332,8 @@ struct LiveRuntime::Impl {
             if (disconnect || panic)
                 releaseSourceMidi(source, -1, activeGraph, true, true, disconnect,
                                   blockStart, timelineStart, blockLoopPass, loop, playing, sampleRate, 0);
+            if (panic && !disconnect)
+                resetSourceControlState(source, activeGraph, 0);
             if (terminalFallback || (disconnect && !hadTerminal)) {
                 sourceClock.terminalSeen = true;
                 sourceClock.terminationReason = reason;
@@ -4602,7 +4604,8 @@ struct LiveRuntime::Impl {
                                           std::uint8_t pitch, std::uint8_t velocity,
                                           float controlValue, std::uint32_t sourceSlot,
                                           std::uint8_t controller = 0,
-                                          std::uint16_t value = 0) noexcept {
+                                          std::uint16_t value = 0,
+                                          bool internalControlReset = false) noexcept {
         const TrackHandle handle = inputTrack(graph, trackSlot);
         if (!handle) {
             midiInputRejectedEvents.fetch_add(1, std::memory_order_relaxed);
@@ -4624,8 +4627,10 @@ struct LiveRuntime::Impl {
                 midiPanicAllPending.store(true, std::memory_order_release);
             return false;
         }
-        events.push_back({0, handle, token, sequence, kind, channel, pitch,
-            static_cast<float>(velocity) / 127.0F, controlValue, controller, value});
+        PerformanceEvent event{0, handle, token, sequence, kind, channel, pitch,
+            static_cast<float>(velocity) / 127.0F, controlValue, controller, value};
+        event.internalControlReset = internalControlReset;
+        events.push_back(event);
         return true;
     }
     [[nodiscard]] static bool controlTouched(const MidiChannelControls& state,
@@ -4660,9 +4665,11 @@ struct LiveRuntime::Impl {
                                                 std::uint8_t controller,
                                                 std::uint16_t value,
                                                 std::uint32_t sourceSlot,
-                                                std::uint64_t sequence) noexcept {
+                                                std::uint64_t sequence,
+                                                bool internalControlReset = false) noexcept {
         return appendPerformance(graph, trackSlot, kind, 0, sequence, channel,
-                                 0, 0, 0.0F, sourceSlot, controller, value);
+                                 0, 0, 0.0F, sourceSlot, controller, value,
+                                 internalControlReset);
     }
 
     [[nodiscard]] bool hasPerformanceSpace(const Graph& graph, std::size_t count) const noexcept {
@@ -4751,7 +4758,7 @@ struct LiveRuntime::Impl {
                 !hasPerformanceSpace(*graph, requiredPerformanceEvents)) {
                 midiInputDroppedEvents.fetch_add(requiredPerformanceEvents,
                                                  std::memory_order_relaxed);
-                midiDisconnectPending[sourceSlot].store(true, std::memory_order_release);
+                midiPanicPending[sourceSlot].store(true, std::memory_order_release);
                 return;
             }
         }
@@ -4837,7 +4844,7 @@ struct LiveRuntime::Impl {
             if (graph != nullptr)
                 (void)appendControlPerformance(*graph, trackSlot, channel,
                     PerformanceEventKind::controlChange, 121, 0, sourceSlot,
-                    resetSequence);
+                    resetSequence, true);
             for (std::uint8_t cc = 0; cc < 128; ++cc) {
                 if (!retainedTouched[cc]) continue;
                 const std::uint64_t sequence = eventSequence();
@@ -4903,7 +4910,7 @@ struct LiveRuntime::Impl {
             if (!hasState) continue;
             if (graph != nullptr)
                 (void)appendControlPerformance(*graph, trackSlot, channel,
-                    PerformanceEventKind::controlChange, 121, 0, sourceSlot, 0);
+                    PerformanceEventKind::controlChange, 121, 0, sourceSlot, 0, true);
             resetChannelCache(state, monitorPerformanceTarget, true);
             if (graph == nullptr) {
                 state.mainDirty = true;
@@ -4989,7 +4996,7 @@ struct LiveRuntime::Impl {
                     resetSequence = state.replaySequence - 1U;
                 complete = appendControlPerformance(graph, trackSlot, channel,
                     PerformanceEventKind::controlChange, 121, 0, liveKeyboardSourceSlot,
-                    resetSequence) && complete;
+                    resetSequence, true) && complete;
                 for (std::uint8_t cc = 0; cc < 128; ++cc) {
                     if (!controlTouched(state, cc)) continue;
                     complete = appendControlPerformance(graph, trackSlot, channel,
@@ -5679,6 +5686,57 @@ struct LiveRuntime::Impl {
             recordMidiForTake(queued, 0, timeline, pass, sampleRate);
             return;
         }
+        if (kind == MidiInputKind::controlChange && queued.data1 == 121) {
+            MidiChannelControls& state = liveMidiControls[route][queued.channel];
+            bool liftTrackSustain = false;
+            for (const MidiSourceClock& sourceClock : midiSourceClocks) {
+                liftTrackSustain = liftTrackSustain ||
+                    (sourceClock.sustainDown[queued.channel] &&
+                     sourceClock.sustainTrackSlot[queued.channel] == route);
+            }
+
+            bool complete = true;
+            if (graph != nullptr && eventMonitor) {
+                const std::size_t needed = liftTrackSustain ? 2U : 1U;
+                if (!hasPerformanceSpace(*graph, needed)) {
+                    midiInputDroppedEvents.fetch_add(needed, std::memory_order_relaxed);
+                    midiPanicAllPending.store(true, std::memory_order_release);
+                    complete = false;
+                } else {
+                    complete = appendControlPerformance(*graph, route, queued.channel,
+                        PerformanceEventKind::controlChange, 121, 0, queued.sourceSlot,
+                        queued.sequence);
+                    if (complete && liftTrackSustain)
+                        complete = appendPerformance(*graph, route,
+                            PerformanceEventKind::sustain, 0, queued.sequence,
+                            queued.channel, 0, 0, 0.0F, queued.sourceSlot);
+                    if (!complete)
+                        midiPanicAllPending.store(true, std::memory_order_release);
+                }
+            }
+            if (complete) {
+                state = MidiChannelControls{};
+                state.resetSequence = queued.sequence;
+                if (graph != nullptr && eventMonitor)
+                    markControlTarget(state, monitorPerformanceTarget);
+                else {
+                    state.mainDirty = true;
+                    state.monitorDirty = true;
+                }
+                for (auto& source : sourceMidiControls)
+                    if (source[queued.channel].trackSlot == route)
+                        source[queued.channel] = {};
+                for (MidiSourceClock& sourceClock : midiSourceClocks) {
+                    if (!sourceClock.sustainDown[queued.channel] ||
+                        sourceClock.sustainTrackSlot[queued.channel] != route) continue;
+                    sourceClock.sustainDown[queued.channel] = false;
+                    sourceClock.sustainTrackSlot[queued.channel] =
+                        std::numeric_limits<std::uint32_t>::max();
+                }
+            }
+            recordMidiForTake(queued, 0, timeline, pass, sampleRate);
+            return;
+        }
         if (kind == MidiInputKind::controlChange || kind == MidiInputKind::pitchBend) {
             if (graph != nullptr && eventMonitor) {
                 MidiChannelControls& state = liveMidiControls[route][queued.channel];
@@ -5687,14 +5745,8 @@ struct LiveRuntime::Impl {
                     ? static_cast<std::uint16_t>(queued.data1 |
                         (static_cast<std::uint16_t>(queued.data2) << 7U))
                     : queued.data2;
-                const bool resetControllers = !isBend && queued.data1 == 121;
-                MidiSourceClock& sourceClock = midiSourceClocks[queued.sourceSlot];
-                const bool liftSourceSustain = resetControllers &&
-                    sourceClock.sustainDown[queued.channel] &&
-                    sourceClock.sustainTrackSlot[queued.channel] == route;
-                const std::size_t needed = 1U + (liftSourceSustain ? 1U : 0U);
-                if (!hasPerformanceSpace(*graph, needed)) {
-                    midiInputDroppedEvents.fetch_add(needed, std::memory_order_relaxed);
+                if (!hasPerformanceSpace(*graph, 1U)) {
+                    midiInputDroppedEvents.fetch_add(1U, std::memory_order_relaxed);
                     midiPanicPending[queued.sourceSlot].store(true, std::memory_order_release);
                 } else {
                     bool complete = appendControlPerformance(*graph, route,
@@ -5703,49 +5755,32 @@ struct LiveRuntime::Impl {
                                : PerformanceEventKind::controlChange,
                         isBend ? 0 : queued.data1, value, queued.sourceSlot,
                         queued.sequence);
-                    if (complete && liftSourceSustain)
-                        complete = appendPerformance(*graph, route,
-                            PerformanceEventKind::sustain, 0, queued.sequence,
-                            queued.channel, 0, 0, 0.0F, queued.sourceSlot);
                     if (complete) {
-                        if (resetControllers) {
-                            state = MidiChannelControls{};
-                            state.resetSequence = queued.sequence;
-                            for (auto& source : sourceMidiControls)
-                                if (source[queued.channel].trackSlot == route)
-                                    source[queued.channel] = {};
-                            if (liftSourceSustain) {
-                                sourceClock.sustainDown[queued.channel] = false;
-                                sourceClock.sustainTrackSlot[queued.channel] =
-                                    std::numeric_limits<std::uint32_t>::max();
-                            }
+                        MidiSourceChannelControls& source =
+                            sourceMidiControls[queued.sourceSlot][queued.channel];
+                        if (source.trackSlot != route) {
+                            source = {};
+                            source.trackSlot = route;
+                        }
+                        if (isBend) {
+                            state.pitchBend = value;
+                            state.pitchBendSource =
+                                static_cast<std::uint8_t>(queued.sourceSlot);
+                            state.pitchBendTouched = true;
+                            state.pitchBendSequence = queued.sequence;
+                            state.replaySequence = queued.sequence;
+                            source.pitchBend = value;
+                            source.pitchBendSequence = queued.sequence;
+                            source.pitchBendTouched = true;
                         } else {
-                            MidiSourceChannelControls& source =
-                                sourceMidiControls[queued.sourceSlot][queued.channel];
-                            if (source.trackSlot != route) {
-                                source = {};
-                                source.trackSlot = route;
-                            }
-                            if (isBend) {
-                                state.pitchBend = value;
-                                state.pitchBendSource =
-                                    static_cast<std::uint8_t>(queued.sourceSlot);
-                                state.pitchBendTouched = true;
-                                state.pitchBendSequence = queued.sequence;
-                                state.replaySequence = queued.sequence;
-                                source.pitchBend = value;
-                                source.pitchBendSequence = queued.sequence;
-                                source.pitchBendTouched = true;
-                            } else {
-                                state.ccValues[queued.data1] = queued.data2;
-                                state.ccSources[queued.data1] =
-                                    static_cast<std::uint8_t>(queued.sourceSlot);
-                                state.replaySequence = queued.sequence;
-                                setControlTouched(state, queued.data1, true);
-                                source.ccValues[queued.data1] = queued.data2;
-                                source.ccSequences[queued.data1] = queued.sequence;
-                                setSourceControlTouched(source, queued.data1, true);
-                            }
+                            state.ccValues[queued.data1] = queued.data2;
+                            state.ccSources[queued.data1] =
+                                static_cast<std::uint8_t>(queued.sourceSlot);
+                            state.replaySequence = queued.sequence;
+                            setControlTouched(state, queued.data1, true);
+                            source.ccValues[queued.data1] = queued.data2;
+                            source.ccSequences[queued.data1] = queued.sequence;
+                            setSourceControlTouched(source, queued.data1, true);
                         }
                         markControlTarget(state, monitorPerformanceTarget);
                     } else {

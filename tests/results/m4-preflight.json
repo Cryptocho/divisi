@@ -1,0 +1,78 @@
+{
+  "schema_version": 1,
+  "language": "zh-CN",
+  "report": "SPEC.md §§08、13–15 · P5 / M4 preflight",
+  "record_status": "仅为固定合成 worker 的 M4 预检证据，不是 M4 完成交付或发布签收。源码以已推送并核对的测试注册提交为准。",
+  "source_commit": "1b6f942c6aadfb3a297278526510777eb31fc2ff",
+  "source_commit_status": "已核对上游 main 上的 BUILD_TESTING 注册提交",
+  "evidence_policy": "只引用仓库内相对路径与已存在的日志/源码；不含绝对个人路径、凭证或外部插件数据。时间数据来自本机合成测试，不能外推为硬件或产品性能。",
+  "replay": {
+    "working_directory": "仓库根目录",
+    "configure": "env -u GIT_PAT cmake --preset full -DDIVISI_BUILD_PRODUCTION_TESTS=ON",
+    "build": "env -u GIT_PAT cmake --build --preset full --target divisi-p5-host divisi-plugin-host-smoke --parallel 2",
+    "ctest": "env -u GIT_PAT ctest --test-dir build/full -R '^p5\\.plugin_host(\\.smoke)?$' -V",
+    "source_log": "build/full/p5-ctest.log",
+    "logged_result": "目标 CTest 2/2 通过：p5.plugin_host 3.76 s、p5.plugin_host.smoke 0.42 s，总计 4.18 s；这不是 full preset 全套 CTest 结果。"
+  },
+  "synthetic_fixture": {
+    "status": "EXERCISED；仅固定、隔离的测试 worker，不是任何插件格式",
+    "identity": "org.divisi.synthetic.stereo-gain",
+    "version": "1.0.0-test",
+    "state_schema": "synthetic-gain-state-v1",
+    "bounds": {
+      "default_quantum_frames": 128,
+      "maximum_quantum_frames": 256,
+      "tested_quantum_frames": [64, 128, 256],
+      "pipeline_quanta": 2,
+      "maximum_plugin_latency_frames": 2048,
+      "maximum_control_events_per_block": 16,
+      "maximum_live_instances": 32,
+      "maximum_synthetic_delay_frames": 512,
+      "paced_test_request_deadline_ms": 100
+    }
+  },
+  "measured_callbacks": {
+    "sample_rate_hz": 48000,
+    "method": "每个 q 测 256 个 callback；报告 process 时长 p99/max、callback 起始间隔绝对 cadence jitter p99/max。callback deadline 按 q/48000 判定；request_deadline_ms 是独立的 worker 请求超时。以下均逐字取自日志。",
+    "results": [
+      {"q_frames": 64, "callback_budget_ns": 1333333, "latency_frames": 128, "latency_ms": 2.66667, "process_p99_ns": 1242, "process_max_ns": 1603, "cadence_jitter_p99_ns": 77324, "cadence_jitter_max_ns": 89017, "callback_deadline_misses": 0},
+      {"q_frames": 128, "callback_budget_ns": 2666666, "latency_frames": 256, "latency_ms": 5.33333, "process_p99_ns": 1934, "process_max_ns": 2114, "cadence_jitter_p99_ns": 147464, "cadence_jitter_max_ns": 176021, "callback_deadline_misses": 0},
+      {"q_frames": 256, "callback_budget_ns": 5333333, "latency_frames": 512, "latency_ms": 10.6667, "process_p99_ns": 2926, "process_max_ns": 3326, "cadence_jitter_p99_ns": 268825, "cadence_jitter_max_ns": 296178, "callback_deadline_misses": 0}
+    ]
+  },
+  "lifecycle_and_restart": {
+    "concurrent_restart_gate": {
+      "result": "PASS",
+      "restarts": 24,
+      "producer_callbacks": 641,
+      "overlapping_callbacks": 362,
+      "gate_closed_callbacks": 356,
+      "max_process_ns": 1362,
+      "callback_deadline_misses": 0,
+      "old_epoch_results": 0,
+      "invariant": "关闭准入时输出静音；重启后无旧 epoch 结果，wet 输出恢复，worker 轮换且旧进程回收。"
+    },
+    "fast_worker_lifecycles": {
+      "result": "PASS",
+      "create_destroy_cycles": 100,
+      "remaining_child_or_zombie_processes": 0
+    }
+  },
+  "compatibility_matrix": [
+    {"target": "bundled synthetic isolated worker", "implementation": "fixed test fixture only", "test": "EXERCISED", "version": "1.0.0-test"},
+    {"target": "CLAP", "implementation": "NOT IMPLEMENTED", "test": "NOT TESTED", "local_preflight": "pkg-config clap 与 CLAP system header 均未找到"},
+    {"target": "VST3", "implementation": "NOT IMPLEMENTED", "test": "NOT TESTED", "local_preflight": "pkg-config vst3sdk 与 pluginterfaces VST system header 均未找到"},
+    {"target": "LV2", "implementation": "NOT IMPLEMENTED", "test": "NOT TESTED", "local_preflight": "pkg-config lv2、lilv-0 与 LV2 system header 均未找到"},
+    {"target": "Windows plugin via Wine + yabridge", "implementation": "NOT IMPLEMENTED", "test": "NOT TESTED", "local_preflight": "PATH 中未找到 wine 或 yabridgectl"}
+  ],
+  "scope_and_blockers": [
+    "当前实现只启动固定合成 worker；不枚举或加载真实格式、插件库、脚本或用户路径，也不是任意插件 loader。",
+    "§08/§13 要求插件、SDK/基础库、许可证、运行环境及音色库由宿主环境提供；缺失系统包由宿主补齐，本预检不下载或 vendoring SDK。",
+    "生产/M4 仍阻塞：实现真实 CLAP、VST3、LV2 适配器及 Wine+yabridge 桥接试验；针对真实插件精确版本逐项验证能力、扫描崩溃/超时、延迟变化、安全旁路、崩溃恢复和缺失插件恢复，并形成兼容矩阵。",
+    "未测实体音频/MIDI 硬件；不作硬件、shipping plugin 兼容性或发布支持声明。"
+  ],
+  "evidence": [
+    "build/full/p5-ctest.log：scan/grant/crash/hang/retry、private-copy/missing-worker、脉冲与延迟、动态延迟、错误版本/状态、有限输出/安全旁路、epoch 恢复、并发实例、restart gate 及 100 次 worker 生命周期均通过。",
+    "日志最终标记 synthetic fixture only；CLAP、VST3、LV2、Wine/yabridge 均 NOT TESTED。"
+  ]
+}

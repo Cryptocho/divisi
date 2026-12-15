@@ -2,7 +2,7 @@
   "schema_version": 1,
   "language": "zh-CN",
   "report": "P3 / M2 验收证据",
-  "record_status": "主源码 c2257b6aa25efb27145f2d63e74f2c85ecc5dd60，production commit 0277a74f81e7be14c9688f0ea1485a9b0457df62。Promoted full preset CTest 25/25 通过（145.35 s）；最新版私有 QHD RecordFlow 189 步通过且无 evidence gaps，截图确认原生恢复对话框正文及复选框标签可读。未作 release sign-off。",
+  "record_status": "历史主源码 c2257b6aa25efb27145f2d63e74f2c85ecc5dd60 / production 0277a74 及 promoted full 25/25、RecordFlow 189 步证据继续保留。本次 join source 70783cd1 full/desktop-dev CTest 分别 41/41、43/43；最终 StretchFlow 130 步与 Freeze 88 步均通过且无 QML runtime markers。此前 131-step Stretch 与 88-step Freeze 非 clean 日志保留为历史，不与新 runs 混同。没有 M2 performance benchmark、硬件验收、主观听音或 release sign-off。",
   "provenance": {
     "primary_source_commit": "c2257b6aa25efb27145f2d63e74f2c85ecc5dd60",
     "production_commit": "0277a74f81e7be14c9688f0ea1485a9b0457df62",
@@ -29,6 +29,54 @@
     "promoted_full_ctest": "env -u GIT_PAT -u DISPLAY -u WAYLAND_DISPLAY -u XAUTHORITY -u PIPEWIRE_REMOTE -u PIPEWIRE_RUNTIME_DIR -u DIVISI_PRIVATE_PIPEWIRE -u DIVISI_PRIVATE_BUS DIVISI_REQUIRE_SCRIPT_SANDBOX=1 ctest --preset full --output-on-failure",
     "promoted_full_ctest_result": "primary source c2257b6；25/25 passed，145.35 s；script sandbox required。",
     "earlier_desktop_dev_result": "Joined desktop-dev full CTest 26/26 passed before final UI refresh; final refresh subset 3/3 passed, not a second full desktop CTest。该历史结果不替代 promoted full preset 25/25。"
+  },
+  "current_join_verification": {
+    "source_commit": "70783cd1b53d1c4ec2a66d21ddc891018f7b5105",
+    "source_binding_note": "Main identifies the final application source as 70783cd1; CTest logs/evidence JSONs record binary paths, not embedded Git SHAs.",
+    "full_ctest": {"path": "build/findings/verified-full.log", "result": "41/41 passed, 0 failed; 190.19 s."},
+    "desktop_dev_ctest": {"path": "build/findings/verified-desktop-dev.log", "result": "43/43 passed, 0 failed; 205.48 s."},
+    "stretch_final": {
+      "evidence": "build/P3-join/20261215T144903Z-180823/evidence.json",
+      "desktop_log": "build/P3-join/20261215T144903Z-180823/desktop.log",
+      "result": "passed; 130 steps; evidence_gaps=[]; QHD 2560x1440x24, 125% text scaling.",
+      "restore_frames": [0, 480000],
+      "source_sample_rate_hz": 44100,
+      "project_sample_rate_hz": 48000,
+      "qml_log_scan": "No QML Warning/Error, TypeError, ReferenceError, SyntaxError, or Binding loop matches in retained desktop.log."
+    },
+    "freeze_final": {
+      "evidence": "build/workflow/20261215T144951Z-182742/evidence.json",
+      "desktop_log": "build/workflow/20261215T144951Z-182742/desktop.log",
+      "result": "passed; 88 steps; evidence_gaps=[]; QHD 2560x1440x24.",
+      "freeze_summary": {
+        "track_id": "demo.mid_saw",
+        "source_ids_restored_after_unfreeze": true,
+        "post_fader_and_pan_edit_undo_redo": true,
+        "tail_frames": 96000,
+        "asset_sha256": "1c30975f0ab82c2280e16d61f188553b1f9c98b7067aa547b4ad87d562b2665c",
+        "pre_fader_pcm_matches_unfrozen_source_dbfs": null,
+        "reopened_pcm_dbfs_residual": null
+      },
+      "qml_log_scan": "No QML Warning/Error, TypeError, ReferenceError, SyntaxError, or Binding loop matches in retained desktop.log."
+    },
+    "earlier_related_workflows": {
+      "source_caveat": "These runs used the same relevant code paths but not a byte-identical final application build; keep them distinct from source 70783cd1 final Stretch/Freeze.",
+      "recordflow": {
+        "evidence": "build/workflow/20261215T141548Z-134432/evidence.json",
+        "result": "passed; 187 steps; evidence_gaps=[]; private synthetic stereo PipeWire source/sink.",
+        "caveat": "Retained desktop.log contains one nonfatal out-of-window Mouse event at (2562,1319); workflow status remains passed. No physical audio input/device claim."
+      },
+      "touch_write": {
+        "evidence": "build/workflow/20261215T141522Z-133384/evidence.json",
+        "result": "passed; 8 steps; evidence_gaps=[]."
+      },
+      "mcp_access": {
+        "evidence": "build/access-proof/20261215T135428Z-115980/evidence.json",
+        "result": "passed; 9 steps; credential_files_removed=true; private_outputs_removed=true.",
+        "caveat": "desktop_log_persisted=false and screenshots_persisted=false; do not imply retained GUI log/screenshots."
+      }
+    },
+    "scope": "QHD Xvfb/private synthetic PipeWire only. No M2 performance benchmark, Wayland, physical audio hardware, or subjective listening result is claimed."
   },
   "evidence": [
     {
@@ -64,7 +112,7 @@
     {
       "id": "joined_ctest_headless_gui_tidy_history",
       "status": "历史 joined desktop/headless/refresh/tidy 证据；以 promoted full CTest 25/25 作为当前全量 CTest 主结果。",
-      "observed": "Earlier joined desktop CTest 26/26 passed；final UI refresh subset 3/3 passed（非 full rerun）。Headless retest 18/18、unit 530/530。QHD clock 20 步在 LatencyControl 初始绑定修复后通过；StretchFlow 131 与 Freeze 88 在该 QML 修复前通过，但其 desktop logs 有 nonblocking TypeError，之后修复。final-tidy.log 检查 7 C++ TUs、exit 0，9 warnings（3 variant bugprone-exception-escape，其余 copy/move），不称 warning-free。",
+      "observed": "Earlier joined desktop CTest 26/26 passed；final UI refresh subset 3/3 passed（非 full rerun）。Headless retest 18/18、unit 530/530。QHD clock 20 步在 LatencyControl 初始绑定修复后通过；StretchFlow 131 与 Freeze 88 在修复前通过，且其保留的 desktop logs 含 nonblocking TypeError。后续其它工作流显示该 QML 行已修复，但未重跑 Stretch/Freeze，故二者仍待 clean-log 复核。final-tidy.log 检查 7 C++ TUs、exit 0，9 warnings（3 variant bugprone-exception-escape，其余 copy/move），不称 warning-free。",
       "replay_commands": [
         "cmake --preset headless -DDIVISI_BUILD_PRODUCTION_TESTS=ON && cmake --build --preset headless --parallel 2 && env -u GIT_PAT ctest --preset headless --output-on-failure",
         "cmake --preset desktop-dev -DDIVISI_BUILD_PRODUCTION_TESTS=ON && cmake --build --preset desktop-dev --parallel 2 && env -u GIT_PAT ctest --preset desktop-dev --output-on-failure",
@@ -96,8 +144,8 @@
     },
     {
       "id": "r3_elastic_deterministic_and_gui",
-      "status": "Headless deterministic probes passed；joined m2-bin StretchFlow 131 steps passed before LatencyControl QML initialization fix。",
-      "observed": "m2-focused.log（PRE Live correction）：288/288 tests、25,460,579/25,460,579 assertions passed。48 kHz stereo 220/440 Hz probes verify ratios 1/2, 5/4, 2/1 with exact output frame counts, pitch error <0.8 Hz, per-channel RMS error <0.01; piecewise source knot 96,000->target 72,000, 480-frame crossfade, transient error <=240 frames and repeated PCM bit-identical. Elastic edit target [72,000,211,200), source [0,96,000), knots 19,200->96,000 and 76,800->192,000. Joined QHD p3-stretch 131 steps passed, evidence_gaps=[] and sockets cleaned; its log contains a nonblocking LatencyControl initial-binding TypeError, later fixed and covered by clock/recording evidence. Optional nonidentity processing requires trusted Rubber Band CLI; identity edit does not. Earlier 127-step studio-bin GUI attempt failed waiting for visible Restore; it is historical and superseded by the 131-step joined pass.",
+      "status": "Headless deterministic probes passed；较早 131-step StretchFlow UI 跑次含 LatencyControl TypeError，保留为 non-clean 历史。最终 join 的 130-step StretchFlow 已单独通过并记录在 current_join_verification。",
+      "observed": "m2-focused.log（PRE Live correction）：288/288 tests、25,460,579/25,460,579 assertions passed。48 kHz stereo 220/440 Hz probes verify ratios 1/2, 5/4, 2/1 with exact output frame counts, pitch error <0.8 Hz, per-channel RMS error <0.01; piecewise source knot 96,000->target 72,000, 480-frame crossfade, transient error <=240 frames and repeated PCM bit-identical. Elastic edit target [72,000,211,200), source [0,96,000), knots 19,200->96,000 and 76,800->192,000. Joined QHD p3-stretch 131 steps passed with evidence_gaps=[] and sockets cleaned, but `build/P3-join/20261214T220151Z-39944/desktop.log` contains `qrc:/app/desktop/qml/LatencyControl.qml:92: TypeError: Cannot read property 'project' of undefined`; workflow pass does not establish a clean QML runtime log. Earlier 127-step studio-bin GUI attempt failed waiting for visible Restore and remains a separate historical failure. Optional nonidentity processing requires trusted Rubber Band CLI; identity edit does not.",
       "replay_commands": [
         "env -u GIT_PAT ctest --preset headless -R '^(p3\\.elastic|p3\\.elastic_edit)$' --output-on-failure",
         "env -u GIT_PAT DIVISI_WORKFLOW_BINARY=\"$PWD/build/desktop-dev/divisi\" .venv/bin/python -B tests/workflow/p3_stretch.py"
@@ -107,6 +155,8 @@
         "build/P3-join/final-headless-retest.log",
         "build/P3-join/20261214T220151Z-39944/evidence.json",
         "build/P3-join/20261214T220151Z-39944/desktop.log",
+        "build/P3-join/20261215T144903Z-180823/evidence.json",
+        "build/P3-join/20261215T144903Z-180823/desktop.log",
         "build/P3-join/20261214T192623Z-626312/evidence.json",
         "build/P3-join/20261214T192623Z-626312/desktop.log",
         "build/P3-join/m2-stage/tests/p3_elastic.cpp",
@@ -145,12 +195,14 @@
     },
     {
       "id": "freeze_alignment_and_gui_comparator",
-      "status": "headless telemetry pass；joined QHD Freeze 88 steps passed before LatencyControl QML fix，TypeError subsequently fixed。",
-      "observed": "Headless fixture `demo.mid_saw.crossing_bar16_fsharp`, QN [60,68), verifies frozen graph activeDevices=0, deviceCalls=0, clipReads=0, no source device/tap/parameter; master and pre-fader comparator require <=1 frame lag and residual <=-90 dBFS while preserving MIDI. Joined QHD run passed 88 steps, zero gaps, sockets cleaned; preserves source IDs/MIDI, downstream fader/pan undo/redo and reopen/unfreeze. Its desktop log records nonblocking LatencyControl initial-binding TypeError, later fixed. The 2.0 s windowed read-only PCM comparator measured 192,000 scalar samples, RMS=0 and peak=0; top-level residual fields remain null. It may explicitly re-render the original source and is not DSP-bypass proof; headless compiled-graph telemetry is separate.",
+      "status": "headless telemetry pass；较早 Freeze run 含 LatencyControl TypeError，保留为 non-clean 历史。最终 join 的 Freeze 88-step UI workflow 已单独重跑通过并记录在 current_join_verification。",
+      "observed": "Headless fixture `demo.mid_saw.crossing_bar16_fsharp`, QN [60,68), verifies frozen graph activeDevices=0, deviceCalls=0, clipReads=0, no source device/tap/parameter; master and pre-fader comparator require <=1 frame lag and residual <=-90 dBFS while preserving MIDI. The historical joined QHD run passed 88 steps with zero gaps and sockets cleaned; it preserves source IDs/MIDI, downstream fader/pan undo/redo and reopen/unfreeze, but retained log `build/P3-consumers/tree/build/workflow/20261214T220228Z-40356/desktop.log` contains `LatencyControl.qml:92` TypeError. A distinct final-source 88-step Freeze rerun is recorded in current_join_verification and has no QML runtime markers. The historical 2.0 s windowed read-only PCM comparator measured 192,000 scalar samples, RMS=0 and peak=0; top-level residual fields remain null. It may explicitly re-render the original source and is not DSP-bypass proof; headless compiled-graph telemetry is separate.",
       "replay_command": "env -u GIT_PAT .venv/bin/python -B tests/workflow/p3_freeze.py --binary \"$PWD/build/desktop-dev/divisi\"",
       "local_evidence": [
         "build/P3-consumers/tree/build/workflow/20261214T220228Z-40356/evidence.json",
         "build/P3-consumers/tree/build/workflow/20261214T220228Z-40356/desktop.log",
+        "build/workflow/20261215T144951Z-182742/evidence.json",
+        "build/workflow/20261215T144951Z-182742/desktop.log",
         "build/P3-consumers/tree/build/workflow/20261214T194640Z-654669/evidence.json",
         "build/P3-consumers/tree/build/workflow/20261214T192305Z-619924/evidence.json",
         "build/P3-join/m2-focused.log",

@@ -2,17 +2,20 @@
   "schema_version": 1,
   "language": "zh-CN",
   "report": "SPEC.md §§08、13–15 · P5 / M4 preflight",
-  "record_status": "包含固定合成 worker 的 M4 预检和独立 SDK-free 缺失设备恢复工作流证据；不是 M4 完成交付或发布签收。各证据分别绑定源码提交。",
+  "record_status": "包含固定合成 worker 的 M4 预检和独立 SDK-free 缺失设备恢复工作流证据；不是 M4 完成交付或发布签收。旧 P5 CTest 历史 run 未保留 desktop.log、未作 QML scan；source 70783cd1 的新 join GUI run 已保存日志/evidence/screenshots 并通过 strict QML/JS scan。真实插件格式仍未实现或测试。",
   "source_commit": "1b6f942c6aadfb3a297278526510777eb31fc2ff",
   "source_commit_status": "已核对上游 main 上的 BUILD_TESTING 注册提交",
+  "latest_join_source_commit": "70783cd1b53d1c4ec2a66d21ddc891018f7b5105",
   "evidence_policy": "只引用仓库内相对路径与已存在的日志/源码；不含绝对个人路径、凭证或外部插件数据。时间数据来自本机合成测试，不能外推为硬件或产品性能。",
   "replay": {
     "working_directory": "仓库根目录",
+    "python_environment": "若 .venv/bin/python 缺失，执行 uv venv .venv；该工作流仅依赖 Python 标准库及仓库内 workflowctl.py，不需安装包。",
     "configure": "env -u GIT_PAT cmake --preset full -DDIVISI_BUILD_PRODUCTION_TESTS=ON",
     "build": "env -u GIT_PAT cmake --build --preset full --target divisi-p5-host divisi-plugin-host-smoke --parallel 2",
     "ctest": "env -u GIT_PAT ctest --test-dir build/full -R '^p5\\.plugin_host(\\.smoke)?$' -V",
     "source_log": "build/full/p5-ctest.log",
-    "logged_result": "目标 CTest 2/2 通过：p5.plugin_host 3.76 s、p5.plugin_host.smoke 0.42 s，总计 4.18 s；这不是 full preset 全套 CTest 结果。"
+    "logged_result": "目标 CTest 2/2 通过：p5.plugin_host 3.76 s、p5.plugin_host.smoke 0.42 s，总计 4.18 s；这不是 full preset 全套 CTest 结果。",
+    "plugin_host_replay_scope": "以上 configure/build/ctest 仅用于合成 plugin-host tests，不是 full preset test claim；P5 missing recovery 的 current-run evidence is recorded below."
   },
   "synthetic_fixture": {
     "status": "EXERCISED；仅固定、隔离的测试 worker，不是任何插件格式",
@@ -61,7 +64,42 @@
   "missing_device_recovery": {
     "source_commit": "df46224fb71f0050a792a756f95672e6ed0c9460",
     "source_commit_status": "final source supplied by Main; both CTest logs use the same frozen source before push",
+    "source_role": "Historical source for the two earlier CTest runs below; current join run uses latest_join_source_commit.",
     "workflow": "tests/workflow/p5_missing.py; SDK-independent UI/integration fixture",
+    "historical_log_status": "Recorded CTest passes below predate retained desktop logging and strict QML/JS scan. The old workflow placed desktop.log inside a TemporaryDirectory and removed it at exit; these runs therefore have no auditable QML runtime status.",
+    "final_join_run": {
+      "source_commit": "70783cd1b53d1c4ec2a66d21ddc891018f7b5105",
+      "source_binding_note": "Main identifies the final application build as source 70783cd1; the workflow evidence JSON records the binary name, not a Git SHA.",
+      "evidence": "build/workflow/p5-missing-uk9ztr_9/evidence.json",
+      "desktop_log": "build/workflow/p5-missing-uk9ztr_9/desktop.log",
+      "screenshots": ["build/workflow/p5-missing-uk9ztr_9/inspector.png", "build/workflow/p5-missing-uk9ztr_9/delivery.png"],
+      "result": "passed; private QHD Xvfb 2560x1440x24; --no-audio synthetic fixture; 511-byte retained desktop.log; desktop_returncode=-15 is the expected test teardown signal, while workflow status is passed.",
+      "ctest_matrix": {
+        "full": {"path": "build/findings/verified-full.log", "result": "41/41 passed, 0 failed; includes p5.recovery, p5.binding and p5.missing."},
+        "desktop_dev": {"path": "build/findings/verified-desktop-dev.log", "result": "43/43 passed, 0 failed; includes p5.missing.gui, p5.recovery, p5.binding and p5.missing."}
+      },
+      "qml_scan": {"status": "clean", "scanner_self_test": "passed", "diagnostic_count": 0},
+      "ui_coverage": [
+        "Inert identity/state and chain position retained; edit.undo/edit.redo visibly disabled.",
+        "Read-only branch/history inspection: branch.create disabled; refresh preserves branch data.",
+        "historySnapshotStatus=ready:2:2; rendered history detail: 合成器轨（离线） → 合成器轨（离线）·快照核对.",
+        "Save As keeps missing-device state/assets; default export refusal lists affected IDs; explicit frozen-only consent is one-shot and stale-project consent is cleared."
+      ],
+      "guard_tests": {
+        "full_log": "build/findings/verified-full.log",
+        "desktop_dev_log": "build/findings/verified-desktop-dev.log",
+        "p5.recovery": "5/5 cases, 171/171 assertions passed in both presets.",
+        "p5.binding": "2/2 cases, 66/66 assertions passed in both presets.",
+        "p5.missing": "3/3 cases, 55/55 assertions passed in both presets."
+      },
+      "scope_boundary": "仅 synthetic missing-device/frozen fixture；不验证 CLAP/VST3/LV2/Wine+yabridge 或真实插件兼容性。"
+    },
+    "controller_guard_code_evidence": {
+      "reported_by": "Studio-2",
+      "source_files": ["app/desktop/studio_controller.cpp", "src/commands/commands.cpp"],
+      "reported_guards": ["StudioController::deleteSelection", "StudioController::duplicateSelection", "StudioController::undo", "StudioController::redo"],
+      "qualification": "与 GUI workflow 断言分开记录；本 worker 未独立审阅最终 diff，copy/delete toolbar 没有稳定 objectName，未作 GUI 控件断言。"
+    },
     "synthetic_fixture": {
       "device_identity": "org.divisi.synthetic.missing-fixture",
       "version": "1.0-fixture",
@@ -70,8 +108,8 @@
       "input": "real visible UI interactions; temporary synthetic projects, frozen PCM assets, and exports"
     },
     "test_runs": [
-      {"preset": "full", "log": "build/full/p5-final.log", "result": "40/40 passed; 168.14 s; p5.missing passed"},
-      {"preset": "desktop-dev", "log": "build/desktop-dev/p5-latest.log", "result": "42/42 passed; 181.68 s; p5.missing.gui passed in 2.21 s"}
+      {"preset": "full", "log": "build/full/p5-final.log", "result": "40/40 passed; 168.14 s; p5.missing passed", "qml_scan": "NOT SCANNED; old workflow deleted its temporary desktop.log"},
+      {"preset": "desktop-dev", "log": "build/desktop-dev/p5-latest.log", "result": "42/42 passed; 181.68 s; p5.missing.gui passed in 2.21 s", "qml_scan": "NOT SCANNED; old workflow deleted its temporary desktop.log"}
     ],
     "verified_behavior": [
       "缺失设备以 inert typed identity/version、37.5% gain 参数值及 SHA-256 校验的原生 opaque state 显示；保持 chain slot、不可移除，相关工程编辑 fail closed。",

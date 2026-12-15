@@ -2,8 +2,10 @@
   "schema_version": 1,
   "language": "zh-CN",
   "report": "SPEC.md §§14–15 · M1 候选验收证据",
-  "record_status": "5265b22d347ac8f78c3e758c7d7f068bfac4fce9 为最新应用候选：full/headless CTest、148 offline checks、MCP/A14、GUI/lifecycle、600s core 与 100-resource 均有新证据；e2e9945 test-only driver 对同一 5265b22 app 的 take-switch/take-disconnect 补充验证通过。早期 3c128e1 raw take-switch gap 仍以 NOT_PASSED 历史保留；30min realtime 与 10 Hz display 仅有 3c128e1 基线；100k QHD Canvas 是独立测量，报告未记录整套 app Git SHA，Canvas 源与 dca54da 对应。Wayland/实体硬件未测；不是最终 release。",
-  "source_snapshot": "最新 production/test 应用源锁定为 5265b22d347ac8f78c3e758c7d7f068bfac4fce9（位于 long-socket driver 修复 e2eafac69dde11d94fcb2830bba93fb2bf1f862c 与 test-only f063465 之后）。常规 headless/full、reference/offline、MCP/A14 与 GUI 证据对应 5265b22；新 take-switch/take-disconnect 补充运行明确使用 5265b22 application binary 加独立 test-only driver e2e99450012fb515b25ef3689e39beb5d307c185。30min realtime、10 Hz 像素采样和冷构建为 3c128e1 基线；100k QHD Canvas 报告未含整套 app Git SHA，只能确认 Canvas source 与 dca54da 对应。5265b22 performance JSON 标记 tracked_worktree_dirty=true；Main 核实唯一改动是本验收台账正在编辑，故不宣称整个 worktree clean。当前没有最终发布 SHA。",
+  "record_status": "当前 join 核验绑定 source commit 70783cd1b53d1c4ec2a66d21ddc891018f7b5105：full CTest 41/41、desktop-dev CTest 43/43 均通过。5265b22 的 M1 验收记录保留为历史候选；新增 QHD 10 Hz 实际像素与 100k Canvas 数据按各自运行环境单列。30min realtime 仍是 3c128e1 历史软件 null-sink 结果，最终 benchmark 仍待补；100k 测量使用软件 llvmpipe 且与 Git 发布并行，不代表无竞争或物理 GPU 性能。Wayland/实体硬件与本轮主观试听未测；不是最终 release。",
+  "source_snapshot": "前一轮 M1 候选应用源为 5265b22d347ac8f78c3e758c7d7f068bfac4fce9（位于 long-socket driver 修复 e2eafac69dde11d94fcb2830bba93fb2bf1f862c 与 test-only f063465 之后）；其常规 headless/full、reference/offline、MCP/A14 与 GUI 证据仍按该源及 e2e9945 test-only driver 分开记录。本次 join 的 full/desktop-dev 验证另绑定 70783cd1。30min realtime 与冷构建仍为 3c128e1 历史基线；较早 100k QHD Canvas 报告未含整套 app Git SHA，只能确认 Canvas source 与 dca54da 对应。5265b22 performance JSON 标记 tracked_worktree_dirty=true；不推广为整个 worktree clean。当前无最终 release SHA。",
+  "latest_join_source_commit": "70783cd1b53d1c4ec2a66d21ddc891018f7b5105",
+  "latest_join_source_note": "该 source commit 对应本次 full/desktop-dev CTest 与 10 Hz UI evidence；旧 5265b22、3c128e1、dca54da 数据仍按历史来源区分。100k run 的 CMake context 单独记为 3df29f94915747a97365277f2be03b819a9afac9，不推断整个应用工作树 clean。",
   "evidence_policy": "验收期望来自 SPEC；每项当前结果必须绑定明确的 proof、夹具、应用/driver 版本和环境。build/ 路径是本机 ignored 证据。保留早前已签记的听音与私人工程/交付记录为历史，不改写、不混作标准 demo。人工截图/听音核验与自动化结果分开记录。不记录凭证或秘密。",
   "fresh_checkout_setup": [
     "if [ ! -x .venv/bin/python ]; then uv venv .venv; fi",
@@ -156,7 +158,7 @@
       "replay_command": "cmake --preset full -DDIVISI_BUILD_PRODUCTION_TESTS=ON && cmake --build --preset full --target divisi-observation-acceptance --parallel 2 && DIVISI_REQUIRE_SCRIPT_SANDBOX=1 ctest --preset full -R '^production\\.observations$' --output-on-failure",
       "fixture_revision": "5265b22 deterministic 48 kHz A/B；完整 Release / Headless tests。",
       "local_evidence": ["build/R2-QA/rc/full-cases.log", "build/R2-QA/rc/full-ctest.log"],
-      "historical_evidence": {"status": "更早的 CTest 日志路径仅保留为历史；当前 A10 证据见 R2-QA/rc。", "local_evidence": ["build/M1-QA/ctest-headless.log", "build/p2c-core/Testing/Temporary/LastTest.log"]}
+      "historical_evidence": {"status": "排除为失败的历史日志，不作通过证据：build/p2c-core/Testing/Temporary/LastTest.log 的 unit test 中 1/274 doctest cases 失败（script base revision mismatch and revocation prevent proposal exposure；3 assertions failed）。当前 A10 证据仅见 R2-QA/rc/full-cases.log 与 full-ctest.log。", "local_evidence": ["build/M1-QA/ctest-headless.log", "build/p2c-core/Testing/Temporary/LastTest.log"]}
     },
     {
       "id": "A11",
@@ -216,14 +218,31 @@
     }
   ],
   "performance": {
-    "status": "5265b22 已完成 600s observation-core、100-resource、headless/full/GUI/MCP 验证。30min null-sink、10 Hz 像素采样与冷构建仍是 3c128e1 基线；100k QHD Canvas 为较早独立测量（报告无整套 app Git SHA，Canvas source 对应 dca54da）；Vulkan software p95 未达标。所有显示/设备数值限于 Xvfb/PipeWire software null sink。",
+    "status": "5265b22 的 600s observation-core、100-resource 与当时验证继续作为历史候选记录；本次 join 另绑定 70783cd1b53d1c4ec2a66d21ddc891018f7b5105 的 full/desktop-dev CTest 与 10 Hz Xvfb 像素测量。30min realtime 仍只有 3c128e1 历史 null-sink 数据，最终 benchmark 待补。最新 100k Canvas 是独立软件渲染测量：两后端几何覆盖通过、p95 性能目标均失败；因运行与发布并行，不声称无竞争或硬件加速。所有显示/设备数据只限私有 Xvfb/PipeWire 软件环境。",
     "large_view": {
       "expected": "100000 音符、2560×1440 连续平移缩放 60 秒；帧间隔 p95 ≤16.7 ms。",
-      "observed": "早期独立 60s QHD Canvas 测量：报告没有整套 application Git SHA，Canvas source 对应 dca54da；不可据此声称测量的是完整 3c128e1 应用。真实 PianoRollCanvas、100000 音符、8–256 px/QN、39–1247 可见音符、0 geometry mismatch。OpenGL/Mesa llvmpipe：60.001948523s/5555 intervals，frame p95/p99/max=13.408837/14.274833/19.876471 ms（p95 达标）；GUI property→frameSwapped p95=21.031739 ms。Vulkan software：60.01612245s/3022 intervals，p95/p99/max=21.720128/22.718697/38.214821 ms（p95 未达 16.7ms）；合成 update→frameSwapped p95=31.186613 ms。仅软件渲染/Xvfb，非物理鼠标、屏幕 swap lag 或硬件延迟。",
+      "observed": "历史独立 60s QHD Canvas 测量仍保留：报告没有整套 application Git SHA，Canvas source 对应 dca54da，不能归为完整 3c128e1 应用。最新 join 的 100k 测量见 final_join_run：OpenGL 与 Vulkan 实际均为 llvmpipe CPU 软件后端；二者几何覆盖均为 0 mismatch，但 frame-p95 33.682/66.807 ms，均未达到 16.7 ms 目标。新运行与 background Git publication 并行，CMake 配置 revision 为 3df29f94915747a97365277f2be03b819a9afac9；不声称 uncontended 或 physically accelerated。该次 100k run 的依据是比较 JSON 中的后端实测字段，不是空 wrapper 输出。所有数据仅是 Xvfb/xcb 软件测量。",
       "test_identifier": "tests/performance/view/run.sh; standalone QHD report whose Canvas source matches dca54da",
       "replay_command": "DIVISI_VIEW_NOTES=100000 DIVISI_VIEW_DURATION=60 DIVISI_VIEW_BUILD_DIR=\"$RUN/performance/view-build\" DIVISI_VIEW_OUTPUT_DIR=\"$RUN/performance/view-100k\" bash tests/performance/view/run.sh",
       "fixture_revision": "独立 QHD 2560×1440 / 60 Hz Xvfb 测量；报告没有整套 app Git SHA，只能将 Canvas source 对应到 dca54da；Mesa llvmpipe / Vulkan software renderer。",
-      "local_evidence": ["build/R2-QA/performance/view-100k/comparison.json", "build/R2-QA/performance/view-100k/opengl/report.json", "build/R2-QA/performance/view-100k/vulkan/report.json"]
+      "local_evidence": ["build/R2-QA/performance/view-100k/comparison.json", "build/R2-QA/performance/view-100k/opengl/report.json", "build/R2-QA/performance/view-100k/vulkan/report.json"],
+      "final_join_run": {
+        "comparison": "build/findings/view-100k-final/comparison.json",
+        "cmake_revision": "3df29f94915747a97365277f2be03b819a9afac9",
+        "source_commit_context": "100k run overlapped background Git publication; no uncontended whole-application SHA is asserted. Canvas code path touched in this scope was velocity hit testing; standalone view CMake was fixed separately.",
+        "environment": "2560x1440x24 Xvfb/xcb; software rendering requested; OpenGL Mesa llvmpipe and Vulkan lavapipe/llvmpipe CPU device, not physical GPU acceleration.",
+        "project_note_count": 100000,
+        "coverage": {
+          "opengl": {"status": "passed", "duration_s": 60.005162261, "visible_note_range": [39, 1247], "geometry_mismatch_frames": 0, "frame_p95_ms": 33.682041, "frame_p95_target_ms": 16.7, "frame_target_met": false, "gui_update_to_frame_swap_p95_ms": 64.552675},
+          "vulkan": {"status": "passed", "duration_s": 60.000798498, "visible_note_range": [39, 1246], "geometry_mismatch_frames": 0, "frame_p95_ms": 66.807162, "frame_p95_target_ms": 16.7, "frame_target_met": false, "gui_update_to_frame_swap_p95_ms": 111.618581}
+        },
+        "interpretation": "Geometry coverage passed on both software backends; measured p95 frame timing failed the SPEC target on both. No physical-device or accelerated GPU conclusion."
+      },
+      "historical_3c128e1_independent_run": {
+        "application_source": "3c128e1; report did not pin whole application SHA, Canvas source corresponded to dca54da.",
+        "observed": "Real PianoRollCanvas, 100000 notes, 8–256 px/QN, 39–1247 visible notes, 0 geometry mismatch. OpenGL/Mesa llvmpipe: 60.001948523s/5555 intervals, frame p95/p99/max=13.408837/14.274833/19.876471 ms; GUI property→frameSwapped p95=21.031739 ms. Vulkan software: 60.01612245s/3022 intervals, frame p95/p99/max=21.720128/22.718697/38.214821 ms; update→frameSwapped p95=31.186613 ms. Software/Xvfb only.",
+        "local_evidence": ["build/R2-QA/performance/view-100k/comparison.json", "build/R2-QA/performance/view-100k/opengl/report.json", "build/R2-QA/performance/view-100k/vulkan/report.json"]
+      }
     },
     "headless_core_benchmarks": {
       "scope": "divisi-performance 的 C++23 Release headless Engine/Media/DSP harness；离线渲染不使用 QML/GPU renderer。Concurrent 模式以独立 PipeWire software null sink 验证实时回调，不接实体声卡。系统检出 amdgpu 驱动但这些 core benchmark 未使用 GPU；PipeWire 1.6.12 / WirePlumber 0.5.20 只用于并发回调场景。",
@@ -334,20 +353,35 @@
     },
     "edit_response": {
       "expected": "128 帧下，本地连续手势到音频引擎收到新事件的 p95 不超过 2 个处理块，单独记录 GUI 到屏幕及设备端延迟。",
-      "observed": "5265b22 的 LiveRuntime::parameter_gesture_change control-thread API：36000/36000 事件于60 Hz应用，p95 frame delta=128（1 block），observer-inclusive p95=3.56011 ms；不是 GUI/鼠标 drag。另一个 3c128e1 Xvfb pixel baseline 为120/120可见、无 miss/coalesce，p50/p95/max=30.407229/36.153327/38.644481 ms；非实体显示、Wayland或音频设备端到端延迟。",
-      "status": "部分通过（5265b22 core + 3c128e1 Xvfb 显示基线；实体显示/音频与 Wayland 未测）"
+      "observed": "5265b22 的 LiveRuntime::parameter_gesture_change control-thread API：36000/36000 事件于60 Hz应用，p95 frame delta=128（1 block），observer-inclusive p95=3.56011 ms；不是 GUI/鼠标 drag。另有 source 70783cd1 的独立真实 Qt UI/XTest→XGetImage 测量，120/120 更新可见且零 miss/coalesce，p95=62.453931 ms；见 qhd_display_edit_10hz.final_join_run。两个测量都不是实体显示、Wayland或音频设备端到端延迟。",
+      "status": "部分通过（核心手势 API 与 current Xvfb UI-pixel run 均有证据；实体显示/音频与 Wayland 未测）"
     },
     "qhd_display_edit_10hz": {
-      "status": "已测；3c128e1 应用 + e2eafac long-socket driver 修复后的 Xvfb 像素基线；不是硬件测量",
+      "status": "当前 70783cd1 GUI 像素测量已完成；较早 3c128e1 + e2eafac run 作为独立历史保留。不是硬件测量。",
       "expected": "120 个 10 Hz cutoff gestures 均更新且记录实际 XGetImage-visible latency；不把虚拟显示计作硬件结果。",
-      "observed": "3c128e1 application + 修复驱动：XTest 120/120 endpoint 更新可见，missed/coalesced=0；gesture→第三个连续匹配 XGetImage crop 的 p50/p95/max=30.407229/36.153327/38.644481 ms。QHD 2560×1440×24 private Xvfb/xcb 与 private null sink，无 Gateway/SDK/mic；真实 WM_DELETE exit 0，socket absent。仅虚拟像素采样。",
+      "observed": "当前 join 的真实 Qt 控件 GUI 测量：XTEST 120/120 endpoint 更新可见，missed/coalesced=0；gesture→第三个连续匹配 XGetImage crop 的 p50/p95/max=40.581678/62.453931/82.395708 ms。QHD 2560×1440×24 private Xvfb/xcb 与 private null sink，无 Gateway/SDK/mic；真实 WM_DELETE exit 0，socket 清理。仅虚拟像素采样，不是硬件 latency。",
       "test_identifier": "tests/performance/edit_display.py gui_gesture_to_xvfb_pixels",
-      "replay_command": "git worktree add \"$RUN/app-3c128e1\" 3c128e18d040478131ad6fd311fab016f4bd3ad2 && git worktree add \"$RUN/driver-e2eafac\" e2eafac69dde11d94fcb2830bba93fb2bf1f862c && (cd \"$RUN/app-3c128e1\" && cmake --preset desktop-dev && cmake --build --preset desktop-dev --parallel 2) && \"$PWD/.venv/bin/python\" -B \"$RUN/driver-e2eafac/tests/performance/edit_display.py\" --run --binary \"$RUN/app-3c128e1/build/desktop-dev/divisi\" --rate-hz 10 --iterations 120 --output \"$RUN/performance/display-120.json\" && jq -e '.wrapper_exit_code == 0 and .parameters.iterations == 120 and .parameters.rate_hz == 10 and .measurement.status == \"measured\" and .measurement.pixel_measurement_available == true and .measurement.missed_updates == 0 and .measurement.coalesced_or_unobserved_updates == 0 and .measurement.latency_ms.sample_count == 120 and (.measurement.event_results | length == 120) and ([.measurement.event_results[].index] == [range(0;120)]) and all(.measurement.event_results[]; .status == \"visible\" and (.latency_ms | type == \"number\")) and .measurement.shutdown.orderly_wm_delete_exit == true and .measurement.shutdown.xvfb_run_exit_code == 0' \"$RUN/performance/display-120.json\" >/dev/null",
-      "fixture_revision": "历史测量及重放明确分源：应用从 3c128e18d040478131ad6fd311fab016f4bd3ad2 构建；像素 driver 固定为 e2eafac69dde11d94fcb2830bba93fb2bf1f862c；不得用 5265b22 最新应用替代历史应用。QHD private Xvfb/Qt xcb。",
-      "local_evidence": ["build/R2-QA/freeze/performance/display-repaired.json"],
+      "fixture_revision": "current join: source 70783cd1, QHD private Xvfb/Qt xcb; historical app/driver SHA is recorded separately below.",
+      "local_evidence": ["build/findings/display-120.json", "build/R2-QA/freeze/performance/display-repaired.json"],
+      "final_join_run": {
+        "source_commit": "70783cd1b53d1c4ec2a66d21ddc891018f7b5105",
+        "path": "build/findings/display-120.json",
+        "source_binding_note": "The measurement JSON records the desktop binary path but not a Git SHA; source binding 70783cd1 was supplied by Main.",
+        "measurement_status": "measured",
+        "attempted_gestures": 120,
+        "visible_events": 120,
+        "missed_updates": 0,
+        "coalesced_or_unobserved_updates": 0,
+        "target_rate_hz": 10,
+        "achieved_rate_hz": 9.999948020438255,
+        "latency_ms": {"p50": 40.581678, "p95": 62.453931, "max": 82.395708},
+        "pixel_ui_crosscheck": "两可读端点 12000 Hz / 13600 Hz；最终稳定像素 endpoint 与 UI 读数一致；没有使用 meter 或 hover 代替实际控件读数。",
+        "display_scope": "private Xvfb 2560x1440x24, xcb, private null sink; no Gateway, SDK or microphone; WM_DELETE 正常退出。"
+      },
       "historical_evidence": {
         "superseded_failed_attempt": {"status": "已被上方修复后长路径运行取代", "reason": "较早 3c128e1 跑次因 AF_UNIX DebugBridge socket 路径过长而 bind 失败，未产生 latency 数值。", "local_evidence": ["build/R2-QA/freeze/performance/display-120.json"]},
-        "prior_successful_measurement": {"status": "8e76af4 旧应用源历史值，不代表当前测量。", "observed": "早前 Xvfb：120/120 可见；p50/p95/max=31.213053/45.653890/51.048244 ms。", "local_evidence": ["build/M1-QA/performance/display-120.json"]}
+        "prior_successful_measurement": {"status": "8e76af4 旧应用源历史值，不代表当前测量。", "observed": "早前 Xvfb：120/120 可见；p50/p95/max=31.213053/45.653890/51.048244 ms。", "local_evidence": ["build/M1-QA/performance/display-120.json"]},
+        "historical_3c128e1_run": {"source": "3c128e18d040478131ad6fd311fab016f4bd3ad2 app + e2eafac69dde11d94fcb2830bba93fb2bf1f862c driver", "observed": "XTest 120/120 endpoint updates visible, missed/coalesced=0; XGetImage latency p50/p95/max=30.407229/36.153327/38.644481 ms.", "local_evidence": ["build/R2-QA/freeze/performance/display-repaired.json"]}
       }
     },
     "resource_reclamation": {
@@ -393,11 +427,33 @@
     },
     "headless_impacted_ctest_update": {
       "status": "通过；5265b22 完整套件、tidy 与历史静态/桌面结果分开标注",
-      "observed": "5265b22 full-cases.log：447/447 单测、3,605,918 assertions；Headless 442/442、3,605,833 assertions；clang-tidy 51/51 无诊断。QML/JS lint 与 desktop-dev 专项 CTest 3/3 是 3c128e1 基线，不宣称在 5265 重跑。",
-      "test_identifier": "Headless/full unit cases; clang-tidy; earlier desktop CTest and QML/JS lint",
+      "observed": "5265b22 full-cases.log：447/447 单测、3,605,918 assertions；Headless 442/442、3,605,833 assertions；这些仍是 5265 历史结果。引用的 3c128e1 qmllint.log 确为 0 字节且不作通过证据；当前 70783cd1 的 12 个 changed QML 文件单独由 qmllint-final.json/log 记录，详见 current_join_70783。",
+      "test_identifier": "Headless/full unit cases; clang-tidy; earlier desktop CTest; empty qmllint.log excluded",
       "replay_command": "DIVISI_REQUIRE_SCRIPT_SANDBOX=1 build/headless/divisi-tests '--test-case=A03*,*A05*,A11*,*A02*' --duration && ctest --preset desktop-dev -R '^desktop\\.' --output-on-failure && cmake --build --preset full --target tidy",
       "fixture_revision": "单测与 tidy：5265b22；desktop-dev CTest / qmllint：3c128e1 既有基线。",
-      "local_evidence": ["build/R2-QA/rc/headless-cases.log", "build/R2-QA/rc/full-cases.log", "build/R2-QA/rc/tidy.log", "build/R2-QA/freeze/desktop-ctest.log", "build/R2-QA/freeze/qmllint.log"]
+      "local_evidence": ["build/R2-QA/rc/headless-cases.log", "build/R2-QA/rc/full-cases.log", "build/R2-QA/rc/tidy.log", "build/R2-QA/freeze/desktop-ctest.log"],
+      "invalid_empty_evidence": {"path": "build/R2-QA/freeze/qmllint.log", "status": "0 bytes; excluded as no lint result"}
+    },
+    "current_join_70783": {
+      "source_commit": "70783cd1b53d1c4ec2a66d21ddc891018f7b5105",
+      "source_commit_status": "Main confirmed upstream source and exact-code full/desktop-dev validation before publishing.",
+      "full_ctest": {"path": "build/findings/verified-full.log", "result": "41/41 passed, 0 failed; 190.19 s."},
+      "desktop_dev_ctest": {"path": "build/findings/verified-desktop-dev.log", "result": "43/43 passed, 0 failed; 205.48 s."},
+      "qmllint": {
+        "json": "build/findings/qmllint-final.json",
+        "log": "build/findings/qmllint-final.log",
+        "scope": "12 changed QML files",
+        "success_count": 12,
+        "failure_count": 0,
+        "warnings": 0,
+        "warning_flag": "-W 0"
+      },
+      "clang_tidy": {
+        "broad_run": {"path": "build/findings/tidy.log", "scope": "74 selected translation units out of 175 in compilation database", "warning_diagnostic_lines": 53},
+        "limited_followup": {"path": "build/findings/tidy-final-four.log", "scope": "4 translation units", "warning_diagnostic_lines": 7},
+        "change_note": "11 warnings on newly added lines were corrected and rechecked in the limited follow-up. The follow-up still reports warnings; do not call the whole repository warning-free or clang-tidy-clean."
+      },
+      "caveat": "These tests/static checks do not establish a release sign-off or performance/hardware result."
     },
     "production_release_ctest": {
       "status": "通过；5265b22 full Release CTest 16/16",
@@ -594,7 +650,8 @@
   },
   "pending_final_qa": [
     "5265b22 当前候选已完成 full/headless CTest、生产 --phase all、strict A14/MCP、Compare 人工截图复核、A12 标准示例、真实 22-revision/9-asset package reopen、100-resource 与 actual observation 600s；新增同一 5265 app 上的 e2e9945 test-only driver 证明 take-switch 48 步、take-disconnect 54 步均零 gaps。早期 3c128e1 standalone take-switch raw `NOT_PASSED` gap 保留为历史，不覆盖或改写；不是当前 5265 app 的未通过结论。",
-    "30min realtime、10 Hz Xvfb 像素测量和冷构建仍是 3c128e1 基线；100k QHD Canvas 视图是独立报告（无整套 app SHA，Canvas source 对应 dca54da），不可将其归为完整 3c128e1 测量。只有在验收要求最新源同版本性能时才需另跑。Wayland 用户会话和实体音频/显示延迟未测。",
-    "雾港私人 A/B package/GUI Original-only 交付是独立历史 collateral，不是当前 A12 标准示例门槛；若未来需要宣称该私人交付仍可用，应对新源单独复核。5265b22 不是最终 M1 release sign-off。"
+    "30min realtime 仍只有 3c128e1 私有 null-sink 历史结果，最终源 30min benchmark 仍待补；冷构建也仍是 3c128e1 基线。10 Hz GUI→Xvfb 像素测量已另以 source 70783cd1 记录于 build/findings/display-120.json。100k QHD Canvas 的最新软件双后端测量见 build/findings/view-100k-final/comparison.json：几何匹配为0 mismatch，但两个 p95 帧间隔均未达到16.7 ms；运行与 Git 发布并行，不作无竞争或物理加速声明。Wayland 用户会话与实体硬件未测。",
+    "雾港私人 A/B package/GUI Original-only 交付是独立历史 collateral，不是当前 A12 标准示例门槛；若未来需要宣称该私人交付仍可用，应对新源单独复核。5265b22 不是最终 M1 release sign-off。",
+    "旧 p2c-core/Testing/Temporary/LastTest.log 仍是失败的滚动历史日志：unit 274 cases 中 1 失败、3 assertions failed；旧 qmllint.log 为 0 bytes。两者均排除，不代表当前 source 失败或 lint 通过。当前 70783cd1 的 CTest 与 12-file qmllint 结果见 candidate_verification.current_join_70783；本轮没有 Wayland、实体音频/显示硬件或新听音验收。"
   ]
 }

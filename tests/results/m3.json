@@ -2,7 +2,7 @@
   "schema_version": 1,
   "language": "zh-CN",
   "report": "SPEC.md §§14–15 · P4 / M3 验收证据台账",
-  "record_status": "M3 发布证据已补齐：published GUI production c125376bc889919c18a5665c0c2322f44d854653；最终完整源码 308b1fbaa450378aee006537f77099501d310433，已上游确认。同源 QHD --slice all 在推送前通过；推送后 full/desktop-dev CTest 均通过。仍不代表硬件、听感或性能签收。",
+  "record_status": "历史发布证据仍绑定 GUI production c125376bc889919c18a5665c0c2322f44d854653 / complete source 308b1fbaa450378aee006537f77099501d310433。本次 join 的 source 70783cd1 full/desktop-dev CTest 为 41/41、43/43，另有 QHD P4 Studio all-slice 75-step 当前证据、并行 Faust/trial 测试与 30 轮 concurrency check。并发失败根因未证实；不作硬件、听感或性能签收。",
   "provenance": {
     "scopes": [
       {
@@ -24,10 +24,15 @@
         "scope": "WAV proof / delivery",
         "commit_prefix": "78d7f05",
         "evidence": [
-          "build/desktop-dev/Testing/Temporary/LastTest.log",
+          "build/full/m3-published-ctest.log",
+          "build/desktop-dev/m3-published-ctest.log",
           "tests/p4_sound.cpp",
           "tests/p4_freeze.cpp"
-        ]
+        ],
+        "excluded_rolling_log": {
+          "path": "build/desktop-dev/Testing/Temporary/LastTest.log",
+          "reason": "CTest's rolling LastTest.log is overwritten by later test runs; not used as M3 proof."
+        }
       }
     ],
     "published_m3_gui_production_commit": "c125376bc889919c18a5665c0c2322f44d854653",
@@ -45,6 +50,31 @@
     "desktop_dev_build": "env -u GIT_PAT PATH=\"$PWD/.venv/bin:$PATH\" cmake --build --preset desktop-dev --parallel 4",
     "desktop_dev_ctest": "env -u GIT_PAT -u DISPLAY -u WAYLAND_DISPLAY -u XAUTHORITY -u PIPEWIRE_REMOTE -u PIPEWIRE_RUNTIME_DIR -u DIVISI_PRIVATE_PIPEWIRE -u DIVISI_PRIVATE_BUS PATH=\"$PWD/.venv/bin:$PATH\" DIVISI_REQUIRE_SCRIPT_SANDBOX=1 ctest --preset desktop-dev --output-on-failure",
     "private_qhd_gui_all_replay": "env -u GIT_PAT -u DISPLAY -u WAYLAND_DISPLAY -u XAUTHORITY -u PIPEWIRE_REMOTE -u PIPEWIRE_RUNTIME_DIR -u DIVISI_PRIVATE_PIPEWIRE -u DIVISI_PRIVATE_BUS PATH=\"$PWD/.venv/bin:$PATH\" DIVISI_WORKFLOW_BINARY=\"$PWD/build/desktop-dev/divisi\" tests/workflow/p4_studio.py --slice all"
+  },
+  "current_join_verification": {
+    "source_commit": "70783cd1b53d1c4ec2a66d21ddc891018f7b5105",
+    "source_binding_note": "Main binds this final application run to 70783cd1; workflow evidence JSON records the binary path but not a Git SHA.",
+    "full_ctest": {"path": "build/findings/verified-full.log", "result": "41/41 passed, 0 failed; 190.19 s."},
+    "desktop_dev_ctest": {"path": "build/findings/verified-desktop-dev.log", "result": "43/43 passed, 0 failed; 205.48 s."},
+    "parallel_faust_trial": {
+      "full_log": "build/findings/faust-parallel-full.log",
+      "desktop_dev_log": "build/findings/faust-parallel-desktop.log",
+      "result": "In each preset, p4.faust_lab and p4.trial passed 2/2 while run in parallel; Faust-lab subset reports 9/9 cases and 192095/192095 assertions."
+    },
+    "concurrency_recheck": {
+      "path": "build/findings/concurrency-30.log",
+      "result": "30/30 alternating full/desktop-dev iterations succeeded; each iteration reports 2/2 cases, 59/59 assertions, Status SUCCESS.",
+      "prior_failure_context": "The earlier concurrent p4.trial + Studio failure was addressed by subsequent passing reruns. UID-headroom pressure is consistent with the circumstances, but EAGAIN/root cause was not proven."
+    },
+    "studio_all_slice": {
+      "evidence": "build/workflow/20261215T151921Z-214069/evidence.json",
+      "desktop_log": "build/workflow/20261215T151921Z-214069/desktop.log",
+      "result": "passed; 75 workflow steps; evidence_gaps=[]; private QHD Xvfb/PipeWire; sockets absent after cleanup.",
+      "trial_authorization": "Scoped SDK readback exposed main and a private trial branch with writable_branch_count=0; Access used visible scope consent and an owner-only grant file removed after handshake. Visible Faust opt-in required explicit QtTest Space; editing source revoked the one-shot authorization and disabled Run until renewed.",
+      "reference_fit": "Proposal remained unapplied until explicit UI click; score=0.8000557706, confidence=0.4800334624, candidate alignment offset=960 frames with feature_hop_frames=960; mixed-material interference is reported as uncertainty. Applied-fit difference RMS=0.0381445987. This is analysis/UI evidence, not a listening claim.",
+      "faust_managed_print": "Visible Run and real pointer drag verified gain≈1.2 and crossfeed≈0.15; managed stereo print is 96000 frames at 48 kHz, RMS≈0.2105019, asset SHA-256 d803ff3570d54e5c20e8668f4d58957ce1323f1d56a5638c2ea7db5d8e4e5e2e. Save/reopen retained the same asset hash; observation record has heard=false/listening_claim=false."
+    },
+    "scope": "Private Xvfb/PipeWire synthetic environment only. No physical audio/MIDI, Wayland, subjective listening, or performance sign-off."
   },
   "evidence": [
     {
@@ -66,7 +96,7 @@
     },
     {
       "scope": "SDK/MCP reconnect and actual two-client production acceptance",
-      "paths": ["build/desktop-dev/Testing/Temporary/LastTest.log", "tests/production/p4_duo.py", "build/desktop-dev/m3-published-ctest.log"],
+      "paths": ["tests/production/p4_duo.py", "build/desktop-dev/m3-published-ctest.log"],
       "result": "Post-release production.p4_duo passed with two distinct authorized MCP stdio clients and a simulated live producer. Reconnect preserved client identity, recovered disconnect/event batch, disclosed the new session, made the pending transaction stale, and rejected stale commit; cross-client isolation and cleanup assertions passed. Render delivery reported stereo 48 kHz, 384000 frames; retained media bytes on disk: 0."
     },
     {
@@ -76,7 +106,7 @@
     },
     {
       "scope": "WAV delivery proof",
-      "paths": ["build/full/m3-published-ctest.log", "build/desktop-dev/m3-published-ctest.log", "build/desktop-dev/Testing/Temporary/LastTest.log", "tests/p4_sound.cpp"],
+      "paths": ["build/full/m3-published-ctest.log", "build/desktop-dev/m3-published-ctest.log", "tests/p4_sound.cpp"],
       "result": "Both published post-release CTest runs passed delivery parity; cli.production passed in 4.89 s (full) and 4.99 s (desktop-dev). production.p4_duo separately verified a two-client stereo render delivery of 384000 frames at 48 kHz; no persistent media copy was retained."
     },
     {

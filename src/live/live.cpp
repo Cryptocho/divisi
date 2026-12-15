@@ -3455,7 +3455,11 @@ struct LiveRuntime::Impl {
                         loopPass += loopWrapCount(timelineSegmentStart, amount, loop);
                     Engine& tapEngine = tapMonitorEngine
                         ? *activeGraph->monitorEngine : *activeGraph->engine;
-                    updateWetLiveTailState(*activeGraph, tapEngine, tapMonitorEngine, amount);
+                    const bool wetTailMonitorEngine = !playing;
+                    Engine& wetTailEngine = wetTailMonitorEngine
+                        ? *activeGraph->monitorEngine : *activeGraph->engine;
+                    updateWetLiveTailState(*activeGraph, wetTailEngine,
+                                           wetTailMonitorEngine, amount);
                     for (const MeterBinding& binding : activeGraph->meters) {
                         const TapHandle tap = tapMonitorEngine ? binding.monitorTap : binding.tap;
                         if (tap && !auditionMetersIsolated &&
@@ -5121,9 +5125,12 @@ struct LiveRuntime::Impl {
         const TrackHandle monitorHandle = trackSlot <
                 activeGraph->monitorInputTrackHandles.size()
             ? activeGraph->monitorInputTrackHandles[trackSlot] : TrackHandle{};
-        return (mainHandle &&
+        const bool playing =
+            transportState.load(std::memory_order_acquire) ==
+                LiveTransportSnapshot::State::playing;
+        return (playing && mainHandle &&
                 activeGraph->engine->has_live_performance_for_track(mainHandle)) ||
-            (monitorHandle &&
+            (!playing && monitorHandle &&
                 activeGraph->monitorEngine->has_live_performance_for_track(monitorHandle));
     }
 
@@ -5133,10 +5140,14 @@ struct LiveRuntime::Impl {
             if (std::any_of(source.sustainDown.begin(), source.sustainDown.end(),
                             [](bool down) { return down; })) return true;
         }
-        for (const TrackHandle track : graph.inputTrackHandles)
-            if (track && graph.engine->has_live_performance_for_track(track)) return true;
-        for (const TrackHandle track : graph.monitorInputTrackHandles)
-            if (track && graph.monitorEngine->has_live_performance_for_track(track)) return true;
+        const bool playing =
+            transportState.load(std::memory_order_acquire) ==
+                LiveTransportSnapshot::State::playing;
+        const auto& handles = playing ? graph.inputTrackHandles
+                                      : graph.monitorInputTrackHandles;
+        const Engine& engine = playing ? *graph.engine : *graph.monitorEngine;
+        for (const TrackHandle track : handles)
+            if (track && engine.has_live_performance_for_track(track)) return true;
         return false;
     }
 

@@ -559,6 +559,70 @@ TEST_CASE("playing transport adopts structural graph after logical parameter upd
     CHECK(finalCutoff->baseValue == doctest::Approx(9'600.0).epsilon(1e-5));
 }
 
+TEST_CASE("paused structural adoption ignores frozen main-engine release tails") {
+    Project project = makeLiveProject(1.0);
+    project.clips.clear();
+    project.patterns.clear();
+    project.modulations.clear();
+    for (Device& device : project.devices)
+        if (device.id == "live.synth") device.parameters["release_ms"] = 500.0;
+    Track* voice = findTrack(project, "live.voice");
+    REQUIRE(voice != nullptr);
+    voice->deviceIds.push_back("pause-tail.limiter");
+    Device limiter;
+    limiter.id = "pause-tail.limiter";
+    limiter.kind = "limiter";
+    limiter.parameters = {{"ceiling_db", -6.0}, {"lookahead_frames", 1.0}};
+    project.devices.push_back(std::move(limiter));
+
+    LiveRuntime live;
+    REQUIRE(live.publish_committed_snapshot(snapshot(project, "pause-tail-r1")));
+    REQUIRE(waitForActive(live, live.graph_status().request, "pause-tail-r1"));
+    REQUIRE(live.set_active_input_track("live.voice"));
+    REQUIRE(live.play());
+    std::array<float, kBlock> left{};
+    std::array<float, kBlock> right{};
+    REQUIRE(processBlock(live, left, right));
+
+    const auto noteFrame = static_cast<std::uint32_t>(live.transport().monotonicFrame);
+    REQUIRE(live.submit_midi_input(midiInput(0, noteFrame, 0, 1,
+        MidiInputKind::noteOn, 2, 60, 108)));
+    REQUIRE(live.submit_midi_input(midiInput(0, noteFrame, kBlock, 2,
+        MidiInputKind::watermark)));
+    REQUIRE(processBlock(live, left, right));
+    const auto releaseFrame = static_cast<std::uint32_t>(live.transport().monotonicFrame);
+    REQUIRE(live.submit_midi_input(midiInput(0, releaseFrame, 0, 3,
+        MidiInputKind::noteOff, 2, 60, 0)));
+    REQUIRE(live.submit_midi_input(midiInput(0, releaseFrame, kBlock, 4,
+        MidiInputKind::watermark)));
+    REQUIRE(processBlock(live, left, right));
+    CHECK(live.stats().midiActiveNotes == 0);
+
+    REQUIRE(live.pause());
+    REQUIRE(processBlock(live, left, right));
+    REQUIRE(live.transport().state == LiveTransportSnapshot::State::paused);
+    const std::uint64_t pausedTimeline = live.transport().timelineFrame;
+
+    Device extraSynth = *findDevice(project, "live.synth");
+    extraSynth.id = "pause-tail.extra.synth";
+    Track extra;
+    extra.id = "pause-tail.extra.track";
+    extra.name = "Unrelated";
+    extra.kind = TrackKind::instrument;
+    extra.order = 1;
+    extra.outputId = "live.master";
+    extra.deviceIds = {extraSynth.id};
+    project.tracks.push_back(std::move(extra));
+    project.devices.push_back(std::move(extraSynth));
+    REQUIRE(live.publish_committed_snapshot(
+        snapshot(std::move(project), "pause-tail-r2")));
+    const std::uint64_t request = live.graph_status().request;
+    REQUIRE(waitForCompile(live));
+    CHECK(waitForActive(live, request, "pause-tail-r2"));
+    CHECK(live.transport().state == LiveTransportSnapshot::State::paused);
+    CHECK(live.transport().timelineFrame == pausedTimeline);
+}
+
 TEST_CASE("late structural edit catches up off-thread without rewinding live timeline") {
     LiveRuntime live;
     REQUIRE(live.publish_committed_snapshot(snapshot(makeLiveProject(1.0), "r1")));
@@ -1199,6 +1263,67 @@ TEST_CASE("stop with preserved tails renders only the deliberate arrangement tai
     REQUIRE(processBlock(live, left, right));
     CHECK(std::all_of(left.begin(), left.end(),
         [](float sample) { return std::abs(sample) < 1.0e-7F; }));
+}
+
+TEST_CASE("preserved arrangement tail does not retire a live MIDI effect tail on the monitor engine") {
+    Project project = makeLiveProject(1.0);
+    project.clips.clear();
+    project.patterns.clear();
+    project.modulations.clear();
+    Track* voice = findTrack(project, "live.voice");
+    REQUIRE(voice != nullptr);
+    voice->deviceIds.push_back("tail.monitor.delay");
+    Device delay;
+    delay.id = "tail.monitor.delay";
+    delay.kind = "delay";
+    delay.parameters = {{"time_ms", 100.0}, {"feedback", 0.95}, {"wet", 0.8},
+                        {"sync", 0.0}, {"division_beats", 1.0}};
+    project.devices.push_back(std::move(delay));
+
+    LiveRuntime live;
+    REQUIRE(live.publish_committed_snapshot(snapshot(project, "tail-monitor-r1")));
+    REQUIRE(waitForActive(live, live.graph_status().request, "tail-monitor-r1"));
+    REQUIRE(live.set_active_input_track("live.voice"));
+    REQUIRE(live.play());
+    std::array<float, kMaxFrames> left{};
+    std::array<float, kMaxFrames> right{};
+    REQUIRE(processFrames(live, left, right, kBlock));
+    REQUIRE(live.stop(true));
+    REQUIRE(processFrames(live, left, right, kBlock));
+    REQUIRE(live.transport().state == LiveTransportSnapshot::State::stopped);
+
+    auto frame = static_cast<std::uint32_t>(live.transport().monotonicFrame);
+    REQUIRE(live.submit_midi_input(midiInput(0, frame, 0, 1,
+        MidiInputKind::noteOn, 2, 60, 108)));
+    REQUIRE(live.submit_midi_input(midiInput(0, frame, kBlock, 2,
+        MidiInputKind::watermark)));
+    REQUIRE(processFrames(live, left, right, kBlock));
+    frame = static_cast<std::uint32_t>(live.transport().monotonicFrame);
+    REQUIRE(live.submit_midi_input(midiInput(0, frame, 0, 3,
+        MidiInputKind::noteOff, 2, 60, 0)));
+    REQUIRE(live.submit_midi_input(midiInput(0, frame, kBlock, 4,
+        MidiInputKind::watermark)));
+    REQUIRE(processFrames(live, left, right, kBlock));
+    REQUIRE(live.stats().midiActiveNotes == 0);
+
+    Device extraSynth = *findDevice(project, "live.synth");
+    extraSynth.id = "tail.monitor.extra.synth";
+    Track extra;
+    extra.id = "tail.monitor.extra.track";
+    extra.name = "Unrelated";
+    extra.kind = TrackKind::instrument;
+    extra.order = 1;
+    extra.outputId = "live.master";
+    extra.deviceIds = {extraSynth.id};
+    project.tracks.push_back(std::move(extra));
+    project.devices.push_back(std::move(extraSynth));
+    REQUIRE(live.publish_committed_snapshot(
+        snapshot(std::move(project), "tail-monitor-r2")));
+    REQUIRE(waitForCompile(live));
+
+    for (int block = 0; block < 220; ++block)
+        REQUIRE(processFrames(live, left, right, static_cast<std::uint32_t>(left.size())));
+    CHECK(live.graph_status().activeRevision == "tail-monitor-r1");
 }
 
 

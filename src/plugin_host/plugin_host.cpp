@@ -41,6 +41,7 @@ constexpr std::string_view kWorkerBasename = "divisi-plugin-host-test-worker";
 constexpr int kControlFd = 196;
 constexpr int kSharedFd = 197;
 constexpr int kExecutableFd = 198;
+constexpr int kParentPidFd = 199;
 constexpr std::chrono::milliseconds kCleanupGrace{80};
 std::atomic<std::uint64_t> g_next_epoch{1};
 std::atomic<std::size_t> g_active_instances{};
@@ -185,9 +186,21 @@ SpawnResult spawn_child(bool scan_mode, std::uint64_t epoch) noexcept {
         ::close(executable);
         return result;
     }
+    const pid_t expected_parent = ::getpid();
+    const int parent_pidfd = static_cast<int>(::syscall(
+        SYS_pidfd_open, static_cast<long>(expected_parent), 0L));
+    if (parent_pidfd < 0) {
+        ::close(sockets[0]); ::close(sockets[1]);
+        shared->~SharedRegion();
+        ::munmap(mapping, sizeof(SharedRegion));
+        ::close(shared_fd);
+        ::close(executable);
+        return result;
+    }
     const pid_t pid = ::fork();
     if (pid < 0) {
         ::close(sockets[0]); ::close(sockets[1]);
+        ::close(parent_pidfd);
         shared->~SharedRegion();
         ::munmap(mapping, sizeof(SharedRegion));
         ::close(shared_fd);
@@ -196,26 +209,72 @@ SpawnResult spawn_child(bool scan_mode, std::uint64_t epoch) noexcept {
     }
     if (pid == 0) {
         ::close(sockets[0]);
-        if (::dup2(sockets[1], kControlFd) < 0 || ::dup2(shared_fd, kSharedFd) < 0 ||
-            ::dup2(executable, kExecutableFd) < 0) _exit(126);
-        if (sockets[1] != kControlFd && sockets[1] != kSharedFd && sockets[1] != kExecutableFd)
-            ::close(sockets[1]);
-        if (shared_fd != kControlFd && shared_fd != kSharedFd && shared_fd != kExecutableFd)
-            ::close(shared_fd);
-        if (executable != kControlFd && executable != kSharedFd && executable != kExecutableFd)
-            ::close(executable);
+        int sources[] = {sockets[1], shared_fd, executable, parent_pidfd};
+        const int targets[] = {kControlFd, kSharedFd, kExecutableFd, kParentPidFd};
+        bool pending[] = {true, true, true, true};
+        std::size_t remaining = 4;
+        int scratch = -1;
+        while (remaining != 0) {
+            bool progressed = false;
+            for (std::size_t i = 0; i < 4; ++i) {
+                if (!pending[i]) continue;
+                bool destination_is_live_source = false;
+                for (std::size_t j = 0; j < 4; ++j) {
+                    if (j != i && pending[j] && sources[j] == targets[i]) {
+                        destination_is_live_source = true;
+                        break;
+                    }
+                }
+                if (destination_is_live_source) continue;
+                if (sources[i] == targets[i]) {
+                    const int flags = ::fcntl(targets[i], F_GETFD, 0);
+                    if (flags < 0 || ::fcntl(targets[i], F_SETFD, flags & ~FD_CLOEXEC) < 0)
+                        _exit(126);
+                } else if (::dup2(sources[i], targets[i]) < 0) {
+                    _exit(126);
+                }
+                pending[i] = false;
+                --remaining;
+                if (sources[i] == scratch) {
+                    ::close(scratch);
+                    scratch = -1;
+                }
+                progressed = true;
+            }
+            if (progressed) continue;
+            if (scratch >= 0) _exit(126);
+            std::size_t cycle_source = 0;
+            while (cycle_source < 4 && !pending[cycle_source]) ++cycle_source;
+            if (cycle_source == 4) _exit(126);
+            int minimum_fd = 0;
+            for (;;) {
+                scratch = ::fcntl(sources[cycle_source], F_DUPFD_CLOEXEC, minimum_fd);
+                if (scratch < 0) _exit(126);
+                if (scratch != kControlFd && scratch != kSharedFd &&
+                    scratch != kExecutableFd && scratch != kParentPidFd) break;
+                ::close(scratch);
+                minimum_fd = scratch + 1;
+            }
+            sources[cycle_source] = scratch;
+        }
+        for (const int fd : sources) {
+            if (fd < 3 && fd != kControlFd && fd != kSharedFd && fd != kExecutableFd)
+                ::close(fd);
+        }
 #ifdef SYS_close_range
         (void)::syscall(SYS_close_range, 3U, static_cast<unsigned>(kControlFd - 1), 0U);
-        (void)::syscall(SYS_close_range, static_cast<unsigned>(kExecutableFd + 1), ~0U, 0U);
+        (void)::syscall(SYS_close_range, static_cast<unsigned>(kParentPidFd + 1), ~0U, 0U);
 #else
         for (int fd = 3; fd < 4096; ++fd)
-            if (fd != kControlFd && fd != kSharedFd && fd != kExecutableFd) ::close(fd);
+            if (fd != kControlFd && fd != kSharedFd && fd != kExecutableFd &&
+                fd != kParentPidFd) ::close(fd);
 #endif
         char* const args[] = {
             const_cast<char*>("divisi-plugin-host-test-worker"),
             const_cast<char*>("--divisi-plugin-worker-v1"),
             const_cast<char*>("--control-fd=196"),
             const_cast<char*>("--shared-fd=197"),
+            const_cast<char*>("--parent-pidfd=199"),
             const_cast<char*>(scan_mode ? "--mode=scan" : "--mode=runtime"),
             nullptr,
         };
@@ -228,6 +287,7 @@ SpawnResult spawn_child(bool scan_mode, std::uint64_t epoch) noexcept {
 
     ::close(sockets[1]);
     ::close(executable);
+    ::close(parent_pidfd);
     const int flags = ::fcntl(sockets[0], F_GETFL, 0);
     if (flags >= 0) (void)::fcntl(sockets[0], F_SETFL, flags | O_NONBLOCK);
     result.error = Error::ok;
@@ -238,6 +298,23 @@ SpawnResult spawn_child(bool scan_mode, std::uint64_t epoch) noexcept {
 
 Error exchange_packet(int fd, ControlPacket& packet, std::chrono::milliseconds deadline) noexcept {
     const auto stop = std::chrono::steady_clock::now() + deadline;
+    const auto wait_for = [fd, stop](short events) noexcept -> Error {
+        for (;;) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= stop) return Error::timed_out;
+            const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(stop - now);
+            pollfd ready{fd, events, 0};
+            const int polled = ::poll(&ready, 1, static_cast<int>(remaining.count()));
+            if (polled > 0) {
+                if ((ready.revents & events) != 0) return Error::ok;
+                if ((ready.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0)
+                    return Error::worker_crashed;
+                continue;
+            }
+            if (polled == 0) return Error::timed_out;
+            if (errno != EINTR) return Error::worker_crashed;
+        }
+    };
     bool sent = false;
     while (!sent) {
         const ssize_t amount = ::send(fd, &packet, sizeof(packet), MSG_DONTWAIT | MSG_NOSIGNAL);
@@ -246,10 +323,13 @@ Error exchange_packet(int fd, ControlPacket& packet, std::chrono::milliseconds d
             break;
         }
         if (amount >= 0) return Error::protocol_mismatch;
-        if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) return Error::worker_crashed;
-        pollfd ready{fd, POLLOUT, 0};
-        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(stop - std::chrono::steady_clock::now());
-        if (left.count() <= 0 || ::poll(&ready, 1, static_cast<int>(left.count())) <= 0) return Error::timed_out;
+        if (errno == EINTR) {
+            if (std::chrono::steady_clock::now() >= stop) return Error::timed_out;
+            continue;
+        }
+        if (errno != EAGAIN && errno != EWOULDBLOCK) return Error::worker_crashed;
+        const Error ready = wait_for(POLLOUT);
+        if (ready != Error::ok) return ready;
     }
     for (;;) {
         ControlPacket reply{};
@@ -262,12 +342,15 @@ Error exchange_packet(int fd, ControlPacket& packet, std::chrono::milliseconds d
             return reply.status == WorkerStatus::ok ? Error::ok :
                 (reply.status == WorkerStatus::rejected ? Error::unapproved_identity : Error::protocol_mismatch);
         }
+        if (amount == 0) return Error::worker_crashed;
         if (amount > 0) return Error::protocol_mismatch;
-        if (amount < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) return Error::worker_crashed;
-        pollfd ready{fd, POLLIN, 0};
-        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(stop - std::chrono::steady_clock::now());
-        if (left.count() <= 0 || ::poll(&ready, 1, static_cast<int>(left.count())) <= 0) return Error::timed_out;
-        if ((ready.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) return Error::worker_crashed;
+        if (errno == EINTR) {
+            if (std::chrono::steady_clock::now() >= stop) return Error::timed_out;
+            continue;
+        }
+        if (errno != EAGAIN && errno != EWOULDBLOCK) return Error::worker_crashed;
+        const Error ready = wait_for(POLLIN);
+        if (ready != Error::ok) return ready;
     }
 }
 
@@ -328,6 +411,8 @@ struct Instance::Impl {
     std::uint64_t sequence{};
     std::uint32_t last_latency{};
     float previous_peak{};
+    float bypass_gain{};
+    bool bypass_active{};
     float previous_left{};
     float previous_right{};
     std::uint64_t sample_cursor{};
@@ -419,6 +504,11 @@ struct Instance::Impl {
         sequence = 0;
         sample_cursor = 0;
         dry_audio.fill(0.0F);
+        previous_peak = 0.0F;
+        bypass_gain = 0.0F;
+        bypass_active = false;
+        previous_left = 0.0F;
+        previous_right = 0.0F;
         last_latency = reported_latency();
         published_epoch.store(epoch, std::memory_order_release);
         published_latency.store(last_latency, std::memory_order_release);
@@ -484,9 +574,9 @@ struct Instance::Impl {
             int status = 0;
             const pid_t ended = ::waitpid(child.pid, &status, WNOHANG);
             if (ended == child.pid || (ended < 0 && errno == ECHILD)) {
-                is_running.store(false, std::memory_order_release);
                 if (async_error.load(std::memory_order_acquire) == Error::ok)
                     async_error.store(Error::worker_crashed, std::memory_order_release);
+                is_running.store(false, std::memory_order_release);
                 break;
             }
             if (ended < 0 && errno != EINTR) {
@@ -494,9 +584,11 @@ struct Instance::Impl {
                 break;
             }
             const auto requested_fault = async_error.load(std::memory_order_acquire);
-            const auto now = steady_ns();
             const auto heartbeat = child.shared->heartbeat_ns.load(std::memory_order_acquire);
-            const bool heartbeat_expired = heartbeat == 0 || now - heartbeat > timeout_ns;
+            const auto now = steady_ns();
+            const bool future_heartbeat = heartbeat > now && heartbeat - now > timeout_ns;
+            const bool heartbeat_expired = heartbeat == 0 || future_heartbeat ||
+                (now >= heartbeat && now - heartbeat > timeout_ns);
             const auto ipc_error = child.shared->worker_error.load(std::memory_order_acquire);
             if (requested_fault != Error::ok || heartbeat_expired || ipc_error != 0) {
                 if (requested_fault == Error::ok)
@@ -633,7 +725,7 @@ InstanceResult PluginHost::create_instance(
     if (!valid_quantum(options.quantum_frames) || !std::isfinite(options.initial_gain) ||
         options.initial_gain < 0.0F || options.initial_gain > 4.0F ||
         options.initial_delay_frames > kMaximumDelayFrames ||
-        options.test_fault > WorkerFault::report_dynamic_latency || options.fault_after_sequence == 0 ||
+        options.test_fault > WorkerFault::malformed_audio_response || options.fault_after_sequence == 0 ||
         options.request_deadline.count() < 10 || options.request_deadline.count() > 5000) {
         result.error = Error::invalid_argument;
         return result;
@@ -723,6 +815,13 @@ ProcessResult Instance::process(std::span<const float> input_left, std::span<con
         previous_offset = event.frame_offset;
     }
 
+    if (state.sequence == std::numeric_limits<std::uint64_t>::max() ||
+        state.sample_cursor > std::numeric_limits<std::uint64_t>::max() - frames) {
+        state.async_error.store(Error::worker_failed, std::memory_order_release);
+        for (std::uint32_t i = 0; i < frames; ++i) output_left[i] = output_right[i] = 0.0F;
+        result.error = Error::worker_failed;
+        return result;
+    }
     const std::uint64_t sequence = ++state.sequence;
     result.input_sequence = sequence;
     const std::size_t slot_index = static_cast<std::size_t>(sequence % detail::kSlotCount);
@@ -750,7 +849,8 @@ ProcessResult Instance::process(std::span<const float> input_left, std::span<con
         }
         AudioSlot& slot = state.child.shared->slots[slot_index];
         std::uint32_t slot_state = slot.state.load(std::memory_order_acquire);
-        if (slot_state == detail::kSlotDone && slot.sequence + kPipelineQuanta < sequence) {
+        if (slot_state == detail::kSlotDone && sequence > slot.sequence &&
+            sequence - slot.sequence > kPipelineQuanta) {
             slot.state.store(detail::kSlotFree, std::memory_order_release);
             slot_state = detail::kSlotFree;
         }
@@ -778,7 +878,8 @@ ProcessResult Instance::process(std::span<const float> input_left, std::span<con
     bool wet = false;
     if (expected_output != 0 && alive && result.error != Error::queue_full) {
         AudioSlot& output = state.child.shared->slots[expected_output % detail::kSlotCount];
-        if (output.state.load(std::memory_order_acquire) == detail::kSlotDone) {
+        const auto output_state = output.state.load(std::memory_order_acquire);
+        if (output_state == detail::kSlotDone) {
             if (output.epoch == callback_epoch && output.sequence == expected_output &&
                 output.frame_count == frames) {
                 bool finite = true;
@@ -796,15 +897,25 @@ ProcessResult Instance::process(std::span<const float> input_left, std::span<con
                     output.state.store(detail::kSlotFree, std::memory_order_release);
                     wet = true;
                     state.previous_peak = peak;
+                    state.bypass_gain = 0.0F;
+                    state.bypass_active = false;
                 } else {
                     state.async_error.store(Error::non_finite_output, std::memory_order_release);
                     result.error = Error::non_finite_output;
                     output.state.store(detail::kSlotFree, std::memory_order_release);
                 }
-            } else if (output.epoch != callback_epoch || output.sequence < expected_output) {
+            } else {
                 output.state.store(detail::kSlotFree, std::memory_order_release);
-                result.error = Error::stale_response;
+                if (output.epoch != callback_epoch || output.sequence < expected_output) {
+                    result.error = Error::stale_response;
+                } else {
+                    state.async_error.store(Error::protocol_mismatch, std::memory_order_release);
+                    result.error = Error::protocol_mismatch;
+                }
             }
+        } else if (output_state != detail::kSlotFree && output_state != detail::kSlotReady) {
+            state.async_error.store(Error::protocol_mismatch, std::memory_order_release);
+            result.error = Error::protocol_mismatch;
         } else if (result.error == Error::ok) {
             result.error = Error::timed_out;
         }
@@ -812,8 +923,11 @@ ProcessResult Instance::process(std::span<const float> input_left, std::span<con
 
     if (!wet && expected_output == 0) {
         for (std::uint32_t i = 0; i < frames; ++i) output_left[i] = output_right[i] = 0.0F;
-        result.error = Error::ok;
         state.previous_peak = 0.0F;
+        if (result.error == Error::ok && !alive) {
+            const Error async = state.async_error.load(std::memory_order_acquire);
+            result.error = async == Error::ok ? Error::worker_crashed : async;
+        }
     } else if (!wet) {
         if (result.error == Error::ok) {
             const Error async = state.async_error.load(std::memory_order_acquire);
@@ -834,9 +948,17 @@ ProcessResult Instance::process(std::span<const float> input_left, std::span<con
             dry_peak = std::max(dry_peak, std::abs(state.dry_audio[offset]));
             dry_peak = std::max(dry_peak, std::abs(state.dry_audio[offset + 1]));
         }
-        const float safe_gain = dry_peak > 0.0F
-            ? std::min(0.5F, state.previous_peak / dry_peak) : 0.0F;
+        const float target_gain = dry_peak > 0.0F
+            ? (state.previous_peak > 0.0F
+                ? std::min(0.5F, state.previous_peak / dry_peak) : 0.5F)
+            : 0.0F;
+        const float gain_step = 0.5F /
+            (static_cast<float>(frames) * static_cast<float>(kPipelineQuanta * 2U));
+        const bool entering_bypass = !state.bypass_active;
+        state.bypass_active = true;
         for (std::uint32_t i = 0; i < frames; ++i) {
+            if (target_gain < state.bypass_gain) state.bypass_gain = target_gain;
+            else state.bypass_gain = std::min(target_gain, state.bypass_gain + gain_step);
             const std::uint64_t output_sample = input_base + i;
             float target_l = 0.0F;
             float target_r = 0.0F;
@@ -844,23 +966,18 @@ ProcessResult Instance::process(std::span<const float> input_left, std::span<con
                 const std::uint64_t source_sample = output_sample - dry_delay;
                 if (input_base <= source_sample || input_base - source_sample <= kDryHistoryFrames) {
                     const std::size_t offset = static_cast<std::size_t>(source_sample % kDryHistoryFrames) * 2;
-                    target_l = state.dry_audio[offset] * safe_gain;
-                    target_r = state.dry_audio[offset + 1] * safe_gain;
+                    target_l = state.dry_audio[offset] * state.bypass_gain;
+                    target_r = state.dry_audio[offset + 1] * state.bypass_gain;
                 }
             }
-            if (i < 16) {
+            if (entering_bypass && i < 16) {
                 const float blend = static_cast<float>(i + 1) / 16.0F;
-                output_left[i] = state.previous_left * (1.0F - blend) + target_l * blend;
-                output_right[i] = state.previous_right * (1.0F - blend) + target_r * blend;
+                output_left[i] = state.previous_left * (1.0F - blend) + target_l;
+                output_right[i] = state.previous_right * (1.0F - blend) + target_r;
             } else {
                 output_left[i] = target_l;
                 output_right[i] = target_r;
             }
-        }
-        state.previous_peak = 0.0F;
-        for (std::uint32_t i = 0; i < frames; ++i) {
-            state.previous_peak = std::max(state.previous_peak, std::abs(output_left[i]));
-            state.previous_peak = std::max(state.previous_peak, std::abs(output_right[i]));
         }
     }
     state.previous_left = output_left[frames - 1];

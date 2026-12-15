@@ -10,6 +10,9 @@
 #include <type_traits>
 #include <chrono>
 #include <limits>
+#include <poll.h>
+#include <signal.h>
+#include <sys/prctl.h>
 #include <unistd.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
@@ -48,6 +51,25 @@ bool valid_quantum(std::uint32_t frames) noexcept {
     return frames == 64 || frames == 128 || frames == 256;
 }
 
+bool start_parent_lifetime_guard(int parent_pidfd) noexcept {
+    try {
+        // pidfd tracks the host process, not the thread that happened to fork this worker.
+        std::thread([parent_pidfd] {
+            pollfd parent{parent_pidfd, POLLIN, 0};
+            int result = 0;
+            do {
+                result = ::poll(&parent, 1, -1);
+            } while (result < 0 && errno == EINTR);
+            // Let the control loop consume EOF and exit normally before the hard-kill fallback.
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            (void)::kill(::getpid(), SIGKILL);
+        }).detach();
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
 void reply(int fd, ControlPacket& packet, WorkerStatus status) noexcept {
     packet.type = ControlType::reply;
     packet.status = status;
@@ -56,7 +78,10 @@ void reply(int fd, ControlPacket& packet, WorkerStatus status) noexcept {
 }
 
 bool recv_packet(int fd, ControlPacket& packet) noexcept {
-    const ssize_t received = ::recv(fd, &packet, kControlBytes, 0);
+    ssize_t received = 0;
+    do {
+        received = ::recv(fd, &packet, kControlBytes, 0);
+    } while (received < 0 && errno == EINTR);
     return received == static_cast<ssize_t>(kControlBytes) &&
         packet.magic == kSharedMagic && packet.protocol_version == kProtocolVersion;
 }
@@ -133,7 +158,8 @@ bool validate_snapshot(const StateSnapshot& state) noexcept {
     return state.checksum == snapshot_checksum(state);
 }
 
-int run_worker(int control_fd, int shared_fd, bool scan_mode) noexcept {
+int run_worker(int control_fd, int shared_fd, int parent_pidfd, bool scan_mode) noexcept {
+    if (!start_parent_lifetime_guard(parent_pidfd)) return 69;
     void* mapped = ::mmap(nullptr, sizeof(SharedRegion), PROT_READ | PROT_WRITE, MAP_SHARED, shared_fd, 0);
     if (mapped == MAP_FAILED) return 70;
     auto* shared = static_cast<SharedRegion*>(mapped);
@@ -176,7 +202,7 @@ int run_worker(int control_fd, int shared_fd, bool scan_mode) noexcept {
         init.initial_gain >= kGainMin && init.initial_gain <= kGainMax &&
         init.initial_delay_frames <= kMaximumDelayFrames && init.request_deadline_ms >= 10 &&
         init.request_deadline_ms <= 5000 && init.fault_after_sequence != 0 &&
-        init.worker_fault <= static_cast<std::uint8_t>(WorkerFault::report_dynamic_latency);
+        init.worker_fault <= static_cast<std::uint8_t>(WorkerFault::malformed_audio_response);
     if (!approved || !exact_identity(identity) || !options_valid || init.epoch == 0) {
         reply(control_fd, init, WorkerStatus::rejected);
         ::munmap(mapped, sizeof(SharedRegion));
@@ -233,6 +259,8 @@ int run_worker(int control_fd, int shared_fd, bool scan_mode) noexcept {
             }
         } else if (received < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
             break;
+        } else if (received == 0) {
+            break;
         }
         if (shutdown) break;
 
@@ -256,6 +284,7 @@ int run_worker(int control_fd, int shared_fd, bool scan_mode) noexcept {
         if (next->sequence >= fault_after) {
             if (fault == WorkerFault::crash_during_process) _exit(78);
             if (fault == WorkerFault::hang_during_process) {
+                (void)::prctl(PR_SET_NAME, "divisi-ph-hang", 0, 0, 0);
                 for (;;) ::pause();
             }
         }
@@ -334,6 +363,9 @@ int run_worker(int control_fd, int shared_fd, bool scan_mode) noexcept {
         }
         if (fault == WorkerFault::non_finite_output && next->sequence >= fault_after) {
             next->output[0] = std::numeric_limits<float>::quiet_NaN();
+        }
+        if (fault == WorkerFault::malformed_audio_response && next->sequence >= fault_after) {
+            next->frame_count = quantum + 1U;
         }
         shared->last_completed_sequence.store(next->sequence, std::memory_order_release);
         next->state.store(kSlotDone, std::memory_order_release);

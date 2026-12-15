@@ -62,6 +62,7 @@ enum class WorkerFault : std::uint8_t {
     hang_during_process,
     non_finite_output,
     report_dynamic_latency,
+    malformed_audio_response,
 };
 
 enum class ScanFailureCode : std::uint8_t {

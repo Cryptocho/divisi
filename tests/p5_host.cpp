@@ -2,6 +2,7 @@
 #include <cstdlib>
 #include <exception>
 #include <numbers>
+#include <fcntl.h>
 
 
 #include <algorithm>
@@ -27,6 +28,8 @@
 
 #include <csignal>
 #include <sys/types.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -76,6 +79,21 @@ void require(bool condition, std::string_view message) {
         return false;
     }
 }
+[[nodiscard]] bool isFaultHungWorker(pid_t pid) {
+    std::ifstream input(std::filesystem::path("/proc") / std::to_string(pid) / "comm");
+    std::string name;
+    return input && std::getline(input, name) && name == "divisi-ph-hang";
+}
+
+[[nodiscard]] bool waitForFaultHungWorker(pid_t pid, std::chrono::milliseconds timeout) {
+    const auto deadline = Clock::now() + timeout;
+    while (Clock::now() < deadline) {
+        if (isFaultHungWorker(pid)) return true;
+        std::this_thread::sleep_for(1ms);
+    }
+    return isFaultHungWorker(pid);
+}
+
 void waitForExit(pid_t pid, std::chrono::milliseconds timeout = 2s) {
     const auto deadline = Clock::now() + timeout;
     while (processExists(pid) && Clock::now() < deadline)
@@ -384,6 +402,161 @@ void testMissingWorkerInPrivateCopy() {
     std::cout << "PASS missing-worker/private-copy\n";
 }
 
+void testHighDescriptorCollision() {
+    const pid_t probe = ::fork();
+    require(probe >= 0, "could not fork fixed-worker FD-remapping fixture");
+    if (probe == 0) {
+#ifdef SYS_close_range
+        if (::syscall(SYS_close_range, 3U, ~0U, 0U) != 0) _exit(20);
+#else
+        _exit(20);
+#endif
+        const int keeper = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+        if (keeper < 0) _exit(21);
+        for (int fd = 3; fd <= 195; ++fd) {
+            if (fd == keeper) continue;
+            if (::fcntl(fd, F_GETFD, 0) >= 0) continue;
+            if (errno != EBADF || ::dup3(keeper, fd, O_CLOEXEC) != fd) _exit(22);
+        }
+        try {
+            const auto baseline_children = directChildren();
+            ph::PluginHost host;
+            const auto scan = host.scan(ph::ScanFault::none, 500ms);
+            if (!scan.scan_succeeded) _exit(23);
+            const auto approval = host.grant_scanned_identity(scan, scan.candidate);
+            if (!approval.valid()) _exit(24);
+            auto created = host.create_instance(approval, scan.candidate);
+            if (created.error != ph::Error::ok || !created.instance) _exit(25);
+            const pid_t worker = static_cast<pid_t>(created.instance->worker_pid());
+            created.instance.reset();
+            waitForExit(worker);
+            if (directChildren() != baseline_children) _exit(26);
+        } catch (...) {
+            _exit(27);
+        }
+        _exit(0);
+    }
+    int status = 0;
+    const auto deadline = Clock::now() + 3s;
+    pid_t waited = 0;
+    do {
+        waited = ::waitpid(probe, &status, WNOHANG);
+        if (waited == probe) break;
+        if (waited < 0 && errno != EINTR) break;
+        std::this_thread::sleep_for(1ms);
+    } while (Clock::now() < deadline);
+    if (waited != probe) {
+        (void)::kill(probe, SIGKILL);
+        while (::waitpid(probe, &status, 0) < 0 && errno == EINTR) {}
+        throw std::runtime_error("fixed-worker FD-remapping fixture timed out");
+    }
+    require(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+            "fixed-worker FD-remapping fixture failed");
+    std::cout << "PASS fixed-worker/high-fd-remapping\n";
+}
+
+void testParentDeathCleanup(bool hang_worker) {
+    int previous_subreaper = 0;
+    require(::prctl(PR_GET_CHILD_SUBREAPER, &previous_subreaper) == 0,
+            "could not inspect child-subreaper state");
+    require(::prctl(PR_SET_CHILD_SUBREAPER, 1) == 0,
+            "could not enable child-subreaper state for parent-death test");
+    struct RestoreSubreaper {
+        int previous;
+        ~RestoreSubreaper() { (void)::prctl(PR_SET_CHILD_SUBREAPER, previous); }
+    } restore{previous_subreaper};
+
+    const auto baseline_children = directChildren();
+    int pipe_fds[2]{-1, -1};
+    require(::pipe2(pipe_fds, O_CLOEXEC) == 0, "could not create parent-death test pipe");
+    const pid_t owner = ::fork();
+    if (owner < 0) {
+        ::close(pipe_fds[0]);
+        ::close(pipe_fds[1]);
+        require(false, "could not fork parent-death test owner");
+    }
+    if (owner == 0) {
+        ::close(pipe_fds[0]);
+        ph::PluginHost host;
+        const auto scan = host.scan(ph::ScanFault::none, 500ms);
+        if (!scan.scan_succeeded) _exit(10);
+        const auto approval = host.grant_scanned_identity(scan, scan.candidate);
+        if (!approval.valid()) _exit(11);
+        ph::RuntimeOptions options;
+        if (hang_worker) {
+            options.test_fault = ph::WorkerFault::hang_during_process;
+            options.fault_after_sequence = 1;
+            options.request_deadline = 5000ms;
+        }
+        auto created = host.create_instance(approval, scan.candidate, options);
+        if (created.error != ph::Error::ok || !created.instance) _exit(12);
+        const pid_t worker = static_cast<pid_t>(created.instance->worker_pid());
+        if (hang_worker) {
+            std::array<float, ph::kDefaultQuantumFrames> input{};
+            std::array<float, ph::kDefaultQuantumFrames> output_left{};
+            std::array<float, ph::kDefaultQuantumFrames> output_right{};
+            std::fill(input.begin(), input.end(), 0.1F);
+            bool timed_out = false;
+            for (unsigned block = 0; block < 4; ++block) {
+                const auto result = created.instance->process(input, input, output_left, output_right);
+                timed_out |= result.error == ph::Error::timed_out;
+                std::this_thread::sleep_for(3ms);
+            }
+            if (!timed_out || !waitForFaultHungWorker(worker, 1s) || !created.instance->running())
+                _exit(14);
+        }
+        if (::write(pipe_fds[1], &worker, sizeof(worker)) != static_cast<ssize_t>(sizeof(worker))) _exit(13);
+        _exit(0);
+    }
+    ::close(pipe_fds[1]);
+    pid_t worker = -1;
+    ssize_t received = 0;
+    do {
+        received = ::read(pipe_fds[0], &worker, sizeof(worker));
+    } while (received < 0 && errno == EINTR);
+    ::close(pipe_fds[0]);
+    int owner_status = 0;
+    while (::waitpid(owner, &owner_status, 0) < 0 && errno == EINTR) {}
+    require(WIFEXITED(owner_status) && WEXITSTATUS(owner_status) == 0,
+            "parent-death owner failed before exiting");
+    require(received == static_cast<ssize_t>(sizeof(worker)) && worker > 0,
+            "parent-death owner did not report its worker PID");
+
+    int worker_status = 0;
+    const auto deadline = Clock::now() + 2s;
+    pid_t waited = 0;
+    do {
+        waited = ::waitpid(worker, &worker_status, WNOHANG);
+        if (waited == worker) break;
+        if (waited < 0 && errno != EINTR) break;
+        std::this_thread::sleep_for(1ms);
+    } while (Clock::now() < deadline);
+    if (waited != worker) {
+        (void)::kill(worker, SIGKILL);
+        while (::waitpid(worker, &worker_status, 0) < 0 && errno == EINTR) {}
+        throw std::runtime_error("worker survived its owning host process");
+    }
+    if (hang_worker) {
+        require(WIFSIGNALED(worker_status) && WTERMSIG(worker_status) == SIGKILL,
+                "hung worker was not forcibly cleaned up by the process-lifetime guard");
+    } else {
+        require(WIFEXITED(worker_status) && WEXITSTATUS(worker_status) == 0,
+                "idle worker did not exit through the control-channel EOF path");
+    }
+    require(directChildren() == baseline_children,
+            "parent-death worker was not reaped after its host exited");
+    std::cout << (hang_worker ? "PASS worker-parent-death/hung-pidfd-cleanup\n"
+                              : "PASS worker-parent-death/idle-eof-cleanup\n");
+}
+
+void testParentDeathKillsWorker() {
+    testParentDeathCleanup(false);
+}
+
+void testParentDeathKillsHungWorker() {
+    testParentDeathCleanup(true);
+}
+
 void testQuantumImpulseLatencyAndPacedTiming(ApprovedHost& ready) {
     for (const std::uint32_t quantum : {64U, 128U, 256U}) {
         ph::RuntimeOptions options;
@@ -665,34 +838,111 @@ void testSafeAlignedBypass(ApprovedHost& ready) {
     for (std::size_t block = 8; block < blocks; ++block) {
         const std::size_t begin = block * quantum;
         const std::size_t end = begin + quantum;
-        bool left_quiet = true;
-        bool right_quiet = true;
         for (std::size_t i = begin + 16U; i < end; ++i) {
-            left_quiet &= std::abs(capture.left[i]) < 1.0e-5F;
-            right_quiet &= std::abs(capture.right[i]) < 1.0e-5F;
-        }
-        if (!left_quiet) {
-            const std::size_t probe = begin + 32U;
-            const float expected = source_left[probe - 256U];
-            const float gain = capture.left[probe] / expected;
-            require(gain >= -1.0e-4F && gain <= 0.5001F,
-                    "aligned left dry fallback exceeded its fail-closed gain limit");
-            for (std::size_t i = begin + 16U; i < end; ++i)
-                requireNear(capture.left[i], source_left[i - 256U] * gain, 1.0e-4F,
-                            "left fallback was not time-aligned dry audio");
-        }
-        if (!right_quiet) {
-            const std::size_t probe = begin + 32U;
-            const float expected = source_right[probe - 256U];
-            const float gain = capture.right[probe] / expected;
-            require(gain >= -1.0e-4F && gain <= 0.5001F,
-                    "aligned right dry fallback exceeded its fail-closed gain limit");
-            for (std::size_t i = begin + 16U; i < end; ++i)
-                requireNear(capture.right[i], source_right[i - 256U] * gain, 1.0e-4F,
-                            "right fallback was not time-aligned dry audio");
+            const float expected_left = source_left[i - 256U];
+            const float expected_right = source_right[i - 256U];
+            if (std::abs(expected_left) > 1.0e-4F) {
+                const float gain = capture.left[i] / expected_left;
+                require(gain >= -1.0e-4F && gain <= 0.5001F,
+                        "aligned left dry fallback exceeded its fail-closed gain limit");
+            } else {
+                require(std::abs(capture.left[i]) < 1.0e-4F,
+                        "left fallback was not aligned to dry audio near a zero crossing");
+            }
+            if (std::abs(expected_right) > 1.0e-4F) {
+                const float gain = capture.right[i] / expected_right;
+                require(gain >= -1.0e-4F && gain <= 0.5001F,
+                        "aligned right dry fallback exceeded its fail-closed gain limit");
+            } else {
+                require(std::abs(capture.right[i]) < 1.0e-4F,
+                        "right fallback was not aligned to dry audio near a zero crossing");
+            }
         }
     }
     std::cout << "PASS aligned-safe-bypass/no-gain-jump\n";
+}
+
+void testBypassGainRecoveryAndMalformedResponse(ApprovedHost& ready) {
+    ph::RuntimeOptions bypass_options;
+    bypass_options.quantum_frames = 128;
+    bypass_options.test_fault = ph::WorkerFault::crash_during_process;
+    bypass_options.fault_after_sequence = 1;
+    bypass_options.request_deadline = 100ms;
+    auto bypass = ready.host.create_instance(ready.approval, ready.scan.candidate, bypass_options);
+    require(bypass.error == ph::Error::ok && bypass.instance,
+            "could not create the early-crash bypass recovery fixture");
+    const pid_t bypass_pid = static_cast<pid_t>(bypass.instance->worker_pid());
+    const auto recovered = runPaced(*bypass.instance, 128, 12,
+        [](std::size_t, std::span<float> left, std::span<float> right) {
+            std::fill(left.begin(), left.end(), 0.2F);
+            std::fill(right.begin(), right.end(), -0.1F);
+        });
+    require(std::none_of(recovered.results.begin(), recovered.results.end(),
+                         [](const ph::ProcessResult& result) { return result.wet_output; }),
+            "early-crash fixture unexpectedly produced wet output");
+    float previous_gain = 0.0F;
+    float last_gain = 0.0F;
+    for (std::size_t frame = 0; frame < recovered.left.size(); ++frame) {
+        if (frame < 256U) {
+            require(std::abs(recovered.left[frame]) < 1.0e-6F &&
+                    std::abs(recovered.right[frame]) < 1.0e-6F,
+                    "early-crash bypass violated the declared pipeline alignment");
+            continue;
+        }
+        const float left_gain = recovered.left[frame] / 0.2F;
+        const float right_gain = recovered.right[frame] / -0.1F;
+        require(left_gain >= -1.0e-5F && left_gain <= 0.5001F &&
+                right_gain >= -1.0e-5F && right_gain <= 0.5001F,
+                "recovery bypass exceeded its bounded gain");
+        require(std::abs(left_gain - right_gain) < 1.0e-4F,
+                "recovery bypass changed stereo gain asymmetrically");
+        require(left_gain + 1.0e-5F >= previous_gain &&
+                left_gain - previous_gain <= 0.0011F,
+                "bypass gain did not recover monotonically with a bounded slew");
+        previous_gain = left_gain;
+        last_gain = left_gain;
+    }
+    require(last_gain >= 0.49F,
+            "bypass gain remained stuck at zero after an early worker failure");
+    const auto bypass_deadline = Clock::now() + 2s;
+    while (bypass.instance->running() && Clock::now() < bypass_deadline)
+        std::this_thread::sleep_for(1ms);
+    require(!bypass.instance->running(), "early-crash worker was not reaped");
+    bypass.instance.reset();
+    waitForExit(bypass_pid);
+
+    ph::RuntimeOptions malformed_options;
+    malformed_options.quantum_frames = 128;
+    malformed_options.test_fault = ph::WorkerFault::malformed_audio_response;
+    malformed_options.fault_after_sequence = 1;
+    malformed_options.request_deadline = 100ms;
+    auto malformed = ready.host.create_instance(ready.approval, ready.scan.candidate, malformed_options);
+    require(malformed.error == ph::Error::ok && malformed.instance,
+            "could not create malformed-response protocol fixture");
+    const pid_t malformed_pid = static_cast<pid_t>(malformed.instance->worker_pid());
+    const auto malformed_capture = runPaced(*malformed.instance, 128, 12,
+        [](std::size_t, std::span<float> left, std::span<float> right) {
+            std::fill(left.begin(), left.end(), 0.1F);
+            std::fill(right.begin(), right.end(), -0.1F);
+        });
+    require(std::any_of(malformed_capture.results.begin(), malformed_capture.results.end(),
+                        [](const ph::ProcessResult& result) {
+                            return result.error == ph::Error::protocol_mismatch;
+                        }),
+            "malformed audio-slot response was misreported as a timeout");
+    for (float sample : malformed_capture.left)
+        require(std::isfinite(sample) && std::abs(sample) <= 0.1001F,
+                "malformed-response bypass emitted unsafe left audio");
+    for (float sample : malformed_capture.right)
+        require(std::isfinite(sample) && std::abs(sample) <= 0.1001F,
+                "malformed-response bypass emitted unsafe right audio");
+    const auto malformed_deadline = Clock::now() + 2s;
+    while (malformed.instance->running() && Clock::now() < malformed_deadline)
+        std::this_thread::sleep_for(1ms);
+    require(!malformed.instance->running(), "protocol-fault worker was not terminated");
+    malformed.instance.reset();
+    waitForExit(malformed_pid);
+    std::cout << "PASS bypass-gain-recovery/malformed-response-classification\n";
 }
 
 void testRestartRestoreAndStaleEpoch(ApprovedHost& ready) {
@@ -829,6 +1079,58 @@ void testIndependentConcurrentInstances(ApprovedHost& ready) {
     waitForExit(pid_a);
     waitForExit(pid_b);
     std::cout << "PASS independent-concurrent-instances\n";
+}
+
+void testControlThreadWorkerLifetime(ApprovedHost& ready) {
+    ph::RuntimeOptions options;
+    options.quantum_frames = 128;
+    options.initial_gain = 0.5F;
+    options.request_deadline = 100ms;
+    ph::InstanceResult created{};
+    std::thread creator([&] {
+        created = ready.host.create_instance(ready.approval, ready.scan.candidate, options);
+    });
+    creator.join();
+    require(created.error == ph::Error::ok && created.instance,
+            "short-lived control thread could not create a worker instance");
+    auto& instance = *created.instance;
+    const pid_t first_pid = static_cast<pid_t>(instance.worker_pid());
+    requireLiveWorker(first_pid, "created instance lost its worker when the control thread exited");
+    const auto first_audio = runPaced(instance, 128, 6,
+        [](std::size_t block, std::span<float> left, std::span<float> right) {
+            if (block == 0) {
+                left[20] = 0.2F;
+                right[30] = -0.4F;
+            }
+        });
+    requireNear(first_audio.left[256U + 20U], 0.1F, 1.0e-5F,
+                "caller thread could not use the worker after creator-thread exit");
+    requireNear(first_audio.right[256U + 30U], -0.2F, 1.0e-5F,
+                "post-creation worker use changed stereo routing");
+
+    ph::Error restart_result = ph::Error::unavailable;
+    std::thread restarter([&] { restart_result = instance.restart(); });
+    restarter.join();
+    require(restart_result == ph::Error::ok,
+            "short-lived control thread could not restart the worker");
+    const pid_t restarted_pid = static_cast<pid_t>(instance.worker_pid());
+    require(restarted_pid > 0 && restarted_pid != first_pid,
+            "control-thread restart did not replace the worker process");
+    requireLiveWorker(restarted_pid, "restarted worker died with its creator thread");
+    waitForExit(first_pid);
+    const auto restarted_audio = runPaced(instance, 128, 6,
+        [](std::size_t block, std::span<float> left, std::span<float> right) {
+            if (block == 0) {
+                left[40] = 0.2F;
+                right[50] = -0.4F;
+            }
+        });
+    requireNear(restarted_audio.left[256U + 40U], 0.1F, 1.0e-5F,
+                "caller thread could not use the restarted worker after control-thread exit");
+    requireNear(restarted_audio.right[256U + 50U], -0.2F, 1.0e-5F,
+                "restarted worker lost its state after creator-thread exit");
+    require(instance.running(), "healthy worker stopped after its short-lived control thread exited");
+    std::cout << "PASS worker-lifetime-independent-of-control-thread\n";
 }
 
 void testConcurrentProducerRestartRace(ApprovedHost& ready) {
@@ -1136,6 +1438,9 @@ int main(int argc, char** argv) {
 
         testScanGrantAndRealProcesses();
         testMissingWorkerInPrivateCopy();
+        testParentDeathKillsWorker();
+        testParentDeathKillsHungWorker();
+        testHighDescriptorCollision();
         {
             ApprovedHost ready;
             testQuantumImpulseLatencyAndPacedTiming(ready);
@@ -1143,8 +1448,10 @@ int main(int argc, char** argv) {
             testInvalidAndMissingState(ready);
             testNonfiniteAndBoundedFaults(ready);
             testSafeAlignedBypass(ready);
+            testBypassGainRecoveryAndMalformedResponse(ready);
             testRestartRestoreAndStaleEpoch(ready);
             testIndependentConcurrentInstances(ready);
+            testControlThreadWorkerLifetime(ready);
             testConcurrentProducerRestartRace(ready);
             testHundredFastLifecycles(ready);
         }

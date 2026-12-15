@@ -85,6 +85,6 @@ static_assert(std::is_trivially_copyable_v<StateSnapshot>);
 [[nodiscard]] FixedIdentity make_fixed_identity(const Identity& identity) noexcept;
 [[nodiscard]] Identity make_public_identity(const FixedIdentity& identity);
 [[nodiscard]] std::uint64_t grant_seal(const FixedIdentity& identity) noexcept;
-[[nodiscard]] int run_worker(int control_fd, int shared_fd, bool scan_mode) noexcept;
+[[nodiscard]] int run_worker(int control_fd, int shared_fd, int parent_pidfd, bool scan_mode) noexcept;
 
 } // namespace divisi::plugin_host::detail

@@ -469,6 +469,9 @@ bool monitorEventVisibleToClient(const Json& value, const ClientContext& client,
     const auto allowedBranch = [&](const Json& branch) {
         return branch.is_string() && client.readableBranches.contains(branch.get<std::string>());
     };
+    const auto isRevisionField = [](std::string_view field) {
+        return field.find("revision") != std::string_view::npos;
+    };
     const bool branchField = key == "branch" || key == "branch_id" || key == "branch_name" ||
                              key == "source_branch" || key == "target_branch" ||
                              key == "active_branch" || key == "merge_target";
@@ -478,18 +481,16 @@ bool monitorEventVisibleToClient(const Json& value, const ClientContext& client,
         for (const auto& branch : value) if (!allowedBranch(branch)) return false;
     }
     if (value.is_object()) {
-        if (key.empty()) {
-            bool hasRevision = false;
-            bool hasBoundBranch = false;
-            for (auto it = value.begin(); it != value.end(); ++it) {
-                if (it.key() == "revision" || it.key() == "revision_id") hasRevision = true;
-                if ((it.key() == "branch" || it.key() == "branch_id" || it.key() == "branch_name" ||
-                     it.key() == "source_branch" || it.key() == "target_branch" ||
-                     it.key() == "active_branch" || it.key() == "merge_target") &&
-                    allowedBranch(it.value())) hasBoundBranch = true;
-            }
-            if (hasRevision && !hasBoundBranch) return false;
+        bool hasRevision = false;
+        bool hasBoundBranch = false;
+        for (auto it = value.begin(); it != value.end(); ++it) {
+            if (isRevisionField(it.key()) && !it.value().is_null()) hasRevision = true;
+            if ((it.key() == "branch" || it.key() == "branch_id" || it.key() == "branch_name" ||
+                 it.key() == "source_branch" || it.key() == "target_branch" ||
+                 it.key() == "active_branch" || it.key() == "merge_target") &&
+                allowedBranch(it.value())) hasBoundBranch = true;
         }
+        if (hasRevision && !hasBoundBranch) return false;
         for (auto it = value.begin(); it != value.end(); ++it) {
             if (!monitorEventVisibleToClient(it.value(), client, it.key())) return false;
         }
@@ -741,6 +742,13 @@ Json enabledMethods(const ClientContext& client, const GatewayCapabilities& capa
            hasPermission(client, Permission::writeMain) ||
            hasPermission(client, Permission::createBranch));
     const bool canObserve = hasPermission(client, Permission::observe) && options.observationsAvailable;
+    const bool canDeliverInlineChunks = capabilities.inlineMedia && client.inlineMediaAllowed &&
+        options.mediaChunkAvailable && inlineChunkBudget(options) > 0;
+    const bool canDeliverLocalRefs = capabilities.localFileRefs && client.localFileRefsAllowed;
+    const bool canDeliverAudio = capabilities.audio && client.audioMediaAllowed &&
+        (canDeliverInlineChunks || canDeliverLocalRefs);
+    const bool canDeliverImage = capabilities.image && client.imageMediaAllowed &&
+        (canDeliverInlineChunks || canDeliverLocalRefs);
     const bool render = canRender(client, options);
     const bool execute = canExecute(client, options);
     const bool canJobControl = canObserve || render || execute;
@@ -762,8 +770,8 @@ Json enabledMethods(const ClientContext& client, const GatewayCapabilities& capa
     add("discard", canWrite);
     add("undo", !scopedLiveEdit && canWrite);
     add("redo", !scopedLiveEdit && canWrite);
-    add("listen", canObserve);
-    add("observe", canObserve);
+    add("listen", canObserve && canDeliverAudio);
+    add("observe", canObserve && canDeliverImage);
     add("analyze", canObserve && options.analyzeAvailable);
     add("compare", canObserve && options.compareAvailable);
     add("observation.status", canJobControl);
@@ -1256,28 +1264,12 @@ struct LocalGateway::Impl {
         }
         std::string branch;
         std::string revision;
-        const bool isCommit = event.method == "commit";
-        if (!isCommit && request.request.contains("params") &&
-            request.request["params"].is_object()) {
-            const auto& params = request.request["params"];
-            if (params.contains("branch") && params["branch"].is_string())
-                branch = params["branch"].get<std::string>();
-            if (params.contains("revision") && params["revision"].is_string())
-                revision = params["revision"].get<std::string>();
-        }
         if (response.contains("result") && response["result"].is_object()) {
             const auto& result = response["result"];
-            if (isCommit) {
-                if (event.success && result.contains("branch") && result["branch"].is_string())
-                    branch = result["branch"].get<std::string>();
-                if (event.success && result.contains("revision") && result["revision"].is_string())
-                    revision = result["revision"].get<std::string>();
-            } else {
-                if (branch.empty() && result.contains("branch") && result["branch"].is_string())
-                    branch = result["branch"].get<std::string>();
-                if (revision.empty() && result.contains("revision") && result["revision"].is_string())
-                    revision = result["revision"].get<std::string>();
-            }
+            if (event.success && result.contains("branch") && result["branch"].is_string())
+                branch = result["branch"].get<std::string>();
+            if (event.success && result.contains("revision") && result["revision"].is_string())
+                revision = result["revision"].get<std::string>();
         }
         if (connection && connection->client.readableBranches.contains(branch) &&
             branch.size() <= maxIdentityBytes && revision.size() <= maxIdentityBytes) {

@@ -261,8 +261,15 @@ def run_media(harness: AccessHarness) -> None:
                 "MCP listen did not return a path-free authorized WAV descriptor")
         listen_job = completed_job(client, listen_id)
         require(listen_job.get("media", {}).get("artifact_id") == listen_media.get("artifact_id") and
+                "path" not in listen_job.get("media", {}) and
                 listen_job.get("frame_start") == 32000 and listen_job.get("frame_end") == 40000,
                 "MCP observation.get did not return the exact listen job")
+        listen_activity = listen_job.get("modality_activity")
+        require(isinstance(listen_activity, dict) and
+                listen_activity.get("audio") == "generated_not_delivered" and
+                listen_activity.get("heard") is False and
+                listen_activity.get("listening_confirmed") is False,
+                "MCP job result falsely claimed audio delivery or listening before chunk retrieval")
         wav_bytes = collect_inline_media(client, listen_id, listen_media)
         require(wav_bytes[:4] == b"RIFF" and wav_bytes[8:12] == b"WAVE",
                 "MCP audio artifact was not a RIFF/WAVE stream")
@@ -313,11 +320,17 @@ def run_media(harness: AccessHarness) -> None:
                 "MCP observe result did not preserve 32 kHz PNG projection and beat/frame metadata")
         observe_job = completed_job(client, observe_id)
         require(observe_job.get("view") == "arrangement" and
+                "path" not in observe_job.get("media", {}) and
                 observe_job.get("sample_rate") == 32_000 and
                 observe_job.get("frame_start") == 40_000 and observe_job.get("frame_end") == 92_000 and
                 observe_job.get("media", {}).get("width") == 640 and
                 observe_job.get("media", {}).get("height") == 360,
                 "MCP observation.get did not return the exact 32 kHz image job and frame range")
+        observe_activity = observe_job.get("modality_activity")
+        require(isinstance(observe_activity, dict) and
+                observe_activity.get("image") == "generated_not_delivered" and
+                observe_activity.get("heard") is False,
+                "MCP image job result falsely claimed delivery before image chunk retrieval")
         png_bytes = collect_inline_media(client, observe_id, image)
         require(png_bytes[:8] == b"\x89PNG\r\n\x1a\n" and len(png_bytes) >= 24 and
                 png_bytes[12:16] == b"IHDR" and struct.unpack(">II", png_bytes[16:24]) == (640, 360),

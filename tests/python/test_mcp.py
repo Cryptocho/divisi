@@ -86,10 +86,24 @@ class MCPStdioTests(unittest.TestCase):
                 return {"result": {"observation_id": "obs-7", "job_id": "obs-7",
                                    "state": "completed", "progress": 100}}
             if method == "observation.get":
-                return {"result": {"result": {"media_ref": {"path": "/authorized/cache/listen.wav",
-                                                                 "mime_type": "audio/wav"},
-                                               "frames": 12000, "audio_base64": "must-not-cross-stdio",
-                                               "data_base64": "must-not-cross-stdio"}}}
+                return {"result": {
+                    "result": {"media_ref": {"path": "/authorized/cache/listen.wav",
+                                              "mime_type": "audio/wav"},
+                               "untyped": {"path": "/private/untyped.wav"},
+                               "modality_activity": {
+                                   "audio": "generated", "taps": {"filter/in": {"peak": 0.25}},
+                                   "metrics": "not_requested",
+                                   "analysis_detail": {"rms": 0.1},
+                               },
+                               "frames": 12000, "audio_base64": "must-not-cross-stdio",
+                               "data_base64": "must-not-cross-stdio"},
+                    "modality_activity": {
+                        "audio": "generated_not_delivered", "heard": False,
+                        "listening_confirmed": False,
+                        "metrics": "metrics_only",
+                        "taps": {"gateway-stale": {"peak": 9.0}},
+                    },
+                }}
             return {"result": {"ok": True}}
 
         with SocketGatewayMock(handler, methods=MCP_METHODS) as gateway:
@@ -149,9 +163,18 @@ class MCPStdioTests(unittest.TestCase):
             result = call["structuredContent"]
             self.assertNotIn("path", result["media_ref"])
             self.assertTrue(result["media_ref"]["media_ref_omitted"])
+            self.assertNotIn("path", result["untyped"])
+            self.assertTrue(result["untyped"]["media_ref_omitted"])
             self.assertNotIn("audio_base64", result)
             self.assertTrue(result["inline_media_omitted"])
             self.assertNotIn("data_base64", result)
+            self.assertEqual(result["modality_activity"]["audio"], "generated_not_delivered")
+            self.assertEqual(result["modality_activity"]["metrics"], "metrics_only")
+            self.assertFalse(result["modality_activity"]["heard"])
+            self.assertFalse(result["modality_activity"]["listening_confirmed"])
+            self.assertEqual(result["modality_activity"]["taps"]["filter/in"]["peak"], 0.25)
+            self.assertNotIn("gateway-stale", result["modality_activity"]["taps"])
+            self.assertEqual(result["modality_activity"]["analysis_detail"]["rms"], 0.1)
             self.assertTrue(any(frame.get("method") == "notifications/progress" and
                                 frame["params"].get("progressToken") == "listen-progress" for frame in frames))
             caps = next(r for r in gateway.requests if r["method"] == "gateway.handshake")["params"]["capabilities"]
@@ -164,6 +187,137 @@ class MCPStdioTests(unittest.TestCase):
             self.assertEqual(listen_params["duration_seconds"], 1.5)
             self.assertEqual(listen_params["sample_rate"], 48000)
             self.assertEqual(listen_params["channel"], "mono")
+
+    def test_completed_observation_keeps_only_mime_authorized_local_media_paths(self) -> None:
+        def handler(request: dict[str, Any]) -> dict[str, Any]:
+            method = request["method"]
+            if method == "listen":
+                return {"result": {"accepted": True, "observation_id": "obs-local",
+                                   "job_id": "obs-local", "state": "queued"}}
+            if method == "observation.status":
+                return {"result": {"observation_id": "obs-local", "state": "completed"}}
+            if method == "observation.get":
+                return {"result": {
+                    "result": {
+                        "media": {"path": "/authorized/cache/listen.wav", "artifact_id": "listen-audio",
+                                  "mime_type": "audio/wav"},
+                        "untyped": {"path": "/private/untyped.wav"},
+                        "modality_activity": {"audio": "generated"},
+                        "audio_base64": "must-not-cross-stdio",
+                    },
+                    "modality_activity": {"audio": "local_reference_provided", "heard": False},
+                }}
+            return {"result": {"ok": True}}
+
+        messages = [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+             "params": {"protocolVersion": "2025-11-25"}},
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+                "name": "listen", "arguments": {"branch": "main"},
+            }},
+        ]
+        scope = {"audio_media_allowed": True, "local_file_refs_allowed": True,
+                 "inline_media_allowed": False}
+        with SocketGatewayMock(handler, methods=MCP_METHODS, scope=scope) as gateway:
+            completed = mcp_process(gateway, messages,
+                                    extra_args=["--accept-audio", "--accept-local-file-refs"])
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertEqual(completed.stderr, "")
+        frames = parse_frames(completed.stdout)
+        result = next(frame["result"]["structuredContent"] for frame in frames
+                      if frame.get("id") == 2)
+        self.assertEqual(result["media"]["path"], "/authorized/cache/listen.wav")
+        self.assertNotIn("path", result["untyped"])
+        self.assertTrue(result["untyped"]["media_ref_omitted"])
+        self.assertNotIn("audio_base64", result)
+        self.assertEqual(result["modality_activity"]["audio"], "local_reference_provided")
+        self.assertFalse(result["modality_activity"]["heard"])
+
+    def test_direct_observation_get_merges_gateway_delivery_with_provider_taps(self) -> None:
+        def handler(request: dict[str, Any]) -> dict[str, Any]:
+            if request["method"] == "observation.get":
+                return {"result": {
+                    "observation_id": "obs-direct",
+                    "result": {
+                        "metrics": {"peak": 0.5, "rms": 0.1},
+                        "untyped": {"path": "/private/direct-untyped.wav"},
+                        "modality_activity": {
+                            "audio": "generated", "taps": {"filter/in": {"peak": 0.3}},
+                            "metrics": "not_requested",
+                            "analysis_detail": {"window_frames": 128},
+                        },
+                    },
+                    "modality_activity": {
+                        "audio": "generated_not_delivered", "image": "not_requested",
+                        "metrics": "metrics_only", "metrics_delivered": True,
+                        "heard": False, "listening_confirmed": False,
+                        "taps": {"gateway-stale": {"peak": 9.0}},
+                    },
+                }}
+            return {"result": {"ok": True}}
+
+        messages = [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+             "params": {"protocolVersion": "2025-11-25"}},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+                "name": "observation.get", "arguments": {"observation_id": "obs-direct"},
+            }},
+        ]
+        with SocketGatewayMock(handler, methods=MCP_METHODS) as gateway:
+            completed = mcp_process(gateway, messages)
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertEqual(completed.stderr, "")
+        frames = parse_frames(completed.stdout)
+        result = next(frame["result"]["structuredContent"] for frame in frames
+                      if frame.get("id") == 2)
+        inner = result["result"]
+        self.assertEqual(inner["metrics"], {"peak": 0.5, "rms": 0.1})
+        self.assertNotIn("path", inner["untyped"])
+        self.assertTrue(inner["untyped"]["media_ref_omitted"])
+        self.assertEqual(inner["modality_activity"]["audio"], "generated_not_delivered")
+        self.assertEqual(inner["modality_activity"]["taps"]["filter/in"]["peak"], 0.3)
+        self.assertNotIn("gateway-stale", inner["modality_activity"]["taps"])
+        self.assertEqual(inner["modality_activity"]["analysis_detail"]["window_frames"], 128)
+        self.assertTrue(inner["modality_activity"]["metrics_delivered"])
+        self.assertFalse(inner["modality_activity"]["heard"])
+
+    def test_auto_poll_preserves_unresolved_dependency_code_and_object_details(self) -> None:
+        def handler(request: dict[str, Any]) -> dict[str, Any]:
+            if request["method"] == "listen":
+                return {"result": {"accepted": True, "job_id": "obs-missing",
+                                   "observation_id": "obs-missing", "state": "queued"}}
+            if request["method"] == "observation.status":
+                return {"result": {
+                    "job_id": "obs-missing", "state": "failed",
+                    "error": {
+                        "code": "UNRESOLVED_DEPENDENCY",
+                        "message": "external plugin is unavailable",
+                        "affected_device_ids": ["device-missing"],
+                        "affected_track_ids": ["track-missing"],
+                    },
+                }}
+            return {"result": {"ok": True}}
+
+        messages = [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+             "params": {"protocolVersion": "2025-11-25"}},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+                "name": "listen", "arguments": {"branch": "main"},
+            }},
+        ]
+        with SocketGatewayMock(handler, methods=MCP_METHODS) as gateway:
+            completed = mcp_process(gateway, messages)
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertEqual(completed.stderr, "")
+        frames = parse_frames(completed.stdout)
+        call = next(frame["result"] for frame in frames if frame.get("id") == 2)
+        self.assertTrue(call["isError"])
+        error = call["structuredContent"]["error"]
+        self.assertEqual(error["code"], "UNRESOLVED_DEPENDENCY")
+        self.assertEqual(error["message"], "external plugin is unavailable")
+        self.assertEqual(error["data"]["affected_device_ids"], ["device-missing"])
+        self.assertEqual(error["data"]["affected_track_ids"], ["track-missing"])
 
     def test_p2_tools_have_contract_schemas_and_analyze_call_uses_stdio(self) -> None:
 

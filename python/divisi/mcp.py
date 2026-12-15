@@ -11,7 +11,8 @@ from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
 
 from .sdk import (
-    DivisiClient, DivisiError, _media_modality_allowed, _scope_allows_media, read_grant_file,
+    DivisiClient, DivisiError, _media_modality_allowed, _scope_allows_media,
+    _without_inline_media, read_grant_file,
 )
 
 
@@ -330,6 +331,28 @@ def _dump(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
+def _merge_observation_activity(value: Any) -> Any:
+    """Merge host delivery facts without discarding provider analysis detail."""
+    if not isinstance(value, dict) or not isinstance(value.get("result"), dict):
+        return value
+    outer_activity = value.get("modality_activity")
+    if not isinstance(outer_activity, dict):
+        return value
+    inner_result = dict(value["result"])
+    inner_activity = inner_result.get("modality_activity")
+    merged_activity = dict(inner_activity) if isinstance(inner_activity, dict) else {}
+    delivery_fields = {
+        "audio", "image", "metrics", "metrics_delivered", "heard", "listening_confirmed",
+    }
+    for key, item in outer_activity.items():
+        if key in delivery_fields or key not in merged_activity:
+            merged_activity[key] = item
+    inner_result["modality_activity"] = merged_activity
+    merged = dict(value)
+    merged["result"] = inner_result
+    return merged
+
+
 class MCPBridge:
     def __init__(self, client: DivisiClient):
         self.client = client
@@ -597,6 +620,11 @@ class MCPBridge:
         result = await asyncio.to_thread(self._invoke_sync, name, args)
         if not isinstance(result, dict):
             return result
+        if name == "observation.get":
+            result = _merge_observation_activity(result)
+            result = _without_inline_media(
+                result, self.client.negotiated_capabilities,
+                scope=self.client.scope, media_context=True)
         observation_id = result.get("observation_id") or result.get("job_id") or result.get("task_id")
         if isinstance(observation_id, str):
             state.observation_id = observation_id
@@ -629,12 +657,31 @@ class MCPBridge:
                 await self._progress(state, progress, state_name)
             if state_name in {"completed", "complete", "succeeded", "success", "done"}:
                 final = await asyncio.to_thread(self.client.observation_get, state.observation_id)
+                final = _merge_observation_activity(final)
                 if isinstance(final, dict) and "result" in final:
-                    return final["result"]
+                    flattened = final["result"]
+                    # observation.get's outer wrapper is stripped at this adapter boundary;
+                    # classify the payload as media-capable so an untyped nested path cannot
+                    # escape merely because its MIME descriptor was outside the wrapper.
+                    return _without_inline_media(
+                        flattened, self.client.negotiated_capabilities,
+                        scope=self.client.scope, media_context=True)
                 return final
             if state_name in {"failed", "error"}:
-                details = status.get("error", status) if isinstance(status, dict) else status
-                raise DivisiError("observation failed", code="OBSERVATION_FAILED", data=details)
+                error = status.get("error", status) if isinstance(status, dict) else status
+                code: str | int = "OBSERVATION_FAILED"
+                message = "observation failed"
+                details: Any = error
+                if isinstance(error, dict):
+                    reported_code = error.get("code")
+                    if isinstance(reported_code, (str, int)) and not isinstance(reported_code, bool):
+                        code = reported_code
+                    reported_message = error.get("message")
+                    if isinstance(reported_message, str) and reported_message:
+                        message = reported_message
+                    details = {key: value for key, value in error.items()
+                               if key not in {"code", "message"}}
+                raise DivisiError(message, code=code, data=details or None)
             if state_name in {"cancelled", "canceled"}:
                 raise DivisiError("observation cancelled", code="CANCELLED", data=status)
             await asyncio.sleep(_POLL_INTERVAL)

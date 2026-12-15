@@ -527,15 +527,23 @@ TEST_CASE("local gateway negotiates over AF_UNIX and forwards default untrusted 
 TEST_CASE("audio metrics survive while file references are withheld unless negotiated") {
     RuntimeDirectory runtime;
     OwnerQueue owner;
-    auto gatewayOptions = optionsFor(runtime);
+    auto gatewayOptions = optionsFor(runtime, 1024 * 1024);
     gatewayOptions.observationsAvailable = true;
+    gatewayOptions.mediaChunkAvailable = true;
+    gatewayOptions.capabilities.inlineMedia = true;
     auto server = LocalGateway::start(std::move(gatewayOptions), owner.handler());
+    GatewayScope noFileRefScope;
+    noFileRefScope.permissions = {Permission::readProject, Permission::observe};
+    noFileRefScope.readableBranches = {"main"};
+    noFileRefScope.media = {true, true, true, false, true};
+    const auto noFileRefGrant = server->issueGrant("no-file-refs", std::move(noFileRefScope));
     SocketClient client(server->socketPath());
-    auto hello = handshake("no-file-refs");
+    auto hello = handshake(noFileRefGrant.clientIdentity, noFileRefGrant.token, true);
     hello["params"]["capabilities"]["local_file_refs"] = false;
     client.send(hello);
     const auto helloResponse = client.receive();
     CHECK(helloResponse["result"]["capabilities"]["local_file_refs"] == false);
+    CHECK(helloResponse["result"]["capabilities"]["inline_media"] == true);
     CHECK(std::find(helloResponse["result"]["methods"].begin(), helloResponse["result"]["methods"].end(), "listen") !=
           helloResponse["result"]["methods"].end());
     CHECK(std::find(helloResponse["result"]["methods"].begin(), helloResponse["result"]["methods"].end(),
@@ -592,6 +600,80 @@ TEST_CASE("audio metrics survive while file references are withheld unless negot
     REQUIRE(owner.waitFor(101));
     server->stop();
 }
+TEST_CASE("listen and observe are advertised only with authorized modality delivery") {
+    RuntimeDirectory runtime;
+    OwnerQueue owner;
+    auto gatewayOptions = optionsFor(runtime);
+    gatewayOptions.observationsAvailable = true;
+    gatewayOptions.analyzeAvailable = true;
+    gatewayOptions.compareAvailable = true;
+    gatewayOptions.capabilities.inlineMedia = true;
+    auto server = LocalGateway::start(std::move(gatewayOptions), owner.handler());
+
+    const auto checkMethods = [&](const std::string& identity, GatewayScope scope,
+                                  bool inlineMedia, bool expectListen, bool expectObserve) {
+        scope.permissions = {Permission::readProject, Permission::observe};
+        scope.readableBranches = {"main"};
+        const auto grant = server->issueGrant(identity, std::move(scope));
+        SocketClient client(server->socketPath());
+        client.send(handshake(grant.clientIdentity, grant.token, inlineMedia));
+        const auto hello = client.receive();
+        REQUIRE(hello.contains("result"));
+        const auto& methods = hello["result"]["methods"];
+        CHECK((std::find(methods.begin(), methods.end(), "listen") != methods.end()) == expectListen);
+        CHECK((std::find(methods.begin(), methods.end(), "observe") != methods.end()) == expectObserve);
+        CHECK(std::find(methods.begin(), methods.end(), "media.chunk") == methods.end());
+        CHECK(std::find(methods.begin(), methods.end(), "analyze") != methods.end());
+        CHECK(std::find(methods.begin(), methods.end(), "compare") != methods.end());
+        CHECK(std::find(methods.begin(), methods.end(), "observation.status") != methods.end());
+    };
+
+    GatewayScope noTransport;
+    noTransport.media = {true, true, true, false, false};
+    checkMethods("no-media-route", noTransport, false, false, false);
+
+    GatewayScope noModalities;
+    noModalities.media = {false, false, true, true, true};
+    checkMethods("no-media-modalities", noModalities, true, false, false);
+
+    GatewayScope inlineAudioOnly;
+    inlineAudioOnly.media = {true, false, true, false, true};
+    checkMethods("inline-audio-without-chunks", inlineAudioOnly, true, false, false);
+
+    GatewayScope chunkOnly;
+    chunkOnly.media = {true, true, true, false, true};
+    checkMethods("chunk-only-unavailable", chunkOnly, true, false, false);
+
+    GatewayScope localImageOnly;
+    localImageOnly.media = {false, true, true, true, false};
+    checkMethods("local-image-only", localImageOnly, false, false, true);
+    server->stop();
+}
+
+TEST_CASE("inline-only listen and observe stay hidden when media chunks have no usable budget") {
+    RuntimeDirectory runtime;
+    OwnerQueue owner;
+    auto gatewayOptions = optionsFor(runtime, 4096);
+    gatewayOptions.observationsAvailable = true;
+    gatewayOptions.mediaChunkAvailable = true;
+    gatewayOptions.capabilities.inlineMedia = true;
+    auto server = LocalGateway::start(std::move(gatewayOptions), owner.handler());
+    GatewayScope scope;
+    scope.permissions = {Permission::readProject, Permission::observe};
+    scope.readableBranches = {"main"};
+    scope.media = {true, true, true, false, true};
+    const auto grant = server->issueGrant("no-chunk-budget", std::move(scope));
+    SocketClient client(server->socketPath());
+    client.send(handshake(grant.clientIdentity, grant.token, true));
+    const auto hello = client.receive();
+    REQUIRE(hello.contains("result"));
+    const auto& methods = hello["result"]["methods"];
+    CHECK(std::find(methods.begin(), methods.end(), "listen") == methods.end());
+    CHECK(std::find(methods.begin(), methods.end(), "observe") == methods.end());
+    CHECK(std::find(methods.begin(), methods.end(), "media.chunk") == methods.end());
+    server->stop();
+}
+
 TEST_CASE("inspect metadata and nested RPC errors never hand off media references") {
     RuntimeDirectory runtime;
     OwnerQueue owner;
@@ -1057,6 +1139,10 @@ TEST_CASE("media.chunk is a negotiated bounded handoff and activity records chun
     CHECK(hello["result"]["capabilities"]["inline_media"] == true);
     CHECK(std::find(hello["result"]["methods"].begin(), hello["result"]["methods"].end(), "media.chunk") !=
           hello["result"]["methods"].end());
+    CHECK(std::find(hello["result"]["methods"].begin(), hello["result"]["methods"].end(), "listen") !=
+          hello["result"]["methods"].end());
+    CHECK(std::find(hello["result"]["methods"].begin(), hello["result"]["methods"].end(), "observe") !=
+          hello["result"]["methods"].end());
     client.send({{"jsonrpc", "2.0"}, {"id", 6}, {"method", "analyze"},
                  {"params", {{"idempotency_key", "inline-analysis"}, {"branch", "main"},
                              {"revision", "r1"}, {"start_frame", 0}, {"end_frame", 64}}}});
@@ -1271,6 +1357,8 @@ TEST_CASE("listen and observe job result wrappers preserve only the authorized m
     std::vector<divisi::GatewayActivityEvent> activities;
     auto gatewayOptions = optionsFor(runtime, 1024 * 1024);
     gatewayOptions.observationsAvailable = true;
+    gatewayOptions.mediaChunkAvailable = true;
+    gatewayOptions.capabilities.inlineMedia = true;
     gatewayOptions.activityHandler = [&](divisi::GatewayActivityEvent event) {
         std::lock_guard lock(activityMutex);
         activities.push_back(std::move(event));
@@ -1282,8 +1370,14 @@ TEST_CASE("listen and observe job result wrappers preserve only the authorized m
         return activityChanged.wait_for(lock, 1s, [&] { return activities.size() >= count; });
     };
 
+    GatewayScope noFileRefsScope;
+    noFileRefsScope.permissions = {Permission::readProject, Permission::observe};
+    noFileRefsScope.readableBranches = {"main"};
+    noFileRefsScope.media = {true, true, true, false, true};
+    const auto noFileRefsGrant = server->issueGrant("wrapped-listen", std::move(noFileRefsScope));
     SocketClient noFileRefs(server->socketPath());
-    auto noFileRefsHello = handshake("wrapped-listen");
+    auto noFileRefsHello = handshake(noFileRefsGrant.clientIdentity,
+                                     noFileRefsGrant.token, true);
     noFileRefsHello["params"]["capabilities"]["local_file_refs"] = false;
     noFileRefs.send(noFileRefsHello);
     const auto noFileRefsResponse = noFileRefs.receive();
@@ -1772,6 +1866,71 @@ TEST_CASE("host-issued grants survive reconnect, remain scoped, and unlock bound
         CHECK(hello["result"]["client_id"] == stableClientId);
         CHECK(server->revokeGrant(grant.token));
         CHECK(reconnect.waitForEof());
+    }
+    server->stop();
+}
+
+TEST_CASE("RPC activity provenance never trusts client branch or revision parameters") {
+    RuntimeDirectory runtime;
+    OwnerQueue owner;
+    std::mutex activityMutex;
+    std::condition_variable activityChanged;
+    std::vector<divisi::GatewayActivityEvent> activities;
+    auto gatewayOptions = optionsFor(runtime);
+    gatewayOptions.activityHandler = [&](divisi::GatewayActivityEvent event) {
+        std::lock_guard lock(activityMutex);
+        activities.push_back(std::move(event));
+        activityChanged.notify_all();
+    };
+    auto server = LocalGateway::start(std::move(gatewayOptions), owner.handler());
+    GatewayScope scope;
+    scope.permissions = {Permission::readProject, Permission::createBranch, Permission::writeBranch,
+                         Permission::writeMain, Permission::merge, Permission::rewind};
+    scope.readableBranches = {"main", "candidate-a"};
+    scope.writableBranches = {"candidate-a"};
+    scope.mergeTargets = {"main"};
+    const auto grant = server->issueGrant("forged-activity-source", std::move(scope));
+    SocketClient client(server->socketPath());
+    client.send(handshake(grant.clientIdentity, grant.token));
+    REQUIRE(client.receive().contains("result"));
+
+    const std::vector<std::pair<std::string, Json>> calls{
+        {"merge", {{"branch", "candidate-a"}, {"revision", "forged-r"},
+                   {"source_branch", "candidate-a"}, {"target_branch", "main"},
+                   {"source_revision", "forged-source"}}},
+        {"branch", {{"branch", "candidate-a"}, {"revision", "forged-r"},
+                    {"name", "candidate-b"}}},
+        {"rewind", {{"branch", "candidate-a"}, {"revision", "forged-r"}}},
+        {"undo", {{"branch", "candidate-a"}, {"revision", "forged-r"}}},
+        {"redo", {{"branch", "candidate-a"}, {"revision", "forged-r"}}},
+        {"edit", {{"branch", "candidate-a"}, {"revision", "forged-r"},
+                  {"base_revision", "forged-base"}, {"ops", Json::array()}}},
+    };
+    std::size_t expectedResponseEvents = 0;
+    std::int64_t id = 70;
+    for (const auto& [method, params] : calls) {
+        client.send({{"jsonrpc", "2.0"}, {"id", id}, {"method", method}, {"params", params}});
+        REQUIRE(client.receive().contains("result"));
+        REQUIRE(owner.waitFor(id));
+        ++expectedResponseEvents;
+        {
+            std::unique_lock lock(activityMutex);
+            REQUIRE(activityChanged.wait_for(lock, 1s, [&] {
+                return static_cast<std::size_t>(std::count_if(activities.begin(), activities.end(),
+                    [](const auto& event) {
+                        return event.kind == divisi::GatewayActivityKind::rpcResponse;
+                    })) >= expectedResponseEvents;
+            }));
+            const auto found = std::find_if(activities.rbegin(), activities.rend(),
+                [&](const auto& event) {
+                    return event.kind == divisi::GatewayActivityKind::rpcResponse &&
+                           event.method == method;
+                });
+            REQUIRE(found != activities.rend());
+            CHECK(found->branch.empty());
+            CHECK(found->revision.empty());
+        }
+        ++id;
     }
     server->stop();
 }

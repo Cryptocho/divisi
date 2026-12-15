@@ -1663,7 +1663,8 @@ int velocityNoteAt(const PatternVisual& pattern, QQuickItem* item, const Timelin
                    double x, double patternOffset, int minPitch) {
     if (d.pixelsPerQuarter <= 0.0 || pattern.velocitySorted.isEmpty()) return -1;
     const double visibleWidth = std::max(0.0, item->width() - d.keyboardWidth);
-    const double searchRadius = std::min(visibleWidth, velocityHitRadius + pattern.velocityMaxOffset);
+    const double hitRadius = velocityHitRadius + velocityHandleWidth * 0.5;
+    const double searchRadius = std::min(visibleWidth, hitRadius + pattern.velocityMaxOffset);
     const double pointerOnset = d.visibleStart + (x - d.keyboardWidth) / d.pixelsPerQuarter - patternOffset;
     const double timeRadius = searchRadius / d.pixelsPerQuarter;
     const auto first = std::lower_bound(pattern.velocitySorted.cbegin(), pattern.velocitySorted.cend(),
@@ -1672,7 +1673,7 @@ int velocityNoteAt(const PatternVisual& pattern, QQuickItem* item, const Timelin
     const auto last = std::upper_bound(first, pattern.velocitySorted.cend(), pointerOnset + timeRadius,
         [&](double onset, int index) { return onset < pattern.notes[index].start; });
     int nearest = -1;
-    double nearestDistance = velocityHitRadius;
+    double nearestDistance = hitRadius;
     for (auto it = first; it != last; ++it) {
         const int index = *it;
         const auto& note = pattern.notes[index];
@@ -1682,7 +1683,7 @@ int velocityNoteAt(const PatternVisual& pattern, QQuickItem* item, const Timelin
         if (baseCenter < d.keyboardWidth || baseCenter >= item->width()) continue;
         const double distance = std::abs(velocityBarCenter(item, d, pattern, index, minPitch,
                                                             patternOffset) - x);
-        if (distance <= velocityHitRadius && (nearest < 0 || distance < nearestDistance)) {
+        if (distance <= hitRadius && (nearest < 0 || distance < nearestDistance)) {
             nearest = index;
             nearestDistance = distance;
         }
@@ -1691,7 +1692,7 @@ int velocityNoteAt(const PatternVisual& pattern, QQuickItem* item, const Timelin
 
     const double selectedOnset = pattern.notes[nearest].start;
     int selected = -1;
-    double selectedDistance = velocityHitRadius;
+    double selectedDistance = hitRadius;
     const auto groupFirst = std::lower_bound(first, last, selectedOnset,
         [&](int index, double onset) { return pattern.notes[index].start < onset; });
     const auto groupLast = std::upper_bound(groupFirst, last, selectedOnset,
@@ -1702,7 +1703,7 @@ int velocityNoteAt(const PatternVisual& pattern, QQuickItem* item, const Timelin
         if (!d.selected.contains(note.id) || note.pitch < minPitch || note.pitch > d.topPitch) continue;
         const double distance = std::abs(velocityBarCenter(item, d, pattern, index, minPitch,
                                                             patternOffset) - x);
-        if (distance <= velocityHitRadius && (selected < 0 || distance < selectedDistance)) {
+        if (distance <= hitRadius && (selected < 0 || distance < selectedDistance)) {
             selected = index;
             selectedDistance = distance;
         }

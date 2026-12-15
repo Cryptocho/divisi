@@ -400,6 +400,21 @@ void testVelocityHitTestingUsesStemAndDisambiguatesChords() {
           "velocity drag did not use the pointer's normalized lane value");
     overlap.release({118.0, laneY});
 
+    PianoProbe handleEdge;
+    setupPianoBoundary(handleEdge, pianoVelocityProject(QJsonArray{
+        velocityNote(QStringLiteral("edge-note"), 1, 1, 60, 0.5)}));
+    targetId.clear();
+    QObject::connect(&handleEdge, &TimelineCanvas::gestureBegan, &handleEdge,
+        [&](const QString& kind, const QJsonObject& target, const QJsonObject&) {
+            if (kind == QStringLiteral("note.velocity"))
+                targetId = target.value(QStringLiteral("note_id")).toString();
+        });
+    check(handleEdge.press({107.5, laneY}),
+          "velocity handle's visible edge hit area was rejected");
+    check(targetId == QStringLiteral("edge-note"),
+          "clicking just outside the velocity bar did not hit its expanded handle area");
+    handleEdge.release({107.5, laneY});
+
     PianoProbe selectedChord;
     setupPianoBoundary(selectedChord, pianoVelocityProject(QJsonArray{
         velocityNote(QStringLiteral("chord-low"), 1, 1, 60, 0.2),

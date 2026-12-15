@@ -1,4 +1,5 @@
 #include <divisi/freeze.hpp>
+#include <divisi/catalog.hpp>
 
 #include <doctest/doctest.h>
 
@@ -136,11 +137,13 @@ bool containsAddress(const std::vector<ParameterAddress>& values,
 
 void attachValidFreeze(Project& project, const Id& trackId,
                        const FreezeCandidateInputs& inputs,
-                       const Id& assetId = "asset.freeze") {
+                       const Id& assetId = "asset.freeze",
+                       std::uint32_t schemaVersion = currentTrackFreezeSchemaVersion) {
     REQUIRE(inputs.closure.supported);
     const Asset asset = makeAsset(assetId, "freeze-pcm-hash", 128);
     project.assets.push_back(asset);
     TrackFreeze binding;
+    binding.schemaVersion = schemaVersion;
     binding.algorithmVersion = 1;
     binding.assetId = assetId;
     binding.contentHash = asset.contentHash;
@@ -230,6 +233,38 @@ TEST_CASE("P3 freeze dependency closure ignores names, unrelated tracks, and tar
     CHECK(candidate(maskEdit).dependencyHash != original.dependencyHash);
 }
 
+TEST_CASE("P3 freeze closure locks unmaterialized default catalog controls") {
+    Project project = makeProject();
+    deviceById(project, "device.target").parameters.clear();
+
+    Device filter;
+    filter.id = "device.target.filter";
+    filter.kind = "filter";
+    trackById(project, "track.target").deviceIds.push_back(filter.id);
+    project.devices.push_back(filter);
+    Device upstreamFilter;
+    upstreamFilter.id = "device.offline.filter";
+    upstreamFilter.kind = "filter";
+    trackById(project, "track.offline").deviceIds.push_back(upstreamFilter.id);
+    project.devices.push_back(upstreamFilter);
+
+    const auto inputs = candidate(project);
+    REQUIRE(inputs.closure.supported);
+    for (const ParamSpec& parameter : catalog_parameters("synth")) {
+        CHECK(containsAddress(inputs.closure.blockedLiveParameterAddresses,
+                              ParameterAddress{"device.target", parameter.key}));
+        CHECK_FALSE(deviceById(project, "device.target").parameters.contains(parameter.key));
+    }
+    for (const ParamSpec& parameter : catalog_parameters("filter")) {
+        CHECK(containsAddress(inputs.closure.blockedLiveParameterAddresses,
+                              ParameterAddress{"device.target.filter", parameter.key}));
+        CHECK_FALSE(deviceById(project, "device.target.filter").parameters.contains(parameter.key));
+        CHECK(containsAddress(inputs.closure.blockedLiveParameterAddresses,
+                              ParameterAddress{"device.offline.filter", parameter.key}));
+        CHECK_FALSE(deviceById(project, "device.offline.filter").parameters.contains(parameter.key));
+    }
+}
+
 TEST_CASE("P3 freeze closure tracks pre/post sends and detector routing") {
     Project project = makeProject();
     Track& offline = trackById(project, "track.offline");
@@ -265,6 +300,41 @@ TEST_CASE("P3 freeze closure tracks pre/post sends and detector routing") {
     CHECK(candidate(postSidechain).dependencyHash != post.dependencyHash);
 }
 
+TEST_CASE("P3 freeze dependency cycles include cross-track modulation edges") {
+    Project project = makeProject();
+    trackById(project, "track.offline").outputId.clear();
+    trackById(project, "track.offline").deviceIds.push_back("device.offline");
+    Track cycleTrack;
+    cycleTrack.id = "track.mod-cycle";
+    cycleTrack.kind = TrackKind::instrument;
+    cycleTrack.deviceIds = {"device.mod-cycle"};
+    project.tracks.push_back(cycleTrack);
+    Device offlineGain;
+    offlineGain.id = "device.offline";
+    offlineGain.kind = "gain";
+    offlineGain.parameters["gain_db"] = 0.0;
+    project.devices.push_back(offlineGain);
+    Device cycleGain;
+    cycleGain.id = "device.mod-cycle";
+    cycleGain.kind = "gain";
+    cycleGain.parameters["gain_db"] = 0.0;
+    project.devices.push_back(cycleGain);
+    project.modulations = {
+        {"mod.offline-to-target", "device.offline",
+         {"device.target", "gain"}, 0.5, true, "linear", {}, "out"},
+        {"mod.offline-to-cycle", "device.offline",
+         {"device.mod-cycle", "gain_db"}, 0.5, true, "linear", {}, "out"},
+        {"mod.cycle-to-offline", "device.mod-cycle",
+         {"device.offline", "gain_db"}, 0.5, true, "linear", {}, "out"},
+    };
+
+    const auto inputs = candidate(project);
+    CHECK_FALSE(inputs.closure.supported);
+    CHECK(inputs.closure.failureReason.find("cycle") != std::string::npos);
+    CHECK(containsId(inputs.closure.failureIds, "track.offline"));
+    CHECK(containsId(inputs.closure.failureIds, "track.mod-cycle"));
+}
+
 TEST_CASE("P3 freeze closure follows sampler pad lanes and rejects unrepresentable outputs") {
     Project project;
     project.id = "project.pad";
@@ -275,11 +345,14 @@ TEST_CASE("P3 freeze closure follows sampler pad lanes and rejects unrepresentab
     bus.id = "track.bus";
     bus.kind = TrackKind::bus;
     bus.outputId = target.id;
+    Track otherBus;
+    otherBus.id = "track.other.bus";
+    otherBus.kind = TrackKind::bus;
     Track drums;
     drums.id = "track.drums";
     drums.kind = TrackKind::instrument;
     drums.deviceIds = {"device.drums"};
-    project.tracks = {target, bus, drums};
+    project.tracks = {target, bus, otherBus, drums};
     Device rack;
     rack.id = "device.drums";
     rack.kind = "drums";
@@ -289,15 +362,26 @@ TEST_CASE("P3 freeze closure follows sampler pad lanes and rejects unrepresentab
     pad.assetId = "asset.kick";
     pad.endFrame = 24000;
     pad.outputTrackId = bus.id;
-    rack.pads.push_back(pad);
+    pad.chokeGroup = "shared.drums";
+    SamplePad companion = pad;
+    companion.id = "pad.snare";
+    companion.key = 38;
+    companion.assetId = "asset.snare";
+    companion.outputTrackId = otherBus.id;
+    rack.pads = {pad, companion};
     project.devices.push_back(rack);
     project.assets.push_back(makeAsset("asset.kick", "kick-hash"));
+    project.assets.push_back(makeAsset("asset.snare", "snare-hash"));
     Pattern pattern;
     pattern.id = "pattern.kick";
     Note note;
     note.id = "note.kick";
     note.pitch = 36;
     pattern.notes.push_back(note);
+    Note companionNote;
+    companionNote.id = "note.snare";
+    companionNote.pitch = 38;
+    pattern.notes.push_back(companionNote);
     project.patterns.push_back(pattern);
     Clip clip;
     clip.id = "clip.kick";
@@ -309,9 +393,34 @@ TEST_CASE("P3 freeze closure follows sampler pad lanes and rejects unrepresentab
     REQUIRE(laneInputs.closure.supported);
     CHECK(containsId(laneInputs.closure.sourceTrackIds, bus.id));
     CHECK(containsId(laneInputs.closure.sourceTrackIds, drums.id));
+    CHECK_FALSE(containsId(laneInputs.closure.sourceTrackIds, otherBus.id));
+    const auto legacyInputs = computeFreezeCandidateInputs(
+        project, target.id, 1, 1234, legacyTrackFreezeSchemaVersion);
+    REQUIRE(legacyInputs.closure.supported);
+    Project legacyBound = project;
+    attachValidFreeze(legacyBound, target.id, legacyInputs, "asset.legacy.freeze",
+                      legacyTrackFreezeSchemaVersion);
+    CHECK(checkFreezeBinding(legacyBound, target.id).current);
+    Project currentBound = project;
+    attachValidFreeze(currentBound, target.id, laneInputs, "asset.current.freeze");
+    CHECK(checkFreezeBinding(currentBound, target.id).current);
+    Project staleCurrentBound = currentBound;
+    deviceById(staleCurrentBound, "device.drums").pads.back().gain = 0.25;
+    CHECK_FALSE(checkFreezeBinding(staleCurrentBound, target.id).current);
+
     Project padChange = project;
     deviceById(padChange, "device.drums").pads.front().gain = 0.5;
     CHECK(candidate(padChange).dependencyHash != laneInputs.dependencyHash);
+    Project sharedChokeChange = project;
+    deviceById(sharedChokeChange, "device.drums").pads.back().chokeGroup = "unshared";
+    CHECK(candidate(sharedChokeChange).dependencyHash != laneInputs.dependencyHash);
+    Project sharedVoicePoolAssetChange = project;
+    for (Asset& asset : sharedVoicePoolAssetChange.assets)
+        if (asset.id == "asset.snare") asset.contentHash = "snare-bytes-v2";
+    CHECK(candidate(sharedVoicePoolAssetChange).dependencyHash != laneInputs.dependencyHash);
+    Project sharedOutputRouteChange = project;
+    deviceById(sharedOutputRouteChange, "device.drums").pads.back().outputTrackId = bus.id;
+    CHECK(candidate(sharedOutputRouteChange).dependencyHash != laneInputs.dependencyHash);
 
     Track& selected = trackById(project, "track.target");
     selected.kind = TrackKind::instrument;

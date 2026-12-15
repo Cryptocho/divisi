@@ -115,6 +115,7 @@ divisi::Project makeLegacyV2Project() {
     frozenAsset.frames = pcm.frames();
 
     TrackFreeze freeze;
+    freeze.schemaVersion = legacyTrackFreezeSchemaVersion;
     freeze.assetId = frozenAsset.id;
     freeze.contentHash = pcm.contentHash;
     freeze.sourceRevision = "revision.p5.storage.legacy";

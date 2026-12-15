@@ -121,6 +121,7 @@ TEST_CASE("P5 external binding snapshots are typed inert v3 only [p5_binding]") 
     frozenAsset.channels = test::p5::SyntheticPcm::channels;
     frozenAsset.frames = pcm.frames();
     TrackFreeze legacyFreeze;
+    legacyFreeze.schemaVersion = legacyTrackFreezeSchemaVersion;
     legacyFreeze.assetId = frozenAsset.id;
     legacyFreeze.contentHash = pcm.contentHash;
     legacyFreeze.sourceRevision = "revision.p5.legacy";

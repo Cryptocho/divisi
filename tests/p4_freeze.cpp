@@ -232,6 +232,7 @@ TEST_CASE("P4 freeze: modular and mastering dependencies survive binding, undo, 
                kRate, 2, kFrames, {}};
     bound.assets.push_back(stem);
     TrackFreeze freeze;
+    freeze.schemaVersion = currentTrackFreezeSchemaVersion;
     freeze.algorithmVersion = 1;
     freeze.assetId = stem.id;
     freeze.contentHash = stem.contentHash;
@@ -324,7 +325,7 @@ TEST_CASE("P4 freeze: the published M2 synth digest remains byte-for-byte stable
         "9fc6f2b2ed7c4f4f5e6b9f10af0c9c9d266212ecce0d26d70ba5dfa6ae6083d7";
     const Project fixture = publishedM2FreezeFixture();
     const auto original = computeFreezeCandidateInputs(
-        fixture, "track.target", 1, 1234);
+        fixture, "track.target", 1, 1234, legacyTrackFreezeSchemaVersion);
     REQUIRE_MESSAGE(original.closure.supported, original.closure.failureReason);
     CHECK(original.dependencyHash == m2Digest);
 
@@ -332,7 +333,8 @@ TEST_CASE("P4 freeze: the published M2 synth digest remains byte-for-byte stable
     findDevice(legacyMetadata, "device.target")->extensions.rawValues["legacy_ui_metadata"] =
         R"({"label":"old synth panel","favorite":true})";
     CHECK(computeFreezeCandidateInputs(
-              legacyMetadata, "track.target", 1, 1234).dependencyHash == m2Digest);
+              legacyMetadata, "track.target", 1, 1234,
+              legacyTrackFreezeSchemaVersion).dependencyHash == m2Digest);
 }
 
 TEST_CASE("P4 freeze: supported effects follow the Engine registry names") {

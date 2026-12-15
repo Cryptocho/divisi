@@ -12,6 +12,8 @@ namespace divisi {
 
 /// Control-thread, non-real-time result for the reverse dependency closure of a
 /// track's pre-fader audio tap. sourceTrackIds includes the selected track.
+/// Shared sampler/drum pad state and cross-track modulation edges are included;
+/// blocked addresses cover catalog controls even when their defaults are implicit.
 struct FreezeDependencyClosure {
     bool supported{false};
     std::vector<Id> sourceTrackIds;
@@ -35,11 +37,14 @@ struct FreezeCandidateInputs {
 
 /// Compute normalized pre-fader source inputs using the caller's actual render
 /// algorithm version and seed (for example, the seed selected in EngineConfig).
+/// New bindings use the default current dependency schema; pass legacy schema 1
+/// only when validating an already-persisted version-1 binding.
 /// Unsupported or incomplete topologies return a reason and relevant IDs rather
 /// than producing a misleading digest. This performs no file I/O.
 [[nodiscard]] FreezeCandidateInputs computeFreezeCandidateInputs(
     const Project& project, std::string_view targetTrackId,
-    std::uint32_t algorithmVersion, std::uint64_t renderSeed);
+    std::uint32_t algorithmVersion, std::uint64_t renderSeed,
+    std::uint32_t dependencySchemaVersion = currentTrackFreezeSchemaVersion);
 
 struct FreezeBindingStatus {
     bool current{false};

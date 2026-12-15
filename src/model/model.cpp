@@ -486,8 +486,10 @@ ValidationResult validate(const Project& project) {
         if (track.preFaderFreeze) {
             const auto& freeze = *track.preFaderFreeze;
             const auto freezePath = path + ".preFaderFreeze";
-            if (freeze.schemaVersion != 1) {
-                issue(result, freezePath + ".schemaVersion", "unsupported_freeze_schema", "only freeze schema version 1 is supported");
+            if (freeze.schemaVersion != legacyTrackFreezeSchemaVersion &&
+                freeze.schemaVersion != currentTrackFreezeSchemaVersion) {
+                issue(result, freezePath + ".schemaVersion", "unsupported_freeze_schema",
+                      "unsupported freeze binding schema version");
             }
             if (freeze.algorithmVersion != 1) {
                 issue(result, freezePath + ".algorithmVersion", "unsupported_freeze_algorithm", "only freeze algorithm version 1 is supported");

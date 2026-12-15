@@ -66,6 +66,9 @@ struct EngineCompileOptions {
     /// external even when a freeze record exists; validatedFrozenSources must be
     /// an explicit caller choice and still requires byte-verified current PCM.
     ExternalDevicePolicy externalDevicePolicy{ExternalDevicePolicy::rejectUnresolved};
+    /// Worker-only render-target proof: frozen tracks listed here are outside
+    /// that target's input closure and must not constrain a shorter finite fence.
+    std::span<const std::string_view> ignoreFrozenProgramEndTrackIds{};
 };
 
 /// Quiescent-owner inspection only. Counts include worker preroll and are

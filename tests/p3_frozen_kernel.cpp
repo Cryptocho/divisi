@@ -107,6 +107,7 @@ TEST_CASE("P3 frozen kernel: pre-fader stem absorbs incoming audio and retains o
     stem[32] = {0.0625F, -0.125F};
     stem[35] = {0.03125F, -0.0625F};
     TrackFreeze binding;
+    binding.schemaVersion = currentTrackFreezeSchemaVersion;
     binding.sourceRevision = "rev1";
     binding.assetId = "stem";
     binding.contentHash = std::string(64, 'b');

@@ -399,6 +399,13 @@ prepare_track_freeze(const Project& snapshot,
         }
         Project renderProject = projection.project ? *projection.project : snapshot;
         for (auto& track : renderProject.tracks) track.solo = false;
+        const std::set<std::string, std::less<>> sourceTracks(
+            closure.sourceTrackIds.begin(), closure.sourceTrackIds.end());
+        std::vector<std::string_view> unrelatedFrozenTracks;
+        for (const Track& track : renderProject.tracks) {
+            if (track.preFaderFreeze && !sourceTracks.contains(track.id))
+                unrelatedFrozenTracks.push_back(track.id);
+        }
         const auto decoded = load_project_assets(std::span<const Asset>(projection.assets), *root);
         if (!decoded) {
             return std::unexpected(freezeError(FreezeEditError::Code::missingInput,
@@ -412,6 +419,7 @@ prepare_track_freeze(const Project& snapshot,
         EngineCompileOptions compileOptions;
         compileOptions.assets = views;
         compileOptions.includeReferenceTracks = false;
+        compileOptions.ignoreFrozenProgramEndTrackIds = unrelatedFrozenTracks;
         EngineConfig engineConfig;
         engineConfig.sampleRate = static_cast<double>(snapshot.sampleRate);
         engineConfig.seed = request.seed;
@@ -424,8 +432,6 @@ prepare_track_freeze(const Project& snapshot,
                                      : compileError));
         }
 
-        const std::set<std::string, std::less<>> sourceTracks(
-            closure.sourceTrackIds.begin(), closure.sourceTrackIds.end());
         TimelineClock clock(renderProject, snapshot.sampleRate);
         std::uint64_t programEndFrame = 0;
         for (const Clip& clip : renderProject.clips) {
@@ -450,6 +456,10 @@ prepare_track_freeze(const Project& snapshot,
         if (!preTap) {
             return std::unexpected(freezeError(FreezeEditError::Code::unsupportedTopology,
                                                 "engine does not expose the requested track pre-fader tap"));
+        }
+        if (!engine->prepare_playback(0, programEndFrame)) {
+            return std::unexpected(freezeError(FreezeEditError::Code::renderFailure,
+                                                "offline engine could not prepare the fenced freeze interval"));
         }
         if (stop.stop_requested()) {
             return std::unexpected(freezeError(FreezeEditError::Code::cancelled,
@@ -735,7 +745,7 @@ SessionResult Session::commitTrackFreeze(const ClientContext& client,
                                         branch, head.headRevision);
         }
         TrackFreeze binding;
-        binding.schemaVersion = 1;
+        binding.schemaVersion = currentTrackFreezeSchemaVersion;
         binding.algorithmVersion = value->algorithmVersion;
         binding.assetId = assetId;
         binding.contentHash = imported.sha256;

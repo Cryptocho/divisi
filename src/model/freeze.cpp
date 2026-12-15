@@ -1,5 +1,6 @@
 #include <divisi/freeze.hpp>
 
+#include <divisi/catalog.hpp>
 #include <divisi/modular.hpp>
 #include <divisi/modular_codec.hpp>
 
@@ -273,8 +274,10 @@ struct RouteDependency {
 
 class DependencyAnalyzer final {
 public:
-    DependencyAnalyzer(const Project& project, std::string_view targetTrackId)
-        : project_(project), targetId_(targetTrackId), tracks_(indexById(project.tracks)),
+    DependencyAnalyzer(const Project& project, std::string_view targetTrackId,
+                       bool legacyPadScope = false)
+        : project_(project), targetId_(targetTrackId), legacyPadScope_(legacyPadScope),
+          tracks_(indexById(project.tracks)),
           devices_(indexById(project.devices)), patterns_(indexById(project.patterns)),
           assets_(indexById(project.assets)) {
         for (const Track& track : project_.tracks) {
@@ -695,6 +698,14 @@ private:
         };
         for (const RouteDependency& route : routes_) addEdge(route.source, route.target);
         for (const PadRoute& route : padRoutes_) addEdge(route.source, route.target);
+        // Modulation is also a dependency edge; cycles can cross track boundaries
+        // even when the audio routing graph itself is acyclic.
+        for (const Modulation* modulation : modulations_) {
+            const Id source = uniqueDeviceOwner(modulation->sourceDeviceId);
+            const Id target = uniqueDeviceOwner(modulation->target.deviceId);
+            if (source.empty() || target.empty() || source == target) continue;
+            addEdge(source, target);
+        }
 
         std::set<Id> ready;
         for (const auto& [id, count] : incoming) if (count == 0U) ready.insert(id);
@@ -870,20 +881,27 @@ private:
                 }
                 addBlockedParameter({device->id, key});
             }
+            // Sparse snapshots still expose catalog defaults to live gestures and edits.
+            for (const ParamSpec& parameter : catalog_parameters(device->kind))
+                addBlockedParameter({device->id, parameter.key});
             const Id owner = uniqueDeviceOwner(deviceId);
             const bool preOwner = preTracks_.contains(owner);
-            std::set<Id> lanePadIds;
-            for (const auto& route : padRoutes_) if (route.source == owner && route.device == deviceId) lanePadIds.insert(route.pad);
             const bool laneOnly = !preOwner && laneDevices_[owner].contains(deviceId);
 
             if (consumesSidechain(*device) && !device->sidechainTrackId.empty())
                 (void)findTrack(device->sidechainTrackId);
             if (device->kind == "sampler" || device->kind == "drums") {
+                // Pad outputs share this rack's voice pool and choke groups, so
+                // even pads routed elsewhere can affect included lane audio.
                 std::set<Id> usedPadIds;
                 for (const SamplePad& pad : device->pads) {
                     const bool chainPad = preOwner && pad.outputTrackId.empty();
-                    const bool routedToClosure = lanePadIds.contains(pad.id);
-                    if (!chainPad && !routedToClosure) continue;
+                    const bool routedToClosure = std::any_of(
+                        padRoutes_.begin(), padRoutes_.end(), [&](const PadRoute& route) {
+                            return route.source == owner && route.device == deviceId &&
+                                   route.pad == pad.id;
+                        });
+                    if (legacyPadScope_ && !chainPad && !routedToClosure) continue;
                     if (!validStableReference(pad.id) || !usedPadIds.insert(pad.id).second)
                         fail("source sampler has a missing or duplicate pad ID", {device->id, pad.id});
                     usedPads_[deviceId].push_back(&pad);
@@ -892,8 +910,6 @@ private:
                     } else {
                         requiredAssets_.insert(pad.assetId);
                     }
-                    // The canonical serializer below validates only the pads
-                    // that actually feed this chain or an included lane.
                 }
             } else {
                 for (const Id& assetId : device->assetIds) {
@@ -947,9 +963,10 @@ private:
                 return lhs->id < rhs->id;
             });
             for (const SamplePad* pad : orderedPads) {
-                const bool routeIncluded = std::any_of(padRoutes_.begin(), padRoutes_.end(), [&](const PadRoute& route) {
-                    return route.device == device.id && route.pad == pad->id;
-                });
+                const bool routeIncluded = !legacyPadScope_ ||
+                    std::any_of(padRoutes_.begin(), padRoutes_.end(), [&](const PadRoute& route) {
+                        return route.device == device.id && route.pad == pad->id;
+                    });
                 pads.push_back(padValue(*pad, routeIncluded));
             }
         }
@@ -1113,6 +1130,7 @@ private:
 
     const Project& project_;
     std::string targetId_;
+    bool legacyPadScope_{false};
     std::map<Id, std::vector<const Track*>, std::less<>> tracks_;
     std::map<Id, std::vector<const Device*>, std::less<>> devices_;
     std::map<Id, std::vector<const Pattern*>, std::less<>> patterns_;
@@ -1160,9 +1178,17 @@ FreezeDependencyClosure deriveFreezeDependencyClosure(const Project& project,
 FreezeCandidateInputs computeFreezeCandidateInputs(const Project& project,
                                                     std::string_view targetTrackId,
                                                     std::uint32_t algorithmVersion,
-                                                    std::uint64_t renderSeed) {
+                                                    std::uint64_t renderSeed,
+                                                    std::uint32_t dependencySchemaVersion) {
     FreezeCandidateInputs result;
-    DependencyAnalyzer analyzer(project, targetTrackId);
+    if (dependencySchemaVersion != legacyTrackFreezeSchemaVersion &&
+        dependencySchemaVersion != currentTrackFreezeSchemaVersion) {
+        result.closure.failureReason = "unsupported freeze dependency schema version";
+        result.closure.failureIds = {std::string(targetTrackId)};
+        return result;
+    }
+    DependencyAnalyzer analyzer(project, targetTrackId,
+        dependencySchemaVersion == legacyTrackFreezeSchemaVersion);
     result.closure = analyzer.analyze();
     if (!result.closure.supported) return result;
     if (algorithmVersion == 0U) {
@@ -1172,7 +1198,8 @@ FreezeCandidateInputs computeFreezeCandidateInputs(const Project& project,
         return result;
     }
     try {
-        Json inputs{{"dependency_schema", 1}, {"algorithm_version", algorithmVersion},
+        Json inputs{{"dependency_schema", dependencySchemaVersion},
+                    {"algorithm_version", algorithmVersion},
                     {"render_seed", renderSeed}, {"source", analyzer.canonicalInputs()}};
         result.dependencyHash = sha256(inputs.dump(-1, ' ', false, Json::error_handler_t::strict));
     } catch (const std::exception&) {
@@ -1224,8 +1251,13 @@ FreezeBindingStatus checkFreezeBinding(const Project& project,
         status.failureIds = std::move(ids);
         return status;
     };
+    if (binding.schemaVersion != legacyTrackFreezeSchemaVersion &&
+        binding.schemaVersion != currentTrackFreezeSchemaVersion) {
+        return failBinding("unsupported freeze binding schema", {std::string(targetTrackId)});
+    }
     const FreezeCandidateInputs inputs = computeFreezeCandidateInputs(
-        project, targetTrackId, binding.algorithmVersion, binding.seed);
+        project, targetTrackId, binding.algorithmVersion, binding.seed,
+        binding.schemaVersion);
     status.sourceTrackIds = inputs.closure.sourceTrackIds;
     status.blockedLiveParameterAddresses = inputs.closure.blockedLiveParameterAddresses;
     if (!inputs.closure.supported) {
@@ -1233,7 +1265,6 @@ FreezeBindingStatus checkFreezeBinding(const Project& project,
         status.failureIds = inputs.closure.failureIds;
         return status;
     }
-    if (binding.schemaVersion != 1U) return failBinding("unsupported freeze binding schema", {std::string(targetTrackId)});
     if (binding.algorithmVersion == 0U) return failBinding("unsupported freeze algorithm version", {std::string(targetTrackId)});
     if (binding.sampleRate == 0U || binding.sampleRate != project.sampleRate)
         return failBinding("frozen PCM sample rate does not match the project rate", {std::string(targetTrackId), binding.assetId});

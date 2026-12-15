@@ -171,6 +171,7 @@ TEST_CASE("P3 feature codec round-trips v2 masks and typed freeze bindings exact
     const std::string pcmHash(64, 'a');
     const std::string depsHash(64, 'b');
     TrackFreeze freeze;
+    freeze.schemaVersion = legacyTrackFreezeSchemaVersion;
     freeze.assetId = "asset.freeze";
     freeze.contentHash = pcmHash;
     freeze.sourceRevision = "rev.source";
@@ -300,9 +301,21 @@ TEST_CASE("P3 feature codec rejects malformed freeze versions, missing fields an
     project.assets.push_back(frozen);
     const auto valid = toJson(project);
 
-    auto version = valid;
-    version["tracks"][0]["pre_fader_freeze"]["schema_version"] = 2;
-    CHECK_THROWS_AS((static_cast<void>(fromJson(version))), ModelError);
+    auto currentBindingVersion = valid;
+    currentBindingVersion["tracks"][0]["pre_fader_freeze"]["schema_version"] =
+        currentTrackFreezeSchemaVersion;
+    CHECK(currentBindingVersion["schema_version"] == valid["schema_version"]);
+    const Project decodedCurrentBinding = fromJson(currentBindingVersion);
+    REQUIRE(decodedCurrentBinding.tracks.front().preFaderFreeze.has_value());
+    CHECK(decodedCurrentBinding.tracks.front().preFaderFreeze->schemaVersion ==
+          currentTrackFreezeSchemaVersion);
+    CHECK(toJson(decodedCurrentBinding).at("tracks").front()
+              .at("pre_fader_freeze").at("schema_version") ==
+          currentTrackFreezeSchemaVersion);
+    auto unsupportedVersion = valid;
+    unsupportedVersion["tracks"][0]["pre_fader_freeze"]["schema_version"] =
+        currentTrackFreezeSchemaVersion + 1U;
+    CHECK_THROWS_AS((static_cast<void>(fromJson(unsupportedVersion))), ModelError);
     auto missing = valid;
     missing["tracks"][0]["pre_fader_freeze"].erase("dependency_hash");
     CHECK_THROWS_AS((static_cast<void>(fromJson(missing))), ModelError);

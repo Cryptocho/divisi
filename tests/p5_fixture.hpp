@@ -114,6 +114,7 @@ inline Project makeProject(bool includeState = true, bool withCurrentFreeze = fa
         project.assets.push_back(std::move(asset));
 
         TrackFreeze freeze;
+        freeze.schemaVersion = currentTrackFreezeSchemaVersion;
         freeze.assetId = "asset.p5.synthetic.freeze";
         freeze.contentHash = pcm.contentHash;
         freeze.sourceRevision = "revision.p5.synthetic";

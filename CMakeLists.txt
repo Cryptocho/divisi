@@ -61,7 +61,7 @@ target_link_libraries(divisi_catalog PUBLIC nlohmann_json::nlohmann_json PRIVATE
 divisi_library(modular_codec src/commands/modular_codec.cpp)
 target_link_libraries(divisi_modular_codec PUBLIC
     divisi::modular nlohmann_json::nlohmann_json)
-target_link_libraries(divisi_model PRIVATE divisi::modular_codec)
+target_link_libraries(divisi_model PRIVATE divisi::catalog divisi::modular_codec)
 
 divisi_library(engine src/engine/engine.cpp)
 target_link_libraries(divisi_engine PUBLIC divisi::model PRIVATE

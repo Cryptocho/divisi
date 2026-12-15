@@ -583,6 +583,7 @@ struct Engine::Impl {
     EngineCompileOptions options;
     std::vector<std::string> soloIds;
     std::vector<std::string> mutedIds;
+    std::vector<std::string> ignoreFrozenProgramEndTrackIds;
     std::vector<std::string> assetIds;
     std::vector<AudioAssetView> assetViews;
     std::map<std::string, AudioAssetView, std::less<>> assets;
@@ -829,6 +830,10 @@ std::unique_ptr<Engine::Impl> Engine::Impl::create(const Project& source, Engine
         for (const std::string_view id : requestedOptions.soloTrackIds) impl->soloIds.emplace_back(id);
         impl->mutedIds.reserve(requestedOptions.mutedTrackIds.size());
         for (const std::string_view id : requestedOptions.mutedTrackIds) impl->mutedIds.emplace_back(id);
+        impl->ignoreFrozenProgramEndTrackIds.reserve(
+            requestedOptions.ignoreFrozenProgramEndTrackIds.size());
+        for (const std::string_view id : requestedOptions.ignoreFrozenProgramEndTrackIds)
+            impl->ignoreFrozenProgramEndTrackIds.emplace_back(id);
         impl->probeSourceIds.reserve(requestedOptions.probeSources.size());
         for (const std::string_view id : requestedOptions.probeSources)
             impl->probeSourceIds.emplace_back(id);
@@ -1622,7 +1627,12 @@ bool Engine::Impl::buildDevices(std::string& error) {
         track.stats.frozen = true;
         track.frozenPcm = view->second.samples;
         track.frozenFrames = view->second.frames;
-        frozenProgramEnd = std::max(frozenProgramEnd, binding.programEndFrame);
+        const bool ignoreProgramEnd = std::find(
+            ignoreFrozenProgramEndTrackIds.begin(),
+            ignoreFrozenProgramEndTrackIds.end(), track.model.id) !=
+            ignoreFrozenProgramEndTrackIds.end();
+        if (!ignoreProgramEnd)
+            frozenProgramEnd = std::max(frozenProgramEnd, binding.programEndFrame);
         frozenDevices.insert(track.model.deviceIds.begin(), track.model.deviceIds.end());
     }
     if (!externalByTrack.empty()) {

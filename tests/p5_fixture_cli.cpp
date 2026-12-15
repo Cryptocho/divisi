@@ -158,7 +158,7 @@ std::string makeExternalProject(const std::filesystem::path& root, const std::fi
                                      inputs.closure.failureReason);
         }
         divisi::TrackFreeze freeze;
-        freeze.schemaVersion = 1;
+        freeze.schemaVersion = divisi::currentTrackFreezeSchemaVersion;
         freeze.algorithmVersion = 1;
         freeze.assetId = "asset.external.freeze";
         freeze.contentHash = imported.sha256;

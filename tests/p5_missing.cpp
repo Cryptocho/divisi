@@ -133,6 +133,7 @@ TEST_CASE("P5 missing device: current freeze eligibility is invalidated by param
     REQUIRE_MESSAGE(inputs.closure.supported, inputs.closure.failureReason);
     REQUIRE_MESSAGE(!inputs.dependencyHash.empty(), "freeze fixture has no dependency digest");
     divisi::TrackFreeze freeze;
+    freeze.schemaVersion = divisi::currentTrackFreezeSchemaVersion;
     freeze.algorithmVersion = 1;
     freeze.assetId = frozenAsset.id;
     freeze.contentHash = frozenAsset.contentHash;

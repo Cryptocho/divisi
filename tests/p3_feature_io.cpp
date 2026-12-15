@@ -129,6 +129,7 @@ constexpr std::uint64_t kFixtureSeed = 17;
     Track* audio = findTrack(project, "track.audio");
     if (!audio) throw std::runtime_error("feature IO fixture lost its audio track");
     TrackFreeze freeze;
+    freeze.schemaVersion = currentTrackFreezeSchemaVersion;
     freeze.assetId = freezeAsset.id;
     freeze.contentHash = imported.sha256;
     freeze.sourceRevision = kUnresolvedSourceRevision;

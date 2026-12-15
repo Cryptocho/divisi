@@ -219,7 +219,8 @@ TrackFreeze readTrackFreeze(const Json& value, std::string_view path) {
         path);
     TrackFreeze result;
     result.schemaVersion = static_cast<std::uint32_t>(exactUnsignedInteger(
-        required<Json>(value, "schema_version", path), 1, std::string(path) + ".schema_version"));
+        required<Json>(value, "schema_version", path), currentTrackFreezeSchemaVersion,
+        std::string(path) + ".schema_version"));
     result.algorithmVersion = static_cast<std::uint32_t>(exactUnsignedInteger(
         required<Json>(value, "algorithm_version", path), std::numeric_limits<std::uint32_t>::max(),
         std::string(path) + ".algorithm_version"));

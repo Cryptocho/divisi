@@ -58,8 +58,12 @@ struct TimeSignaturePoint {
 enum class TrackKind { instrument, audio, bus, master, reference };
 
 /// Immutable PRE-fader rendered binding; sourceRevision is provenance only.
+/// Version 1 preserves the original dependency digest; new freezes use version 2,
+/// which binds all pads and routes in shared sampler/drum devices.
+inline constexpr std::uint32_t legacyTrackFreezeSchemaVersion = 1;
+inline constexpr std::uint32_t currentTrackFreezeSchemaVersion = 2;
 struct TrackFreeze {
-    std::uint32_t schemaVersion{1};
+    std::uint32_t schemaVersion{currentTrackFreezeSchemaVersion};
     std::uint32_t algorithmVersion{1};
     Id assetId;
     std::string contentHash;

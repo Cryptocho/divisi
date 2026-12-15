@@ -38,6 +38,7 @@ constexpr std::string_view kKick = kDemoKickTrackId;
 constexpr std::string_view kReference = kDemoReferenceTrackId;
 constexpr std::string_view kEnvelope = "p3.freeze.sidechain.envelope";
 constexpr std::string_view kFilter = "p3.freeze.sidechain.filter";
+constexpr std::string_view kShortFreezeTrack = "p3.freeze.shorter.independent";
 
 
 struct ScratchRepository {
@@ -168,7 +169,7 @@ struct Fixture {
     Note longNote;
     longNote.id = "p3.freeze.sustained.note";
     longNote.start = MusicalTime{0, 1};
-    longNote.length = MusicalTime{3, 1};
+    longNote.length = MusicalTime{4, 1};
     longNote.pitch = 52;
     longNote.velocity = 0.9;
     targetPattern->notes.push_back(longNote);
@@ -186,6 +187,14 @@ struct Fixture {
 
     // Put a real sidechain detector and its modulation on the frozen track so
     // that the retained long note is processed in the complete kick context.
+    Device upstreamGain;
+    upstreamGain.id = "p3.freeze.upstream.default.gain";
+    upstreamGain.kind = "gain";
+    kick->deviceIds.push_back(upstreamGain.id);
+    Device limiter;
+    limiter.id = "p3.freeze.lookahead.limiter";
+    limiter.kind = "limiter";
+    limiter.parameters = {{"lookahead_frames", 37.0}, {"ceiling_db", 0.0}};
     Device envelope;
     envelope.id = std::string(kEnvelope);
     envelope.kind = "envelope";
@@ -202,8 +211,11 @@ struct Fixture {
         {"mode", static_cast<double>(static_cast<std::uint8_t>(FilterMode::low_pass_24))},
         {"depth_octaves", 0.0}, {"attack_ms", 2.0}, {"release_ms", 150.0},
     };
+    target->deviceIds.push_back(limiter.id);
     target->deviceIds.push_back(envelope.id);
     target->deviceIds.push_back(filter.id);
+    project.devices.push_back(upstreamGain);
+    project.devices.push_back(limiter);
     project.devices.push_back(envelope);
     project.devices.push_back(filter);
     project.modulations.push_back(Modulation{
@@ -224,6 +236,40 @@ struct Fixture {
     return project;
 }
 
+void appendShortFreezeTrack(Project& project) {
+    Track shortTrack;
+    shortTrack.id = std::string(kShortFreezeTrack);
+    shortTrack.name = "Short independent freeze target";
+    shortTrack.kind = TrackKind::instrument;
+    shortTrack.outputId = std::string(kDemoMasterTrackId);
+    shortTrack.deviceIds = {"p3.freeze.shorter.synth"};
+    Device synth;
+    synth.id = "p3.freeze.shorter.synth";
+    synth.kind = "synth";
+
+    Pattern pattern;
+    pattern.id = "p3.freeze.shorter.pattern";
+    pattern.loopDuration = MusicalTime{1, 1};
+    Note note;
+    note.id = "p3.freeze.shorter.note";
+    note.start = MusicalTime{0, 1};
+    note.length = MusicalTime{1, 2};
+    note.pitch = 60;
+    note.velocity = 0.8;
+    pattern.notes.push_back(note);
+
+    Clip clip;
+    clip.id = "p3.freeze.shorter.clip";
+    clip.trackId = shortTrack.id;
+    clip.start = MusicalTime{0, 1};
+    clip.length = MusicalTime{1, 1};
+    clip.patternId = pattern.id;
+    project.tracks.push_back(std::move(shortTrack));
+    project.devices.push_back(std::move(synth));
+    project.patterns.push_back(std::move(pattern));
+    project.clips.push_back(std::move(clip));
+}
+
 void writeReferenceTone(const std::filesystem::path& path,
                         std::uint32_t sampleRate = 48'000) {
     std::vector<Stereo> samples(sampleRate);
@@ -236,10 +282,14 @@ void writeReferenceTone(const std::filesystem::path& path,
     if (!written) throw std::runtime_error(written.error().message);
 }
 
-[[nodiscard]] Fixture openFixture(ScratchRepository& scratch) {
+[[nodiscard]] Fixture openFixture(ScratchRepository& scratch,
+                                  bool maskedAbsoluteReferenceClip = false,
+                                  bool withShortFreezeTrack = false,
+                                  bool withLegacyDrumBinding = false) {
     const auto tonePath = scratch.base / "reference-tone.wav";
     writeReferenceTone(tonePath);
     Project project = makeFreezeProject();
+    if (withShortFreezeTrack) appendShortFreezeTrack(project);
     Repository repository = Repository::create(scratch.root, project, "test", "Freeze fixture");
     const std::string initialRevision = repository.head("main").headRevision;
     const auto imported = repository.importAsset(tonePath);
@@ -260,7 +310,79 @@ void writeReferenceTone(const std::filesystem::path& path,
     referenceAudio.length = MusicalTime{4, 1};
     referenceAudio.assetId = referenceAsset.id;
     referenceAudio.sourceEndFrame = 48'000;
+    if (maskedAbsoluteReferenceClip) {
+        referenceAudio.timebase = ClipTimebase::absolute;
+        referenceAudio.absoluteFrameAnchor = 0;
+        referenceAudio.absoluteDurationFrames = 48'000;
+        referenceAudio.length = MusicalTime{2, 1};
+        referenceAudio.playbackMask.push_back(makeClipPlaybackMask(
+            withReference, referenceAudio, "take.p3.freeze.reference-mask", {{100, 200}}));
+    }
     withReference.clips.push_back(referenceAudio);
+    if (withLegacyDrumBinding) {
+        for (Track& track : withReference.tracks) track.solo = false;
+        Track* kickTrack = findTrackMutable(withReference, kKick);
+        Clip* kickClip = findClipMutable(withReference, kKick);
+        if (kickTrack == nullptr || kickClip == nullptr)
+            throw std::runtime_error("legacy freeze fixture lost the kick source");
+        auto kickPattern = std::find_if(withReference.patterns.begin(), withReference.patterns.end(),
+            [&](const Pattern& pattern) { return pattern.id == kickClip->patternId; });
+        if (kickPattern == withReference.patterns.end())
+            throw std::runtime_error("legacy freeze fixture lost the kick pattern");
+
+        Device drums;
+        drums.id = "p3.freeze.legacy.drums";
+        drums.kind = "drums";
+        SamplePad chainPad;
+        chainPad.id = "p3.freeze.legacy.chain-pad";
+        chainPad.key = 36;
+        chainPad.assetId = referenceAsset.id;
+        chainPad.endFrame = referenceAsset.frames;
+        chainPad.chokeGroup = "shared";
+        SamplePad companionPad = chainPad;
+        companionPad.id = "p3.freeze.legacy.companion-pad";
+        companionPad.key = 38;
+        companionPad.outputTrackId = std::string(kDemoChordBusTrackId);
+        drums.pads = {chainPad, companionPad};
+        drums.assetIds = {referenceAsset.id};
+        kickTrack->deviceIds.push_back(drums.id);
+        withReference.devices.push_back(drums);
+
+        Note companionNote;
+        companionNote.id = "p3.freeze.legacy.companion-note";
+        companionNote.start = MusicalTime{1, 2};
+        companionNote.length = MusicalTime{1, 8};
+        companionNote.pitch = companionPad.key;
+        companionNote.velocity = 0.8;
+        kickPattern->notes.push_back(companionNote);
+
+        const auto legacyInputs = computeFreezeCandidateInputs(
+            withReference, kTarget, 1, 1234, legacyTrackFreezeSchemaVersion);
+        if (!legacyInputs.closure.supported || legacyInputs.dependencyHash.empty())
+            throw std::runtime_error("legacy drum freeze dependency fixture is unsupported");
+        Asset freezeAsset;
+        freezeAsset.id = "p3.freeze.legacy.stem";
+        freezeAsset.contentHash = std::string(64, 'f');
+        freezeAsset.mediaType = "audio/wav";
+        freezeAsset.uri = "assets/" + freezeAsset.contentHash;
+        freezeAsset.sampleRate = 48'000;
+        freezeAsset.channels = 2;
+        freezeAsset.frames = 96'000;
+        withReference.assets.push_back(freezeAsset);
+        TrackFreeze freeze;
+        freeze.schemaVersion = legacyTrackFreezeSchemaVersion;
+        freeze.algorithmVersion = 1;
+        freeze.assetId = freezeAsset.id;
+        freeze.contentHash = freezeAsset.contentHash;
+        freeze.sourceRevision = "revision.p3.freeze.legacy";
+        freeze.dependencyHash = legacyInputs.dependencyHash;
+        freeze.sampleRate = freezeAsset.sampleRate;
+        freeze.seed = 1234;
+        freeze.programEndFrame = freezeAsset.frames;
+        Track* target = findTrackMutable(withReference, kTarget);
+        if (target == nullptr) throw std::runtime_error("legacy freeze fixture lost its target");
+        target->preFaderFreeze = freeze;
+    }
     const auto referenceRevision = repository.commit("main", initialRevision,
         std::move(withReference), CommitInfo{"test", "Add reference tone", {}});
     (void)referenceRevision;
@@ -326,6 +448,10 @@ struct RenderedTap {
     std::string compileError;
     auto engine = Engine::compile(renderProject, config, options, &compileError);
     if (!engine) throw std::runtime_error(compileError);
+    if (engine->latency_frames() == 0U)
+        throw std::runtime_error("latency fixture did not compile a nonzero-latency graph");
+    if (!engine->prepare_playback(0, programEndFrame))
+        throw std::runtime_error("could not prepare the exact fenced freeze interval");
     const std::string tapId = std::string(trackId) + "/pre";
     const TapHandle tap = engine->find_tap(tapId);
     if (!tap) throw std::runtime_error("pre-fader tap unavailable in direct fixture render");
@@ -458,6 +584,9 @@ TEST_CASE("P3 freeze edit: real pre-fader stream retains sidechain long-note mat
     const auto rendered = renderReferenceExcludedPre(snapshot, session.projectRoot(),
         request.trackId, request.seed, prepared->programEndFrame(), prepared->audibleTailFrames());
     CHECK(rms(rendered.pre) > 0.001); // muted, panned, post-fader controls do not mute /pre
+    CHECK(rms(std::span<const Stereo>(rendered.pre).subspan(
+          static_cast<std::size_t>(prepared->programEndFrame()),
+          static_cast<std::size_t>(prepared->audibleTailFrames()))) > 1.0e-10);
 
     Project withoutDetector = snapshot;
     std::erase_if(withoutDetector.modulations, [](const Modulation& modulation) {
@@ -587,6 +716,10 @@ TEST_CASE("P3 freeze edit: stale, denied, cancelled, source-locked, and explicit
     const auto gesture = session.beginGesture(user, "main", cutoff, 4'800.0);
     CHECK_FALSE(static_cast<bool>(gesture.first));
     CHECK(gesture.second.code == "FROZEN_SOURCE_LOCKED");
+    const ParameterAddress defaultUpstreamGain{"p3.freeze.upstream.default.gain", "gain_db"};
+    const auto defaultGesture = session.beginGesture(user, "main", defaultUpstreamGain, 0.5);
+    CHECK_FALSE(static_cast<bool>(defaultGesture.first));
+    CHECK(defaultGesture.second.code == "FROZEN_SOURCE_LOCKED");
 
     const auto sourceEdit = commitOperations(session, user, Json::array({
         {{"op", "parameter.set"}, {"target", std::string(kFilter) + "/cutoff"},
@@ -623,6 +756,111 @@ TEST_CASE("P3 freeze edit: stale, denied, cancelled, source-locked, and explicit
         return asset.id == binding->assetId;
     }));
     CHECK_FALSE(std::filesystem::exists(derivedPath));
+}
+
+TEST_CASE("P3 freeze edit: a shorter independent target ignores a longer frozen track horizon") {
+    ScratchRepository scratch;
+    auto fixture = openFixture(scratch, false, true);
+    REQUIRE(fixture.session != nullptr);
+    auto& session = *fixture.session;
+    const auto user = ClientContext::trustedStudio();
+
+    const auto longRequest = freezeRequest(session, user);
+    auto longPrepared = prepare_track_freeze(session.snapshot(user),
+        session.projectRoot(), longRequest);
+    REQUIRE(longPrepared);
+    const auto longFreeze = session.commitTrackFreeze(user, std::move(*longPrepared));
+    REQUIRE_MESSAGE(longFreeze.ok, (longFreeze.code + ": " + longFreeze.message));
+    const Project frozen = session.snapshot(user);
+    const Track* longTrack = findTrackValue(frozen, kTarget);
+    REQUIRE(longTrack != nullptr);
+    REQUIRE(longTrack->preFaderFreeze.has_value());
+    CHECK(longTrack->preFaderFreeze->schemaVersion == currentTrackFreezeSchemaVersion);
+    CHECK(longTrack->preFaderFreeze->programEndFrame == 96'000);
+
+    auto shortRequest = freezeRequest(session, user);
+    shortRequest.expectedHead = session.state(user).headRevision;
+    shortRequest.trackId = std::string(kShortFreezeTrack);
+    shortRequest.tailFrames = 0;
+    const auto shortPrepared = prepare_track_freeze(
+        frozen, session.projectRoot(), shortRequest);
+    REQUIRE_MESSAGE(shortPrepared.has_value(),
+        (shortPrepared ? "" : shortPrepared.error().message));
+    CHECK(shortPrepared->programEndFrame() == 24'000);
+}
+
+TEST_CASE("P3 freeze edit: legacy binding playback survives while complete pad edits stay locked") {
+    ScratchRepository scratch;
+    auto fixture = openFixture(scratch, false, false, true);
+    REQUIRE(fixture.session != nullptr);
+    auto& session = *fixture.session;
+    const auto user = ClientContext::trustedStudio();
+    const Project before = session.snapshot(user);
+    const Track* target = findTrackValue(before, kTarget);
+    REQUIRE(target != nullptr);
+    REQUIRE(target->preFaderFreeze.has_value());
+    CHECK(target->preFaderFreeze->schemaVersion == legacyTrackFreezeSchemaVersion);
+    CHECK(checkFreezeBinding(before, kTarget).current);
+
+    Project edited = before;
+    Device* drums = findDevice(edited, "p3.freeze.legacy.drums");
+    REQUIRE(drums != nullptr);
+    drums->pads.back().gain = 0.25;
+    const auto oldDigestAfterEdit = computeFreezeCandidateInputs(
+        edited, kTarget, 1, target->preFaderFreeze->seed,
+        legacyTrackFreezeSchemaVersion);
+    const auto completeDigestBeforeEdit = computeFreezeCandidateInputs(
+        before, kTarget, 1, target->preFaderFreeze->seed);
+    const auto completeDigestAfterEdit = computeFreezeCandidateInputs(
+        edited, kTarget, 1, target->preFaderFreeze->seed);
+    CHECK(oldDigestAfterEdit.dependencyHash == target->preFaderFreeze->dependencyHash);
+    CHECK(completeDigestAfterEdit.dependencyHash != completeDigestBeforeEdit.dependencyHash);
+
+    const Json mutation = commitOperations(session, user, Json::array({
+        {{"op", "pad.update"}, {"device_id", "p3.freeze.legacy.drums"},
+         {"pad_id", "p3.freeze.legacy.companion-pad"}, {"fields", {{"gain", 0.25}}}},
+    }), "Reject edits to newly bound shared drum pads");
+    CHECK(errorCode(mutation) == "FROZEN_SOURCE_LOCKED");
+    const Project after = session.snapshot(user);
+    const Device* unchangedDrums = findDevice(after, "p3.freeze.legacy.drums");
+    REQUIRE(unchangedDrums != nullptr);
+    CHECK(unchangedDrums->pads.back().gain == doctest::Approx(1.0));
+    CHECK(checkFreezeBinding(after, kTarget).current);
+}
+
+TEST_CASE("P3 freeze edit: tempo-derived display changes preserve absolute playback masks") {
+    ScratchRepository scratch;
+    auto fixture = openFixture(scratch, true);
+    REQUIRE(fixture.session != nullptr);
+    auto& session = *fixture.session;
+    const auto user = ClientContext::trustedStudio();
+    const auto before = session.snapshot(user);
+    const auto findMaskedClip = [](const Project& project) -> const Clip* {
+        const auto found = std::find_if(project.clips.begin(), project.clips.end(),
+            [](const Clip& clip) { return clip.id == "p3.freeze.reference-audio"; });
+        return found == project.clips.end() ? nullptr : &*found;
+    };
+    const Clip* beforeClip = findMaskedClip(before);
+    REQUIRE(beforeClip != nullptr);
+    REQUIRE(beforeClip->timebase == ClipTimebase::absolute);
+    REQUIRE_FALSE(beforeClip->playbackMask.empty());
+    const MusicalTime oldDisplayLength = beforeClip->length;
+    const auto oldAnchor = beforeClip->absoluteFrameAnchor;
+    const auto oldDuration = beforeClip->absoluteDurationFrames;
+    const auto oldMask = beforeClip->playbackMask;
+
+    const auto committed = commitOperations(session, user,
+        Json::array({{{"op", "tempo.set"}, {"bpm", 60.0}}}),
+        "Change tempo without changing absolute masked audio");
+    CHECK_FALSE(committed.contains("error"));
+    const Project after = session.snapshot(user);
+    const Clip* afterClip = findMaskedClip(after);
+    REQUIRE(afterClip != nullptr);
+    CHECK(after.tempoMap.front().bpm == doctest::Approx(60.0));
+    CHECK(afterClip->length != oldDisplayLength);
+    CHECK(afterClip->absoluteFrameAnchor == oldAnchor);
+    CHECK(afterClip->absoluteDurationFrames == oldDuration);
+    CHECK(afterClip->playbackMask == oldMask);
 }
 
 TEST_CASE("P3 freeze edit: current-only and full-history packs unfreeze without the source repository") {

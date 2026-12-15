@@ -1,4 +1,5 @@
 #include <divisi/demo.hpp>
+#include <divisi/journal.hpp>
 #include <divisi/session.hpp>
 
 #include <doctest/doctest.h>
@@ -363,4 +364,74 @@ TEST_CASE("R2 reverse commit refuses to interrupt a matching trusted Studio gest
     CHECK(session->changeGesture(studio, gesture.value, 9'300.0).ok);
     CHECK(session->cancelGesture(studio, gesture.value).ok);
     CHECK(session->state(studio).headRevision == target);
+}
+
+TEST_CASE("R2 historical reverse can restore a protected playback-mask state") {
+    ScratchRepository scratch("verified-history-mask");
+    auto project = divisi::make_demo_project(divisi::DemoVariant::dry);
+    const auto master = std::find_if(project.tracks.begin(), project.tracks.end(),
+        [](const divisi::Track& track) { return track.kind == divisi::TrackKind::master; });
+    REQUIRE(master != project.tracks.end());
+    divisi::Track audioTrack;
+    audioTrack.id = "r2.revert.mask.audio";
+    audioTrack.name = "Mask fixture";
+    audioTrack.kind = divisi::TrackKind::audio;
+    audioTrack.order = 11;
+    audioTrack.outputId = master->id;
+    project.tracks.push_back(audioTrack);
+
+    divisi::Asset audioAsset;
+    audioAsset.id = "r2.revert.mask.asset";
+    audioAsset.contentHash = std::string(64, 'b');
+    audioAsset.mediaType = "audio/wav";
+    audioAsset.uri = "assets/" + audioAsset.contentHash;
+    audioAsset.sampleRate = 48'000;
+    audioAsset.channels = 2;
+    audioAsset.frames = 480;
+    project.assets.push_back(audioAsset);
+
+    divisi::Clip clip;
+    clip.id = "r2.revert.mask.clip";
+    clip.trackId = audioTrack.id;
+    clip.timebase = divisi::ClipTimebase::absolute;
+    clip.assetId = audioAsset.id;
+    clip.sourceStartFrame = 0;
+    clip.sourceEndFrame = audioAsset.frames;
+    clip.absoluteDurationFrames = audioAsset.frames;
+    clip.length = {1, 1};
+    project.clips.push_back(clip);
+
+    auto initial = divisi::Session::createNew(scratch.root, std::move(project), testOptions());
+    const auto studio = divisi::ClientContext::trustedStudio();
+    const auto base = initial->state(studio).headRevision;
+    initial.reset();
+
+    auto repository = divisi::Repository::open(scratch.root);
+    auto masked = repository.loadRevision(base);
+    auto maskedClip = std::find_if(masked.clips.begin(), masked.clips.end(),
+        [](const divisi::Clip& item) { return item.id == "r2.revert.mask.clip"; });
+    REQUIRE(maskedClip != masked.clips.end());
+    divisi::ClipPlaybackMask mask;
+    mask.takeId = "take.r2.revert";
+    mask.sampleRate = 48'000;
+    mask.anchorFrame = 0;
+    mask.windows = {{100, 200}};
+    maskedClip->playbackMask.push_back(std::move(mask));
+    const auto target = repository.commit(
+        "main", base, std::move(masked),
+        divisi::CommitInfo{"recording-agent", "Verified playback mask", {}});
+    repository.close();
+
+    auto session = divisi::Session::open(scratch.root, testOptions());
+    const auto reversed = rpc(*session, "rewind",
+        reverseRequest("main", target.id, target.id, "reverse-mask-history"),
+        studio, "reverse-mask-history-request");
+    REQUIRE_MESSAGE(reversed.contains("result"), reversed.dump());
+    CHECK(session->state(studio).headRevision ==
+          reversed.at("result").at("revision").get<std::string>());
+    const auto restored = session->snapshot(studio);
+    const auto restoredClip = std::find_if(restored.clips.begin(), restored.clips.end(),
+        [](const divisi::Clip& item) { return item.id == "r2.revert.mask.clip"; });
+    REQUIRE(restoredClip != restored.clips.end());
+    CHECK(restoredClip->playbackMask.empty());
 }

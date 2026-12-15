@@ -185,7 +185,9 @@ void addSemanticTarget(std::set<ParameterAddress>& targets,
     const auto found = devices.find(target.deviceId);
     if (found == devices.end() || found->second->kind != "synth") return;
     for (const auto& parameter : catalog_parameters(found->second->kind)) {
-        if (legacy_synth_parent_key(parameter.key) == target.key) {
+        if (legacy_synth_parent_key(parameter.key) == target.key &&
+            found->second->parameters.find(parameter.key) ==
+                found->second->parameters.end()) {
             targets.insert({target.deviceId, std::string(parameter.key)});
         }
     }
@@ -269,7 +271,20 @@ void addModulationTargets(ModulationTargetMap& targets,
     if (explicitControlTargets) explicitControlTargets->clear();
     const auto addTarget = [&](const ParameterAddress& target,
                                const SemanticDeviceIndex& devices) {
-        if (explicitControlTargets) explicitControlTargets->insert(target);
+        if (explicitControlTargets) {
+            explicitControlTargets->insert(target);
+            const auto device = devices.find(target.deviceId);
+            if (device != devices.end() && device->second->kind == "synth") {
+                for (const auto& parameter : catalog_parameters(device->second->kind)) {
+                    if (legacy_synth_parent_key(parameter.key) == target.key &&
+                        device->second->parameters.find(parameter.key) ==
+                            device->second->parameters.end()) {
+                        explicitControlTargets->insert(
+                            {target.deviceId, std::string(parameter.key)});
+                    }
+                }
+            }
+        }
         addSemanticTarget(targets, target, devices);
     };
     const auto addIndexedTarget = [&](const ObjectTargetMap& index,
@@ -294,6 +309,14 @@ void addModulationTargets(ModulationTargetMap& targets,
                 }
                 addDeviceSemanticTargets(targets, selector.id, beforeDevices);
                 addDeviceSemanticTargets(targets, selector.id, afterDevices);
+            } else if (selector.field == "pads/order") {
+                if (explicitControlTargets) {
+                    addDeviceDirectTargets(*explicitControlTargets, selector.id, beforeDevices);
+                    addDeviceDirectTargets(*explicitControlTargets, selector.id, afterDevices);
+                }
+                addDeviceSemanticTargets(targets, selector.id, beforeDevices);
+                addDeviceSemanticTargets(targets, selector.id, afterDevices);
+                changedSourceDevices.insert(selector.id);
             } else if (selector.field == "$extensions" && selector.key == "modular_patch") {
                 if (explicitControlTargets) {
                     addDeviceDirectTargets(*explicitControlTargets, selector.id, beforeDevices);
@@ -307,8 +330,38 @@ void addModulationTargets(ModulationTargetMap& targets,
                 selector.field == "parameters" || selector.field == "asset_ids" ||
                 selector.field == "asset_ids/order" || selector.field == "sidechain_track_id" ||
                 selector.field == "sidechain_pre_fader" || selector.field == "pads" ||
+                selector.field == "pads/order" ||
                 (selector.field == "$extensions" && selector.key == "modular_patch")) {
                 changedSourceDevices.insert(selector.id);
+            }
+            break;
+        case ChangeEntity::pad:
+            if (!selector.parentId.empty()) {
+                if (explicitControlTargets) {
+                    addDeviceDirectTargets(*explicitControlTargets, selector.parentId, beforeDevices);
+                    addDeviceDirectTargets(*explicitControlTargets, selector.parentId, afterDevices);
+                }
+                addDeviceSemanticTargets(targets, selector.parentId, beforeDevices);
+                addDeviceSemanticTargets(targets, selector.parentId, afterDevices);
+                changedSourceDevices.insert(selector.parentId);
+            }
+            break;
+        case ChangeEntity::track:
+            if (selector.field == "device_ids") {
+                const auto addTrackDevices = [&](const Project& project,
+                                                 const SemanticDeviceIndex& devices) {
+                    const auto* track = findTrack(project, selector.id);
+                    if (!track) return;
+                    for (const auto& deviceId : track->deviceIds) {
+                        if (explicitControlTargets) {
+                            addDeviceDirectTargets(*explicitControlTargets, deviceId, devices);
+                        }
+                        addDeviceSemanticTargets(targets, deviceId, devices);
+                        changedSourceDevices.insert(deviceId);
+                    }
+                };
+                addTrackDevices(before, beforeDevices);
+                addTrackDevices(after, afterDevices);
             }
             break;
         case ChangeEntity::automation:
@@ -1002,7 +1055,7 @@ template <class ImplType>
     const auto affectedTracks = serializeAffected(current, reversed.project, netChanges);
     auto commit = session.commitCandidate(client, branch, expectedHead,
         std::move(reversed.project), current, std::move(label), {}, false, false, {},
-        "undo", targetId);
+        "undo", targetId, VerifiedMutationCapability::verifiedHistory);
     if (!commit.ok) {
         Json data{{"branch", branch}, {"reverse_revision", targetId}};
         if (!commit.revisionId.empty()) data["current_head"] = commit.revisionId;
@@ -1282,6 +1335,16 @@ template <class ImplType>
                                       const ParameterAddress& target) {
     return (!scope.deviceId || *scope.deviceId == target.deviceId) &&
            (!scope.parameterId || *scope.parameterId == target.key);
+}
+
+[[nodiscard]] bool semanticTargetMatchesScope(const Project& project,
+                                              const LiveEditScope& scope,
+                                              const ParameterAddress& target) {
+    if (targetMatchesScope(scope, target)) return true;
+    if (!scope.deviceId || *scope.deviceId != target.deviceId || !scope.parameterId) return false;
+    const auto* device = findDevice(project, target.deviceId);
+    return device && device->kind == "synth" &&
+           legacy_synth_parent_key(target.key) == *scope.parameterId;
 }
 
 [[nodiscard]] bool notePatternHasSingleScopedClip(const Project& project,
@@ -1568,7 +1631,7 @@ void includeLiveEditRange(std::optional<MusicalTime>& start,
     for (const auto& target : semanticTargets) {
         if (!deviceBelongsToTrack(before, scope.trackId, target.deviceId) ||
             !deviceBelongsToTrack(after, scope.trackId, target.deviceId) ||
-            !targetMatchesScope(scope, target)) {
+            !semanticTargetMatchesScope(before, scope, target)) {
             return fail("linked control dependency escapes the granted track/device/parameter");
         }
     }

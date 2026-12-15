@@ -2522,6 +2522,88 @@ TEST_CASE("P2 built-in Drop Kit imports generated WAV assets and stable named pa
     CHECK(undone.tracks.size() == 1);
 }
 
+TEST_CASE("Session gesture conflicts include device-chain and drum-pad semantic changes") {
+    ScratchRepository scratch("session-chain-pad-gesture");
+    auto project = divisi::make_demo_project(divisi::DemoVariant::dry);
+    constexpr std::string_view rackId = "session.gesture.drums";
+    constexpr std::string_view assetId = "session.gesture.pad.asset";
+    divisi::Asset padAsset;
+    padAsset.id = assetId;
+    padAsset.contentHash = std::string(64, 'a');
+    padAsset.mediaType = "audio/wav";
+    padAsset.uri = "assets/" + padAsset.contentHash;
+    padAsset.sampleRate = 48'000;
+    padAsset.channels = 2;
+    padAsset.frames = 128;
+    project.assets.push_back(padAsset);
+    divisi::Device rack;
+    rack.id = rackId;
+    rack.kind = "drums";
+    rack.seed = 19;
+    rack.parameters["level"] = 1.0;
+    rack.assetIds.emplace_back(assetId);
+    divisi::SamplePad firstPad;
+    firstPad.id = "session.gesture.pad.one";
+    firstPad.key = 36;
+    firstPad.assetId = assetId;
+    firstPad.endFrame = 128;
+    divisi::SamplePad secondPad = firstPad;
+    secondPad.id = "session.gesture.pad.two";
+    secondPad.key = 38;
+    rack.pads = {firstPad, secondPad};
+    const auto kick = std::find_if(project.tracks.begin(), project.tracks.end(),
+        [](const divisi::Track& track) { return track.id == divisi::kDemoKickTrackId; });
+    REQUIRE(kick != project.tracks.end());
+    kick->deviceIds.emplace_back(rackId);
+    project.devices.push_back(std::move(rack));
+
+    auto session = divisi::Session::createNew(scratch.root, std::move(project), testOptions());
+    const auto user = divisi::ClientContext::trustedStudio();
+    auto agent = candidateClient("chain-pad-gesture-agent");
+    agent.permissions.insert(divisi::Permission::writeMain);
+    agent.writableBranches = {"main"};
+    const auto base = session->state(user).headRevision;
+    auto [filterGesture, filterBegin] = session->beginGesture(
+        user, "main", {"demo.chord_bus.filter", "cutoff"}, 12'000.0);
+    REQUIRE(filterBegin.ok);
+
+    const auto chainRemove = rpc(*session, "edit", {
+        {"branch", "main"}, {"base_revision", base}, {"idempotency_key", "chain-remove-gesture"},
+        {"ops", Json::array({{{"op", "device.chain.remove"},
+            {"track_id", "demo.chord_bus"}, {"device_id", "demo.chord_bus.filter"}}})},
+    }, agent, "chain-remove-gesture");
+    CHECK(errorCode(chainRemove) == "HUMAN_OVERRIDE");
+
+    const auto trackUpdate = rpc(*session, "edit", {
+        {"branch", "main"}, {"base_revision", base}, {"idempotency_key", "track-device-ids-gesture"},
+        {"ops", Json::array({{{"op", "track.update"}, {"track_id", "demo.chord_bus"},
+            {"fields", {{"device_ids", Json::array({"demo.chord_bus.envelope",
+                                                       "demo.chord_bus.gain"})}}}}})},
+    }, agent, "track-device-ids-gesture");
+    CHECK(errorCode(trackUpdate) == "HUMAN_OVERRIDE");
+    REQUIRE(session->cancelGesture(user, filterGesture.value).ok);
+
+    auto [padGesture, padBegin] = session->beginGesture(
+        user, "main", {std::string(rackId), "level"}, 1.0);
+    REQUIRE(padBegin.ok);
+    const auto padUpdate = rpc(*session, "edit", {
+        {"branch", "main"}, {"base_revision", base}, {"idempotency_key", "pad-update-gesture"},
+        {"ops", Json::array({{{"op", "pad.update"}, {"device_id", std::string(rackId)},
+            {"pad_id", "session.gesture.pad.one"}, {"fields", {{"gain", 0.5}}}}})},
+    }, agent, "pad-update-gesture");
+    CHECK(errorCode(padUpdate) == "HUMAN_OVERRIDE");
+
+    const auto padOrder = rpc(*session, "edit", {
+        {"branch", "main"}, {"base_revision", base}, {"idempotency_key", "pad-order-gesture"},
+        {"ops", Json::array({{{"op", "pad.reorder"}, {"device_id", std::string(rackId)},
+            {"pad_ids", Json::array({"session.gesture.pad.two",
+                                     "session.gesture.pad.one"})}}})},
+    }, agent, "pad-order-gesture");
+    CHECK(errorCode(padOrder) == "HUMAN_OVERRIDE");
+    CHECK(session->state(user).headRevision == base);
+    REQUIRE(session->cancelGesture(user, padGesture.value).ok);
+}
+
 TEST_CASE("Session resolves missing legacy synth B controls from explicit A values for every gesture phase") {
     ScratchRepository scratch("session-legacy-synth-child-gesture");
     auto project = divisi::make_demo_project(divisi::DemoVariant::dry);
@@ -2559,19 +2641,13 @@ TEST_CASE("Session resolves missing legacy synth B controls from explicit A valu
     agent.permissions = {divisi::Permission::readProject, divisi::Permission::writeMain};
     agent.readableBranches = {"main"};
     agent.writableBranches = {"main"};
-    const auto staged = rpc(*session, "edit", {
+    const auto blockedStage = rpc(*session, "edit", {
         {"branch", "main"}, {"base_revision", base},
         {"idempotency_key", "legacy-parent-write-edit"},
         {"ops", Json::array({{{"op", "parameter.set"},
             {"target", synthId + "/unison"}, {"value", 2.0}, {"unit", "voices"}}})},
     }, agent, "legacy-parent-write-edit-request");
-    REQUIRE(staged.contains("result"));
-    const auto transactionId = staged.at("result").at("transaction_id").get<std::string>();
-    const auto blocked = rpc(*session, "commit", {
-        {"branch", "main"}, {"transaction_id", transactionId}, {"expected_head", base},
-        {"idempotency_key", "legacy-parent-write-commit"},
-    }, agent, "legacy-parent-write-commit-request");
-    CHECK(errorCode(blocked) == "HUMAN_OVERRIDE");
+    CHECK(errorCode(blockedStage) == "HUMAN_OVERRIDE");
     CHECK(session->state(user).headRevision == base);
     CHECK(session->state(user).dirty);
 

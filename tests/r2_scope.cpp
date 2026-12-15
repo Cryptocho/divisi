@@ -1003,3 +1003,95 @@ TEST_CASE("anonymous/default Gateway handshake cannot carry or synthesize a live
                     "commit") == hello["result"]["methods"].end());
     server->stop();
 }
+
+TEST_CASE("R2 live-edit parameter scopes include linked legacy synth oscillator-two controls") {
+    TempRoot root;
+    auto project = make_demo_project(DemoVariant::dry);
+    const auto synth = std::find_if(project.devices.begin(), project.devices.end(),
+        [](const Device& device) { return device.kind == "synth"; });
+    REQUIRE(synth != project.devices.end());
+    const std::string synthId = synth->id;
+    synth->parameters["unison"] = 1.0;
+    synth->parameters.erase("osc2_unison");
+    std::string trackId;
+    for (const auto& track : project.tracks) {
+        if (std::find(track.deviceIds.begin(), track.deviceIds.end(), synthId) !=
+            track.deviceIds.end()) {
+            trackId = track.id;
+            break;
+        }
+    }
+    REQUIRE_FALSE(trackId.empty());
+    SessionOptions options;
+    options.compileCandidate = [](const Project&) -> std::optional<std::string> {
+        return std::nullopt;
+    };
+    auto session = Session::createNew(root.path, std::move(project), std::move(options));
+    const auto branchHead = createBranch(*session, "scope-synth-alias");
+
+    LiveEditScope scope;
+    scope.branch = "scope-synth-alias";
+    scope.trackId = trackId;
+    scope.deviceId = synthId;
+    scope.parameterId = "unison";
+    scope.operations = {LiveEditOperation::parameterSet};
+    const auto client = scopedClient("scope-synth-alias", std::move(scope));
+    REQUIRE(session->snapshot(client, "scope-synth-alias").revisionId == branchHead);
+
+    const auto staged = edit(*session, client, "scope-synth-alias", Json::array({{
+        {"op", "parameter.set"}, {"target", synthId + "/unison"},
+        {"value", 2.0}, {"unit", "voices"},
+    }}), "scoped-synth-parent");
+    REQUIRE_MESSAGE(staged.contains("result"), staged.dump());
+    const auto committed = commit(*session, client, "scope-synth-alias", staged,
+                                  "scoped-synth-parent");
+    REQUIRE_MESSAGE(committed.contains("result"), committed.dump());
+    CHECK(committed["result"]["live_edit_change"]["parameter_id"] == "unison");
+    const auto directChild = edit(*session, client, "scope-synth-alias", Json::array({{
+        {"op", "parameter.set"}, {"target", synthId + "/osc2_unison"},
+        {"value", 3.0}, {"unit", "voices"},
+    }}), "scoped-synth-child");
+    CHECK(errorCode(directChild) == "PERMISSION_DENIED");
+}
+
+TEST_CASE("R2 live-edit parent scope ignores an explicitly overridden synth oscillator-two value") {
+    TempRoot root;
+    auto project = make_demo_project(DemoVariant::dry);
+    const auto synth = std::find_if(project.devices.begin(), project.devices.end(),
+        [](const Device& device) { return device.kind == "synth"; });
+    REQUIRE(synth != project.devices.end());
+    const std::string synthId = synth->id;
+    synth->parameters["unison"] = 1.0;
+    synth->parameters["osc2_unison"] = 3.0;
+    std::string trackId;
+    for (const auto& track : project.tracks) {
+        if (std::find(track.deviceIds.begin(), track.deviceIds.end(), synthId) !=
+            track.deviceIds.end()) {
+            trackId = track.id;
+            break;
+        }
+    }
+    REQUIRE_FALSE(trackId.empty());
+    SessionOptions options;
+    options.compileCandidate = [](const Project&) -> std::optional<std::string> {
+        return std::nullopt;
+    };
+    auto session = Session::createNew(root.path, std::move(project), std::move(options));
+    (void)createBranch(*session, "scope-synth-explicit");
+
+    LiveEditScope scope;
+    scope.branch = "scope-synth-explicit";
+    scope.trackId = trackId;
+    scope.deviceId = synthId;
+    scope.parameterId = "unison";
+    scope.operations = {LiveEditOperation::parameterSet};
+    const auto client = scopedClient("scope-synth-explicit", std::move(scope));
+    const auto staged = edit(*session, client, "scope-synth-explicit", Json::array({{
+        {"op", "parameter.set"}, {"target", synthId + "/unison"},
+        {"value", 2.0}, {"unit", "voices"},
+    }}), "scoped-explicit-synth-parent");
+    REQUIRE_MESSAGE(staged.contains("result"), staged.dump());
+    const auto committed = commit(*session, client, "scope-synth-explicit", staged,
+                                  "scoped-explicit-synth-parent");
+    REQUIRE_MESSAGE(committed.contains("result"), committed.dump());
+}

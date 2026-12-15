@@ -3,6 +3,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 
 #include <divisi/effects.hpp>
 
@@ -102,10 +103,17 @@ private:
         float x1_r{}, x2_r{}, y1_r{}, y2_r{};
         float envelope{};
         float effective_gain_db{};
+        float coefficient_center_hz{std::numeric_limits<float>::quiet_NaN()};
+        float coefficient_q{std::numeric_limits<float>::quiet_NaN()};
+        float cached_gain_db{std::numeric_limits<float>::quiet_NaN()};
+        float omega_sine{};
+        float omega_cosine{1.0F};
+        float base_gain{1.0F};
     };
 
     void update_coefficients() noexcept;
     void clear_processing_state() noexcept;
+    void clear_band_processing_state(BandState& band) noexcept;
     [[nodiscard]] bool settings_valid(const MasteringSettings& settings) const noexcept;
     [[nodiscard]] bool active() const noexcept;
     [[nodiscard]] static bool settings_equal(const MasteringSettings& a,
@@ -121,6 +129,10 @@ private:
     float side_lowpass_{};
     float side_lowpass_coefficient_{};
     float gain_reduction_db_{};
+    double coefficient_sample_rate_{};
+    float coefficient_attack_ms_{std::numeric_limits<float>::quiet_NaN()};
+    float coefficient_release_ms_{std::numeric_limits<float>::quiet_NaN()};
+    float coefficient_low_mono_hz_{std::numeric_limits<float>::quiet_NaN()};
     bool bypass_{};
 };
 

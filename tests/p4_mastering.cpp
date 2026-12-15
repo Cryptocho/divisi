@@ -392,3 +392,149 @@ TEST_CASE("Mastering timing settings remain sample-rate invariant and impulse st
     CHECK(response[0].l == response[0].r);
     CHECK(impulse_processor.latency_frames() == 0);
 }
+
+TEST_CASE("Mastering clears dormant band history, flushes denormals and resets reproducibly") {
+    using namespace divisi;
+    MasteringSettings settings;
+    settings.width = 0.5F;
+    settings.bands[0].enabled = true;
+    settings.bands[0].center_hz = 1000.0F;
+    settings.bands[0].gain_db = 6.0F;
+
+    MasteringProcessor processor;
+    REQUIRE(processor.prepare(48000.0));
+    REQUIRE(processor.set_settings(settings));
+    const auto impulse = processor.process({1.0F, 1.0F});
+    CHECK(std::abs(impulse.l) > 0.01F);
+
+    settings.bands[0].enabled = false;
+    REQUIRE(processor.set_settings_preserving_state(settings));
+    settings.bands[0].enabled = true;
+    REQUIRE(processor.set_settings_preserving_state(settings));
+    const Stereo reopened = processor.process({});
+    CHECK(reopened.l == 0.0F);
+    CHECK(reopened.r == 0.0F);
+
+    const float denormal = std::numeric_limits<float>::denorm_min();
+    for (int i = 0; i < 1024; ++i) {
+        const Stereo out = processor.process({denormal, -denormal});
+        CHECK(out.l == 0.0F);
+        CHECK(out.r == 0.0F);
+        CHECK(std::isfinite(out.l));
+        CHECK(std::isfinite(out.r));
+    }
+
+    const auto fixture = sine(731.0, 48000.0, 4096, 0.8F);
+    processor.reset();
+    const auto first = run(processor, fixture, 64);
+    processor.reset();
+    const auto second = run(processor, fixture, 256);
+    for (std::size_t i = 0; i < first.size(); ++i) {
+        CHECK(first[i].l == second[i].l);
+        CHECK(first[i].r == second[i].r);
+    }
+
+    MasteringSettings active_settings = settings;
+    MasteringProcessor inactive;
+    REQUIRE(inactive.prepare(48000.0));
+    REQUIRE(inactive.set_settings(active_settings));
+    (void)inactive.process({1.0F, 1.0F});
+    MasteringSettings neutral;
+    REQUIRE(inactive.set_settings_preserving_state(neutral));
+    REQUIRE(inactive.set_settings_preserving_state(active_settings));
+    const Stereo after_reopen = inactive.process({});
+    CHECK(after_reopen.l == 0.0F);
+    CHECK(after_reopen.r == 0.0F);
+
+    MasteringSettings crest;
+    crest.threshold_dbfs = -24.0F;
+    crest.ratio = 2.0F;
+    crest.maximum_reduction_db = 12.0F;
+    crest.width = 0.5F;
+    MasteringProcessor compressor;
+    REQUIRE(compressor.prepare(48000.0));
+    REQUIRE(compressor.set_settings(crest));
+    for (int i = 0; i < 512; ++i) (void)compressor.process({0.8F, 0.8F});
+    CHECK(compressor.gain_reduction_db() > 1.0F);
+    crest.maximum_reduction_db = 0.0F;
+    REQUIRE(compressor.set_settings_preserving_state(crest));
+    crest.maximum_reduction_db = 12.0F;
+    REQUIRE(compressor.set_settings_preserving_state(crest));
+    (void)compressor.process({});
+    CHECK(compressor.gain_reduction_db() == 0.0F);
+
+    MasteringSettings mono;
+    mono.low_mono_amount = 1.0F;
+    MasteringProcessor mono_guard;
+    REQUIRE(mono_guard.prepare(48000.0));
+    REQUIRE(mono_guard.set_settings(mono));
+    (void)mono_guard.process({1.0F, -1.0F});
+    mono.low_mono_amount = 0.0F;
+    REQUIRE(mono_guard.set_settings_preserving_state(mono));
+    mono.low_mono_amount = 1.0F;
+    REQUIRE(mono_guard.set_settings_preserving_state(mono));
+    const Stereo after_mono_reopen = mono_guard.process({});
+    CHECK(after_mono_reopen.l == 0.0F);
+    CHECK(after_mono_reopen.r == 0.0F);
+}
+
+TEST_CASE("Mastering repeated low-frequency sweeps return to exact stable coefficients") {
+    using namespace divisi;
+    MasteringSettings original;
+    original.threshold_dbfs = -24.0F;
+    original.ratio = 4.0F;
+    original.attack_ms = 0.5F;
+    original.release_ms = 5.5F;
+    original.maximum_reduction_db = 12.0F;
+    original.low_mono_hz = 20.0F;
+    original.low_mono_amount = 0.5F;
+    original.bands[0].enabled = true;
+    original.bands[0].center_hz = 20.0F;
+    original.bands[0].gain_db = 5.5F;
+    original.bands[0].q = 4.0F;
+
+    MasteringProcessor swept;
+    MasteringProcessor fresh;
+    REQUIRE(swept.prepare(48000.0));
+    REQUIRE(fresh.prepare(48000.0));
+    REQUIRE(swept.set_settings(original));
+    REQUIRE(fresh.set_settings(original));
+
+    constexpr int sweep_cycles = 4096;
+    for (int cycle = 0; cycle < sweep_cycles; ++cycle) {
+        auto excursion = original;
+        excursion.attack_ms = 0.501F;
+        excursion.release_ms = 5.51F;
+        excursion.low_mono_hz = 20.25F;
+        excursion.bands[0].center_hz = 20.25F;
+        excursion.bands[0].gain_db = 5.6F;
+        excursion.bands[0].q = 3.9F;
+        REQUIRE(swept.set_settings_preserving_state(excursion));
+        const float tone = 0.7F * static_cast<float>(
+            std::sin(2.0 * std::numbers::pi * 20.0 * (2 * cycle) / 48000.0));
+        const Stereo first = swept.process({tone, -tone});
+        CHECK(std::isfinite(first.l));
+        CHECK(std::isfinite(first.r));
+        CHECK(std::abs(first.l) < 100.0F);
+        CHECK(std::abs(first.r) < 100.0F);
+
+        REQUIRE(swept.set_settings_preserving_state(original));
+        const float next_tone = 0.7F * static_cast<float>(
+            std::sin(2.0 * std::numbers::pi * 20.0 * (2 * cycle + 1) / 48000.0));
+        const Stereo second = swept.process({next_tone, -next_tone});
+        CHECK(std::isfinite(second.l));
+        CHECK(std::isfinite(second.r));
+        CHECK(std::abs(second.l) < 100.0F);
+        CHECK(std::abs(second.r) < 100.0F);
+    }
+
+    swept.reset();
+    fresh.reset();
+    const auto fixture = sine(20.0, 48000.0, 4096, 0.7F, true);
+    const auto returned = run(swept, fixture, 64);
+    const auto reference = run(fresh, fixture, 256);
+    for (std::size_t i = 0; i < returned.size(); ++i) {
+        CHECK(returned[i].l == reference[i].l);
+        CHECK(returned[i].r == reference[i].r);
+    }
+}

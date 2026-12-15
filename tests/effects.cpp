@@ -65,6 +65,11 @@ TEST_CASE("Effects catalogs provide stable device-local physical parameters") {
     }
     CHECK(masteringParameters[8].valueType == ParamValueType::toggle);
     CHECK(masteringParameters[26].valueType == ParamValueType::toggle);
+    CHECK(std::all_of(masteringParameters.begin(), masteringParameters.end(),
+        [](const ParamSpec& spec) {
+            return spec.valueType == ParamValueType::continuous
+                ? spec.smoothingMs > 0.0 : spec.smoothingMs == 0.0;
+        }));
     CHECK(effect_parameters(EffectKind::filter).size() >= 6);
     CHECK(effect_parameters(EffectKind::lfo).size() == 39);
     CHECK(effect_parameters(EffectKind::macro).size() == 2);

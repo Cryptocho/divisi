@@ -10,15 +10,25 @@ namespace {
 constexpr float max_internal_sample = 1.0e6F;
 constexpr float min_sample_rate = 8000.0F;
 constexpr float max_sample_rate = 384000.0F;
+constexpr float denormal_threshold = 1.0e-20F;
 
 [[nodiscard]] bool finite(float value) noexcept { return std::isfinite(value); }
 [[nodiscard]] float db_to_gain(float db) noexcept { return std::pow(10.0F, db * 0.05F); }
+[[nodiscard]] float flush_denormal(float value) noexcept {
+    return std::abs(value) < denormal_threshold ? 0.0F : value;
+}
 [[nodiscard]] float coefficient_for_ms(float milliseconds, double sample_rate) noexcept {
     const double samples = std::max(1.0, static_cast<double>(milliseconds) * 0.001 * sample_rate);
     return static_cast<float>(std::exp(-1.0 / samples));
 }
 [[nodiscard]] float bounded_input(float sample) noexcept {
     return std::clamp(sample, -max_internal_sample, max_internal_sample);
+}
+[[nodiscard]] bool band_processing_active(const MasteringBandSettings& band) noexcept {
+    return band.enabled && (band.gain_db != 0.0F || band.dynamic_range_db != 0.0F);
+}
+[[nodiscard]] bool crest_processing_active(const MasteringSettings& settings) noexcept {
+    return settings.maximum_reduction_db > 0.0F && settings.ratio > 1.0F;
 }
 [[nodiscard]] float envelope_step(float envelope, float detector, float attack,
                                   float release) noexcept {
@@ -82,8 +92,22 @@ bool MasteringProcessor::set_settings_preserving_state(
     const MasteringSettings& settings) noexcept {
     if (!settings_valid(settings)) return false;
     if (settings_equal(settings_, settings)) return true;
+    const bool was_active = active();
+    if (crest_processing_active(settings_) && !crest_processing_active(settings)) {
+        mid_envelope_ = 0.0F;
+        side_envelope_ = 0.0F;
+        gain_reduction_db_ = 0.0F;
+    }
+    if (settings_.low_mono_amount > 0.0F && settings.low_mono_amount == 0.0F)
+        side_lowpass_ = 0.0F;
+    for (std::size_t i = 0; i < mastering_band_count; ++i) {
+        if (band_processing_active(settings_.bands[i]) &&
+            !band_processing_active(settings.bands[i]))
+            clear_band_processing_state(bands_[i]);
+    }
     settings_ = settings;
     update_coefficients();
+    if (was_active && !active()) clear_processing_state();
     return true;
 }
 
@@ -111,35 +135,61 @@ void MasteringProcessor::set_bypass(bool bypass) noexcept {
 }
 
 void MasteringProcessor::update_coefficients() noexcept {
-    attack_coefficient_ = coefficient_for_ms(settings_.attack_ms, sample_rate_);
-    release_coefficient_ = coefficient_for_ms(settings_.release_ms, sample_rate_);
-    const float low_mono_hz = static_cast<float>(std::min(
-        static_cast<double>(settings_.low_mono_hz), sample_rate_ * 0.45));
-    side_lowpass_coefficient_ = static_cast<float>(std::exp(
-        -2.0 * std::numbers::pi * static_cast<double>(low_mono_hz) / sample_rate_));
+    const bool sample_rate_changed = coefficient_sample_rate_ != sample_rate_;
+    if (sample_rate_changed || coefficient_attack_ms_ != settings_.attack_ms) {
+        attack_coefficient_ = coefficient_for_ms(settings_.attack_ms, sample_rate_);
+        coefficient_attack_ms_ = settings_.attack_ms;
+    }
+    if (sample_rate_changed || coefficient_release_ms_ != settings_.release_ms) {
+        release_coefficient_ = coefficient_for_ms(settings_.release_ms, sample_rate_);
+        coefficient_release_ms_ = settings_.release_ms;
+    }
+    if (sample_rate_changed || coefficient_low_mono_hz_ != settings_.low_mono_hz) {
+        const float low_mono_hz = static_cast<float>(std::min(
+            static_cast<double>(settings_.low_mono_hz), sample_rate_ * 0.45));
+        const float exponent = static_cast<float>(
+            -2.0 * std::numbers::pi * static_cast<double>(low_mono_hz) / sample_rate_);
+        side_lowpass_coefficient_ = std::exp(exponent);
+        coefficient_low_mono_hz_ = settings_.low_mono_hz;
+    }
 
     for (std::size_t i = 0; i < mastering_band_count; ++i) {
         auto& state = bands_[i];
         const auto& band = settings_.bands[i];
-        const float frequency = static_cast<float>(std::min(
-            static_cast<double>(band.center_hz), sample_rate_ * 0.45));
-        const float omega = 2.0F * std::numbers::pi_v<float> * frequency /
-                            static_cast<float>(sample_rate_);
-        const float alpha = std::sin(omega) / (2.0F * band.q);
-        const float inverse_a0 = 1.0F / (1.0F + alpha);
-        state.b0 = alpha * inverse_a0;
-        state.b2 = -alpha * inverse_a0;
-        state.a1 = -2.0F * std::cos(omega) * inverse_a0;
-        state.a2 = (1.0F - alpha) * inverse_a0;
+        const bool frequency_changed = sample_rate_changed ||
+            state.coefficient_center_hz != band.center_hz;
+        const bool q_changed = sample_rate_changed || state.coefficient_q != band.q;
+        if (frequency_changed) {
+            const float frequency = static_cast<float>(std::min(
+                static_cast<double>(band.center_hz), sample_rate_ * 0.45));
+            const float omega = 2.0F * std::numbers::pi_v<float> * frequency /
+                                static_cast<float>(sample_rate_);
+            state.omega_sine = std::sin(omega);
+            state.omega_cosine = std::cos(omega);
+            state.coefficient_center_hz = band.center_hz;
+        }
+        if (frequency_changed || q_changed) {
+            const float alpha = state.omega_sine / (2.0F * band.q);
+            const float inverse_a0 = 1.0F / (1.0F + alpha);
+            state.b0 = alpha * inverse_a0;
+            state.b2 = -alpha * inverse_a0;
+            state.a1 = -2.0F * state.omega_cosine * inverse_a0;
+            state.a2 = (1.0F - alpha) * inverse_a0;
+            state.coefficient_q = band.q;
+        }
+        if (state.cached_gain_db != band.gain_db) {
+            state.base_gain = db_to_gain(band.gain_db);
+            state.cached_gain_db = band.gain_db;
+        }
     }
+    coefficient_sample_rate_ = sample_rate_;
 }
 
 bool MasteringProcessor::active() const noexcept {
-    if (settings_.maximum_reduction_db > 0.0F && settings_.ratio > 1.0F) return true;
+    if (crest_processing_active(settings_)) return true;
     if (settings_.width != 1.0F || settings_.low_mono_amount > 0.0F) return true;
-    for (const auto& band : settings_.bands) {
-        if (band.enabled && (band.gain_db != 0.0F || band.dynamic_range_db != 0.0F)) return true;
-    }
+    for (const auto& band : settings_.bands)
+        if (band_processing_active(band)) return true;
     return false;
 }
 
@@ -155,31 +205,40 @@ Stereo MasteringProcessor::process(Stereo input) noexcept {
         return input;
     }
     if (!active()) {
-        gain_reduction_db_ = 0.0F;
-        for (auto& band : bands_) band.effective_gain_db = 0.0F;
+        clear_processing_state();
         return input;
     }
 
-    const float left = bounded_input(input.l);
-    const float right = bounded_input(input.r);
+    const float left = flush_denormal(bounded_input(input.l));
+    const float right = flush_denormal(bounded_input(input.r));
     float mid = 0.5F * (left + right);
     float side = 0.5F * (left - right);
 
-    mid_envelope_ = envelope_step(mid_envelope_, std::abs(mid), attack_coefficient_, release_coefficient_);
-    side_envelope_ = envelope_step(side_envelope_, std::abs(side), attack_coefficient_, release_coefficient_);
-    const float slope = 1.0F - 1.0F / settings_.ratio;
-    const float mid_reduction = std::clamp(
-        std::max(0.0F, level_db(mid_envelope_) - settings_.threshold_dbfs) * slope,
-        0.0F, settings_.maximum_reduction_db);
-    const float side_reduction = std::clamp(
-        std::max(0.0F, level_db(side_envelope_) - settings_.threshold_dbfs) * slope,
-        0.0F, settings_.maximum_reduction_db);
+    const bool crest_active = crest_processing_active(settings_);
+    float mid_reduction{};
+    float side_reduction{};
+    if (crest_active) {
+        mid_envelope_ = flush_denormal(
+            envelope_step(mid_envelope_, std::abs(mid), attack_coefficient_, release_coefficient_));
+        side_envelope_ = flush_denormal(
+            envelope_step(side_envelope_, std::abs(side), attack_coefficient_, release_coefficient_));
+        const float slope = 1.0F - 1.0F / settings_.ratio;
+        mid_reduction = std::clamp(
+            std::max(0.0F, level_db(mid_envelope_) - settings_.threshold_dbfs) * slope,
+            0.0F, settings_.maximum_reduction_db);
+        side_reduction = std::clamp(
+            std::max(0.0F, level_db(side_envelope_) - settings_.threshold_dbfs) * slope,
+            0.0F, settings_.maximum_reduction_db);
+    } else {
+        mid_envelope_ = 0.0F;
+        side_envelope_ = 0.0F;
+    }
     gain_reduction_db_ = std::max(mid_reduction, side_reduction);
-    mid *= db_to_gain(-mid_reduction);
-    side *= db_to_gain(-side_reduction);
+    if (mid_reduction > 0.0F) mid *= db_to_gain(-mid_reduction);
+    if (side_reduction > 0.0F) side *= db_to_gain(-side_reduction);
 
-    side_lowpass_ = (1.0F - side_lowpass_coefficient_) * side +
-                    side_lowpass_coefficient_ * side_lowpass_;
+    side_lowpass_ = flush_denormal((1.0F - side_lowpass_coefficient_) * side +
+                                   side_lowpass_coefficient_ * side_lowpass_);
     side = settings_.width * (side - settings_.low_mono_amount * side_lowpass_);
     float out_l = mid + side;
     float out_r = mid - side;
@@ -187,8 +246,8 @@ Stereo MasteringProcessor::process(Stereo input) noexcept {
     for (std::size_t i = 0; i < mastering_band_count; ++i) {
         auto& state = bands_[i];
         const auto& band = settings_.bands[i];
-        if (!band.enabled || (band.gain_db == 0.0F && band.dynamic_range_db == 0.0F)) {
-            state.effective_gain_db = 0.0F;
+        if (!band_processing_active(band)) {
+            clear_band_processing_state(state);
             continue;
         }
 
@@ -196,14 +255,22 @@ Stereo MasteringProcessor::process(Stereo input) noexcept {
                              state.a1 * state.y1_l - state.a2 * state.y2_l;
         const float band_r = state.b0 * out_r + state.b2 * state.x2_r -
                              state.a1 * state.y1_r - state.a2 * state.y2_r;
-        state.x2_l = state.x1_l; state.x1_l = out_l; state.y2_l = state.y1_l; state.y1_l = band_l;
-        state.x2_r = state.x1_r; state.x1_r = out_r; state.y2_r = state.y1_r; state.y1_r = band_r;
+        state.x2_l = flush_denormal(state.x1_l); state.x1_l = flush_denormal(out_l);
+        state.y2_l = flush_denormal(state.y1_l); state.y1_l = flush_denormal(band_l);
+        state.x2_r = flush_denormal(state.x1_r); state.x1_r = flush_denormal(out_r);
+        state.y2_r = flush_denormal(state.y1_r); state.y1_r = flush_denormal(band_r);
         const float detector = std::max(std::abs(band_l), std::abs(band_r));
-        state.envelope = envelope_step(state.envelope, detector, attack_coefficient_, release_coefficient_);
-        const float above_threshold = level_db(state.envelope) - band.threshold_dbfs;
-        const float dynamic_amount = std::clamp(above_threshold / 12.0F, 0.0F, 1.0F);
-        state.effective_gain_db = band.gain_db + band.dynamic_range_db * dynamic_amount;
-        const float band_gain = db_to_gain(state.effective_gain_db) - 1.0F;
+        state.envelope = flush_denormal(
+            envelope_step(state.envelope, detector, attack_coefficient_, release_coefficient_));
+        float effective_gain = state.base_gain;
+        state.effective_gain_db = band.gain_db;
+        if (band.dynamic_range_db != 0.0F) {
+            const float above_threshold = level_db(state.envelope) - band.threshold_dbfs;
+            const float dynamic_amount = std::clamp(above_threshold / 12.0F, 0.0F, 1.0F);
+            state.effective_gain_db += band.dynamic_range_db * dynamic_amount;
+            effective_gain = db_to_gain(state.effective_gain_db);
+        }
+        const float band_gain = effective_gain - 1.0F;
         out_l += band_gain * band_l;
         out_r += band_gain * band_r;
     }
@@ -213,7 +280,7 @@ Stereo MasteringProcessor::process(Stereo input) noexcept {
         flag_fault(EffectFaultCode::non_finite_output);
         return {};
     }
-    return {out_l, out_r};
+    return {flush_denormal(out_l), flush_denormal(out_r)};
 }
 
 void MasteringProcessor::process(const Stereo* input, Stereo* output, std::uint32_t frames) noexcept {
@@ -231,12 +298,14 @@ void MasteringProcessor::clear_processing_state() noexcept {
     side_envelope_ = 0.0F;
     side_lowpass_ = 0.0F;
     gain_reduction_db_ = 0.0F;
-    for (auto& band : bands_) {
-        band.x1_l = band.x2_l = band.y1_l = band.y2_l = 0.0F;
-        band.x1_r = band.x2_r = band.y1_r = band.y2_r = 0.0F;
-        band.envelope = 0.0F;
-        band.effective_gain_db = 0.0F;
-    }
+    for (auto& band : bands_) clear_band_processing_state(band);
+}
+
+void MasteringProcessor::clear_band_processing_state(BandState& band) noexcept {
+    band.x1_l = band.x2_l = band.y1_l = band.y2_l = 0.0F;
+    band.x1_r = band.x2_r = band.y1_r = band.y2_r = 0.0F;
+    band.envelope = 0.0F;
+    band.effective_gain_db = 0.0F;
 }
 
 void MasteringProcessor::reset() noexcept {

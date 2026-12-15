@@ -416,6 +416,76 @@ bool intervalOverlap(const ChangeSelector& a, const ChangeSelector& b) {
     return true;
 }
 
+std::optional<MusicalTime> automationSupportEndpointTouch(
+    const ChangeSelector& a, const ChangeSelector& b) {
+    const bool aPoint = a.intervalStart && a.intervalEnd && *a.intervalStart == *a.intervalEnd;
+    const bool bPoint = b.intervalStart && b.intervalEnd && *b.intervalStart == *b.intervalEnd;
+    if (aPoint && bPoint) return std::nullopt;
+    if (aPoint) {
+        const MusicalTime& point = *a.intervalStart;
+        if ((b.intervalStart && point == *b.intervalStart) ||
+            (b.intervalEnd && point == *b.intervalEnd)) return point;
+        return std::nullopt;
+    }
+    if (bPoint) {
+        const MusicalTime& point = *b.intervalStart;
+        if ((a.intervalStart && point == *a.intervalStart) ||
+            (a.intervalEnd && point == *a.intervalEnd)) return point;
+        return std::nullopt;
+    }
+    if (intervalOverlap(a, b)) return std::nullopt;
+    if (a.intervalEnd && b.intervalStart && *a.intervalEnd == *b.intervalStart)
+        return a.intervalEnd;
+    if (b.intervalEnd && a.intervalStart && *b.intervalEnd == *a.intervalStart)
+        return b.intervalEnd;
+    return std::nullopt;
+}
+
+bool automationSupportOverlap(const ChangeSelector& a, const ChangeSelector& b) {
+    const bool aPoint = a.intervalStart && a.intervalEnd && *a.intervalStart == *a.intervalEnd;
+    const bool bPoint = b.intervalStart && b.intervalEnd && *b.intervalStart == *b.intervalEnd;
+    if (!aPoint && !bPoint) {
+        if (intervalOverlap(a, b)) return true;
+        const auto sharedEndpoint = automationSupportEndpointTouch(a, b);
+        return sharedEndpoint &&
+               (a.key == sharedEndpoint->toString() || b.key == sharedEndpoint->toString());
+    }
+    if (aPoint && bPoint) return *a.intervalStart == *b.intervalStart;
+    const auto containsCurveEndpoint = [](const ChangeSelector& range, const MusicalTime& time) {
+        return (!range.intervalStart || !(time < *range.intervalStart)) &&
+               (!range.intervalEnd || !(*range.intervalEnd < time));
+    };
+    return aPoint ? containsCurveEndpoint(b, *a.intervalStart)
+                  : containsCurveEndpoint(a, *b.intervalStart);
+}
+
+bool automationOverlapCoveredByExactKeyConflict(
+    const Change& left, const Change& right,
+    const std::vector<Change>& leftBranch, const std::vector<Change>& rightBranch) {
+    // If both branches changed the shared key, report its exact-key conflict
+    // without also blocking an adjacent insertion needed for partial merge.
+    const ChangeSelector& a = left.selector;
+    const ChangeSelector& b = right.selector;
+    if (a.entity != ChangeEntity::automation || b.entity != ChangeEntity::automation ||
+        a.field != "points" || b.field != "points" || a.id != b.id ||
+        a.parentId != b.parentId || a.key.empty() || b.key.empty() || a.key == b.key) {
+        return false;
+    }
+    const auto boundary = automationSupportEndpointTouch(a, b);
+    if (!boundary) return false;
+    const std::string boundaryKey = boundary->toString();
+    const auto branchChangesKey = [&](const std::vector<Change>& changes) {
+        return std::any_of(changes.begin(), changes.end(), [&](const Change& change) {
+            const ChangeSelector& selector = change.selector;
+            return selector.entity == ChangeEntity::automation && selector.field == "points" &&
+                   selector.id == a.id && selector.parentId == a.parentId &&
+                   selector.key == boundaryKey;
+        });
+    };
+    return (a.key == boundaryKey && branchChangesKey(rightBranch)) ||
+           (b.key == boundaryKey && branchChangesKey(leftBranch));
+}
+
 bool selectorOverlap(const ChangeSelector& a, const ChangeSelector& b) {
     if (a.entity != b.entity) {
         // Replacing/removing a container invalidates field changes to its
@@ -440,10 +510,11 @@ bool selectorOverlap(const ChangeSelector& a, const ChangeSelector& b) {
     }
     if (a.field == "*" || b.field == "*") return true;
     if (a.entity == ChangeEntity::automation && a.field == "points" && b.field == "points") {
-        // The keyed point is the same logical edit even if its support is a
-        // zero-width point on one branch and an adjacent half-open range on the other.
+        // The keyed point is the same logical edit even if its support differs
+        // between branches. Touching curve supports conflict only when their
+        // shared boundary is an edited key; range selections stay half-open.
         if (!a.key.empty() && a.key == b.key) return true;
-        return intervalOverlap(a, b);
+        return automationSupportOverlap(a, b);
     }
     if (a.field != b.field) return false;
     return a.key.empty() || b.key.empty() || a.key == "*" || b.key == "*" || a.key == b.key;
@@ -1147,7 +1218,9 @@ MergeResult merge(const Project& base, const Project& current, const Project& ca
             candidateChange.selector.field != "points") continue;
         for (const auto& currentChange : currentChanges) {
             if (!selectorOverlap(candidateChange.selector, currentChange.selector) ||
-                sameOutcome(candidateChange, currentChange)) continue;
+                sameOutcome(candidateChange, currentChange) ||
+                automationOverlapCoveredByExactKeyConflict(
+                    candidateChange, currentChange, result.candidateChanges, currentChanges)) continue;
             result.conflicts.push_back({candidateChange.selector, candidateChange.before,
                                         currentChange.after, candidateChange.after,
                                         isDeletion(candidateChange) ? "delete_modified_object" : "overlapping_edit"});
@@ -1504,11 +1577,12 @@ MergeResult merge(const Project& base, const Project& current, const Project& ca
 
         const Change* conflictingCurrent = nullptr;
         for (const auto& ours : currentChanges) {
-            if (selectorOverlap(change.selector, ours.selector)) {
-                if (sameOutcome(change, ours)) continue;
-                conflictingCurrent = &ours;
-                break;
-            }
+            if (!selectorOverlap(change.selector, ours.selector) ||
+                sameOutcome(change, ours) ||
+                automationOverlapCoveredByExactKeyConflict(
+                    change, ours, result.candidateChanges, currentChanges)) continue;
+            conflictingCurrent = &ours;
+            break;
         }
         if (conflictingCurrent && change.selector.entity == ChangeEntity::asset) {
             const Asset* currentAsset = findAssetById(current, change.selector.id);
@@ -1646,8 +1720,15 @@ MergeResult mergeContributions(const Project& current,
         return result;
     }
 
-    const auto overlapsAcrossSources = [](const ChangeSelector& left, const ChangeSelector& right) {
-        if (selectorOverlap(left, right)) return true;
+    const auto overlapsAcrossSources = [&](std::size_t leftSource, std::size_t rightSource,
+                                           const Change& leftChange, const Change& rightChange) {
+        const ChangeSelector& left = leftChange.selector;
+        const ChangeSelector& right = rightChange.selector;
+        if (selectorOverlap(left, right) &&
+            !automationOverlapCoveredByExactKeyConflict(
+                leftChange, rightChange, plans[leftSource].intents, plans[rightSource].intents)) {
+            return true;
+        }
         const bool globallyNested = left.entity == right.entity &&
             (left.entity == ChangeEntity::note || left.entity == ChangeEntity::send ||
              left.entity == ChangeEntity::pad);
@@ -1668,7 +1749,7 @@ MergeResult mergeContributions(const Project& current,
         for (std::size_t rightSource = leftSource + 1; rightSource < plans.size(); ++rightSource) {
             for (const auto& left : plans[leftSource].intents) {
                 for (const auto& right : plans[rightSource].intents) {
-                    if (!overlapsAcrossSources(left.selector, right.selector) ||
+                    if (!overlapsAcrossSources(leftSource, rightSource, left, right) ||
                         sameOutcome(left, right) ||
                         equivalentAssetIntent(leftSource, rightSource, left, right)) continue;
                     result.conflicts.push_back({left.selector, left.before, left.after, right.after,

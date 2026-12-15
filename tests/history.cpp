@@ -422,6 +422,119 @@ TEST_CASE("multi-source automation edits conflict when equal keys only meet at a
     CHECK(blocked.applied.empty());
 }
 
+TEST_CASE("automation curve conflicts include both support endpoints but preserve half-open ranges") {
+    const auto endpointConflict = [](MusicalTime insertedAt) {
+        Project base = projectFixture();
+        findAutomation(base, "automation.cutoff")->points = {{MusicalTime{4}, 12000.0, {}}};
+
+        Project changedPoint = base;
+        findAutomation(changedPoint, "automation.cutoff")->points.front().value = 9600.0;
+        Project insertedNeighbor = base;
+        findAutomation(insertedNeighbor, "automation.cutoff")->points.push_back(
+            {insertedAt, 2000.0, {}});
+        auto& points = findAutomation(insertedNeighbor, "automation.cutoff")->points;
+        std::sort(points.begin(), points.end(), [](const AutomationPoint& left,
+                                                   const AutomationPoint& right) {
+            return left.at < right.at;
+        });
+
+        const auto forward = merge(base, changedPoint, insertedNeighbor);
+        CHECK_FALSE(forward.ok());
+        CHECK(std::any_of(forward.conflicts.begin(), forward.conflicts.end(),
+                          [](const MergeConflict& conflict) {
+                              return conflict.selector.entity == ChangeEntity::automation &&
+                                     conflict.selector.field == "points";
+                          }));
+        const auto reverseOrder = merge(base, insertedNeighbor, changedPoint);
+        CHECK_FALSE(reverseOrder.ok());
+        CHECK(std::any_of(reverseOrder.conflicts.begin(), reverseOrder.conflicts.end(),
+                          [](const MergeConflict& conflict) {
+                              return conflict.selector.entity == ChangeEntity::automation &&
+                                     conflict.selector.field == "points";
+                          }));
+    };
+
+    // An inserted key at zero changes the curve up to (but not through) key 4.
+    // A separate edit at key 4 changes that endpoint and therefore overlaps.
+    endpointConflict(MusicalTime{0});
+    // The mirrored insertion at key 8 shares key 4 as its lower endpoint.
+    endpointConflict(MusicalTime{8});
+
+    Project base = projectFixture();
+    findAutomation(base, "automation.cutoff")->points = {{MusicalTime{4}, 12000.0, {}}};
+    Project leftInsertion = base;
+    findAutomation(leftInsertion, "automation.cutoff")->points.push_back(
+        {MusicalTime{0}, 2000.0, {}});
+    std::sort(findAutomation(leftInsertion, "automation.cutoff")->points.begin(),
+              findAutomation(leftInsertion, "automation.cutoff")->points.end(),
+              [](const AutomationPoint& left, const AutomationPoint& right) {
+                  return left.at < right.at;
+              });
+    Project rightInsertion = base;
+    findAutomation(rightInsertion, "automation.cutoff")->points.push_back(
+        {MusicalTime{8}, 4000.0, {}});
+    const auto adjacent = merge(base, leftInsertion, rightInsertion);
+    REQUIRE(adjacent.ok());
+    REQUIRE(findAutomation(adjacent.project, "automation.cutoff")->points.size() == 3);
+    const auto adjacentReverseOrder = merge(base, rightInsertion, leftInsertion);
+    REQUIRE(adjacentReverseOrder.ok());
+    REQUIRE(findAutomation(adjacentReverseOrder.project, "automation.cutoff")->points.size() == 3);
+
+    Project current = base;
+    Project candidate = base;
+    findAutomation(candidate, "automation.cutoff")->points.front().value = 9000.0;
+    const ChangeSelector halfOpenRange{ChangeEntity::automation, "automation.cutoff", "points", {}, {},
+                                       MusicalTime{0}, MusicalTime{4}};
+    const auto halfOpenSelection = selectiveMerge(
+        base, current, candidate, {{halfOpenRange, SelectionDecision::takeCandidate}});
+    CHECK_FALSE(halfOpenSelection.ok());
+    REQUIRE(!halfOpenSelection.errors.empty());
+    CHECK(halfOpenSelection.errors.front().code == "selector_not_found");
+    CHECK(halfOpenSelection.applied.empty());
+    CHECK(findAutomation(halfOpenSelection.project, "automation.cutoff")->points.front().value ==
+          doctest::Approx(12000.0));
+}
+
+TEST_CASE("automation touching support intervals conflict when the shared endpoint key changes") {
+    const auto checkTouchingChangedEndpoint = [](const Project& base, std::size_t changedIndex,
+                                                 MusicalTime insertedAt) {
+        Project changedEndpoint = base;
+        findAutomation(changedEndpoint, "automation.cutoff")->points[changedIndex].value = 9600.0;
+        Project insertedNeighbor = base;
+        auto& points = findAutomation(insertedNeighbor, "automation.cutoff")->points;
+        points.push_back({insertedAt, 2000.0, {}});
+        std::sort(points.begin(), points.end(), [](const AutomationPoint& left,
+                                                   const AutomationPoint& right) {
+            return left.at < right.at;
+        });
+
+        const auto forward = merge(base, changedEndpoint, insertedNeighbor);
+        CHECK_FALSE(forward.ok());
+        CHECK(std::any_of(forward.conflicts.begin(), forward.conflicts.end(),
+                          [](const MergeConflict& conflict) {
+                              return conflict.selector.entity == ChangeEntity::automation &&
+                                     conflict.selector.field == "points";
+                          }));
+        const auto reverseOrder = merge(base, insertedNeighbor, changedEndpoint);
+        CHECK_FALSE(reverseOrder.ok());
+        CHECK(std::any_of(reverseOrder.conflicts.begin(), reverseOrder.conflicts.end(),
+                          [](const MergeConflict& conflict) {
+                              return conflict.selector.entity == ChangeEntity::automation &&
+                                     conflict.selector.field == "points";
+                          }));
+    };
+
+    Project changedAtLeftSupportEnd = projectFixture();
+    findAutomation(changedAtLeftSupportEnd, "automation.cutoff")->points = {
+        {MusicalTime{4}, 12000.0, {}}, {MusicalTime{8}, 8000.0, {}}};
+    checkTouchingChangedEndpoint(changedAtLeftSupportEnd, 0, MusicalTime{0});
+
+    Project changedAtRightSupportEnd = projectFixture();
+    findAutomation(changedAtRightSupportEnd, "automation.cutoff")->points = {
+        {MusicalTime{0}, 10000.0, {}}, {MusicalTime{4}, 12000.0, {}}};
+    checkTouchingChangedEndpoint(changedAtRightSupportEnd, 1, MusicalTime{8});
+}
+
 TEST_CASE("automation point key selections outrank overlapping ranges and unselected overlaps remain conflicts") {
     const Project base = projectFixture();
     Project ours = base;

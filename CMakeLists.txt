@@ -397,4 +397,48 @@ if(BUILD_TESTING)
         "${CMAKE_COMMAND}" "-DDIVISI_CLI=$<TARGET_FILE:divisi-cli>"
         -P "${PROJECT_SOURCE_DIR}/cmake/RunCliPipeWireSmoke.cmake")
     set_tests_properties(cli.play.private PROPERTIES LABELS "pipewire;isolated" TIMEOUT 30)
+    divisi_library(plugin_host_test
+        src/plugin_host/plugin_host.cpp
+        src/plugin_host/worker_protocol.cpp)
+    target_include_directories(divisi_plugin_host_test PRIVATE
+        "${PROJECT_SOURCE_DIR}/src/plugin_host")
+    target_link_libraries(divisi_plugin_host_test PRIVATE Threads::Threads)
+
+    add_executable(divisi-plugin-host-test-worker
+        src/plugin_host/worker_main.cpp
+        src/plugin_host/worker_protocol.cpp)
+    target_include_directories(divisi-plugin-host-test-worker PRIVATE
+        "${PROJECT_SOURCE_DIR}/include"
+        "${PROJECT_SOURCE_DIR}/src/plugin_host")
+    target_link_libraries(divisi-plugin-host-test-worker PRIVATE Threads::Threads)
+    divisi_target_options(divisi-plugin-host-test-worker)
+
+    add_executable(divisi-p5-host tests/p5_host.cpp)
+    target_link_libraries(divisi-p5-host PRIVATE divisi::plugin_host_test Threads::Threads)
+    divisi_target_options(divisi-p5-host)
+
+    add_executable(divisi-plugin-host-smoke src/plugin_host/plugin_host_smoke.cpp)
+    target_link_libraries(divisi-plugin-host-smoke PRIVATE divisi::plugin_host_test Threads::Threads)
+    divisi_target_options(divisi-plugin-host-smoke)
+
+    set(_plugin_host_test_dir "${CMAKE_CURRENT_BINARY_DIR}/plugin-host-test")
+    set_target_properties(divisi-plugin-host-test-worker divisi-p5-host divisi-plugin-host-smoke
+        PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${_plugin_host_test_dir}")
+    add_dependencies(divisi-p5-host divisi-plugin-host-test-worker)
+    add_dependencies(divisi-plugin-host-smoke divisi-plugin-host-test-worker)
+
+    add_test(NAME p5.plugin_host COMMAND "${CMAKE_COMMAND}" -E env
+        --unset=GIT_PAT "$<TARGET_FILE:divisi-p5-host>")
+    set_tests_properties(p5.plugin_host PROPERTIES
+        LABELS "headless;isolated;p5;plugin-host"
+        TIMEOUT 300
+        RUN_SERIAL TRUE
+        WORKING_DIRECTORY "${_plugin_host_test_dir}")
+    add_test(NAME p5.plugin_host.smoke COMMAND "${CMAKE_COMMAND}" -E env
+        --unset=GIT_PAT "$<TARGET_FILE:divisi-plugin-host-smoke>")
+    set_tests_properties(p5.plugin_host.smoke PROPERTIES
+        LABELS "headless;isolated;p5;plugin-host"
+        TIMEOUT 120
+        RUN_SERIAL TRUE
+        WORKING_DIRECTORY "${_plugin_host_test_dir}")
 endif()

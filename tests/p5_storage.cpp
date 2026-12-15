@@ -201,7 +201,6 @@ void writePackEntries(const std::filesystem::path& path, const PackEntries& entr
     }
 }
 
-void rewritePackManifest(const std::filesystem::path& path,
 void writePackEntriesWithLargeDeclaredMember(const std::filesystem::path& path,
                                              const PackEntries& entries,
                                              std::string_view target,
@@ -260,6 +259,7 @@ void writePackEntriesWithLargeDeclaredMember(const std::filesystem::path& path,
     }
 }
 
+void rewritePackManifest(const std::filesystem::path& path,
                          const std::function<void(nlohmann::json&)>& edit) {
     auto entries = readPackEntries(path);
     const auto manifest = std::find_if(entries.begin(), entries.end(), [](const auto& entry) {
@@ -427,7 +427,6 @@ TEST_CASE("P5 storage: immutable opaque state and historical references survive 
     CHECK(readFile(workspace.clone / "plugin-states" / "user" / "state-notes.bin") ==
           std::string("user auxiliary bytes\0", 21));
 }
-TEST_CASE("P5 storage: legacy pack manifest sidecar extensions remain optional") {
 
 TEST_CASE("P5 storage: share packs ignore opaque state outside the selected snapshot and cap state blobs") {
     using namespace divisi;
@@ -527,6 +526,7 @@ TEST_CASE("P5 storage: share packs ignore opaque state outside the selected snap
     CHECK_FALSE(std::filesystem::exists(saveAsWorkspace.clone / "plugin-states" / orphanHash));
 }
 
+TEST_CASE("P5 storage: legacy pack manifest sidecar extensions remain optional") {
     using namespace divisi;
     StorageWorkspace workspace;
     Project legacy;

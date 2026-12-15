@@ -7,6 +7,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <chrono>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -94,6 +95,9 @@ struct LiveEditValidationResult {
 struct ClientContext {
     std::string clientId;
     bool trustedUser{false};
+    /// Narrow host-issued authorization for explicit recovery of unresolved
+    /// external-device dependencies; never sourced from RPC parameters.
+    bool externalRecoveryAllowed{false};
     bool sharedMonitor{false};
     bool audioMediaAllowed{false};
     bool imageMediaAllowed{false};
@@ -319,6 +323,13 @@ struct SessionOptions {
     bool deferInitialLivePublication{false};
     std::string preferredBranch;
     std::string preferredProjectId;
+    /// Host-only staged-transaction resource policy. The clock defaults to
+    /// steady_clock; injectable time is for deterministic tests and trusted
+    /// embedding integrations, never transport input.
+    std::function<std::chrono::steady_clock::time_point()> transactionClock;
+    std::chrono::steady_clock::duration stagedTransactionIdleTtl{std::chrono::minutes(30)};
+    std::size_t maxStagedTransactionsPerClient{32};
+    std::size_t maxStagedTransactions{256};
 };
 
 
@@ -473,10 +484,17 @@ public:
 
     [[nodiscard]] SubscriptionId subscribe(SessionObserver observer);
     void unsubscribe(SubscriptionId id);
-    /// Connection release clears that client's replay window and temporary gestures;
-    /// staged edits remain resumable.
+    /// A reconnectable transport disconnect clears transient gestures, leases, and
+    /// taps without changing bounded idempotency replay or staged transactions.
+    [[nodiscard]] SessionResult disconnectClient(std::string_view clientId);
+    /// Terminal anonymous disconnect: discard ephemeral staged/replay/provider state
+    /// without retaining a revoked-client tombstone.
+    [[nodiscard]] SessionResult discardClient(std::string_view clientId);
+    /// Explicit release retires active replay entries and clears transient controls;
+    /// already-retired keys remain protected from accidental duplicate execution.
     [[nodiscard]] SessionResult releaseClient(std::string_view clientId);
-    /// Terminal host lifecycle; removes client-owned transient state and revokes provider jobs.
+    /// Terminal host grant lifecycle; removes staged/transient state, purges replay,
+    /// revokes provider jobs, and keeps a tombstone against queued stale dispatches.
     [[nodiscard]] SessionResult revokeClient(std::string_view clientId);
 
 private:

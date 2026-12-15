@@ -2,6 +2,8 @@
 #include <divisi/demo.hpp>
 #include <divisi/script.hpp>
 
+#include "p5_fixture.hpp"
+
 #include <doctest/doctest.h>
 #include <nlohmann/json.hpp>
 
@@ -149,6 +151,29 @@ TEST_CASE("export authority rejects untrusted folders, traversal, and changed di
         project, temporary.root(), trusted, true, renderParams());
     CHECK(replaced.code == "AUTHORITY_INVALID");
     CHECK(std::filesystem::is_empty(temporary.output()));
+}
+
+TEST_CASE("authorized renders preserve external dependency diagnostics and affected IDs") {
+    TemporaryDirectory temporary;
+    std::filesystem::create_directory(temporary.output());
+    auto revocation = std::make_shared<JobRevocation>();
+    const auto trusted = authority(temporary.output(), false, revocation);
+    Project project = test::p5::makeProject(true, false);
+    project.revisionId = "rev.authorized.jobs.test";
+    constexpr std::string_view deviceId = "device.p5.synthetic.effect";
+    constexpr std::string_view trackId = "track.p5.synthetic.audio";
+
+    const auto result = runAuthorizedRenderJob(
+        project, temporary.root(), trusted, true, renderParams("missing-plugin"));
+    CHECK(result.code == "UNRESOLVED_DEPENDENCY");
+    CHECK_FALSE(result.published);
+    CHECK(result.message.find(deviceId) != std::string::npos);
+    CHECK(result.message.find(trackId) != std::string::npos);
+    CHECK(result.result.at("affected_device_ids") == Json::array({std::string(deviceId)}));
+    CHECK(result.result.at("affected_track_ids") == Json::array({std::string(trackId)}));
+    CHECK(result.message.find(temporary.output().string()) == std::string::npos);
+    CHECK(result.result.dump().find(temporary.output().string()) == std::string::npos);
+    CHECK_FALSE(std::filesystem::exists(temporary.output() / "missing-plugin"));
 }
 
 TEST_CASE("render uses the real export path and returns only a bounded path-free summary") {

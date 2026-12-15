@@ -447,7 +447,7 @@ void mergeProviderModality(const Json& value, GatewayModalityActivity& activity)
                 const auto state = found->find(key);
                 if (state == found->end() || !state->is_string()) return;
                 const auto name = state->get<std::string>();
-                if (name == "generated_not_delivered") {
+                if (name == "generated" || name == "generated_not_delivered") {
                     recordDelivery(target, GatewayModalityDelivery::generatedNotDelivered);
                 } else if (name == "metrics_only") {
                     recordDelivery(target, GatewayModalityDelivery::metricsOnly);

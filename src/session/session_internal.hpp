@@ -7,6 +7,7 @@
 #include <divisi/history.hpp>
 #include <nlohmann/json.hpp>
 
+#include <chrono>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -46,6 +47,7 @@ struct Session::Impl {
         std::vector<std::string> dependencyDevices;
         bool mergePreview{false};
         nlohmann::json changes;
+        std::chrono::steady_clock::time_point lastActivity{}; // monotonic idle-expiry anchor
     };
 
     struct TapCapture {
@@ -111,6 +113,12 @@ struct Session::Impl {
         nlohmann::json response;
         std::size_t bytes{};
         std::uint64_t sequence{};
+        bool trustedUser{};
+    };
+
+    struct RetiredIdempotencyEntry {
+        std::pair<std::uint64_t, std::uint64_t> fingerprintDigest{};
+        bool trustedUser{};
     };
 
     std::unique_ptr<Repository> repository;
@@ -129,11 +137,13 @@ struct Session::Impl {
     std::map<std::string, Gesture, std::less<>> gestures;
     std::map<std::pair<std::string, std::string>, std::uint64_t> generations;
     std::map<std::pair<std::string, std::string>, IdempotencyEntry> idempotency;
-    std::map<std::pair<std::string, std::string>,
-             std::pair<std::uint64_t, std::uint64_t>> idempotencyRetired;
+    std::map<std::pair<std::string, std::string>, RetiredIdempotencyEntry> idempotencyRetired;
     std::set<std::string, std::less<>> revokedClients;
-    std::map<std::string, std::size_t, std::less<>> idempotencyClientKeyCounts;
+    std::map<std::pair<std::string, bool>, std::size_t> idempotencyClientKeyCounts;
+    // Separate lifetime quotas keep trusted Studio activity isolated from
+    // untrusted identities while bounding multiple trusted identities too.
     std::size_t idempotencyKeyCount{};
+    std::size_t trustedIdempotencyKeyCount{};
     std::size_t idempotencyBytes{};
     std::uint64_t idempotencySequence{};
     std::map<std::string, std::vector<std::string>, std::less<>> undoStacks;
@@ -197,9 +207,18 @@ struct Session::Impl {
                  std::string* failureCode = nullptr,
                  std::string* failureMessage = nullptr);
     void retireIdempotencyKey(std::string_view clientId, std::string_view key,
-                              std::string_view fingerprint = {});
+                              std::string_view fingerprint = {},
+                              bool trustedUser = false);
+    void retireIdempotencyForClient(std::string_view clientId);
     void forgetIdempotencyForClient(std::string_view clientId);
     void retireTransactionReplay(std::string_view transactionId);
+    void retireTapReplay(std::string_view clientId, std::string_view tapId);
+    void retireTapStartReplaysForClient(std::string_view clientId);
+    [[nodiscard]] std::chrono::steady_clock::time_point transactionNow() const noexcept;
+    [[nodiscard]] std::chrono::steady_clock::duration transactionIdleTtl() const noexcept;
+    [[nodiscard]] std::size_t transactionLimitPerClient() const noexcept;
+    [[nodiscard]] std::size_t transactionLimitGlobal() const noexcept;
+    void expireStagedTransactions(std::chrono::steady_clock::time_point now);
     [[nodiscard]] nlohmann::json dispatch(const nlohmann::json& request,
                                           const ClientContext& client);
     [[nodiscard]] SessionResult undoOrRedo(const ClientContext& client,

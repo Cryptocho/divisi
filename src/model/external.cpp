@@ -164,6 +164,35 @@ ExternalFallbackPolicy readFallback(std::string_view name) {
     throw std::invalid_argument("unknown external fallback policy");
 }
 
+[[nodiscard]] std::set<std::string, std::less<>> quotedValues(
+    std::string_view message, std::string_view prefix) {
+    std::set<std::string, std::less<>> values;
+    std::size_t offset = 0;
+    while ((offset = message.find(prefix, offset)) != std::string_view::npos) {
+        const std::size_t start = offset + prefix.size();
+        const std::size_t end = message.find('\'', start);
+        if (end == std::string_view::npos) break;
+        if (end > start) values.emplace(message.substr(start, end - start));
+        offset = end + 1;
+    }
+    return values;
+}
+
+[[nodiscard]] bool knownUnresolvedExternalDiagnostic(
+    std::string_view message) noexcept {
+    return message.find("unresolved external device(s):") != std::string_view::npos ||
+           message.find("original-source rendering is unavailable for unresolved external device(s):") !=
+               std::string_view::npos ||
+           message.find("original-source rendering is prohibited for unresolved external device(s):") !=
+               std::string_view::npos ||
+           message.find("external device(s) have no valid current frozen PCM source:") !=
+               std::string_view::npos ||
+           message.find("external device(s) refuse frozen-only fallback:") != std::string_view::npos ||
+           (message.find("external device '") != std::string_view::npos &&
+            (message.find("refuses frozen-only fallback") != std::string_view::npos ||
+             message.find("does not match the requested rate/seed") != std::string_view::npos));
+}
+
 } // namespace
 
 void validateExternalBinding(const ExternalBinding& binding) {
@@ -298,6 +327,7 @@ ExternalDependencyInspection inspectExternalDependencies(const Project& project)
             std::unique(trackImpact.externalDeviceIds.begin(), trackImpact.externalDeviceIds.end()),
             trackImpact.externalDeviceIds.end());
         if (track.preFaderFreeze) {
+            trackImpact.freezeAssetId = track.preFaderFreeze->assetId;
             if (!projectModelValid) {
                 trackImpact.freezeReason = "project model validation failed; current freeze is not eligible";
             } else {
@@ -352,6 +382,78 @@ ExternalDependencyInspection inspectExternalDependencies(const Project& project)
     std::sort(result.tracks.begin(), result.tracks.end(), [](const auto& lhs, const auto& rhs) {
         return lhs.trackId < rhs.trackId;
     });
+    return result;
+}
+
+ExternalDependencyIds inspectDestructiveExternalDependencyChanges(
+    const Project& before, const Project& after) {
+    ExternalDependencyIds result;
+    std::set<std::string, std::less<>> deviceIds;
+    std::set<std::string, std::less<>> trackIds;
+    const ExternalDependencyInspection inspection = inspectExternalDependencies(before);
+    for (const ExternalDeviceImpact& impact : inspection.devices) {
+        const Device* nextDevice = findDevice(after, impact.deviceId);
+        const bool deviceRemoved = nextDevice == nullptr || !nextDevice->external.has_value();
+        bool relationshipRemoved = false;
+        for (const std::string& trackId : impact.trackIds) {
+            const Track* nextTrack = findTrack(after, trackId);
+            if (nextTrack == nullptr ||
+                std::find(nextTrack->deviceIds.begin(), nextTrack->deviceIds.end(),
+                          impact.deviceId) == nextTrack->deviceIds.end()) {
+                trackIds.insert(trackId);
+                relationshipRemoved = true;
+            }
+        }
+        if (deviceRemoved || relationshipRemoved) deviceIds.insert(impact.deviceId);
+    }
+    result.deviceIds.assign(deviceIds.begin(), deviceIds.end());
+    result.trackIds.assign(trackIds.begin(), trackIds.end());
+    return result;
+}
+
+ExternalDependencyDiagnostic inspectExternalDependencyDiagnostic(
+    const Project& project, std::string_view diagnostic) {
+    return inspectExternalDependencyDiagnostic(inspectExternalDependencies(project), diagnostic);
+}
+
+ExternalDependencyDiagnostic inspectExternalDependencyDiagnostic(
+    const ExternalDependencyInspection& inspection, std::string_view diagnostic) {
+    ExternalDependencyDiagnostic result;
+    const bool knownDiagnostic = knownUnresolvedExternalDiagnostic(diagnostic);
+    const std::set<std::string, std::less<>> reportedDevices = quotedValues(diagnostic, "device '");
+    const std::set<std::string, std::less<>> reportedTracks = quotedValues(diagnostic, "track '");
+    const std::set<std::string, std::less<>> reportedAssets = quotedValues(diagnostic, "asset '");
+    std::set<std::string, std::less<>> affectedDevices;
+    std::set<std::string, std::less<>> affectedTracks;
+    std::map<std::string, const ExternalTrackImpact*, std::less<>> tracksById;
+    for (const ExternalTrackImpact& track : inspection.tracks)
+        tracksById.emplace(track.trackId, &track);
+    for (const ExternalDeviceImpact& impact : inspection.devices) {
+        const bool namesDevice = reportedDevices.contains(impact.deviceId);
+        for (const std::string& trackId : impact.trackIds) {
+            const bool namesTrack = reportedTracks.contains(trackId);
+            const auto track = tracksById.find(trackId);
+            const bool namesFreezeAsset = track != tracksById.end() &&
+                !track->second->freezeAssetId.empty() &&
+                reportedAssets.contains(track->second->freezeAssetId);
+            if (namesDevice || namesTrack || namesFreezeAsset) {
+                affectedDevices.insert(impact.deviceId);
+                if (namesDevice || namesTrack || namesFreezeAsset)
+                    affectedTracks.insert(trackId);
+            }
+        }
+        if (impact.trackIds.empty() && namesDevice) affectedDevices.insert(impact.deviceId);
+    }
+    if (affectedDevices.empty() && knownDiagnostic && reportedDevices.empty() &&
+        reportedTracks.empty() && reportedAssets.empty()) {
+        for (const ExternalDeviceImpact& impact : inspection.devices) {
+            affectedDevices.insert(impact.deviceId);
+            affectedTracks.insert(impact.trackIds.begin(), impact.trackIds.end());
+        }
+    }
+    result.unresolved = knownDiagnostic || !affectedDevices.empty();
+    result.affected.deviceIds.assign(affectedDevices.begin(), affectedDevices.end());
+    result.affected.trackIds.assign(affectedTracks.begin(), affectedTracks.end());
     return result;
 }
 

@@ -3,10 +3,12 @@
 #include <divisi/commands.hpp>
 #include <divisi/authorized_jobs.hpp>
 #include <divisi/catalog.hpp>
+#include <divisi/external.hpp>
 #include <divisi/live.hpp>
 
 #include <algorithm>
 #include <charconv>
+#include <chrono>
 #include <cmath>
 #include <cctype>
 #include <limits>
@@ -100,8 +102,15 @@ constexpr std::size_t kClientReplayEntries = 128;
 constexpr std::size_t kGlobalReplayEntries = 4096;
 constexpr std::size_t kClientReplayBytes = 2U * 1024U * 1024U;
 constexpr std::size_t kGlobalReplayBytes = 16U * 1024U * 1024U;
+constexpr std::size_t kGlobalTrustedReplayEntries = 2U * kClientReplayEntries;
+constexpr std::size_t kGlobalTrustedReplayBytes = 2U * kClientReplayBytes;
 constexpr std::size_t kClientIdempotencyKeys = 65'536;
 constexpr std::size_t kGlobalIdempotencyKeys = 262'144;
+constexpr std::size_t kGlobalTrustedIdempotencyKeys = 4U * kClientIdempotencyKeys;
+constexpr std::size_t kMaxStagedTransactionsPerClient = 128;
+constexpr std::size_t kMaxStagedTransactions = 1024;
+constexpr auto kMinimumStagedTransactionIdleTtl = std::chrono::seconds(1);
+constexpr auto kMaximumStagedTransactionIdleTtl = std::chrono::hours(24);
 constexpr std::size_t kMaxIdempotencyKeyBytes = 256;
 constexpr std::size_t kMaxIdempotencyFingerprintBytes = 1024U * 1024U;
 
@@ -127,11 +136,15 @@ constexpr std::size_t kMaxIdempotencyFingerprintBytes = 1024U * 1024U;
 
 template <class ImplType>
 [[nodiscard]] bool idempotencyCapacityAvailable(const ImplType& impl,
-                                                std::string_view clientId) {
-    const auto found = impl.idempotencyClientKeyCounts.find(clientId);
+                                                std::string_view clientId,
+                                                bool trustedUser) {
+    const auto found = impl.idempotencyClientKeyCounts.find(
+        {std::string(clientId), trustedUser});
     const auto clientKeys = found == impl.idempotencyClientKeyCounts.end() ? 0 : found->second;
     return clientKeys < kClientIdempotencyKeys &&
-           impl.idempotencyKeyCount < kGlobalIdempotencyKeys;
+           (trustedUser
+                ? impl.trustedIdempotencyKeyCount < kGlobalTrustedIdempotencyKeys
+                : impl.idempotencyKeyCount < kGlobalIdempotencyKeys);
 }
 
 [[nodiscard]] Json changeArray(const std::vector<history::Change>& changes) {
@@ -168,6 +181,11 @@ template <class ImplType>
          !params.at("views").empty());
     return (!audio || mediaDeliveryGranted(client, "audio/wav")) &&
            (!image || mediaDeliveryGranted(client, "image/png"));
+}
+
+[[nodiscard]] Json externalDependencyIdsJson(const ExternalDependencyIds& ids) {
+    return Json{{"affected_device_ids", ids.deviceIds},
+                {"affected_track_ids", ids.trackIds}};
 }
 
 using SemanticDeviceIndex =
@@ -1668,30 +1686,52 @@ ClientContext ClientContext::trustedStudio() {
 
 void Session::Impl::retireIdempotencyKey(std::string_view clientId,
                                          std::string_view key,
-                                         std::string_view fingerprint) {
+                                         std::string_view fingerprint,
+                                         bool trustedUser) {
     const auto mapKey = std::pair{std::string(clientId), std::string(key)};
     const auto found = idempotency.find(mapKey);
+    if (found != idempotency.end()) trustedUser = found->second.trustedUser;
     const std::string_view retiredFingerprint =
         found == idempotency.end() ? fingerprint : std::string_view(found->second.fingerprint);
     const auto [retired, inserted] =
-        idempotencyRetired.emplace(mapKey, fingerprintDigest(retiredFingerprint));
+        idempotencyRetired.emplace(
+            mapKey, RetiredIdempotencyEntry{fingerprintDigest(retiredFingerprint), trustedUser});
     (void)retired;
     if (inserted && found == idempotency.end()) {
-        ++idempotencyClientKeyCounts[std::string(clientId)];
-        ++idempotencyKeyCount;
+        ++idempotencyClientKeyCounts[{std::string(clientId), trustedUser}];
+        if (trustedUser) ++trustedIdempotencyKeyCount;
+        else ++idempotencyKeyCount;
     }
     if (found == idempotency.end()) return;
     idempotencyBytes -= std::min(idempotencyBytes, found->second.bytes);
     idempotency.erase(found);
 }
 
+void Session::Impl::retireIdempotencyForClient(std::string_view clientId) {
+    const auto ownedClient = std::string(clientId);
+    auto active = idempotency.lower_bound({ownedClient, {}});
+    while (active != idempotency.end() && active->first.first == clientId) {
+        const auto key = active->first.second;
+        const auto fingerprint = active->second.fingerprint;
+        const bool trustedUser = active->second.trustedUser;
+        ++active;
+        retireIdempotencyKey(clientId, key, fingerprint, trustedUser);
+    }
+}
+
 void Session::Impl::forgetIdempotencyForClient(std::string_view clientId) {
-    if (const auto count = idempotencyClientKeyCounts.find(clientId);
-        count != idempotencyClientKeyCounts.end()) {
-        idempotencyKeyCount -= std::min(idempotencyKeyCount, count->second);
+    const auto ownedClient = std::string(clientId);
+    for (const bool trustedUser : {false, true}) {
+        const auto count = idempotencyClientKeyCounts.find({ownedClient, trustedUser});
+        if (count == idempotencyClientKeyCounts.end()) continue;
+        if (trustedUser) {
+            trustedIdempotencyKeyCount -=
+                std::min(trustedIdempotencyKeyCount, count->second);
+        } else {
+            idempotencyKeyCount -= std::min(idempotencyKeyCount, count->second);
+        }
         idempotencyClientKeyCounts.erase(count);
     }
-    const auto ownedClient = std::string(clientId);
     auto active = idempotency.lower_bound({ownedClient, {}});
     while (active != idempotency.end() && active->first.first == clientId) {
         idempotencyBytes -= std::min(idempotencyBytes, active->second.bytes);
@@ -1717,9 +1757,96 @@ void Session::Impl::retireTransactionReplay(std::string_view transactionId) {
             ++it;
             continue;
         }
-        idempotencyRetired.emplace(it->first, fingerprintDigest(entry.fingerprint));
+        idempotencyRetired.emplace(
+            it->first, RetiredIdempotencyEntry{
+                fingerprintDigest(entry.fingerprint), entry.trustedUser});
         idempotencyBytes -= std::min(idempotencyBytes, entry.bytes);
         it = idempotency.erase(it);
+    }
+}
+
+void Session::Impl::retireTapReplay(std::string_view clientId, std::string_view tapId) {
+    const auto ownedClient = std::string(clientId);
+    auto active = idempotency.lower_bound({ownedClient, {}});
+    while (active != idempotency.end() && active->first.first == clientId) {
+        const auto& entry = active->second;
+        if (entry.method != "tap.start" || !entry.response.is_object()) {
+            ++active;
+            continue;
+        }
+        const auto result = entry.response.find("result");
+        if (result == entry.response.end() || !result->is_object() ||
+            result->value("tap_id", std::string{}) != tapId) {
+            ++active;
+            continue;
+        }
+        const auto key = active->first.second;
+        const auto fingerprint = entry.fingerprint;
+        const bool trustedUser = entry.trustedUser;
+        ++active;
+        retireIdempotencyKey(clientId, key, fingerprint, trustedUser);
+    }
+}
+
+void Session::Impl::retireTapStartReplaysForClient(std::string_view clientId) {
+    const auto ownedClient = std::string(clientId);
+    auto active = idempotency.lower_bound({ownedClient, {}});
+    while (active != idempotency.end() && active->first.first == clientId) {
+        const auto& entry = active->second;
+        if (entry.method != "tap.start") {
+            ++active;
+            continue;
+        }
+        const auto key = active->first.second;
+        const auto fingerprint = entry.fingerprint;
+        const bool trustedUser = entry.trustedUser;
+        ++active;
+        retireIdempotencyKey(clientId, key, fingerprint, trustedUser);
+    }
+}
+
+std::chrono::steady_clock::time_point Session::Impl::transactionNow() const noexcept {
+    if (options.transactionClock) {
+        try {
+            return options.transactionClock();
+        } catch (...) {
+            // A broken host clock must not disable transaction expiry.
+        }
+    }
+    return std::chrono::steady_clock::now();
+}
+
+std::chrono::steady_clock::duration Session::Impl::transactionIdleTtl() const noexcept {
+    using Clock = std::chrono::steady_clock;
+    const auto minimum =
+        std::chrono::duration_cast<Clock::duration>(kMinimumStagedTransactionIdleTtl);
+    const auto maximum =
+        std::chrono::duration_cast<Clock::duration>(kMaximumStagedTransactionIdleTtl);
+    const auto configured = options.stagedTransactionIdleTtl;
+    if (configured < minimum) return minimum;
+    return std::min(configured, maximum);
+}
+
+std::size_t Session::Impl::transactionLimitPerClient() const noexcept {
+    return std::min(options.maxStagedTransactionsPerClient,
+                    kMaxStagedTransactionsPerClient);
+}
+
+std::size_t Session::Impl::transactionLimitGlobal() const noexcept {
+    return std::min(options.maxStagedTransactions, kMaxStagedTransactions);
+}
+
+void Session::Impl::expireStagedTransactions(std::chrono::steady_clock::time_point now) {
+    const auto idleTtl = transactionIdleTtl();
+    for (auto transaction = transactions.begin(); transaction != transactions.end();) {
+        const auto lastActivity = transaction->second.lastActivity;
+        if (now < lastActivity || now - lastActivity < idleTtl) {
+            ++transaction;
+            continue;
+        }
+        const auto transactionId = transaction->first;
+        retireTransactionReplay(transactionId);
+        transaction = transactions.erase(transaction);
     }
 }
 
@@ -1756,7 +1883,11 @@ nlohmann::json Session::Impl::dispatch(const nlohmann::json& request,
             "client identity has been terminally revoked", "CLIENT_REVOKED"));
     }
 
+    const auto now = transactionNow();
+    expireStagedTransactions(now);
+
     const bool mutation = hasMutationKey(method);
+    bool cacheMutationResponse = false;
     std::string key;
     std::pair<std::string, std::string> idempotencyKey;
     std::string fingerprint;
@@ -1772,10 +1903,28 @@ nlohmann::json Session::Impl::dispatch(const nlohmann::json& request,
                 paramsFault("mutation request exceeds the bounded idempotency fingerprint limit");
             }
             if (const auto existing = idempotency.find(idempotencyKey); existing != idempotency.end()) {
-                if (existing->second.fingerprint != fingerprint) {
+                if (existing->second.trustedUser != client.trustedUser ||
+                    existing->second.fingerprint != fingerprint) {
                     return errorResponse(id, RpcFault(-32000,
                         "idempotency key was already used with a different request",
                         "IDEMPOTENCY_KEY_REUSED"));
+                }
+                const auto& cached = existing->second;
+                const bool stagedResponse = cached.method == "edit" ||
+                    (cached.method == "merge" && cached.response.is_object() &&
+                     cached.response.contains("result") &&
+                     cached.response.at("result").is_object() &&
+                     cached.response.at("result").value("preview", false));
+                if (stagedResponse && cached.response.is_object() &&
+                    cached.response.contains("result") &&
+                    cached.response.at("result").is_object()) {
+                    const auto transactionId =
+                        cached.response.at("result").value("transaction_id", std::string{});
+                    const auto transaction = transactions.find(transactionId);
+                    if (transaction != transactions.end() &&
+                        transaction->second.clientId == client.clientId) {
+                        transaction->second.lastActivity = now;
+                    }
                 }
                 auto replay = existing->second.response;
                 replay["id"] = id;
@@ -1783,13 +1932,19 @@ nlohmann::json Session::Impl::dispatch(const nlohmann::json& request,
             }
             if (const auto retired = idempotencyRetired.find(idempotencyKey);
                 retired != idempotencyRetired.end()) {
-                const bool sameBody = retired->second == fingerprintDigest(fingerprint);
+                if (retired->second.trustedUser != client.trustedUser) {
+                    return errorResponse(id, RpcFault(-32000,
+                        "idempotency key was already used with a different request",
+                        "IDEMPOTENCY_KEY_REUSED"));
+                }
+                const bool sameBody =
+                    retired->second.fingerprintDigest == fingerprintDigest(fingerprint);
                 return errorResponse(id, RpcFault(-32000,
                     sameBody ? "idempotency key has expired and cannot be applied again"
                              : "idempotency key was already used with a different request",
                     sameBody ? "IDEMPOTENCY_KEY_EXPIRED" : "IDEMPOTENCY_KEY_REUSED"));
             }
-            if (!idempotencyCapacityAvailable(*this, client.clientId)) {
+            if (!idempotencyCapacityAvailable(*this, client.clientId, client.trustedUser)) {
                 return errorResponse(id, RpcFault(-32000,
                     "client idempotency history reached its bounded lifetime capacity",
                     "IDEMPOTENCY_CAPACITY"));
@@ -1853,6 +2008,9 @@ nlohmann::json Session::Impl::dispatch(const nlohmann::json& request,
                                 {{"branch", sourceBranch}, {"source_revision", sourceRevision},
                                  {"current_head", currentHead}});
                 }
+            }
+            if (staged.clientId == client.clientId || client.trustedUser) {
+                transactionIt->second.lastActivity = now;
             }
             chosen.project = staged.candidate;
             chosen.revision = staged.baseRevision;
@@ -2001,6 +2159,18 @@ nlohmann::json Session::Impl::dispatch(const nlohmann::json& request,
                 domainFault("HUMAN_OVERRIDE", *conflict,
                             {{"branch", branch}, {"base_revision", baseRevision}});
             }
+            if (!(client.trustedUser && client.externalRecoveryAllowed)) {
+                const ExternalDependencyIds affected =
+                    inspectDestructiveExternalDependencyChanges(before, candidate);
+                if (!affected.deviceIds.empty()) {
+                    Json details = externalDependencyIdsJson(affected);
+                    details["branch"] = branch;
+                    details["base_revision"] = baseRevision;
+                    domainFault("UNRESOLVED_DEPENDENCY",
+                        "destructive removal of an unresolved external device or its track requires an explicit trusted host recovery grant",
+                        std::move(details));
+                }
+            }
             if (const auto frozen = frozenSourceMutationConflict(before, candidate)) {
                 domainFault("FROZEN_SOURCE_LOCKED",
                             "track " + *frozen +
@@ -2008,12 +2178,18 @@ nlohmann::json Session::Impl::dispatch(const nlohmann::json& request,
                             {{"branch", branch}, {"base_revision", baseRevision}, {"track_id", *frozen}});
             }
             if (const auto compileError = compile(candidate)) {
-                const bool unresolved =
+                const ExternalDependencyDiagnostic dependency =
+                    inspectExternalDependencyDiagnostic(candidate, *compileError);
+                const bool unresolved = dependency.unresolved ||
                     compileError->find("asset loading failed") != std::string::npos ||
                     compileError->starts_with("unsupported_device_algorithm_version:");
+                Json details{{"base_revision", baseRevision}};
+                if (dependency.unresolved) {
+                    details.update(externalDependencyIdsJson(dependency.affected));
+                }
                 domainFault(unresolved ? "UNRESOLVED_DEPENDENCY" : "INVALID_EDIT",
                             "candidate failed engine compilation: " + *compileError,
-                            {{"base_revision", baseRevision}});
+                            std::move(details));
             }
             const auto changes = history::diff(before, candidate);
             std::set<ParameterAddress> explicitControlTargets;
@@ -2064,6 +2240,18 @@ nlohmann::json Session::Impl::dispatch(const nlohmann::json& request,
                     capturedGenerations.push_back(std::move(captured));
                 }
             }
+            const auto clientTransactionCount = static_cast<std::size_t>(std::count_if(
+                transactions.begin(), transactions.end(), [&](const auto& item) {
+                    return item.second.clientId == client.clientId;
+                }));
+            if (clientTransactionCount >= transactionLimitPerClient()) {
+                domainFault("TRANSACTION_CAPACITY",
+                            "client reached the bounded staged-transaction limit");
+            }
+            if (transactions.size() >= transactionLimitGlobal()) {
+                domainFault("TRANSACTION_CAPACITY",
+                            "session reached the bounded staged-transaction limit");
+            }
             const auto label = stringParam(params, "label", false, "Agent edit");
             const auto idValue = newId("tx");
             const auto changedJson = changeArray(changes);
@@ -2078,6 +2266,7 @@ nlohmann::json Session::Impl::dispatch(const nlohmann::json& request,
             staged.candidate = std::move(candidate);
             staged.generations = std::move(capturedGenerations);
             staged.changes = changedJson;
+            staged.lastActivity = now;
             transactions.emplace(idValue, std::move(staged));
             response = successResponse(id, {
                 {"transaction_id", idValue}, {"branch", branch}, {"base_revision", baseRevision},
@@ -2095,11 +2284,15 @@ nlohmann::json Session::Impl::dispatch(const nlohmann::json& request,
                 domainFault("PERMISSION_DENIED", "staged transaction belongs to another client");
             }
             if (staged.branch != branch) paramsFault("transaction branch does not match request branch");
+            if (transactionIt->second.clientId == client.clientId || client.trustedUser) {
+                transactionIt->second.lastActivity = now;
+            }
             const auto head = repository->head(branch);
             if (expectedHead != head.headRevision || staged.baseRevision != expectedHead) {
                 const auto baseRevision = staged.baseRevision;
                 retireTransactionReplay(transactionId);
                 transactions.erase(transactionIt);
+                cacheMutationResponse = true;
                 domainFault("STALE_REVISION", "branch head changed since the edit was staged",
                             {{"branch", branch}, {"current_head", head.headRevision},
                              {"expected_head", expectedHead}, {"base_revision", baseRevision}});
@@ -2111,6 +2304,7 @@ nlohmann::json Session::Impl::dispatch(const nlohmann::json& request,
                     const auto staleRevision = source.revision;
                     retireTransactionReplay(transactionId);
                     transactions.erase(transactionIt);
+                    cacheMutationResponse = true;
                     domainFault("STALE_REVISION", "source branch head changed since merge preview",
                                 {{"branch", staleBranch}, {"expected_revision", staleRevision},
                                  {"current_head", sourceHead}});
@@ -2123,6 +2317,7 @@ nlohmann::json Session::Impl::dispatch(const nlohmann::json& request,
                 if (found != generations.end()) generation = found->second;
                 retireTransactionReplay(transactionId);
                 transactions.erase(transactionIt);
+                cacheMutationResponse = true;
                 domainFault("HUMAN_OVERRIDE", "a human gesture superseded this staged parameter edit",
                             {{"targets", Json::array({{{"target", conflictTarget}, {"generation", generation}}})}});
             }
@@ -2138,23 +2333,39 @@ nlohmann::json Session::Impl::dispatch(const nlohmann::json& request,
                     const auto generation = gesture.generation;
                     retireTransactionReplay(transactionId);
                     transactions.erase(transactionIt);
+                    cacheMutationResponse = true;
                     domainFault("HUMAN_OVERRIDE", "merge preview conflicts with an active human gesture",
                                 {{"targets", Json::array({{{"target", target}, {"generation", generation}}})}});
                 }
             }
             const auto changedJson = changeArray(changes);
             const auto tracks = serializeAffected(before, candidate, changes);
+            const ExternalDependencyIds removedDependencyIds =
+                inspectDestructiveExternalDependencyChanges(before, candidate);
+            const ExternalDependencyInspection candidateDependencies =
+                inspectExternalDependencies(candidate);
             auto result = commitCandidate(client, branch, expectedHead, std::move(candidate),
                                           before, staged.label, staged.additionalParents,
                                           true, staged.mergePreview);
             if (!result.ok) {
                 Json data{{"branch", result.branch}, {"current_head", result.revisionId}};
+                if (result.code == "UNRESOLVED_DEPENDENCY") {
+                    if (!result.deviceId.empty() || !result.trackId.empty()) {
+                        data.update(externalDependencyIdsJson(removedDependencyIds));
+                    } else {
+                        const ExternalDependencyDiagnostic dependency =
+                            inspectExternalDependencyDiagnostic(candidateDependencies, result.message);
+                        if (dependency.unresolved)
+                            data.update(externalDependencyIdsJson(dependency.affected));
+                    }
+                }
                 if (!result.target.empty()) {
                     data["targets"] = Json::array({{{"target", result.target}, {"generation", result.generation}}});
                 }
                 if (result.code == "HUMAN_OVERRIDE") {
                     retireTransactionReplay(transactionId);
                     transactions.erase(transactionIt);
+                    cacheMutationResponse = true;
                 }
                 domainFault(result.code.empty() ? "INVALID_EDIT" : result.code,
                             result.message, std::move(data));
@@ -2271,6 +2482,18 @@ nlohmann::json Session::Impl::dispatch(const nlohmann::json& request,
             if (capturedGenerations.size() > 1024) {
                 paramsFault("merge preview exceeds the bounded gesture dependency limit");
             }
+            const auto clientTransactionCount = static_cast<std::size_t>(std::count_if(
+                transactions.begin(), transactions.end(), [&](const auto& item) {
+                    return item.second.clientId == client.clientId;
+                }));
+            if (clientTransactionCount >= transactionLimitPerClient()) {
+                domainFault("TRANSACTION_CAPACITY",
+                            "client reached the bounded staged-transaction limit");
+            }
+            if (transactions.size() >= transactionLimitGlobal()) {
+                domainFault("TRANSACTION_CAPACITY",
+                            "session reached the bounded staged-transaction limit");
+            }
             std::set<std::string, std::less<>> dependencyDevices;
             const auto transactionId = newId("tx");
             const auto changedJson = changeArray(changes);
@@ -2289,6 +2512,7 @@ nlohmann::json Session::Impl::dispatch(const nlohmann::json& request,
             staged.dependencyDevices.assign(dependencyDevices.begin(), dependencyDevices.end());
             staged.mergePreview = true;
             staged.changes = changedJson;
+            staged.lastActivity = now;
             transactions.emplace(transactionId, std::move(staged));
             response = successResponse(id, {
                 {"transaction_id", transactionId}, {"branch", targetBranch},
@@ -2360,12 +2584,26 @@ nlohmann::json Session::Impl::dispatch(const nlohmann::json& request,
             const auto changes = history::diff(current, merged.project);
             const auto changedJson = changeArray(changes);
             const auto tracks = serializeAffected(current, merged.project, changes);
+            const ExternalDependencyIds removedDependencyIds =
+                inspectDestructiveExternalDependencyChanges(current, merged.project);
+            const ExternalDependencyInspection candidateDependencies =
+                inspectExternalDependencies(merged.project);
             auto result = commitCandidate(client, targetBranch, expectedHead,
                                           std::move(merged.project), current,
                                           stringParam(params, "label", false, "Merge " + sourceBranch),
                                           {sourceRevision}, true, true);
             if (!result.ok) {
                 Json data{{"branch", result.branch}, {"current_head", result.revisionId}};
+                if (result.code == "UNRESOLVED_DEPENDENCY") {
+                    if (!result.deviceId.empty() || !result.trackId.empty()) {
+                        data.update(externalDependencyIdsJson(removedDependencyIds));
+                    } else {
+                        const ExternalDependencyDiagnostic dependency =
+                            inspectExternalDependencyDiagnostic(candidateDependencies, result.message);
+                        if (dependency.unresolved)
+                            data.update(externalDependencyIdsJson(dependency.affected));
+                    }
+                }
                 if (!result.target.empty()) {
                     data["targets"] = Json::array({{{"target", result.target}, {"generation", result.generation}}});
                 }
@@ -2975,36 +3213,53 @@ nlohmann::json Session::Impl::dispatch(const nlohmann::json& request,
     } catch (...) {
         response = errorResponse(id, RpcFault(-32603, "unknown Session dispatch error"));
     }
-    if (mutation) {
+    if (mutation && ((response.is_object() && response.contains("result")) ||
+                     cacheMutationResponse)) {
         const auto responseBytes = response.dump().size();
         const auto entryBytes = responseBytes + fingerprint.size() + key.size() +
                                 client.clientId.size() + method.size() + 128U;
         if (responseBytes > kClientReplayBytes || entryBytes > kClientReplayBytes) {
-            retireIdempotencyKey(client.clientId, key, fingerprint);
+            retireIdempotencyKey(client.clientId, key, fingerprint, client.trustedUser);
         } else {
             while (true) {
                 std::size_t clientEntries = 0;
                 std::size_t clientBytes = 0;
+                std::size_t globalEntries = 0;
+                std::size_t globalBytes = 0;
                 for (const auto& [storedKey, entry] : idempotency) {
-                    if (storedKey.first == client.clientId) {
+                    if (storedKey.first == client.clientId &&
+                        entry.trustedUser == client.trustedUser) {
                         ++clientEntries;
                         clientBytes += entry.bytes;
+                    }
+                    if (entry.trustedUser == client.trustedUser) {
+                        ++globalEntries;
+                        globalBytes += entry.bytes;
                     }
                 }
                 const bool clientOver = clientEntries >= kClientReplayEntries ||
                     clientBytes + entryBytes > kClientReplayBytes;
-                const bool globalOver = idempotency.size() >= kGlobalReplayEntries ||
-                    idempotencyBytes + entryBytes > kGlobalReplayBytes;
+                const auto globalEntryLimit = client.trustedUser
+                    ? kGlobalTrustedReplayEntries : kGlobalReplayEntries;
+                const auto globalByteLimit = client.trustedUser
+                    ? kGlobalTrustedReplayBytes : kGlobalReplayBytes;
+                const bool globalOver = globalEntries >= globalEntryLimit ||
+                    globalBytes + entryBytes > globalByteLimit;
                 if (!clientOver && !globalOver) break;
 
                 auto oldest = idempotency.end();
                 for (auto it = idempotency.begin(); it != idempotency.end(); ++it) {
-                    if (clientOver && it->first.first != client.clientId) continue;
+                    if (clientOver &&
+                        (it->first.first != client.clientId ||
+                         it->second.trustedUser != client.trustedUser)) continue;
+                    if (!clientOver && globalOver &&
+                        it->second.trustedUser != client.trustedUser) continue;
                     if (oldest == idempotency.end() ||
                         it->second.sequence < oldest->second.sequence) oldest = it;
                 }
                 if (oldest == idempotency.end()) {
-                    retireIdempotencyKey(client.clientId, key, fingerprint);
+                    retireIdempotencyKey(client.clientId, key, fingerprint,
+                                         client.trustedUser);
                     break;
                 }
                 const auto evictedClient = oldest->first.first;
@@ -3014,11 +3269,13 @@ nlohmann::json Session::Impl::dispatch(const nlohmann::json& request,
             if (!idempotencyRetired.contains(idempotencyKey)) {
                 const auto [cached, inserted] = idempotency.emplace(
                     idempotencyKey, IdempotencyEntry{
-                        method, fingerprint, response, entryBytes, ++idempotencySequence});
+                        method, fingerprint, response, entryBytes, ++idempotencySequence,
+                        client.trustedUser});
                 (void)cached;
                 if (inserted) {
-                    ++idempotencyClientKeyCounts[client.clientId];
-                    ++idempotencyKeyCount;
+                    ++idempotencyClientKeyCounts[{client.clientId, client.trustedUser}];
+                    if (client.trustedUser) ++trustedIdempotencyKeyCount;
+                    else ++idempotencyKeyCount;
                     idempotencyBytes += entryBytes;
                 }
             }

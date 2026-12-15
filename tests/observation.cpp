@@ -27,6 +27,7 @@
 #include <vector>
 
 #include <sstream>
+#include "p5_fixture.hpp"
 namespace {
 using namespace divisi;
 using Json = nlohmann::json;
@@ -79,6 +80,26 @@ private:
         }
         if (std::chrono::steady_clock::now() >= deadline) {
             throw std::runtime_error("observation did not complete before test deadline");
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+}
+
+[[nodiscard]] Json waitForFailure(IndependentObservationProvider& provider, const Json& accepted,
+                                  const Project& project, const std::filesystem::path& root,
+                                  const ClientContext& client,
+                                  std::chrono::seconds timeout = std::chrono::seconds{10}) {
+    const std::string id = accepted.at("observation_id").get<std::string>();
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    for (;;) {
+        const Json status = provider.submit("observation.status", {{"observation_id", id}},
+                                            project, root, client);
+        const std::string state = status.value("state", "failed");
+        if (state == "failed") return status.at("error");
+        if (state == "completed") throw std::runtime_error("observation unexpectedly completed");
+        if (state == "cancelled") throw std::runtime_error("observation was unexpectedly cancelled");
+        if (std::chrono::steady_clock::now() >= deadline) {
+            throw std::runtime_error("observation did not fail before test deadline");
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
@@ -667,6 +688,9 @@ TEST_CASE("local-reference-only analyze and compare expose paths while inline re
         "analyze", analyzeParams, reference, repository.path(), client);
     REQUIRE(analyzeAccepted.value("accepted", false));
     const Json analyzeResult = waitFor(provider, analyzeAccepted, reference, repository.path(), client);
+    CHECK(analyzeResult.at("modality_activity").at("audio") == "generated");
+    CHECK(analyzeResult.at("modality_activity").at("image") == "generated");
+    CHECK_FALSE(analyzeResult.at("heard").get<bool>());
     REQUIRE(analyzeResult.at("artifacts").size() == 2);
     for (const auto& artifact : analyzeResult.at("artifacts")) {
         CHECK(artifact.contains("artifact_id"));
@@ -701,6 +725,8 @@ TEST_CASE("local-reference-only analyze and compare expose paths while inline re
         "compare", compareParams, snapshots, repository.path(), client);
     REQUIRE(compareAccepted.value("accepted", false));
     const Json compareResult = waitFor(provider, compareAccepted, reference, repository.path(), client);
+    CHECK(compareResult.at("modality_activity").at("audio") == "generated");
+    CHECK_FALSE(compareResult.at("heard").get<bool>());
     REQUIRE(compareResult.at("members").size() == 2);
     for (const auto& member : compareResult.at("members")) {
         REQUIRE(member.at("artifacts").size() == 1);
@@ -709,6 +735,98 @@ TEST_CASE("local-reference-only analyze and compare expose paths while inline re
         REQUIRE(artifact.contains("path"));
         CHECK(std::filesystem::is_regular_file(artifact.at("path").get<std::string>()));
     }
+}
+
+TEST_CASE("observation reports unresolved external dependencies with only affected IDs") {
+    TemporaryRepository repository;
+    IndependentObservationProvider provider;
+    Project project = test::p5::makeProject(true, false);
+    project.revisionId = "observation-missing-external";
+    constexpr std::string_view deviceId = "device.p5.synthetic.effect";
+    constexpr std::string_view trackId = "track.p5.synthetic.audio";
+    const ClientContext client = observer("missing-external-observer");
+
+    const Json accepted = provider.submit("analyze",
+        Json{{"idempotency_key", "missing-external-analysis"},
+             {"branch", "main"}, {"revision", project.revisionId},
+             {"start_frame", 0}, {"end_frame", 512}, {"sample_rate", 48'000},
+             {"signal", {{"kind", "master"}}}, {"outputs", Json::array({"metrics"})}},
+        project, repository.path(), client);
+    REQUIRE(accepted.value("accepted", false));
+    const Json error = waitForFailure(provider, accepted, project, repository.path(), client);
+    CHECK(error.at("code") == "UNRESOLVED_DEPENDENCY");
+    CHECK(error.at("message").get<std::string>().find(deviceId) != std::string::npos);
+    CHECK(error.at("message").get<std::string>().find(trackId) != std::string::npos);
+    CHECK(error.at("affected_device_ids") == Json::array({std::string(deviceId)}));
+    CHECK(error.at("affected_track_ids") == Json::array({std::string(trackId)}));
+}
+
+TEST_CASE("compare attributes unresolved dependencies to the failing member snapshot") {
+    TemporaryRepository repository;
+    IndependentObservationProvider provider;
+    Project clean = test::p5::makeProject(false, false);
+    clean.revisionId = "compare-clean-member";
+    clean.devices.clear();
+    clean.tracks.front().deviceIds.clear();
+    Project missing = test::p5::makeProject(true, false);
+    missing.revisionId = "compare-missing-external-member";
+    constexpr std::string_view deviceId = "device.p5.synthetic.effect";
+    constexpr std::string_view trackId = "track.p5.synthetic.audio";
+    const std::array<Project, 2> snapshots{clean, missing};
+    const ClientContext client = observer("compare-missing-external-observer");
+
+    const Json accepted = provider.submitGroup("compare",
+        Json{{"idempotency_key", "compare-missing-external"},
+             {"members", Json::array({
+                 Json{{"member_id", "clean"}, {"branch", "main"},
+                      {"revision", clean.revisionId}, {"preview", false}, {"committed", true}},
+                 Json{{"member_id", "missing"}, {"branch", "main"},
+                      {"revision", missing.revisionId}, {"preview", false}, {"committed", true}},
+             })},
+             {"start_frame", 0}, {"end_frame", 512}, {"sample_rate", 48'000},
+             {"signal", {{"kind", "master"}}}, {"outputs", Json::array({"metrics"})}},
+        snapshots, repository.path(), client);
+    REQUIRE(accepted.value("accepted", false));
+    const Json error = waitForFailure(provider, accepted, missing, repository.path(), client);
+    CHECK(error.at("code") == "UNRESOLVED_DEPENDENCY");
+    CHECK(error.at("affected_device_ids") == Json::array({std::string(deviceId)}));
+    CHECK(error.at("affected_track_ids") == Json::array({std::string(trackId)}));
+}
+
+TEST_CASE("short external IDs do not match unrelated observation errors") {
+    TemporaryRepository repository;
+    IndependentObservationProvider provider;
+    Project project = make_demo_project(DemoVariant::dry, false);
+    project.revisionId = "short-external-id-unrelated-error";
+    Device external;
+    external.id = "a";
+    external.kind = "external";
+    ExternalBinding binding;
+    binding.format = "clap";
+    binding.classId = "org.example.unlinked";
+    binding.version = "1";
+    binding.moduleFingerprint = std::string(64, 'a');
+    external.external = std::move(binding);
+    project.devices.push_back(std::move(external)); // Valid but unlinked external instance.
+    const ClientContext client = observer("short-external-id-observer");
+
+    const Json accepted = provider.submit("analyze",
+        Json{{"idempotency_key", "short-external-id-envelope-error"},
+             {"branch", "main"}, {"revision", project.revisionId},
+             {"start_frame", 0}, {"end_frame", 512}, {"sample_rate", 48'000},
+             {"signal", {{"kind", "master"}}}, {"outputs", Json::array({"envelope"})}},
+        project, repository.path(), client);
+    REQUIRE(accepted.value("accepted", false));
+    const Json error = waitForFailure(provider, accepted, project, repository.path(), client);
+    INFO(error.dump());
+    CHECK(error.at("code") == "OBSERVATION_FAILED");
+    CHECK(error.at("message").get<std::string>().find("unattached device is not executable: a") !=
+          std::string::npos);
+    CHECK_FALSE(error.contains("affected_device_ids"));
+    const ExternalDependencyDiagnostic envelopeError = inspectExternalDependencyDiagnostic(
+        project, "outputs.envelope requires a requested supported scalar envelope probe");
+    CHECK_FALSE(envelopeError.unresolved);
+    CHECK(envelopeError.affected.empty());
 }
 
 TEST_CASE("spectral preflight and renderer share the 8192-window and 64 MiB STFT limits") {
@@ -1115,8 +1233,8 @@ TEST_CASE("analyze returns same-window PCM metrics and inspectable pathless WAV/
     for (const auto& artifact : result.at("artifacts")) {
         CHECK_FALSE(artifact.contains("path"));
     }
-    CHECK(result.at("modality_activity").at("audio") == "generated_not_delivered");
-    CHECK(result.at("modality_activity").at("image") == "generated_not_delivered");
+    CHECK(result.at("modality_activity").at("audio") == "generated");
+    CHECK(result.at("modality_activity").at("image") == "generated");
 
     Json audio;
     Json image;

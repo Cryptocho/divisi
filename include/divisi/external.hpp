@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace divisi {
@@ -70,6 +71,7 @@ struct ExternalDeviceImpact {
 struct ExternalTrackImpact {
     std::string trackId;
     std::vector<std::string> externalDeviceIds;
+    std::string freezeAssetId;
     /// Integrity status, independent of device fallback policy and PCM byte checks.
     bool freezeBindingCurrent{false};
     /// Requires a current binding and frozenOnly policy on every affected device;
@@ -84,9 +86,33 @@ struct ExternalDependencyInspection {
     [[nodiscard]] bool hasUnresolvedDevices() const noexcept { return !devices.empty(); }
 };
 
+struct ExternalDependencyIds {
+    std::vector<std::string> deviceIds;
+    std::vector<std::string> trackIds;
+    [[nodiscard]] bool empty() const noexcept {
+        return deviceIds.empty() && trackIds.empty();
+    }
+};
+
+struct ExternalDependencyDiagnostic {
+    bool unresolved{false};
+    ExternalDependencyIds affected;
+};
+
 /// Lists every external instance and directly affected track. All instances
 /// remain unresolved without an installed backend; a current freeze is a
 /// separate eligibility signal, never proof that PCM bytes are available.
 [[nodiscard]] ExternalDependencyInspection inspectExternalDependencies(const Project& project);
+
+/// Finds external devices/tracks removed or detached by a candidate change.
+[[nodiscard]] ExternalDependencyIds inspectDestructiveExternalDependencyChanges(
+    const Project& before, const Project& after);
+
+/// Classifies known external-device diagnostics and maps quoted object/asset IDs
+/// to only the external dependencies they name.
+[[nodiscard]] ExternalDependencyDiagnostic inspectExternalDependencyDiagnostic(
+    const Project& project, std::string_view diagnostic);
+[[nodiscard]] ExternalDependencyDiagnostic inspectExternalDependencyDiagnostic(
+    const ExternalDependencyInspection& inspection, std::string_view diagnostic);
 
 } // namespace divisi

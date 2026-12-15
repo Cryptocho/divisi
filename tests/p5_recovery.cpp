@@ -2,16 +2,19 @@
 #include <divisi/journal.hpp>
 #include <divisi/live.hpp>
 #include <divisi/model.hpp>
+#include <divisi/session.hpp>
 
 #include "p5_fixture.hpp"
 
 #include <doctest/doctest.h>
+#include <nlohmann/json.hpp>
 
 #include <array>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -333,6 +336,177 @@ TEST_CASE("P5 recovery: stale binding, missing PCM and absent freeze all fail cl
     REQUIRE_FALSE(noFreezeResult);
     CHECK(noFreezeResult.error().message.find(deviceId) != std::string::npos);
     CHECK(noFreezeResult.error().message.find(trackId) != std::string::npos);
+}
+
+TEST_CASE("external dependency diagnostics select exact quoted object IDs [p5_recovery]") {
+    Project project = test::p5::makeProject(true, false);
+    constexpr std::string_view deviceId = "device.p5.synthetic.second";
+    constexpr std::string_view trackId = "track.p5.synthetic.second";
+    const Device* originalDevice = findDevice(project, "device.p5.synthetic.effect");
+    REQUIRE(originalDevice != nullptr);
+    const Device templateDevice = *originalDevice;
+    Device secondDevice = templateDevice;
+    secondDevice.id = deviceId;
+    project.devices.push_back(std::move(secondDevice));
+    Device shortUnattached = templateDevice;
+    shortUnattached.id = "a";
+    project.devices.push_back(std::move(shortUnattached));
+    Track secondTrack = project.tracks.front();
+    secondTrack.id = trackId;
+    secondTrack.order = 2;
+    secondTrack.deviceIds = {std::string(deviceId)};
+    project.tracks.push_back(std::move(secondTrack));
+
+    const ExternalDependencyDiagnostic selected = inspectExternalDependencyDiagnostic(
+        project, "unresolved external device(s): device 'device.p5.synthetic.second' "
+                 "on track 'track.p5.synthetic.second'");
+    CHECK(selected.unresolved);
+    CHECK(selected.affected.deviceIds == std::vector<std::string>{std::string(deviceId)});
+    CHECK(selected.affected.trackIds == std::vector<std::string>{std::string(trackId)});
+
+    const ExternalDependencyDiagnostic unrelated = inspectExternalDependencyDiagnostic(
+        project, "outputs.envelope requires a requested supported scalar envelope probe");
+    CHECK_FALSE(unrelated.unresolved);
+    CHECK(unrelated.affected.empty());
+}
+
+TEST_CASE("P5 recovery: untrusted destructive edits preserve frozen external state and history [p5_recovery]") {
+    RecoveryFixture fixture;
+    constexpr std::string_view deviceId = "device.p5.synthetic.effect";
+    constexpr std::string_view trackId = "track.p5.synthetic.audio";
+    const auto sessionRoot = fixture.scratch.path() / "guarded-session.divisi";
+    SessionOptions options;
+    options.compileCandidate = [](const Project&) -> std::optional<std::string> {
+        return std::nullopt;
+    };
+    auto session = Session::createNew(sessionRoot, fixture.project, std::move(options));
+    const std::filesystem::path frozenSource =
+        fixture.projectRoot / "assets" / fixture.project.assets.front().contentHash;
+    const std::filesystem::path sessionFrozenSource =
+        sessionRoot / "assets" / fixture.project.assets.front().contentHash;
+    std::filesystem::create_directories(sessionFrozenSource.parent_path());
+    std::filesystem::copy_file(frozenSource, sessionFrozenSource,
+                               std::filesystem::copy_options::overwrite_existing);
+
+    const ClientContext trusted = ClientContext::trustedStudio();
+    const std::string base = session->state(trusted).headRevision;
+    const Project before = session->snapshot(trusted, "main", base);
+    REQUIRE(checkFreezeBinding(before, trackId).current);
+    const ExportExternalSourceReadiness readyBefore = inspect_external_frozen_source_readiness(
+        before, sessionRoot, test::p5::SyntheticPcm::sampleRate, 0, fixture.pcm.frames());
+    REQUIRE(readyBefore.ready);
+
+    ClientContext agent;
+    agent.clientId = "p5-untrusted-recovery-editor";
+    agent.permissions = {Permission::readProject, Permission::writeMain};
+    agent.readableBranches = {"main"};
+    agent.writableBranches = {"main"};
+    const nlohmann::json removeExternal{
+        {"jsonrpc", "2.0"}, {"id", "remove-external-untrusted"}, {"method", "edit"},
+        {"params", {{"branch", "main"}, {"base_revision", base},
+                    {"idempotency_key", "remove-external-untrusted"},
+                    {"ops", nlohmann::json::array({
+                        nlohmann::json{{"op", "device.remove"}, {"device_id", std::string(deviceId)}},
+                    })}}},
+    };
+    const nlohmann::json rejected = session->dispatch(removeExternal, agent);
+    REQUIRE(rejected.contains("error"));
+    CHECK(rejected.at("error").at("data").at("code") == "UNRESOLVED_DEPENDENCY");
+    CHECK(rejected.at("error").at("data").at("affected_device_ids") ==
+          nlohmann::json::array({std::string(deviceId)}));
+    CHECK(rejected.at("error").at("data").at("affected_track_ids") ==
+          nlohmann::json::array({std::string(trackId)}));
+    CHECK(session->state(trusted).headRevision == base);
+    nlohmann::json removeTrack = removeExternal;
+    removeTrack["id"] = "remove-external-track-untrusted";
+    removeTrack["params"]["idempotency_key"] = "remove-external-track-untrusted";
+    removeTrack["params"]["ops"] = nlohmann::json::array({
+        nlohmann::json{{"op", "track.remove"}, {"track_id", std::string(trackId)}},
+    });
+    const nlohmann::json rejectedTrack = session->dispatch(removeTrack, agent);
+    REQUIRE(rejectedTrack.contains("error"));
+    CHECK(rejectedTrack.at("error").at("data").at("code") == "UNRESOLVED_DEPENDENCY");
+    CHECK(rejectedTrack.at("error").at("data").at("affected_device_ids") ==
+          nlohmann::json::array({std::string(deviceId)}));
+    CHECK(rejectedTrack.at("error").at("data").at("affected_track_ids") ==
+          nlohmann::json::array({std::string(trackId)}));
+    CHECK(session->state(trusted).headRevision == base);
+    agent.externalRecoveryAllowed = true;
+    nlohmann::json untrustedRecoveryFlag = removeExternal;
+    untrustedRecoveryFlag["id"] = "remove-external-agent-flag";
+    untrustedRecoveryFlag["params"]["idempotency_key"] = "remove-external-agent-flag";
+    const nlohmann::json rejectedAgentFlag = session->dispatch(untrustedRecoveryFlag, agent);
+    REQUIRE(rejectedAgentFlag.contains("error"));
+    CHECK(rejectedAgentFlag.at("error").at("data").at("code") == "UNRESOLVED_DEPENDENCY");
+    CHECK(session->state(trusted).headRevision == base);
+    agent.externalRecoveryAllowed = false;
+    nlohmann::json trustedWithoutGrant = removeExternal;
+    trustedWithoutGrant["id"] = "remove-external-trusted-without-grant";
+    trustedWithoutGrant["params"]["idempotency_key"] = "remove-external-trusted-without-grant";
+    const nlohmann::json rejectedTrusted = session->dispatch(trustedWithoutGrant, trusted);
+    REQUIRE(rejectedTrusted.contains("error"));
+    CHECK(rejectedTrusted.at("error").at("data").at("code") == "UNRESOLVED_DEPENDENCY");
+    CHECK(rejectedTrusted.at("error").at("data").at("affected_device_ids") ==
+          nlohmann::json::array({std::string(deviceId)}));
+    CHECK(rejectedTrusted.at("error").at("data").at("affected_track_ids") ==
+          nlohmann::json::array({std::string(trackId)}));
+    CHECK(session->state(trusted).headRevision == base);
+
+    const Project after = session->snapshot(trusted, "main", base);
+    const Device* retained = findDevice(after, deviceId);
+    REQUIRE(retained != nullptr);
+    REQUIRE(retained->external.has_value());
+    CHECK(checkFreezeBinding(after, trackId).current);
+    const ExportExternalSourceReadiness readyAfter = inspect_external_frozen_source_readiness(
+        after, sessionRoot, test::p5::SyntheticPcm::sampleRate, 0, fixture.pcm.frames());
+    CHECK(readyAfter.ready);
+}
+
+TEST_CASE("P5 recovery: unfrozen external dependencies fail closed through default Session compiler [p5_recovery]") {
+    ScratchDirectory scratch;
+    constexpr std::string_view deviceId = "device.p5.synthetic.effect";
+    constexpr std::string_view trackId = "track.p5.synthetic.audio";
+    const auto sessionRoot = scratch.path() / "unfrozen-session.divisi";
+    auto session = Session::createNew(sessionRoot, test::p5::makeProject(true, false));
+    const ClientContext trusted = ClientContext::trustedStudio();
+    const std::string base = session->state(trusted).headRevision;
+    ClientContext agent;
+    agent.clientId = "p5-unfrozen-recovery-editor";
+    agent.permissions = {Permission::readProject, Permission::writeMain};
+    agent.readableBranches = {"main"};
+    agent.writableBranches = {"main"};
+
+    const auto request = [&](std::string id, nlohmann::json operation) {
+        return nlohmann::json{
+            {"jsonrpc", "2.0"}, {"id", id}, {"method", "edit"},
+            {"params", {{"branch", "main"}, {"base_revision", base},
+                        {"idempotency_key", id},
+                        {"ops", nlohmann::json::array({std::move(operation)})}}},
+        };
+    };
+    const auto checkDependencyFailure = [&](const nlohmann::json& response) {
+        REQUIRE(response.contains("error"));
+        CHECK(response.at("error").at("data").at("code") == "UNRESOLVED_DEPENDENCY");
+        CHECK(response.at("error").at("data").at("affected_device_ids") ==
+              nlohmann::json::array({std::string(deviceId)}));
+        CHECK(response.at("error").at("data").at("affected_track_ids") ==
+              nlohmann::json::array({std::string(trackId)}));
+        CHECK(session->state(trusted).headRevision == base);
+    };
+
+    checkDependencyFailure(session->dispatch(request("unfrozen-real-compile",
+        nlohmann::json{{"op", "track.update"}, {"track_id", std::string(trackId)},
+                       {"fields", {{"name", "Edited without recovery"}}}}), agent));
+    checkDependencyFailure(session->dispatch(request("unfrozen-device-remove",
+        nlohmann::json{{"op", "device.remove"}, {"device_id", std::string(deviceId)}}), agent));
+    checkDependencyFailure(session->dispatch(request("unfrozen-track-remove",
+        nlohmann::json{{"op", "track.remove"}, {"track_id", std::string(trackId)}}), agent));
+    checkDependencyFailure(session->dispatch(request("unfrozen-chain-detach",
+        nlohmann::json{{"op", "device.chain.remove"}, {"track_id", std::string(trackId)},
+                       {"device_id", std::string(deviceId)}}), agent));
+    checkDependencyFailure(session->dispatch(request("unfrozen-track-chain-update",
+        nlohmann::json{{"op", "track.update"}, {"track_id", std::string(trackId)},
+                       {"fields", {{"device_ids", nlohmann::json::array()}}}}), agent));
 }
 
 TEST_CASE("P5 recovery: Live refuses unresolved externals unless validated frozen playback is chosen [p5_recovery]") {

@@ -2,6 +2,7 @@
 #include <divisi/analysis.hpp>
 #include <divisi/authorized_jobs.hpp>
 #include <divisi/observation_views.hpp>
+#include <divisi/external.hpp>
 
 #include <divisi/engine.hpp>
 #include <divisi/freeze.hpp>
@@ -395,6 +396,7 @@ struct IndependentObservationProvider::Impl {
         Json result;
         std::string errorCode;
         std::string errorMessage;
+        Json errorData = Json::object();
         bool revoked{};
         std::stop_source stopSource;
     };
@@ -739,6 +741,7 @@ struct IndependentObservationProvider::Impl {
         if (job->state == State::completed) response["result"] = exposedResult(*job, client);
         if (job->state == State::failed) {
             response["error"] = {{"code", job->errorCode}, {"message", job->errorMessage}};
+            if (job->errorData.is_object()) response["error"].update(job->errorData);
         }
         if (job->state == State::cancelled) response["cancelled"] = true;
         return response;
@@ -2602,8 +2605,8 @@ struct IndependentObservationProvider::Impl {
             arrayContains(params, "outputs", "automation") || !rendered.probes.empty()) {
             activity["metrics"] = "metrics_only";
         }
-        if (wantAudio) activity["audio"] = "generated_not_delivered";
-        if (hasViews) activity["image"] = "generated_not_delivered";
+        if (wantAudio) activity["audio"] = "generated";
+        if (hasViews) activity["image"] = "generated";
         if (!rendered.probes.empty()) activity["taps"] = "metrics_only";
         result["modality_activity"] = std::move(activity);
         result["heard"] = false;
@@ -2638,8 +2641,21 @@ struct IndependentObservationProvider::Impl {
         std::optional<bool> scalarGroup;
         for (std::size_t index = 0; index < memberCount; ++index) {
             if (!cooperate(job)) throw std::runtime_error("cancelled");
-            rendered.push_back(renderWindow(job, job->memberSnapshots[index], params,
-                sampleRate, startFrame, endFrame, perMemberAssetLimit));
+            try {
+                rendered.push_back(renderWindow(job, job->memberSnapshots[index], params,
+                    sampleRate, startFrame, endFrame, perMemberAssetLimit));
+            } catch (const std::exception& error) {
+                const ExternalDependencyDiagnostic dependency =
+                    inspectExternalDependencyDiagnostic(job->memberSnapshots[index], error.what());
+                if (dependency.unresolved) {
+                    job->errorCode = "UNRESOLVED_DEPENDENCY";
+                    job->errorData = {
+                        {"affected_device_ids", dependency.affected.deviceIds},
+                        {"affected_track_ids", dependency.affected.trackIds},
+                    };
+                }
+                throw;
+            }
             if (!scalarGroup) scalarGroup = rendered.back().scalarPrimary;
             else if (*scalarGroup != rendered.back().scalarPrimary) {
                 throw std::runtime_error("compare members do not expose the same signal value kind");
@@ -2888,8 +2904,8 @@ struct IndependentObservationProvider::Impl {
             [](const RenderedWindow& member) { return !member.probes.empty(); })) {
             activity["metrics"] = "metrics_only";
         }
-        if (wantAudio) activity["audio"] = "generated_not_delivered";
-        if (hasViews) activity["image"] = "generated_not_delivered";
+        if (wantAudio) activity["audio"] = "generated";
+        if (hasViews) activity["image"] = "generated";
         if (std::any_of(rendered.begin(), rendered.end(),
             [](const RenderedWindow& member) { return !member.probes.empty(); })) {
             activity["taps"] = "metrics_only";
@@ -2913,6 +2929,11 @@ struct IndependentObservationProvider::Impl {
             if (!outcome.ok()) {
                 job->errorCode = outcome.code.empty() ? "AUTHORIZED_RENDER_FAILED" : outcome.code;
                 job->errorMessage = outcome.message.empty() ? "authorized render failed" : outcome.message;
+                if (job->errorCode == "UNRESOLVED_DEPENDENCY" && outcome.result.is_object()) {
+                    for (const auto key : {"affected_device_ids", "affected_track_ids"}) {
+                        if (outcome.result.contains(key)) job->errorData[key] = outcome.result.at(key);
+                    }
+                }
                 throw std::runtime_error(job->errorMessage);
             }
             Json result = outcome.result;
@@ -3157,6 +3178,22 @@ struct IndependentObservationProvider::Impl {
                 for (const auto& path : rejectedArtifacts) removeArtifact(path);
                 releaseActive(job);
             } catch (const std::exception& error) {
+                ExternalDependencyDiagnostic dependency =
+                    inspectExternalDependencyDiagnostic(job->snapshot, error.what());
+                if (dependency.affected.empty()) {
+                    for (const Project& member : job->memberSnapshots) {
+                        ExternalDependencyDiagnostic memberDependency =
+                            inspectExternalDependencyDiagnostic(member, error.what());
+                        if (!memberDependency.affected.empty()) {
+                            dependency = std::move(memberDependency);
+                            break;
+                        }
+                        if (!dependency.unresolved && memberDependency.unresolved)
+                            dependency = std::move(memberDependency);
+                    }
+                }
+                const bool externalDependencyFailure = dependency.unresolved ||
+                    job->errorCode == "UNRESOLVED_DEPENDENCY";
                 releasedSnapshot = std::move(job->snapshot);
                 releasedMembers = std::move(job->memberSnapshots);
                 std::vector<std::filesystem::path> rejectedArtifacts;
@@ -3171,8 +3208,16 @@ struct IndependentObservationProvider::Impl {
                         job->state = State::cancelled;
                     } else {
                         job->state = State::failed;
-                        job->errorCode = job->errorCode.empty() ? "OBSERVATION_FAILED" : job->errorCode;
+                        job->errorCode = job->errorCode.empty()
+                            ? (externalDependencyFailure ? "UNRESOLVED_DEPENDENCY" : "OBSERVATION_FAILED")
+                            : job->errorCode;
                         if (job->errorMessage.empty()) job->errorMessage = error.what();
+                        if (job->errorData.empty() && externalDependencyFailure) {
+                            job->errorData = {
+                                {"affected_device_ids", dependency.affected.deviceIds},
+                                {"affected_track_ids", dependency.affected.trackIds},
+                            };
+                        }
                     }
                     job->updated = Clock::now();
                 }

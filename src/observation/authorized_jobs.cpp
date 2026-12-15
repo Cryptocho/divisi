@@ -2,6 +2,7 @@
 
 #include <divisi/commands.hpp>
 #include <divisi/delivery.hpp>
+#include <divisi/external.hpp>
 #include <divisi/script.hpp>
 
 #include <algorithm>
@@ -49,12 +50,24 @@ struct RenderRequest {
     ExportTail tail;
 };
 
-[[nodiscard]] AuthorizedJobResult failure(std::string code, std::string message) {
+[[nodiscard]] AuthorizedJobResult failure(std::string code, std::string message,
+                                          Json details = Json::object()) {
     AuthorizedJobResult result;
-    result.result = Json::object();
+    result.result = std::move(details);
     result.code = std::move(code);
     result.message = std::move(message);
     return result;
+}
+
+void redactPath(std::string& message, const std::filesystem::path& path,
+                std::string_view replacement) {
+    const std::string value = path.string();
+    if (value.empty()) return;
+    std::size_t offset = 0;
+    while ((offset = message.find(value, offset)) != std::string::npos) {
+        message.replace(offset, value.size(), replacement);
+        offset += replacement.size();
+    }
 }
 
 [[nodiscard]] bool validUtf8(std::string_view text) noexcept {
@@ -573,7 +586,20 @@ AuthorizedJobResult runAuthorizedRenderJob(
         if (stopToken.stop_requested() || exported.error().code == DeliveryError::Code::cancelled) {
             return failure("CANCELLED", "render was cancelled before publication");
         }
-        return failure("EXPORT_FAILED", "render failed; no export was published");
+        const std::string detail = exported.error().message.empty()
+            ? "export failed" : exported.error().message;
+        std::string safeDetail = detail;
+        redactPath(safeDetail, projectRoot, "<project>");
+        redactPath(safeDetail, AuthorizedJobAccess::directory(*authority), "<export-directory>");
+        const ExternalDependencyDiagnostic dependency =
+            inspectExternalDependencyDiagnostic(immutableSnapshot, detail);
+        if (dependency.unresolved) {
+            Json affected{{"affected_device_ids", dependency.affected.deviceIds},
+                          {"affected_track_ids", dependency.affected.trackIds}};
+            return failure("UNRESOLVED_DEPENDENCY", std::move(safeDetail),
+                           std::move(affected));
+        }
+        return failure("EXPORT_FAILED", safeDetail + "; no export was published");
     }
 
     AuthorizedJobResult result;

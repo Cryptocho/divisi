@@ -1493,11 +1493,12 @@ TEST_CASE("Session Live tap is branch-scoped, owner-scoped, bounded, and cleared
     CHECK(inspected.at("result").at("live").at("rendering_original_sources") == true);
     REQUIRE(inspected.at("result").at("live").at("active_overrides").size() == 1);
 
-    const auto started = rpc(*session, "tap.start", {
+    const Json tapStartParams = {
         {"branch", "main"}, {"revision", state.headRevision},
         {"source_id", "synth/voice/0/osc1"}, {"duration_ms", 1000},
         {"idempotency_key", "live-tap-start"},
-    }, monitor, "live-tap-start");
+    };
+    const auto started = rpc(*session, "tap.start", tapStartParams, monitor, "live-tap-start");
     REQUIRE(started.contains("result"));
     const auto tapId = started.at("result").at("tap_id").get<std::string>();
     REQUIRE(inspector.requests.size() == 1);
@@ -1542,6 +1543,9 @@ TEST_CASE("Session Live tap is branch-scoped, owner-scoped, bounded, and cleared
     REQUIRE(cancelled.contains("result"));
     CHECK(cancelled.at("result").at("cancelled") == true);
     REQUIRE(inspector.released.size() == 1);
+    REQUIRE(session->disconnectClient(monitor.clientId).ok);
+    CHECK(errorCode(rpc(*session, "tap.start", tapStartParams, monitor,
+                        "live-tap-cancelled-start-replay")) == "IDEMPOTENCY_KEY_EXPIRED");
 
     const auto staleStart = rpc(*session, "tap.start", {
         {"branch", "main"}, {"revision", state.headRevision},
@@ -1556,6 +1560,24 @@ TEST_CASE("Session Live tap is branch-scoped, owner-scoped, bounded, and cleared
     CHECK(errorCode(stalePoll) == "STALE_REVISION");
     CHECK(inspector.cancelled.size() == 2);
     CHECK(inspector.released.size() == 2);
+
+    inspector.context.graph.activeRevision = state.headRevision;
+    const Json disconnectStartParams = {
+        {"branch", "main"}, {"revision", state.headRevision},
+        {"source_id", "synth/voice/0/osc1"}, {"duration_ms", 500},
+        {"idempotency_key", "live-tap-disconnect-start"},
+    };
+    const auto disconnectStart = rpc(*session, "tap.start", disconnectStartParams, monitor,
+                                     "live-tap-disconnect-start");
+    REQUIRE(disconnectStart.contains("result"));
+    const auto disconnectTapId =
+        disconnectStart.at("result").at("tap_id").get<std::string>();
+    REQUIRE(session->disconnectClient(monitor.clientId).ok);
+    const auto startReplay = rpc(*session, "tap.start", disconnectStartParams, monitor,
+                                 "live-tap-disconnect-replay");
+    CHECK(errorCode(startReplay) == "IDEMPOTENCY_KEY_EXPIRED");
+    CHECK(errorCode(rpc(*session, "tap.poll", {{"tap_id", disconnectTapId}}, monitor,
+                        "live-tap-after-disconnect")) == "NOT_FOUND");
 }
 
 TEST_CASE("Session real LiveRuntime tap start/poll/cancel preserves the first sample and transport") {
@@ -2668,7 +2690,48 @@ TEST_CASE("Session resolves missing legacy synth B controls from explicit A valu
     CHECK_FALSE(undoneSynth->parameters.contains("osc2_unison"));
 }
 
-TEST_CASE("Session disconnect preserves staged edits while terminal revocation removes them and provider jobs") {
+TEST_CASE("Session explicit legacy synth oscillator-two overrides are not inherited from parent edits") {
+    ScratchRepository scratch("session-explicit-synth-child-gesture");
+    auto project = divisi::make_demo_project(divisi::DemoVariant::dry);
+    const auto synth = std::find_if(project.devices.begin(), project.devices.end(),
+        [](const auto& device) { return device.kind == "synth"; });
+    REQUIRE(synth != project.devices.end());
+    const std::string synthId = synth->id;
+    synth->parameters["unison"] = 1.0;
+    synth->parameters["osc2_unison"] = 3.0;
+    auto session = divisi::Session::createNew(scratch.root, std::move(project), testOptions());
+    const auto user = divisi::ClientContext::trustedStudio();
+    const auto base = session->state(user).headRevision;
+    auto [gesture, begun] = session->beginGesture(
+        user, "main", {synthId, "osc2_unison"}, 3.0);
+    REQUIRE(begun.ok);
+
+    auto agent = candidateClient("explicit-synth-child-agent");
+    agent.permissions.insert(divisi::Permission::writeMain);
+    agent.writableBranches = {"main"};
+    const auto staged = rpc(*session, "edit", {
+        {"branch", "main"}, {"base_revision", base},
+        {"idempotency_key", "explicit-parent-unison-edit"},
+        {"ops", Json::array({{{"op", "parameter.set"},
+            {"target", synthId + "/unison"}, {"value", 2.0}, {"unit", "voices"}}})},
+    }, agent, "explicit-parent-unison-stage");
+    REQUIRE_MESSAGE(staged.contains("result"), staged.dump());
+    const auto committed = rpc(*session, "commit", {
+        {"branch", "main"},
+        {"transaction_id", staged.at("result").at("transaction_id")},
+        {"expected_head", base}, {"idempotency_key", "explicit-parent-unison-commit"},
+    }, agent, "explicit-parent-unison-commit");
+    REQUIRE_MESSAGE(committed.contains("result"), committed.dump());
+    const auto after = session->snapshot(user);
+    const auto afterSynth = std::find_if(after.devices.begin(), after.devices.end(),
+        [&](const auto& device) { return device.id == synthId; });
+    REQUIRE(afterSynth != after.devices.end());
+    CHECK(afterSynth->parameters.at("unison") == doctest::Approx(2.0));
+    CHECK(afterSynth->parameters.at("osc2_unison") == doctest::Approx(3.0));
+    REQUIRE(session->cancelGesture(user, gesture.value).ok);
+}
+
+TEST_CASE("Session release retires replay while terminal revocation removes staged edits and jobs") {
     ScratchRepository scratch("session-client-lifecycle");
     auto provider = std::make_shared<RecordingObservationProvider>();
     auto options = testOptions();
@@ -2688,6 +2751,9 @@ TEST_CASE("Session disconnect preserves staged edits while terminal revocation r
     REQUIRE(firstStage.contains("result"));
     const auto firstTransaction = firstStage.at("result").at("transaction_id").get<std::string>();
     REQUIRE(session->releaseClient(client.clientId).ok);
+    CHECK(errorCode(rpc(*session, "edit", firstEdit, client,
+                        "lifecycle-disconnect-idempotency-retry")) ==
+          "IDEMPOTENCY_KEY_EXPIRED");
     const auto reconnectedCommit = rpc(*session, "commit", {
         {"branch", "main"}, {"transaction_id", firstTransaction}, {"expected_head", firstBase},
         {"idempotency_key", "lifecycle-disconnect-commit"},
@@ -2716,6 +2782,178 @@ TEST_CASE("Session disconnect preserves staged edits while terminal revocation r
     CHECK(errorCode(rpc(*session, "edit", secondEdit, client, "lifecycle-revoked-retry")) ==
           "CLIENT_REVOKED");
     CHECK(session->state(recovery).headRevision == durableHead);
+}
+
+TEST_CASE("Session ordinary disconnect preserves full idempotency replay for the reconnect identity") {
+    ScratchRepository scratch("session-disconnect-replay");
+    auto session = divisi::Session::createDemo(scratch.root, testOptions());
+    auto client = divisi::ClientContext::trustedStudio();
+    client.clientId = "disconnect-replay-client";
+    const auto base = session->state(client).headRevision;
+    const Json params = {
+        {"branch", "main"}, {"base_revision", base}, {"idempotency_key", "disconnect-replay-edit"},
+        {"ops", Json::array({{{"op", "parameter.set"},
+            {"target", "demo.chord_bus.filter/cutoff"}, {"value", 9'000.0}, {"unit", "Hz"}}})},
+    };
+    const auto staged = rpc(*session, "edit", params, client, "disconnect-replay-stage");
+    REQUIRE(staged.contains("result"));
+    const auto transaction = staged.at("result").at("transaction_id").get<std::string>();
+    auto [gesture, begun] = session->beginGesture(
+        client, "main", {"demo.upper_saw.high_pass", "cutoff"}, 800.0);
+    REQUIRE(begun.ok);
+
+    REQUIRE(session->disconnectClient(client.clientId).ok);
+    CHECK(session->changeGesture(client, gesture.value, 900.0).code == "NOT_FOUND");
+    const auto replay = rpc(*session, "edit", params, client, "disconnect-replay-after-close");
+    REQUIRE_MESSAGE(replay.contains("result"), replay.dump());
+    CHECK(replay.at("result").at("transaction_id") == transaction);
+    const auto committed = rpc(*session, "commit", {
+        {"branch", "main"}, {"transaction_id", transaction}, {"expected_head", base},
+        {"idempotency_key", "disconnect-replay-commit"},
+    }, client, "disconnect-replay-commit-request");
+    CHECK_MESSAGE(committed.contains("result"), committed.dump());
+}
+
+TEST_CASE("Session staged transactions enforce per-client and global count bounds without consuming denied replay keys") {
+    ScratchRepository scratch("session-transaction-count-bounds");
+    auto options = testOptions();
+    options.maxStagedTransactionsPerClient = 2;
+    options.maxStagedTransactions = 3;
+    auto session = divisi::Session::createDemo(scratch.root, options);
+    const auto base = session->state(divisi::ClientContext::trustedStudio()).headRevision;
+    auto clientA = divisi::ClientContext::trustedStudio();
+    clientA.clientId = "transaction-limit-a";
+    auto clientB = divisi::ClientContext::trustedStudio();
+    clientB.clientId = "transaction-limit-b";
+    auto clientC = divisi::ClientContext::trustedStudio();
+    clientC.clientId = "transaction-limit-c";
+    const auto stage = [&](const divisi::ClientContext& client, std::string key, double value) {
+        return rpc(*session, "edit", {
+            {"branch", "main"}, {"base_revision", base}, {"idempotency_key", key},
+            {"ops", Json::array({{{"op", "parameter.set"},
+                {"target", "demo.chord_bus.filter/cutoff"}, {"value", value}, {"unit", "Hz"}}})},
+        }, client, key + "-request");
+    };
+
+    const auto a1 = stage(clientA, "transaction-limit-a1", 8'000.0);
+    const auto a2 = stage(clientA, "transaction-limit-a2", 8'100.0);
+    REQUIRE(a1.contains("result"));
+    REQUIRE(a2.contains("result"));
+    const auto a3Params = Json{
+        {"branch", "main"}, {"base_revision", base}, {"idempotency_key", "transaction-limit-a3"},
+        {"ops", Json::array({{{"op", "parameter.set"},
+            {"target", "demo.chord_bus.filter/cutoff"}, {"value", 8'200.0}, {"unit", "Hz"}}})},
+    };
+    CHECK(errorCode(stage(clientA, "transaction-limit-a3", 8'200.0)) ==
+          "TRANSACTION_CAPACITY");
+
+    const auto discardA1 = rpc(*session, "discard", {
+        {"branch", "main"}, {"transaction_id", a1.at("result").at("transaction_id")},
+        {"idempotency_key", "transaction-limit-discard-a1"},
+    }, clientA, "transaction-limit-discard-a1");
+    REQUIRE(discardA1.contains("result"));
+    const auto retriedA3 = rpc(*session, "edit", a3Params, clientA, "transaction-limit-a3-retry");
+    REQUIRE_MESSAGE(retriedA3.contains("result"), retriedA3.dump());
+
+    const auto b1 = stage(clientB, "transaction-limit-b1", 8'300.0);
+    REQUIRE(b1.contains("result"));
+    const auto c1Params = Json{
+        {"branch", "main"}, {"base_revision", base}, {"idempotency_key", "transaction-limit-c1"},
+        {"ops", Json::array({{{"op", "parameter.set"},
+            {"target", "demo.chord_bus.filter/cutoff"}, {"value", 8'400.0}, {"unit", "Hz"}}})},
+    };
+    CHECK(errorCode(stage(clientC, "transaction-limit-c1", 8'400.0)) ==
+          "TRANSACTION_CAPACITY");
+
+    const auto discardA2 = rpc(*session, "discard", {
+        {"branch", "main"}, {"transaction_id", a2.at("result").at("transaction_id")},
+        {"idempotency_key", "transaction-limit-discard-a2"},
+    }, clientA, "transaction-limit-discard-a2");
+    REQUIRE(discardA2.contains("result"));
+    const auto retriedC1 = rpc(*session, "edit", c1Params, clientC,
+                               "transaction-limit-c1-retry");
+    CHECK_MESSAGE(retriedC1.contains("result"), retriedC1.dump());
+}
+
+TEST_CASE("Session staged transaction idle expiry retires replay but preserves pre-expiry reconnect") {
+    ScratchRepository scratch("session-transaction-idle-expiry");
+    auto now = std::chrono::steady_clock::time_point{};
+    auto options = testOptions();
+    options.transactionClock = [&now] { return now; };
+    options.stagedTransactionIdleTtl = std::chrono::seconds(30);
+    options.maxStagedTransactionsPerClient = 1;
+    options.maxStagedTransactions = 1;
+    auto session = divisi::Session::createDemo(scratch.root, options);
+    auto client = divisi::ClientContext::trustedStudio();
+    client.clientId = "transaction-idle-client";
+    const auto firstBase = session->state(client).headRevision;
+    const Json firstParams = {
+        {"branch", "main"}, {"base_revision", firstBase},
+        {"idempotency_key", "transaction-idle-resume-edit"},
+        {"ops", Json::array({{{"op", "parameter.set"},
+            {"target", "demo.chord_bus.filter/cutoff"}, {"value", 8'500.0}, {"unit", "Hz"}}})},
+    };
+    const auto firstStage = rpc(*session, "edit", firstParams, client, "transaction-idle-first-stage");
+    REQUIRE(firstStage.contains("result"));
+    const auto firstTransaction =
+        firstStage.at("result").at("transaction_id").get<std::string>();
+    REQUIRE(session->disconnectClient(client.clientId).ok);
+    now += std::chrono::seconds(29);
+    const auto resumedCommit = rpc(*session, "commit", {
+        {"branch", "main"}, {"transaction_id", firstTransaction}, {"expected_head", firstBase},
+        {"idempotency_key", "transaction-idle-resume-commit"},
+    }, client, "transaction-idle-resumed-commit");
+    CHECK_MESSAGE(resumedCommit.contains("result"), resumedCommit.dump());
+
+    const auto secondBase = session->state(client).headRevision;
+    const Json expiringParams = {
+        {"branch", "main"}, {"base_revision", secondBase},
+        {"idempotency_key", "transaction-idle-expire-edit"},
+        {"ops", Json::array({{{"op", "parameter.set"},
+            {"target", "demo.chord_bus.filter/cutoff"}, {"value", 8'600.0}, {"unit", "Hz"}}})},
+    };
+    const auto expiringStage = rpc(*session, "edit", expiringParams, client,
+                                   "transaction-idle-expiring-stage");
+    REQUIRE(expiringStage.contains("result"));
+    const auto expiredTransaction =
+        expiringStage.at("result").at("transaction_id").get<std::string>();
+    const Json capacityProbeParams = {
+        {"branch", "main"}, {"base_revision", secondBase},
+        {"idempotency_key", "transaction-idle-capacity-probe"},
+        {"ops", Json::array({{{"op", "parameter.set"},
+            {"target", "demo.chord_bus.filter/cutoff"}, {"value", 8'700.0}, {"unit", "Hz"}}})},
+    };
+    CHECK(errorCode(rpc(*session, "edit", capacityProbeParams, client,
+                        "transaction-idle-capacity-probe")) == "TRANSACTION_CAPACITY");
+    now += std::chrono::seconds(31);
+    CHECK(errorCode(rpc(*session, "edit", expiringParams, client,
+                        "transaction-idle-expired-edit-replay")) == "IDEMPOTENCY_KEY_EXPIRED");
+    CHECK(errorCode(rpc(*session, "commit", {
+        {"branch", "main"}, {"transaction_id", expiredTransaction},
+        {"expected_head", secondBase}, {"idempotency_key", "transaction-idle-expired-commit"},
+    }, client, "transaction-idle-expired-commit")) == "NOT_FOUND");
+    const auto capacityAfterExpiry = rpc(*session, "edit", capacityProbeParams, client,
+                                         "transaction-idle-capacity-probe-retry");
+    CHECK_MESSAGE(capacityAfterExpiry.contains("result"), capacityAfterExpiry.dump());
+}
+
+TEST_CASE("Session failed authorization does not consume a mutation idempotency key") {
+    ScratchRepository scratch("session-idempotency-auth-retry");
+    auto session = divisi::Session::createDemo(scratch.root, testOptions());
+    auto agent = candidateClient("idempotency-auth-retry-agent");
+    const auto head = session->state(divisi::ClientContext::trustedStudio()).headRevision;
+    const Json params = {
+        {"branch", "main"}, {"base_revision", head}, {"idempotency_key", "auth-retry-key"},
+        {"ops", Json::array({{{"op", "parameter.set"},
+            {"target", "demo.chord_bus.filter/cutoff"}, {"value", 9'000.0}, {"unit", "Hz"}}})},
+    };
+    const auto denied = rpc(*session, "edit", params, agent, "auth-retry-denied");
+    CHECK(errorCode(denied) == "PERMISSION_DENIED");
+
+    agent.permissions.insert(divisi::Permission::writeMain);
+    agent.writableBranches = {"main"};
+    const auto allowed = rpc(*session, "edit", params, agent, "auth-retry-allowed");
+    CHECK_MESSAGE(allowed.contains("result"), allowed.dump());
 }
 
 TEST_CASE("Session gesture ownership detects automation and modulation writes to the same parameter") {
@@ -2797,11 +3035,16 @@ TEST_CASE("Session stale semantic stages capture gesture generations and retire 
     auto [gesture, begun] = session->beginGesture(
         user, "main", {"demo.chord_bus.filter", "cutoff"}, 8'000.0);
     REQUIRE(begun.ok);
-    const auto blocked = rpc(*session, "commit", {
+    const Json commitParams = {
         {"branch", "main"}, {"transaction_id", transaction}, {"expected_head", base},
         {"idempotency_key", "semantic-staged-commit"},
-    }, agent, "semantic-staged-commit");
+    };
+    const auto blocked = rpc(*session, "commit", commitParams, agent, "semantic-staged-commit");
     CHECK(errorCode(blocked) == "HUMAN_OVERRIDE");
+    const auto blockedReplay = rpc(*session, "commit", commitParams, agent,
+                                   "semantic-staged-commit-replay");
+    CHECK(errorCode(blockedReplay) == "HUMAN_OVERRIDE");
+    CHECK(blockedReplay.at("error") == blocked.at("error"));
     CHECK(errorCode(rpc(*session, "edit", stageParams, agent, "semantic-stage-replay")) ==
           "IDEMPOTENCY_KEY_EXPIRED");
     CHECK(session->state(user).headRevision == base);
@@ -2863,6 +3106,12 @@ TEST_CASE("Session stale staged edit cannot replay after its base head advances"
         {"idempotency_key", "stale-stage-commit"},
     }, user, "stale-stage-commit");
     CHECK(errorCode(staleCommit) == "STALE_REVISION");
+    const auto staleCommitRetry = rpc(*session, "commit", {
+        {"branch", "main"}, {"transaction_id", transaction}, {"expected_head", base},
+        {"idempotency_key", "stale-stage-commit"},
+    }, user, "stale-stage-commit-retry");
+    CHECK(errorCode(staleCommitRetry) == "STALE_REVISION");
+    CHECK(staleCommitRetry.at("error") == staleCommit.at("error"));
     CHECK(errorCode(rpc(*session, "edit", stageParams, user, "stale-stage-replay")) ==
           "IDEMPOTENCY_KEY_EXPIRED");
 }
@@ -2901,6 +3150,46 @@ TEST_CASE("Session idempotency bounds replay memory and rejects expired keys wit
         {"idempotency_key", "bounded-key-after-eviction"},
     }, user, "bounded-next-mutation");
     CHECK(nextMutation.contains("result"));
+}
+
+TEST_CASE("Session bounds aggregate trusted replay across distinct trusted client IDs") {
+    ScratchRepository scratch("session-trusted-idempotency-bound");
+    auto session = divisi::Session::createNew(scratch.root, divisi::Project{}, testOptions());
+    const auto base = session->state(divisi::ClientContext::trustedStudio()).headRevision;
+    Json firstParams;
+    auto firstTrusted = divisi::ClientContext::trustedStudio();
+    firstTrusted.clientId = "trusted-pool-client-0";
+    for (std::size_t clientIndex = 0; clientIndex < 3; ++clientIndex) {
+        auto trusted = divisi::ClientContext::trustedStudio();
+        trusted.clientId = "trusted-pool-client-" + std::to_string(clientIndex);
+        for (std::size_t entryIndex = 0; entryIndex < 128; ++entryIndex) {
+            const auto name = "trusted-pool-branch-" + std::to_string(clientIndex) + "-" +
+                              std::to_string(entryIndex);
+            const auto key = "trusted-pool-key-" + std::to_string(clientIndex) + "-" +
+                             std::to_string(entryIndex);
+            const Json params = {
+                {"name", name}, {"from_revision", base}, {"private", true},
+                {"idempotency_key", key},
+            };
+            const auto created = rpc(*session, "branch", params, trusted, key);
+            REQUIRE_MESSAGE(created.contains("result"), created.dump());
+            if (clientIndex == 0 && entryIndex == 0) firstParams = params;
+        }
+    }
+    const auto expired = rpc(*session, "branch", firstParams, firstTrusted,
+                             "trusted-pool-expired");
+    CHECK(errorCode(expired) == "IDEMPOTENCY_KEY_EXPIRED");
+
+    divisi::ClientContext untrusted;
+    untrusted.clientId = "untrusted-after-trusted-pool";
+    untrusted.permissions = {divisi::Permission::readProject,
+                             divisi::Permission::createBranch};
+    untrusted.readableBranches = {"main"};
+    const auto untrustedMutation = rpc(*session, "branch", {
+        {"name", "untrusted-after-trusted-pool-branch"}, {"from_revision", base},
+        {"private", true}, {"idempotency_key", "untrusted-after-trusted-pool-key"},
+    }, untrusted, "untrusted-after-trusted-pool");
+    CHECK(untrustedMutation.contains("result"));
 }
 
 TEST_CASE("Session media dispatch permits structured metrics but requires negotiated delivery") {

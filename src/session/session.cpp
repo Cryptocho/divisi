@@ -6,12 +6,14 @@
 #include <divisi/engine.hpp>
 #include <divisi/live.hpp>
 #include <divisi/freeze.hpp>
+#include <divisi/external.hpp>
 
 #include <algorithm>
 #include <cmath>
 #include <iterator>
 #include <exception>
 #include <limits>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <atomic>
@@ -697,6 +699,26 @@ SessionResult Session::Impl::commitCandidate(const ClientContext& client,
     if (!canWrite(client, branch) && !(allowMerge && canMerge(client, branch))) {
         return failure("PERMISSION_DENIED", "client cannot write or merge into this branch");
     }
+    if (!(client.trustedUser && client.externalRecoveryAllowed)) {
+        const ExternalDependencyIds dependencyChange =
+            inspectDestructiveExternalDependencyChanges(before, candidate);
+        if (!dependencyChange.deviceIds.empty()) {
+            std::string message =
+                "unresolved external dependencies prevent destructive removal; an explicit trusted host recovery grant is required";
+            for (const std::string& deviceId : dependencyChange.deviceIds) {
+                message += " device_id=" + deviceId;
+            }
+            for (const std::string& trackId : dependencyChange.trackIds) {
+                message += " track_id=" + trackId;
+            }
+            auto result = failure("UNRESOLVED_DEPENDENCY", std::move(message));
+            result.branch = std::string(branch);
+            result.revisionId = std::string(expectedHead);
+            if (!dependencyChange.deviceIds.empty()) result.deviceId = dependencyChange.deviceIds.front();
+            if (!dependencyChange.trackIds.empty()) result.trackId = dependencyChange.trackIds.front();
+            return result;
+        }
+    }
     const bool verifiedMerge = allowMerge && !additionalParents.empty() &&
         verifiedProtectedHistoryMerge(*repository, before, candidate, additionalParents);
     if (capability != VerifiedMutationCapability::verifiedFreeze &&
@@ -754,10 +776,34 @@ SessionResult Session::Impl::commitCandidate(const ClientContext& client,
         return result;
     }
     if (const auto compileError = compile(candidate)) {
-        const bool unresolved = compileError->find("asset loading failed") != std::string::npos ||
+        const ExternalDependencyDiagnostic externalDiagnostic =
+            inspectExternalDependencyDiagnostic(candidate, *compileError);
+        const bool externalUnresolved = externalDiagnostic.unresolved;
+        const bool unresolved = externalUnresolved ||
+            compileError->find("asset loading failed") != std::string::npos ||
             compileError->starts_with("unsupported_device_algorithm_version:");
+        std::string diagnostic = *compileError;
+        if (externalUnresolved && !externalDiagnostic.affected.empty()) {
+            diagnostic += " (affected external dependencies:";
+            for (const std::string& deviceId : externalDiagnostic.affected.deviceIds) {
+                const auto track = std::find_if(externalDiagnostic.affected.trackIds.begin(),
+                    externalDiagnostic.affected.trackIds.end(), [&](const std::string& trackId) {
+                        const Track* value = findTrack(candidate, trackId);
+                        return value != nullptr &&
+                            std::find(value->deviceIds.begin(), value->deviceIds.end(), deviceId) !=
+                                value->deviceIds.end();
+                    });
+                if (track == externalDiagnostic.affected.trackIds.end()) {
+                    diagnostic += " device '" + deviceId + "' (unattached)";
+                } else {
+                    diagnostic += " device '" + deviceId + "' on track '" + *track + "'";
+                }
+            }
+            diagnostic += ")";
+        }
         auto result = failure(unresolved ? "UNRESOLVED_DEPENDENCY" : "INVALID_EDIT",
-                              "candidate failed engine compilation: " + *compileError);
+            "candidate failed engine compilation: " +
+                std::move(diagnostic));
         result.branch = std::string(branch);
         return result;
     }
@@ -1368,7 +1414,7 @@ void Session::unsubscribe(SubscriptionId id) {
     impl_->observers.erase(id);
 }
 
-SessionResult Session::releaseClient(std::string_view clientId) {
+SessionResult Session::disconnectClient(std::string_view clientId) {
     impl_->requireOwnerThread();
     SessionResult result;
     result.ok = true;
@@ -1411,21 +1457,47 @@ SessionResult Session::releaseClient(std::string_view clientId) {
         it->second.cancelRequested = true;
         it->second.ownerReleased = true;
         it->second.initialPage.reset();
+        impl_->retireTapReplay(clientId, it->second.id);
         if (!impl_->options.liveInspector) {
             it = impl_->tapCaptures.erase(it);
             continue;
         }
-        it->second.cancelAccepted =
-            impl_->options.liveInspector->cancel_live_tap_capture(it->second.liveCaptureId);
-        if (it->second.terminalReleased ||
-            impl_->options.liveInspector->release_live_tap_capture(it->second.liveCaptureId)) {
+        if (!it->second.terminalReleased) {
+            it->second.cancelAccepted =
+                impl_->options.liveInspector->cancel_live_tap_capture(it->second.liveCaptureId);
+            if (impl_->options.liveInspector->release_live_tap_capture(
+                    it->second.liveCaptureId)) {
+                it->second.terminalReleased = true;
+            }
+        }
+        if (it->second.terminalReleased) {
             it = impl_->tapCaptures.erase(it);
         } else {
             ++it;
         }
     }
-    impl_->forgetIdempotencyForClient(clientId);
+    impl_->retireTapStartReplaysForClient(clientId);
     impl_->notifyPending();
+    return result;
+}
+
+SessionResult Session::discardClient(std::string_view clientId) {
+    impl_->requireOwnerThread();
+    for (auto it = impl_->transactions.begin(); it != impl_->transactions.end();) {
+        if (it->second.clientId == clientId) it = impl_->transactions.erase(it);
+        else ++it;
+    }
+    auto result = disconnectClient(clientId);
+    impl_->forgetIdempotencyForClient(clientId);
+    impl_->revokedClients.erase(std::string(clientId));
+    if (impl_->options.observations) impl_->options.observations->revokeClient(clientId);
+    return result;
+}
+
+SessionResult Session::releaseClient(std::string_view clientId) {
+    impl_->requireOwnerThread();
+    auto result = disconnectClient(clientId);
+    impl_->retireIdempotencyForClient(clientId);
     return result;
 }
 
@@ -1439,7 +1511,8 @@ SessionResult Session::revokeClient(std::string_view clientId) {
         }
         it = impl_->transactions.erase(it);
     }
-    auto result = releaseClient(clientId);
+    auto result = disconnectClient(clientId);
+    impl_->forgetIdempotencyForClient(clientId);
     if (impl_->options.observations) impl_->options.observations->revokeClient(clientId);
     return result;
 }

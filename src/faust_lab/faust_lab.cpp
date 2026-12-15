@@ -1,5 +1,7 @@
 #include <divisi/faust_lab.hpp>
 
+#include "internal.hpp"
+
 #include <openssl/evp.h>
 #include <nlohmann/json.hpp>
 
@@ -15,6 +17,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <dirent.h>
 #include <filesystem>
 #include <limits>
 #include <memory>
@@ -123,17 +126,154 @@ private:
     } catch (...) { return false; }
 }
 
+[[nodiscard]] std::optional<std::uint64_t> currentUidNprocLimit() noexcept;
+
 [[nodiscard]] bool userNamespaceAvailable() noexcept {
 #if !defined(CLONE_NEWUSER)
     return false;
 #else
+    const auto processLimit = currentUidNprocLimit();
+    if (!processLimit) return false;
     const pid_t child = fork();
     if (child < 0) return false;
-    if (child == 0) _exit(unshare(CLONE_NEWUSER) == 0 ? 0 : 1);
+    if (child == 0) {
+#if defined(SYS_close_range)
+        if (syscall(SYS_close_range, 3U, std::numeric_limits<unsigned int>::max(), 0U) != 0) _exit(1);
+#else
+        _exit(1);
+#endif
+        if (!setLimit(RLIMIT_NPROC, static_cast<rlim_t>(*processLimit))) _exit(1);
+        _exit(unshare(CLONE_NEWUSER) == 0 ? 0 : 1);
+    }
     int status{};
     while (waitpid(child, &status, 0) < 0) if (errno != EINTR) return false;
     return WIFEXITED(status) && WEXITSTATUS(status) == 0;
 #endif
+}
+
+[[nodiscard]] std::optional<std::uint64_t> currentRealUidTaskCount() noexcept {
+    try {
+        FileDescriptor proc(open("/proc", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+        if (!proc) return std::nullopt;
+        const int scanFd = fcntl(proc.get(), F_DUPFD_CLOEXEC, 3);
+        if (scanFd < 0) return std::nullopt;
+        DIR* rawDirectory = fdopendir(scanFd);
+        if (!rawDirectory) {
+            (void)close(scanFd);
+            return std::nullopt;
+        }
+        struct DirectoryCloser {
+            void operator()(DIR* value) const noexcept {
+                if (value != nullptr) (void)closedir(value);
+            }
+        };
+        std::unique_ptr<DIR, DirectoryCloser> directory(rawDirectory);
+        constexpr std::size_t kMaxProcesses = 100'000U;
+        constexpr std::size_t kMaxStatusBytes = 8192U;
+        constexpr std::size_t kMaxTotalBytes = 16U * 1024U * 1024U;
+        std::size_t processCount = 0U;
+        std::size_t totalBytes = 0U;
+        std::uint64_t taskCount = 0U;
+        const uid_t targetUid = getuid();
+        for (;;) {
+            errno = 0;
+            const dirent* entry = readdir(directory.get());
+            if (entry == nullptr) {
+                if (errno != 0) return std::nullopt;
+                break;
+            }
+            const std::string_view name(entry->d_name);
+            std::uint64_t processId{};
+            const auto parsedId = std::from_chars(name.data(), name.data() + name.size(), processId);
+            if (parsedId.ec != std::errc{} || parsedId.ptr != name.data() + name.size() ||
+                processId == 0U) continue;
+            if (++processCount > kMaxProcesses) return std::nullopt;
+            FileDescriptor process(openat(proc.get(), entry->d_name,
+                O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
+            if (!process) {
+                if (errno == ENOENT || errno == ESRCH) continue;
+                if (errno == EACCES) {
+                    struct stat owner{};
+                    if (fstatat(proc.get(), entry->d_name, &owner, 0) == 0 &&
+                        owner.st_uid != targetUid) continue;
+                }
+                return std::nullopt;
+            }
+            FileDescriptor status(openat(process.get(), "status", O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+            if (!status) {
+                if (errno == ENOENT || errno == ESRCH) continue;
+                return std::nullopt;
+            }
+            std::array<char, kMaxStatusBytes> buffer{};
+            std::size_t size = 0U;
+            bool processGone = false;
+            for (;;) {
+                const ssize_t count = read(status.get(), buffer.data() + size, buffer.size() - size);
+                if (count == 0) break;
+                if (count < 0) {
+                    if (errno == EINTR) continue;
+                    if (errno == ESRCH || errno == ENOENT) {
+                        processGone = true;
+                        break;
+                    }
+                    return std::nullopt;
+                }
+                const auto bytes = static_cast<std::size_t>(count);
+                if (bytes > buffer.size() - size || bytes > kMaxTotalBytes - totalBytes)
+                    return std::nullopt;
+                size += bytes;
+                totalBytes += bytes;
+                if (size == buffer.size()) return std::nullopt;
+            }
+            if (processGone) continue;
+            std::string_view statusText(buffer.data(), size);
+            std::uint64_t realUid = std::numeric_limits<std::uint64_t>::max();
+            std::uint64_t threads = 0U;
+            while (!statusText.empty()) {
+                const auto newline = statusText.find('\n');
+                auto line = statusText.substr(0U, newline);
+                statusText = newline == std::string_view::npos
+                    ? std::string_view{} : statusText.substr(newline + 1U);
+                std::string_view number;
+                if (line.starts_with("Uid:")) number = line.substr(4U);
+                else if (line.starts_with("Threads:")) number = line.substr(8U);
+                else continue;
+                while (!number.empty() && (number.front() == ' ' || number.front() == '\t'))
+                    number.remove_prefix(1U);
+                const auto end = number.find_first_of(" \t");
+                number = number.substr(0U, end);
+                std::uint64_t value{};
+                const auto parsed = std::from_chars(number.data(), number.data() + number.size(), value);
+                if (number.empty() || parsed.ec != std::errc{} ||
+                    parsed.ptr != number.data() + number.size()) return std::nullopt;
+                if (line.starts_with("Uid:")) realUid = value;
+                else threads = value;
+            }
+            if (realUid == std::numeric_limits<std::uint64_t>::max() || threads == 0U)
+                return std::nullopt;
+            if (realUid == static_cast<std::uint64_t>(targetUid)) {
+                if (threads > std::numeric_limits<std::uint64_t>::max() - taskCount)
+                    return std::nullopt;
+                taskCount += threads;
+            }
+        }
+        return taskCount;
+    } catch (...) {
+        return std::nullopt;
+    }
+}
+
+[[nodiscard]] std::optional<std::uint64_t> currentUidNprocLimit() noexcept {
+    const auto existingTasks = currentRealUidTaskCount();
+    if (!existingTasks) return std::nullopt;
+    rlimit inherited{};
+    if (getrlimit(RLIMIT_NPROC, &inherited) != 0) return std::nullopt;
+    const auto toLimitValue = [](rlim_t value) {
+        return value == RLIM_INFINITY ? std::numeric_limits<std::uint64_t>::max()
+                                      : static_cast<std::uint64_t>(value);
+    };
+    return faust_lab_detail::nprocLimitForTaskCount(
+        *existingTasks, toLimitValue(inherited.rlim_cur), toLimitValue(inherited.rlim_max));
 }
 
 [[nodiscard]] int anonymousFile(const char* name, unsigned int flags = 0U) noexcept {
@@ -250,6 +390,7 @@ struct SandboxReply {
 
 void childExec(const std::vector<char*>& argv, int inputRead, int outputWrite, int errorWrite,
                int sourceFd, std::uint32_t cpuSeconds, std::size_t memoryBytes,
+               std::uint64_t processLimit,
                pid_t originalParent) noexcept {
     if (setpgid(0, 0) != 0 || prctl(PR_SET_PDEATHSIG, SIGKILL) != 0 ||
         getppid() != originalParent ||
@@ -257,7 +398,8 @@ void childExec(const std::vector<char*>& argv, int inputRead, int outputWrite, i
         !setLimit(RLIMIT_AS, static_cast<rlim_t>(memoryBytes)) ||
         !setLimit(RLIMIT_FSIZE, static_cast<rlim_t>(kHardMaxWorkerBytes)) ||
         !setLimit(RLIMIT_CORE, 0) || !setLimit(RLIMIT_NOFILE, 16) ||
-        !setLimit(RLIMIT_NPROC, 1024) || !setLimit(RLIMIT_STACK, 16U * 1024U * 1024U)) _exit(126);
+        !setLimit(RLIMIT_NPROC, static_cast<rlim_t>(processLimit)) ||
+        !setLimit(RLIMIT_STACK, 16U * 1024U * 1024U)) _exit(126);
     if (dup2(inputRead, STDIN_FILENO) < 0 || dup2(outputWrite, STDOUT_FILENO) < 0 ||
         dup2(errorWrite, STDERR_FILENO) < 0 || sourceFd < 0 || dup2(sourceFd, 3) < 0) _exit(126);
 #if defined(SYS_close_range)
@@ -287,6 +429,7 @@ void killAndReap(pid_t child, bool& reaped, int& status) noexcept {
 [[nodiscard]] SandboxReply runSandbox(int sourceFd,
                                       std::string_view input, std::size_t outputCap,
                                       std::uint32_t cpuSeconds, std::size_t memoryBytes,
+                                      std::uint64_t processLimit,
                                       std::chrono::milliseconds wallTime,
                                       const std::stop_token& stop) {
     SandboxReply reply;
@@ -323,7 +466,7 @@ void killAndReap(pid_t child, bool& reaped, int& status) noexcept {
     if (child < 0) { reply.ioFailed = true; return reply; }
     if (child == 0)
         childExec(argv, inputRead.get(), outputWrite.get(), errorWrite.get(), sourceFd,
-                  cpuSeconds, memoryBytes, parent);
+                  cpuSeconds, memoryBytes, processLimit, parent);
     (void)setpgid(child, child);
     inputRead.reset(); outputWrite.reset(); errorWrite.reset();
     const auto nonBlocking = [](int fd) {
@@ -641,14 +784,6 @@ public:
 private:std::string_view data_;std::size_t at_{};
 };
 
-[[nodiscard]] std::optional<std::string> faustVersionFrom(std::string_view generated) {
-    constexpr std::string_view prefix="Code generated with Faust ";
-    const auto at=generated.find(prefix); if(at==std::string_view::npos)return std::nullopt;
-    const auto start=at+prefix.size(); const auto end=generated.find(' ',start);
-    if(end==std::string_view::npos)return std::nullopt;
-    return std::string(generated.substr(start,end-start));
-}
-
 [[nodiscard]] bool sameDescription(const FaustParameterDescription& actual,const ParameterSource& expected) {
     const auto close=[](double a,double b){return std::abs(a-b)<=1e-5*std::max({1.0,std::abs(a),std::abs(b)});};
     return actual.id==expected.id&&close(actual.defaultValue,expected.initial)&&close(actual.minimum,expected.minimum)&&
@@ -716,6 +851,8 @@ private:std::string_view data_;std::size_t at_{};
     const auto wallTime = std::min(request.limits.wallTime, kHardMaxWallTime);
     const auto cpuBudget = std::min(request.limits.cpuBudget, kHardMaxCpuBudget);
     if (wallTime.count() <= 0 || cpuBudget.count() <= 0) return failure(FaustLabStatus::invalidAudio);
+    const auto processLimit = currentUidNprocLimit();
+    if (!processLimit) return failure(FaustLabStatus::resourceLimit);
     const auto dependencies = inspectFaustLabDependencies();
     if (!dependencies.faustCompiler || !dependencies.cxxCompiler || !dependencies.bubblewrap ||
         !trustedSystemFile("/etc/ld.so.cache")) return failure(FaustLabStatus::missingDependency);
@@ -748,7 +885,7 @@ private:std::string_view data_;std::size_t at_{};
     const std::size_t outputCap = std::min(kHardMaxPacketBytes,
         audioBytes + 2048U + parsed->params.size() * 256U);
     auto worker = runSandbox(supervisor->get(), inputPacket, outputCap, 12U,
-                             kSandboxMemoryBytes, wallTime, stop);
+                             kSandboxMemoryBytes, *processLimit, wallTime, stop);
     if (worker.stopStatus != FaustLabStatus::ok) return failure(worker.stopStatus);
     if (worker.ioFailed || !worker.reaped || !WIFEXITED(worker.waitStatus) ||
         WEXITSTATUS(worker.waitStatus) != 0) return failure(FaustLabStatus::launchFailed);

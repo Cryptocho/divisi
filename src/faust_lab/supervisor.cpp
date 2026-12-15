@@ -519,8 +519,7 @@ void envelope(std::uint32_t status, std::string_view faust,
 int main() {
   if (!limit(RLIMIT_CPU, 12) || !limit(RLIMIT_AS, 512U * 1024U * 1024U) ||
       !limit(RLIMIT_FSIZE, 32U * 1024U * 1024U) || !limit(RLIMIT_CORE, 0) ||
-      !limit(RLIMIT_NOFILE, 16) || !limit(RLIMIT_NPROC, 1024) ||
-      !limit(RLIMIT_STACK, 16U * 1024U * 1024U))
+      !limit(RLIMIT_NOFILE, 16) || !limit(RLIMIT_STACK, 16U * 1024U * 1024U))
     return 70;
   if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0)
     return 70;

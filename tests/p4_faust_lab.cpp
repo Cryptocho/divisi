@@ -1,5 +1,7 @@
 #include <divisi/faust_lab.hpp>
 
+#include "../src/faust_lab/internal.hpp"
+
 #include <doctest/doctest.h>
 
 #include <algorithm>
@@ -40,6 +42,19 @@ constexpr std::string_view kCrossfeedSource =
 }
 
 } // namespace
+
+TEST_CASE("P4 Faust lab: per-UID process budget includes existing threads without raising limits") {
+    const auto highTaskBudget = faust_lab_detail::nprocLimitForTaskCount(
+        1'151U, 63'316U, 63'316U);
+    REQUIRE(highTaskBudget.has_value());
+    CHECK(*highTaskBudget == 1'167U);
+    CHECK(*highTaskBudget < 63'316U);
+
+    CHECK_FALSE(faust_lab_detail::nprocLimitForTaskCount(1'151U, 1'024U, 1'024U).has_value());
+    CHECK_FALSE(faust_lab_detail::nprocLimitForTaskCount(4'081U, 63'316U, 63'316U).has_value());
+    CHECK_FALSE(faust_lab_detail::nprocLimitForTaskCount(
+        UINT64_MAX - 4U, 63'316U, 63'316U).has_value());
+}
 
 TEST_CASE("P4 Faust lab: explicit authorization and missing dependencies fail closed") {
     const std::vector<FaustStereoSample> audio{{0.25F, -0.25F}};

@@ -150,6 +150,13 @@ struct EditFault final : std::runtime_error {
     return *found;
 }
 
+void require_unmasked_clip(const Clip& clip) {
+    if (!clip.playbackMask.empty()) {
+        reject("UNSUPPORTED_PLAYBACK_MASK",
+               "elastic editing cannot bake a clip with take playback masks");
+    }
+}
+
 [[nodiscard]] const Track& require_audio_track(const Project& project, std::string_view trackId) {
     const auto found = std::find_if(project.tracks.begin(), project.tracks.end(),
         [&](const Track& track) { return track.id == trackId; });
@@ -758,6 +765,7 @@ std::expected<ElasticEditPlan, ElasticEditError> plan_elastic_edit(
     const Project& authorizedSnapshot, const ElasticEditRequest& request) {
     try {
         const Clip& current = require_clip(authorizedSnapshot, request.clipId);
+        require_unmasked_clip(current);
         SourceDescription source = resolve_source(authorizedSnapshot, current);
         const Asset& sourceAsset = require_asset(authorizedSnapshot, source.assetId);
         return build_plan(authorizedSnapshot, request, current, source, sourceAsset);
@@ -778,6 +786,7 @@ ElasticEditResult prepare_elastic_edit(const Project& authorizedSnapshot,
             reject("INVALID_ROOT", "elastic preparation requires the absolute managed project root");
         }
         const Clip& current = require_clip(authorizedSnapshot, request.clipId);
+        require_unmasked_clip(current);
         SourceDescription source = resolve_source(authorizedSnapshot, current);
         const Asset& sourceAsset = require_asset(authorizedSnapshot, source.assetId);
         ElasticEditPlan plan = build_plan(authorizedSnapshot, request, current, source, sourceAsset);
@@ -893,6 +902,7 @@ SessionResult Session::commitElasticEdit(const ClientContext& client,
             return clip.id == edit.clipId;
         });
         if (currentIt == before.clips.end() || currentIt->trackId != edit.trackId ||
+            !currentIt->playbackMask.empty() ||
             clip_json(*currentIt, true).dump() != edit.frozenClipJson) {
             return finish(failed("STALE_CLIP", "target audio clip changed after the immutable render snapshot"));
         }

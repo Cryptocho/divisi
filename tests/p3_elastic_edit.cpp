@@ -310,6 +310,32 @@ TEST_CASE("P3 elastic edit: musical plan fits exact absolute endpoints and tempo
     CHECK(loopPlan.error().code == "UNSUPPORTED_LOOP");
 }
 
+TEST_CASE("P3 elastic edit: playback-masked clips are rejected before source asset access") {
+    using namespace divisi;
+    ElasticFixture fixture("masked-source");
+    Project snapshot = fixture.session->snapshot(fixture.studio);
+    auto clip = std::find_if(snapshot.clips.begin(), snapshot.clips.end(),
+        [&](const Clip& item) { return item.id == fixture.clipId; });
+    REQUIRE(clip != snapshot.clips.end());
+    ClipPlaybackMask mask;
+    mask.takeId = "take_masked";
+    mask.sampleRate = snapshot.sampleRate;
+    mask.windows.push_back({0, 1'024});
+    clip->playbackMask.push_back(mask);
+
+    const ElasticEditRequest request = fixture.fixedRequest();
+    const auto plan = plan_elastic_edit(snapshot, request);
+    REQUIRE_FALSE(plan.has_value());
+    CHECK(plan.error().code == "UNSUPPORTED_PLAYBACK_MASK");
+
+    const auto absentRoot = fixture.workspace.base / "asset-root-must-not-be-opened";
+    CHECK_FALSE(std::filesystem::exists(absentRoot));
+    const auto prepared = prepare_elastic_edit(snapshot, absentRoot, request);
+    REQUIRE_FALSE(prepared.has_value());
+    CHECK(prepared.error().code == "UNSUPPORTED_PLAYBACK_MASK");
+    CHECK_FALSE(std::filesystem::exists(absentRoot));
+}
+
 TEST_CASE("P3 elastic edit: verified bake is absolute, reversible, undoable, redoable and packed") {
     using namespace divisi;
     ElasticFixture fixture("history-pack", MusicalTime{0}, 1'000, 49'000, true);
@@ -691,11 +717,7 @@ TEST_CASE("P3 elastic edit: R3 bake survives current-only pack and restores with
     auto preparedResult = prepare_elastic_edit(
         before, fixture.session->projectRoot(), request);
     if (!preparedResult &&
-        preparedResult.error().code == "STRETCH_UNAVAILABLE" &&
-        (preparedResult.error().message ==
-             "pitch-preserving stretch requires trusted /usr/bin/rubberband" ||
-         preparedResult.error().message.starts_with(
-             "trusted /usr/bin/rubberband disappeared before"))) {
+        preparedResult.error().code == "STRETCH_UNAVAILABLE") {
         const Project unchanged = fixture.session->snapshot(fixture.studio);
         CHECK(fixture.session->state(fixture.studio).headRevision == baseHead);
         CHECK(requireTestClip(unchanged, fixture.clipId).assetId == original.assetId);
@@ -705,7 +727,7 @@ TEST_CASE("P3 elastic edit: R3 bake survives current-only pack and restores with
         CHECK(unchanged.assets.size() == before.assets.size());
         CHECK(std::filesystem::exists(fixture.workspace.repository));
         CHECK(std::filesystem::exists(fixture.workspace.source));
-        MESSAGE("trusted Rubber Band is verified unavailable; no project or asset state changed");
+        MESSAGE("trusted stretch tools are unavailable; no project or asset state changed");
         return;
     }
     REQUIRE(preparedResult.has_value());

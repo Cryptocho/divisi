@@ -118,24 +118,25 @@ Result<StretchResult> process(std::span<const Stereo> samples, std::uint32_t rat
         StretchRequest{0, samples.size(), 0, targetFrames, knots}, options, stop);
 }
 
-bool trusted_cli_installed() {
+bool trusted_stretch_tools_installed() {
     struct stat directory {};
-    struct stat executable {};
     if (::lstat("/usr/bin", &directory) != 0 || !S_ISDIR(directory.st_mode) ||
-        directory.st_uid != 0 || (directory.st_mode & 0022) != 0 ||
-        ::lstat("/usr/bin/rubberband", &executable) != 0 ||
-        !S_ISREG(executable.st_mode) ||
-        (executable.st_uid != 0 && executable.st_uid != ::geteuid()) ||
-        (executable.st_mode & 0022) != 0 || ::access("/usr/bin/rubberband", X_OK) != 0) {
-        return false;
-    }
-    const int fd = ::open("/usr/bin/rubberband", O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-    if (fd < 0) return false;
-    std::array<unsigned char, 4> magic{};
-    const ssize_t count = ::read(fd, magic.data(), magic.size());
-    ::close(fd);
-    return count == 4 && magic[0] == 0x7fU && magic[1] == 'E' &&
-           magic[2] == 'L' && magic[3] == 'F';
+        directory.st_uid != 0 || (directory.st_mode & 0022) != 0) return false;
+    const auto trustedExecutable = [](const char* path) {
+        struct stat executable {};
+        if (::lstat(path, &executable) != 0 || !S_ISREG(executable.st_mode) ||
+            (executable.st_uid != 0 && executable.st_uid != ::geteuid()) ||
+            (executable.st_mode & 0022) != 0 || ::access(path, X_OK) != 0) return false;
+        const int fd = ::open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+        if (fd < 0) return false;
+        std::array<unsigned char, 4> magic{};
+        const ssize_t count = ::read(fd, magic.data(), magic.size());
+        ::close(fd);
+        return count == 4 && magic[0] == 0x7fU && magic[1] == 'E' &&
+               magic[2] == 'L' && magic[3] == 'F';
+    };
+    return trustedExecutable("/usr/bin/rubberband") &&
+           trustedExecutable("/usr/bin/prlimit");
 }
 
 } // namespace
@@ -153,6 +154,7 @@ TEST_CASE("P3 elastic: identity is deterministic and bypasses the optional CLI")
     CHECK(result->recipe.schemaVersion == 1);
     CHECK(result->recipe.algorithm == "R3-piecewise-constant");
     CHECK(result->recipe.processorVersion == "not-invoked (identity bypass)");
+    CHECK(result->recipe.crossfadeFrames == 0);
     CHECK(result->targetStartFrame == targetStart);
     CHECK(result->targetEndFrame == targetStart + input.size());
     CHECK(result->recipe.sourceStartFrame == sourceStart);
@@ -170,17 +172,17 @@ TEST_CASE("P3 elastic: constant R3 ratios preserve pitch, stereo, amplitude, and
     constexpr std::uint32_t rate = 48'000;
     constexpr std::uint64_t sourceFrames = 4ULL * rate;
     const auto input = tone(rate, sourceFrames);
-    const bool cliExpected = trusted_cli_installed();
+    const bool toolsExpected = trusted_stretch_tools_installed();
     for (const auto [numerator, denominator] :
          std::array<std::pair<std::uint32_t, std::uint32_t>, 3>{{{1, 2}, {5, 4}, {2, 1}}}) {
         const std::uint64_t targetFrames = sourceFrames * numerator / denominator;
         const auto result = process(input, rate, targetFrames);
         if (!result) {
-            CHECK_FALSE(cliExpected);
+            CHECK_FALSE(toolsExpected);
             CHECK(result.error().code == ErrorCode::unavailable);
-            return; // Identity/default project operation still works without this optional CLI.
+            return; // Identity/default project operation still works without optional stretch tools.
         }
-        CHECK(cliExpected);
+        CHECK(toolsExpected);
         CHECK(result->samples.size() == targetFrames);
         CHECK(result->targetStartFrame == 0);
         CHECK(result->targetEndFrame == targetFrames);
@@ -248,6 +250,57 @@ TEST_CASE("P3 elastic: piecewise knots retain exact duration and transient timin
         CHECK(std::bit_cast<std::uint32_t>(repeated->samples[i].r) ==
               std::bit_cast<std::uint32_t>(result->samples[i].r));
     }
+}
+
+TEST_CASE("P3 elastic: knot near a clip edge uses clipped context without shifting absolute frames") {
+    constexpr std::uint32_t rate = 48'000;
+    constexpr std::uint64_t sourceStart = 123'000;
+    constexpr std::uint64_t targetStart = 90'000;
+    const auto input = tone(rate, 2ULL * rate);
+    const std::uint64_t sourceEnd = sourceStart + input.size();
+    const std::uint64_t targetEnd = targetStart + input.size();
+    const std::array<FrameKnot, 1> knots{{
+        {sourceStart + rate / 50U, targetStart + rate / 40U},
+    }};
+    const auto result = stretch_stereo(input, rate,
+        StretchRequest{sourceStart, sourceEnd, targetStart, targetEnd, knots});
+    if (!result) {
+        CHECK(result.error().code == ErrorCode::unavailable);
+        return;
+    }
+    CHECK(result->targetStartFrame == targetStart);
+    CHECK(result->targetEndFrame == targetEnd);
+    CHECK(result->samples.size() == input.size());
+    REQUIRE(result->recipe.knots.size() == 3);
+    CHECK(result->recipe.knots[1] == knots[0]);
+    CHECK(result->recipe.contextFrames == rate / 2U);
+}
+
+TEST_CASE("P3 elastic: crossfade width clips to available neighboring support") {
+    constexpr std::uint32_t rate = 48'000;
+    constexpr std::uint64_t sourceStart = 20'000;
+    constexpr std::uint64_t targetStart = 50'000;
+    constexpr std::uint64_t firstSourceFrames = rate / 100U; // 480 at 48 kHz
+    constexpr std::uint64_t firstTargetFrames = rate / 50U;  // 960 at 2x
+    constexpr std::uint64_t secondSourceFrames = 2ULL * rate;
+    constexpr std::uint64_t secondTargetFrames = rate;
+    const auto input = tone(rate, firstSourceFrames + secondSourceFrames);
+    const std::uint64_t sourceEnd = sourceStart + input.size();
+    const std::uint64_t targetEnd = targetStart + firstTargetFrames + secondTargetFrames;
+    const std::array<FrameKnot, 1> knots{{
+        {sourceStart + firstSourceFrames, targetStart + firstTargetFrames},
+    }};
+
+    const auto result = stretch_stereo(input, rate,
+        StretchRequest{sourceStart, sourceEnd, targetStart, targetEnd, knots});
+    if (!result) {
+        CHECK(result.error().code == ErrorCode::unavailable);
+        return;
+    }
+    CHECK(result->targetStartFrame == targetStart);
+    CHECK(result->targetEndFrame == targetEnd);
+    CHECK(result->samples.size() == firstTargetFrames + secondTargetFrames);
+    CHECK(result->recipe.crossfadeFrames == rate / 200U); // 240-frame half-width
 }
 
 TEST_CASE("P3 elastic: invalid endpoints, ratios, knots, and non-finite PCM fail explicitly") {

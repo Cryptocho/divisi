@@ -21,7 +21,6 @@
 #include <spawn.h>
 #include <string>
 #include <string_view>
-#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -33,7 +32,8 @@
 namespace divisi::elastic {
 namespace {
 
-constexpr std::string_view kRubberBandPath = "/usr/bin/rubberband";
+constexpr char kRubberBandPath[] = "/usr/bin/rubberband";
+constexpr char kPrlimitPath[] = "/usr/bin/prlimit";
 constexpr std::uint32_t kMinimumSampleRate = 8'000;
 constexpr std::uint32_t kMaximumSampleRate = 384'000;
 constexpr std::uint64_t kMaxVersionOutputBytes = 4'096;
@@ -328,18 +328,18 @@ Result<ScratchDirectory> make_scratch_directory() {
     return result;
 }
 
-bool trusted_rubberband_available() {
+bool trusted_system_executable(const char* path) {
     struct stat directoryMetadata {};
     struct stat executableMetadata {};
     if (::lstat("/usr/bin", &directoryMetadata) != 0 || !S_ISDIR(directoryMetadata.st_mode) ||
         directoryMetadata.st_uid != 0 || (directoryMetadata.st_mode & 0022) != 0 ||
-        ::lstat(kRubberBandPath.data(), &executableMetadata) != 0 ||
+        ::lstat(path, &executableMetadata) != 0 ||
         !S_ISREG(executableMetadata.st_mode) ||
         (executableMetadata.st_uid != 0 && executableMetadata.st_uid != ::geteuid()) ||
-        (executableMetadata.st_mode & 0022) != 0 || ::access(kRubberBandPath.data(), X_OK) != 0) {
+        (executableMetadata.st_mode & 0022) != 0 || ::access(path, X_OK) != 0) {
         return false;
     }
-    const int fd = ::open(kRubberBandPath.data(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    const int fd = ::open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     if (fd < 0) return false;
     std::array<unsigned char, 4> magic{};
     const bool isElf = read_at(fd, 0, magic.data(), magic.size()) &&
@@ -347,6 +347,11 @@ bool trusted_rubberband_available() {
                        magic[2] == 'L' && magic[3] == 'F';
     ::close(fd);
     return isElf;
+}
+
+bool trusted_rubberband_available() {
+    return trusted_system_executable(kRubberBandPath) &&
+           trusted_system_executable(kPrlimitPath);
 }
 
 struct ChildOutcome {
@@ -383,6 +388,15 @@ ChildOutcome run_child(const std::vector<std::string>& arguments,
                        std::uint64_t maxFileBytes,
                        std::chrono::steady_clock::time_point deadline,
                        std::stop_token stop) {
+    std::vector<std::string> boundedArguments;
+    boundedArguments.reserve(arguments.size() + 3);
+    boundedArguments.emplace_back(kPrlimitPath);
+    const std::string fileSizeLimit = "--fsize=" + std::to_string(maxFileBytes) +
+                                      ":" + std::to_string(maxFileBytes);
+    boundedArguments.push_back(fileSizeLimit);
+    boundedArguments.emplace_back("--");
+    boundedArguments.insert(boundedArguments.end(), arguments.begin(), arguments.end());
+
     posix_spawn_file_actions_t fileActions;
     const int fileActionsError = ::posix_spawn_file_actions_init(&fileActions);
     if (fileActionsError != 0) {
@@ -441,8 +455,10 @@ ChildOutcome run_child(const std::vector<std::string>& arguments,
     if (setupError != 0) return {ChildOutcome::State::io_error, 0, setupError};
 
     std::vector<char*> argv;
-    argv.reserve(arguments.size() + 1);
-    for (const std::string& argument : arguments) argv.push_back(const_cast<char*>(argument.c_str()));
+    argv.reserve(boundedArguments.size() + 1);
+    for (const std::string& argument : boundedArguments) {
+        argv.push_back(const_cast<char*>(argument.c_str()));
+    }
     argv.push_back(nullptr);
     const std::string home = "HOME=" + scratch.string();
     const std::string temporary = "TMPDIR=" + scratch.string();
@@ -452,7 +468,7 @@ ChildOutcome run_child(const std::vector<std::string>& arguments,
         const_cast<char*>(temporary.c_str()), nullptr};
 
     pid_t pid = -1;
-    const int spawnError = ::posix_spawn(&pid, kRubberBandPath.data(), &fileActions,
+    const int spawnError = ::posix_spawn(&pid, kPrlimitPath, &fileActions,
                                          &attributes, argv.data(), environment.data());
     if (spawnError != 0) {
         return {spawnError == ENOENT ? ChildOutcome::State::spawn_error
@@ -465,15 +481,6 @@ ChildOutcome run_child(const std::vector<std::string>& arguments,
         bool* reaped;
         ~ChildGuard() { terminate_and_reap(pid, *reaped); }
     } childGuard{pid, &reaped};
-
-    struct rlimit limit {};
-    limit.rlim_cur = static_cast<rlim_t>(maxFileBytes);
-    limit.rlim_max = static_cast<rlim_t>(maxFileBytes);
-    if (::prlimit(pid, RLIMIT_FSIZE, &limit, nullptr) != 0) {
-        const int savedErrno = errno;
-        terminate_and_reap(pid, reaped);
-        return {ChildOutcome::State::io_error, 0, savedErrno};
-    }
 
     for (;;) {
         if (stop.stop_requested()) {
@@ -517,7 +524,7 @@ Result<void> process_error(const ChildOutcome& outcome, std::string_view step) {
     case ChildOutcome::State::success: return {};
     case ChildOutcome::State::spawn_error:
         return std::unexpected(make_error(ErrorCode::unavailable,
-            "trusted /usr/bin/rubberband disappeared before " + std::string(step)));
+            "trusted /usr/bin/prlimit bounded launcher disappeared before " + std::string(step)));
     case ChildOutcome::State::cancelled:
         return std::unexpected(make_error(ErrorCode::cancelled,
             "stretch cancelled during " + std::string(step)));
@@ -718,6 +725,7 @@ Result<StretchResult> stretch_stereo(std::span<const Stereo> source,
         if (identity) {
             result.samples.assign(source.begin(), source.end());
             result.recipe.identity = true;
+            result.recipe.crossfadeFrames = 0;
             result.recipe.processorVersion = "not-invoked (identity bypass)";
             return result;
         }
@@ -725,43 +733,12 @@ Result<StretchResult> stretch_stereo(std::span<const Stereo> source,
         const std::uint64_t defaultContext = std::max<std::uint64_t>(1, sampleRate / 2U);
         const std::uint64_t context = options.contextFrames == 0 ? defaultContext : options.contextFrames;
         result.recipe.contextFrames = request.knots.empty() ? 0 : context;
-        const std::uint64_t fadeFrames = result.recipe.crossfadeFrames;
+        std::uint64_t fadeFrames = result.recipe.crossfadeFrames;
         if (context > options.maxIntermediateFrames ||
             context > std::numeric_limits<std::uint64_t>::max() / 2ULL) {
             return std::unexpected(make_error(ErrorCode::resource_limit,
                                               "configured knot context exceeds the intermediate frame bound"));
         }
-        for (const FrameKnot& knot : request.knots) {
-            if (knot.sourceFrame - request.sourceStartFrame < context ||
-                request.sourceEndFrame - knot.sourceFrame < context) {
-                return std::unexpected(make_error(ErrorCode::invalid_argument,
-                                                  "each internal knot requires its configured source context on both sides"));
-            }
-        }
-        if (fadeFrames != 0) {
-            for (std::size_t i = 1; i < knots.size() - 1; ++i) {
-                const std::uint64_t leftTarget = knots[i].targetFrame - knots[i - 1].targetFrame;
-                const std::uint64_t rightTarget = knots[i + 1].targetFrame - knots[i].targetFrame;
-                if (leftTarget < fadeFrames * 2ULL || rightTarget < fadeFrames * 2ULL) {
-                    return std::unexpected(make_error(ErrorCode::invalid_argument,
-                                                      "target segments must be at least twice the requested crossfade"));
-                }
-            }
-        }
-        if (!trusted_rubberband_available()) {
-            return std::unexpected(make_error(ErrorCode::unavailable,
-                                              "pitch-preserving stretch requires trusted /usr/bin/rubberband"));
-        }
-
-        const auto deadline = std::chrono::steady_clock::now() + options.timeout;
-        auto scratchResult = make_scratch_directory();
-        if (!scratchResult) return std::unexpected(scratchResult.error());
-        ScratchDirectory scratch = std::move(*scratchResult);
-        auto versionResult = processor_version(scratch.path, deadline, stop);
-        if (!versionResult) return std::unexpected(versionResult.error());
-        result.recipe.processorVersion = *versionResult;
-
-
         std::vector<SegmentPlan> segments;
         segments.reserve(knots.size() - 1);
         std::uint64_t plannedIntermediateFrames = 0;
@@ -799,12 +776,41 @@ Result<StretchResult> stretch_stereo(std::span<const Stereo> source,
             plan.expandedOutputFrames = *expandedOutput;
             plan.maxOutputFrames = maxOutputFrames;
             plan.coreOffset = *coreOffset;
+            fadeFrames = std::min(fadeFrames, targetLength / std::uint64_t{2});
             segments.push_back(std::move(plan));
         }
         if (targetFrames > std::numeric_limits<std::size_t>::max()) {
             return std::unexpected(make_error(ErrorCode::resource_limit,
                                               "target output cannot be represented in memory"));
         }
+        // Clip the requested fade half-width to the exact target segment lengths
+        // and to the context that the planned crops can actually provide.
+        for (std::size_t i = 1; i < segments.size(); ++i) {
+            const SegmentPlan& left = segments[i - 1];
+            const SegmentPlan& right = segments[i];
+            std::uint64_t leftCoreEnd = 0;
+            if (!checked_add(left.coreOffset, left.targetEnd - left.targetStart, leftCoreEnd)) {
+                return std::unexpected(make_error(ErrorCode::resource_limit,
+                                                  "context-expanded segment endpoint overflowed"));
+            }
+            const std::uint64_t leftSupport = left.expandedOutputFrames > leftCoreEnd
+                ? left.expandedOutputFrames - leftCoreEnd : 0;
+            fadeFrames = std::min(fadeFrames, std::min(leftSupport, right.coreOffset));
+        }
+        result.recipe.crossfadeFrames = static_cast<std::uint32_t>(fadeFrames);
+
+        if (!trusted_rubberband_available()) {
+            return std::unexpected(make_error(ErrorCode::unavailable,
+                "pitch-preserving stretch requires trusted /usr/bin/rubberband and /usr/bin/prlimit"));
+        }
+
+        const auto deadline = std::chrono::steady_clock::now() + options.timeout;
+        auto scratchResult = make_scratch_directory();
+        if (!scratchResult) return std::unexpected(scratchResult.error());
+        ScratchDirectory scratch = std::move(*scratchResult);
+        auto versionResult = processor_version(scratch.path, deadline, stop);
+        if (!versionResult) return std::unexpected(versionResult.error());
+        result.recipe.processorVersion = *versionResult;
 
         const float inputScale = peak > 0.8 ? static_cast<float>(0.8 / peak) : 1.0F;
         const float outputRestore = 1.0F / inputScale;
@@ -852,17 +858,6 @@ Result<StretchResult> stretch_stereo(std::span<const Stereo> source,
                 return std::unexpected(make_error(ErrorCode::invalid_output,
                     "Rubber Band produced too few frames for the exact segment crop; no padding was applied"));
             }
-            if (i > 0 && fadeFrames > plan.coreOffset) {
-                return std::unexpected(make_error(ErrorCode::invalid_output,
-                    "Rubber Band context is too short to crossfade the exact knot boundary"));
-            }
-            if (i + 1 < segments.size()) {
-                std::uint64_t required = 0;
-                if (!checked_add(coreEnd, fadeFrames, required) || required > plan.processed.size()) {
-                    return std::unexpected(make_error(ErrorCode::invalid_output,
-                        "Rubber Band context is too short to crossfade the exact knot boundary"));
-                }
-            }
             for (std::uint64_t frame = 0; frame < segmentTargetFrames; ++frame) {
                 Stereo sample = plan.processed[static_cast<std::size_t>(plan.coreOffset + frame)];
                 sample.l *= outputRestore;
@@ -879,9 +874,21 @@ Result<StretchResult> stretch_stereo(std::span<const Stereo> source,
             std::filesystem::remove(outputPath, ignored);
         }
 
+        // Rubber Band may return less context than the estimate; use only the
+        // support present in the verified output buffers.
+        for (std::size_t i = 1; i < segments.size(); ++i) {
+            const SegmentPlan& left = segments[i - 1];
+            const SegmentPlan& right = segments[i];
+            const std::uint64_t leftCoreEnd =
+                left.coreOffset + (left.targetEnd - left.targetStart);
+            const std::uint64_t leftSupport = left.processed.size() > leftCoreEnd
+                ? static_cast<std::uint64_t>(left.processed.size()) - leftCoreEnd : 0;
+            fadeFrames = std::min(fadeFrames, std::min(leftSupport, right.coreOffset));
+        }
+        result.recipe.crossfadeFrames = static_cast<std::uint32_t>(fadeFrames);
         if (fadeFrames != 0) {
-            for (std::size_t i = 1; i + 1 <= knots.size() - 1; ++i) {
-                const std::uint64_t boundary = knots[i].targetFrame;
+            for (std::size_t i = 1; i < segments.size(); ++i) {
+                const std::uint64_t boundary = segments[i].targetStart;
                 const std::uint64_t fadeStart = boundary - fadeFrames;
                 const std::uint64_t fadeCount = fadeFrames * 2ULL;
                 const SegmentPlan& left = segments[i - 1];

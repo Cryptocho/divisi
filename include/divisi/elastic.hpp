@@ -72,7 +72,7 @@ struct Recipe {
     std::uint64_t targetStartFrame{};
     std::uint64_t targetEndFrame{};
     std::uint64_t contextFrames{};
-    std::uint32_t crossfadeFrames{};
+    std::uint32_t crossfadeFrames{}; // Actual centered half-width after support clipping.
     float headroomTargetPeak{0.8F};
     std::vector<std::string> processorOptions{"-3", "--no-threads", "--quiet"};
     bool identity{};
@@ -88,7 +88,8 @@ struct StretchResult {
 };
 
 /// Pitch-preserving, offline stereo stretch. Requires the trusted system
-/// /usr/bin/rubberband CLI for non-identity requests; it never loads the library.
+/// /usr/bin/rubberband CLI and /usr/bin/prlimit launcher for non-identity
+/// requests; it never loads the library.
 /// R3 is run per piecewise-constant knot segment, with clipped source context and
 /// centered overlap crossfades. Missing/failed processing is an error, never a
 /// rate-conversion fallback. No realtime use is supported.

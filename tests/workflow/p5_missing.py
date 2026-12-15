@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import argparse
 import base64
+import json
 import os
+import re
 import signal
 import socket
 import stat
@@ -22,9 +24,76 @@ if str(ROOT / "tests/workflow") not in sys.path:
 from workflowctl import DebugBridgeClient  # noqa: E402
 
 
+_QML_LOG_ERROR = re.compile(
+    r"(?i)(?:\bQML\s+(?:Warning|Error)\b|"
+    r"\bqml:\s*(?:warning|error)\b|"
+    r"\bUnable to assign\b|"
+    r"\b(?:TypeError|ReferenceError|SyntaxError)\b|"
+    r"(?:qrc|file):[^\n]*(?:\b(?:warning|error):|\bQML\s+\w+\s*:)|"
+    r"\bQQml(?:Expression|Component|ApplicationEngine)[^\n]*(?:error|failed|not ready)|"
+    r"\bBinding loop detected\b)"
+)
+
+
 def require(condition: bool, message: str) -> None:
     if not condition:
         raise AssertionError(message)
+
+
+def qml_error_lines(log_text: str) -> list[str]:
+    """Return QML/JS diagnostics which make this UI proof non-clean."""
+    return [line for line in log_text.splitlines() if _QML_LOG_ERROR.search(line)]
+
+
+def test_qml_log_scanner() -> None:
+    """Keep the strict scan itself covered without starting a desktop."""
+    clean_log = "Divisi ready\nQML fixture metadata loaded\n"
+    require(not qml_error_lines(clean_log), "clean desktop log was misclassified as a QML error")
+    diagnostics = (
+        "qrc:/app/Widget.qml:12: TypeError: Cannot read property 'x' of undefined",
+        "file:///tmp/Widget.qml:14: ReferenceError: missingValue is not defined",
+        "QML Warning: binding loop detected",
+        "qml: Warning: context property is missing",
+        "qrc:/app/Widget.qml:17: QML Label: Cannot assign [undefined] to QString",
+        "file:///tmp/Widget.qml:19: warning: failed to load component",
+        "qrc:/app/Widget.qml:12:5: Unable to assign [undefined] to double",
+        "Unable to assign [undefined] to double",
+        "QQmlApplicationEngine failed to load component",
+        "QQmlExpression: Expression evaluation failed",
+        "Binding loop detected for property \"visible\"",
+    )
+    for diagnostic in diagnostics:
+        require(qml_error_lines(diagnostic) == [diagnostic],
+                f"strict QML log scan failed to detect {diagnostic!r}")
+
+
+def create_artifact_directory() -> Path:
+    root = ROOT / "build" / "workflow"
+    for directory in (ROOT / "build", root):
+        if directory.exists() or directory.is_symlink():
+            require(not directory.is_symlink(), f"refusing symlink in workflow artifact path: {directory}")
+            info = directory.lstat()
+            require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid(),
+                    f"workflow artifact directory must be an owned real directory: {directory}")
+        else:
+            directory.mkdir(mode=0o700)
+    return Path(tempfile.mkdtemp(prefix="p5-missing-", dir=root))
+
+
+def write_workflow_evidence(directory: Path, evidence: dict[str, Any]) -> Path:
+    path = directory / "evidence.json"
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as output:
+            descriptor = -1
+            json.dump(evidence, output, ensure_ascii=False, indent=2)
+            output.write("\n")
+            output.flush()
+            os.fsync(output.fileno())
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+    return path
 
 
 def read_item(bridge: DebugBridgeClient, name: str, properties: list[str]) -> dict[str, Any]:
@@ -43,22 +112,13 @@ def save_review_screenshot(bridge: DebugBridgeClient, label: str) -> dict[str, A
     image = base64.b64decode(screenshot.get("image", ""), validate=True)
     require(bool(image), "isolated QHD screen capture was empty")
 
-    directory = ROOT / "build" / "desktop-dev" / "Testing"
-    current = ROOT
-    for part in ("build", "desktop-dev", "Testing"):
-        current = current / part
-        require(not current.is_symlink(), f"refusing symlink in screenshot destination: {current}")
-        if not current.exists():
-            current.mkdir(mode=0o700)
-        info = current.lstat()
-        require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid(),
-                f"screenshot destination must be an owned real directory: {current}")
-    path = directory / f"p5-missing-device-{label}.png"
-    if path.exists() or path.is_symlink():
-        info = path.lstat()
-        require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid(),
-                f"refusing to replace non-owned screenshot artifact: {path}")
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    directory = _artifact_directory
+    require(not directory.is_symlink(), f"refusing symlink in screenshot destination: {directory}")
+    info = directory.lstat()
+    require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid(),
+            f"screenshot destination must be an owned real directory: {directory}")
+    path = directory / f"{label}.png"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
     descriptor = os.open(path, flags, 0o600)
     try:
         os.fchmod(descriptor, 0o600)
@@ -69,6 +129,7 @@ def save_review_screenshot(bridge: DebugBridgeClient, label: str) -> dict[str, A
         if descriptor >= 0:
             os.close(descriptor)
     print(f"QHD screenshot: {path}")
+    _screenshot_paths.append(path.relative_to(ROOT).as_posix())
     return screenshot
 
 
@@ -178,6 +239,8 @@ def open_project_via_ui(bridge: DebugBridgeClient, path: Path) -> None:
 
 _process: subprocess.Popen[bytes]
 _log_path: Path
+_artifact_directory: Path
+_screenshot_paths: list[str] = []
 
 
 def run(binary: Path, fixture_cli: Path) -> None:
@@ -236,9 +299,15 @@ def run(binary: Path, fixture_cli: Path) -> None:
             "DIVISI_WORKFLOW_QT_SCALE_FACTOR": "1.25",
         })
         desktop = ROOT / "tests/workflow/desktop.sh"
-        global _process, _log_path
-        _log_path = temp_root / "desktop.log"
-        with _log_path.open("wb") as log:
+        artifact_directory = create_artifact_directory()
+        global _process, _log_path, _artifact_directory
+        _artifact_directory = artifact_directory
+        _log_path = artifact_directory / "desktop.log"
+        _screenshot_paths.clear()
+        workflow_error: BaseException | None = None
+        log_descriptor = os.open(
+            _log_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        with os.fdopen(log_descriptor, "wb") as log:
             _process = subprocess.Popen(
                 [str(desktop), "--project", str(valid_project), "--no-audio"],
                 cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT,
@@ -291,6 +360,77 @@ def run(binary: Path, fixture_cli: Path) -> None:
                         "project edits must fail closed while unresolved external devices are present")
 
                 save_review_screenshot(bridge, "inspector")
+
+                # Collaboration remains usable for read-only branch/history
+                # inspection in recovery mode, while write-only controls stay
+                # disabled rather than trapping the inspection drawer.
+                click(bridge, "sidebar.collaboration")
+                wait_until(lambda: visible_bounds(bridge, "branch.refresh"),
+                           "read-only collaboration drawer", _process, _log_path)
+
+                def branch_count() -> int | None:
+                    text = read_item(bridge, "collaboration.branchCount", ["text"]).get("text", "")
+                    parts = text.split()
+                    return int(parts[-1]) if parts and parts[-1].isdigit() else None
+
+                available_branches = wait_until(lambda: branch_count() or None,
+                                                "read-only branch list response",
+                                                _process, _log_path)
+                require(available_branches > 0,
+                        "recovery-mode branches request did not return branch data")
+                for action in ("edit.undo", "edit.redo"):
+                    control = bounds(bridge, action)
+                    require(control.get("visible") is True and control.get("enabled") is False,
+                            f"{action} must remain visible but disabled in read-only recovery: {control!r}")
+                create_branch = bounds(bridge, "branch.create")
+                require(create_branch.get("visible") is True and create_branch.get("enabled") is False,
+                        f"branch creation must be disabled in read-only recovery: {create_branch!r}")
+                click(bridge, "branch.refresh")
+
+                def settled_collaboration_status() -> str | None:
+                    text = read_item(bridge, "collaboration.requestStatus", ["text"]).get("text", "")
+                    return None if text == "正在读取工程…" else text or "<settled>"
+
+                settled = wait_until(settled_collaboration_status,
+                                     "read-only collaboration refresh",
+                                     _process, _log_path)
+                require("只读恢复状态" not in settled,
+                        f"read-only branch refresh returned a recovery error: {settled!r}")
+                require(branch_count() == available_branches,
+                        "read-only refresh changed the available branch list")
+                revision = str(project_stats(bridge).get("revisionId") or "")
+                require(bool(revision), "recovery fixture did not expose a current revision")
+                inspect_item = bounds(bridge, f"history.inspect:{revision}")
+                require(inspect_item.get("visible") is True and inspect_item.get("enabled") is True,
+                        f"current history revision must remain inspectable in recovery mode: {inspect_item!r}")
+                click(bridge, f"history.inspect:{revision}")
+
+                def settled_history_inspection() -> dict[str, str] | None:
+                    status = read_item(
+                        bridge, "collaboration.requestStatus", ["text"]).get("text", "")
+                    impact = read_item(bridge, "history.impact", ["text"]).get("text", "")
+                    snapshots = read_item(
+                        bridge, "collaboration.drawer", ["historySnapshotStatus"]
+                    ).get("historySnapshotStatus", "")
+                    if status == "正在读取工程…" or not impact or not snapshots.startswith("ready:"):
+                        return None
+                    return {"status": status, "impact": impact, "snapshots": snapshots}
+
+                history_view = wait_until(settled_history_inspection,
+                                         "read-only history diff plus both inspect snapshots",
+                                         _process, _log_path)
+                require("只读恢复状态" not in history_view["status"],
+                        f"read-only history inspection was blocked: {history_view!r}")
+                require(history_view["snapshots"] == "ready:2:2",
+                        f"both history snapshots must return the expected selector rows: {history_view!r}")
+                selector_key = json.dumps(
+                    {"entity": "track", "field": "name", "id": "track.external"},
+                    separators=(",", ":"), sort_keys=True)
+                detail = read_item(
+                    bridge, "history.change.detail:" + selector_key, ["text"]).get("text", "")
+                require("合成器轨（离线）" in detail and "合成器轨（离线）·快照核对" in detail
+                        and "→" in detail,
+                        f"history diff did not render the fixture's actual before/after names: {detail!r}")
 
                 # Save As is a real project replacement and must retain all inert
                 # device identity/state references without making them executable.
@@ -393,9 +533,14 @@ def run(binary: Path, fixture_cli: Path) -> None:
                     "missing opaque saved-state status", _process, _log_path)
                 require("状态数据缺失" in missing_state,
                         f"missing opaque saved-state status was not shown: {missing_state!r}")
+            except BaseException as error:
+                workflow_error = error
             finally:
                 if bridge is not None:
-                    bridge.close()
+                    try:
+                        bridge.close()
+                    except OSError:
+                        pass
                 try:
                     os.killpg(_process.pid, signal.SIGTERM)
                 except ProcessLookupError:
@@ -408,9 +553,53 @@ def run(binary: Path, fixture_cli: Path) -> None:
                     except ProcessLookupError:
                         pass
                     _process.wait(timeout=6)
-        if _process.returncode not in (0, -signal.SIGTERM, 128 + signal.SIGTERM):
-            log = _log_path.read_text(encoding="utf-8", errors="replace")
-            raise RuntimeError(f"desktop workflow exited with {_process.returncode}\n{log[-12000:]}")
+        log_text = _log_path.read_text(encoding="utf-8", errors="replace")
+        log_nonempty = bool(log_text.strip())
+        qml_errors = qml_error_lines(log_text)
+        returncode_ok = _process.returncode in (0, -signal.SIGTERM, 128 + signal.SIGTERM)
+        status = "passed" if workflow_error is None and returncode_ok and log_nonempty and not qml_errors else "failed"
+        evidence_path = write_workflow_evidence(artifact_directory, {
+            "schema_version": 1,
+            "workflow": "tests/workflow/p5_missing.py",
+            "status": status,
+            "binary_name": binary.name,
+            "display": "private Xvfb 2560x1440x24; Qt scale 1.25",
+            "fixture": "synthetic missing-device project and frozen PCM; --no-audio",
+            "desktop_returncode": _process.returncode,
+            "desktop_log": _log_path.relative_to(ROOT).as_posix(),
+            "desktop_log_bytes": len(log_text.encode("utf-8")),
+            "desktop_log_nonempty": log_nonempty,
+            "screenshots": list(_screenshot_paths),
+            "coverage": [
+                "inert device identity, saved parameters/state, and preserved chain position",
+                "collaboration branchCount is nonzero; branch.create is disabled; refresh preserves read-only branch data",
+                "edit.undo and edit.redo are visibly disabled; history snapshots report ready:2:2",
+                "history diff detail renders 合成器轨（离线） → 合成器轨（离线）·快照核对",
+                "Save As preserves missing-device state and managed assets",
+                "default export refusal, one-shot frozen-only consent, stale-project consent invalidation",
+            ],
+            "qml_scan": {
+                "status": "clean" if log_nonempty and not qml_errors else "failed",
+                "scanner_self_test": "passed",
+                "diagnostic_count": len(qml_errors),
+                "diagnostics": qml_errors,
+            },
+            "failure_type": type(workflow_error).__name__ if workflow_error is not None else None,
+            "failure": str(workflow_error)[:2000] if workflow_error is not None else None,
+        })
+        print(f"Desktop log: {_log_path}")
+        print(f"Workflow evidence: {evidence_path}")
+        if workflow_error is not None:
+            if qml_errors:
+                raise RuntimeError(
+                    f"{workflow_error}\nstrict QML log scan found {len(qml_errors)} diagnostic(s): "
+                    f"{qml_errors!r}\nlog: {_log_path}") from workflow_error
+            raise workflow_error
+        if not returncode_ok:
+            raise RuntimeError(f"desktop workflow exited with {_process.returncode}\n{log_text[-12000:]}")
+        require(log_nonempty, f"desktop log is empty; refusing to report an unscanned pass: {_log_path}")
+        require(not qml_errors,
+                f"strict QML log scan found {len(qml_errors)} diagnostic(s): {qml_errors!r}\nlog: {_log_path}")
 
 
 def main() -> int:
@@ -418,6 +607,11 @@ def main() -> int:
     parser.add_argument("--binary", required=True, type=Path)
     parser.add_argument("--fixture-cli", required=True, type=Path)
     args = parser.parse_args()
+    try:
+        test_qml_log_scanner()
+    except AssertionError as error:
+        print(f"p5_missing: log scanner self-test failed: {error}", file=sys.stderr)
+        return 1
     if not args.binary.is_file() or not os.access(args.binary, os.X_OK):
         parser.error(f"desktop executable is not executable: {args.binary}")
     if not args.fixture_cli.is_file() or not os.access(args.fixture_cli, os.X_OK):
@@ -427,7 +621,8 @@ def main() -> int:
     except (AssertionError, OSError, RuntimeError, TimeoutError, subprocess.CalledProcessError, ValueError) as error:
         print(f"p5_missing: {error}", file=sys.stderr)
         return 1
-    print("p5_missing: PASS (inert device, state retention, Save As, default refusal, one-shot consent, stale-project guard)")
+    print("p5_missing: PASS (scanner self-test; inert device, collaboration read-only recovery, state retention, "
+          "Save As, default refusal, one-shot consent, stale-project guard; QML log clean)")
     return 0
 
 

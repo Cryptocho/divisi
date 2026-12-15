@@ -20,6 +20,7 @@ Flickable {
     required property var staged
     property var reviewRange: null
     readonly property bool blind: !!studio.review.blind
+    readonly property bool trialAllowed: !blind && !studio.readOnlyRecovery
     readonly property var referenceContext:
         (analysisLoader.item as AnalysisPanel)?.monitorReference || null
     function publishStudioSnapshot() {
@@ -122,7 +123,10 @@ Flickable {
             root.pendingHistoryComparison = null
             root.publishStudioSnapshot()
         }
-        function onProjectChanged() { root.publishStudioSnapshot() }
+        function onProjectChanged() {
+            if (root.studio.readOnlyRecovery) root.trialMode = false
+            root.publishStudioSnapshot()
+        }
         function onRevisionChanged() { root.publishStudioSnapshot() }
         function onSelectionChanged() { root.publishStudioSnapshot() }
         function onLoopChanged() { root.publishStudioSnapshot() }
@@ -150,7 +154,7 @@ Flickable {
     Item {
         id: trialToolbar
         x: 0; y: 0; width: root.contentWidth; height: visible ? 34 : 0
-        visible: root.editor === 'analysis' && !root.blind
+        visible: root.editor === 'analysis' && root.trialAllowed
         Rectangle { anchors.fill: parent; color: "#292e35" }
         Pad {
             objectName: "trial.open"
@@ -158,6 +162,7 @@ Flickable {
             label: root.trialMode ? "返回分析" : "试验工作区"
             icon: root.trialMode ? "left" : "scope"
             checked: root.trialMode; accent: S.lilac
+            enabled: root.trialAllowed
             hint: root.trialMode ? "返回分析视图；试验结果仍受分支与版本保护"
                 : "在试验分支对比参考片段，显式验证并打印受限 Faust"
             onClicked: root.trialMode = !root.trialMode
@@ -194,7 +199,7 @@ Flickable {
         id: trialLoader
         x: 0; y: trialToolbar.height
         width: root.contentWidth; height: Math.max(0, root.contentHeight - y)
-        visible: !root.blind && root.editor === 'analysis' && root.trialMode
+        visible: root.trialAllowed && root.editor === 'analysis' && root.trialMode
         active: false
         onVisibleChanged: if (visible) active = true
         Component.onCompleted: if (visible) active = true

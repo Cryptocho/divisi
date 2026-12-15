@@ -760,6 +760,17 @@ QJsonObject referenceTrialReportJson(const divisi::ReferenceTrialReport& report)
 }
 } // namespace
 
+namespace {
+void cleanupProjectClient(divisi::Session& session,
+                          const std::pair<QString, bool>& cleanup) {
+    const QByteArray utf8 = cleanup.first.toUtf8();
+    const std::string_view clientId(
+        utf8.constData(), static_cast<std::size_t>(utf8.size()));
+    if (cleanup.second) (void)session.revokeClient(clientId);
+    else (void)session.discardClient(clientId);
+}
+} // namespace
+
 struct StudioController::ReplacementHandshake {
     enum class State : std::uint8_t { pending, running, completed, cancelled, failed };
 
@@ -769,7 +780,7 @@ struct StudioController::ReplacementHandshake {
         state = State::running;
         return true;
     }
-    void complete(QStringList clients) {
+    void complete(std::vector<std::pair<QString, bool>> clients) {
         {
             std::lock_guard lock(mutex);
             if (state != State::running) return;
@@ -795,7 +806,7 @@ struct StudioController::ReplacementHandshake {
         }
         condition.notify_all();
     }
-    std::optional<QStringList> wait() {
+    std::optional<std::vector<std::pair<QString, bool>>> wait() {
         std::unique_lock lock(mutex);
         condition.wait(lock, [this] {
             return state == State::completed || state == State::cancelled ||
@@ -810,7 +821,7 @@ private:
     std::mutex mutex;
     std::condition_variable condition;
     State state{State::pending};
-    QStringList result;
+    std::vector<std::pair<QString, bool>> result;
     std::exception_ptr error;
 };
 
@@ -1562,6 +1573,8 @@ struct StudioController::Worker {
             return QStringLiteral("当前分支 HEAD 已变化；请基于新版本重新准备");
         if (mutation && owner && owner->reviewBlind_.load(std::memory_order_acquire))
             return QStringLiteral("盲听状态下不允许运行、打印或应用试验结果");
+        if (mutation && cachedReadOnlyRecovery)
+            return QStringLiteral("只读恢复状态下不允许运行、打印或应用试验结果");
         if (mutation && branch == QStringLiteral("main"))
             return QStringLiteral("主分支受保护；此操作只能在试验分支进行");
         return {};
@@ -5201,14 +5214,16 @@ struct StudioController::Worker {
                 candidateObservations->shutdown();
                 return QStringLiteral("工程 epoch 已耗尽，拒绝切换工程");
             }
-            const std::optional<QStringList> prepared = owner
+            const std::optional<std::vector<std::pair<QString, bool>>> prepared = owner
                 ? owner->prepareProjectReplacement(nextEpoch, session != nullptr)
-                : std::optional<QStringList>{QStringList{}};
+                : std::optional<std::vector<std::pair<QString, bool>>>{
+                      std::vector<std::pair<QString, bool>>{}};
             if (!prepared) {
                 candidateObservations->shutdown();
                 return QStringLiteral("工程切换已因宿主关闭而取消");
             }
-            const QStringList& releaseClients = *prepared;
+            const auto& releaseClients = *prepared;
+            cancelAllTrialJobs();
             projectEpoch = nextEpoch;
             discardStagedMergeQuietly();
             clearStagedMerge();
@@ -5216,29 +5231,23 @@ struct StudioController::Worker {
                 const QString tapDrainError = cancelOldReviewWork();
                 if (!tapDrainError.isEmpty()) {
                     (void)stopAuditionForProjectReplacement();
-                    for (const QString& id : releaseClients) {
-                        const QByteArray utf8 = id.toUtf8();
-                        (void)session->revokeClient(std::string_view(
-                            utf8.constData(), static_cast<std::size_t>(utf8.size())));
+                    for (const auto& cleanup : releaseClients) {
+                        cleanupProjectClient(*session, cleanup);
                     }
                     candidateObservations->shutdown();
                     publishState(false, true);
                     return QStringLiteral("工程切换已阻止：%1").arg(tapDrainError);
                 }
                 if (!stopAuditionForProjectReplacement()) {
-                    for (const QString& id : releaseClients) {
-                        const QByteArray utf8 = id.toUtf8();
-                        (void)session->revokeClient(std::string_view(
-                            utf8.constData(), static_cast<std::size_t>(utf8.size())));
+                    for (const auto& cleanup : releaseClients) {
+                        cleanupProjectClient(*session, cleanup);
                     }
                     candidateObservations->shutdown();
                     publishState(false, true);
                     return QStringLiteral("试听仍在淡出；已取消工程切换以避免旧音频继续播放");
                 }
-                for (const QString& id : releaseClients) {
-                    const QByteArray utf8 = id.toUtf8();
-                    (void)session->revokeClient(std::string_view(
-                        utf8.constData(), static_cast<std::size_t>(utf8.size())));
+                for (const auto& cleanup : releaseClients) {
+                    cleanupProjectClient(*session, cleanup);
                 }
                 if (observations && observations != candidateObservations)
                     observations->shutdown();
@@ -6031,14 +6040,15 @@ struct StudioController::Worker {
             return;
         }
         const std::uint64_t nextEpoch = projectEpoch + 1U;
-        const std::optional<QStringList> prepared = owner
+        const std::optional<std::vector<std::pair<QString, bool>>> prepared = owner
             ? owner->prepareProjectReplacement(nextEpoch, true)
-            : std::optional<QStringList>{QStringList{}};
+            : std::optional<std::vector<std::pair<QString, bool>>>{
+                  std::vector<std::pair<QString, bool>>{}};
         if (!prepared) {
             fail(QStringLiteral("另存为已因宿主关闭而取消"));
             return;
         }
-        const QStringList& releaseClients = *prepared;
+        const auto& releaseClients = *prepared;
         cancelEditGesture();
         projectEpoch = nextEpoch;
         discardStagedMergeQuietly();
@@ -6046,30 +6056,24 @@ struct StudioController::Worker {
         const QString tapDrainError = cancelOldReviewWork();
         if (!tapDrainError.isEmpty()) {
             (void)stopAuditionForProjectReplacement();
-            for (const QString& id : releaseClients) {
-                const QByteArray utf8 = id.toUtf8();
-                (void)session->revokeClient(std::string_view(
-                    utf8.constData(), static_cast<std::size_t>(utf8.size())));
+            for (const auto& cleanup : releaseClients) {
+                cleanupProjectClient(*session, cleanup);
             }
             fail(QStringLiteral("另存为已取消：%1").arg(tapDrainError));
             publishState(false, true);
             return;
         }
         if (!stopAuditionForProjectReplacement()) {
-            for (const QString& id : releaseClients) {
-                const QByteArray utf8 = id.toUtf8();
-                (void)session->revokeClient(std::string_view(
-                    utf8.constData(), static_cast<std::size_t>(utf8.size())));
+            for (const auto& cleanup : releaseClients) {
+                cleanupProjectClient(*session, cleanup);
             }
             const QString message = QStringLiteral("试听仍在淡出；已取消另存为以避免旧音频继续播放");
             fail(message);
             publishState(false, true);
             return;
         }
-        for (const QString& id : releaseClients) {
-            const QByteArray utf8 = id.toUtf8();
-            (void)session->revokeClient(std::string_view(
-                utf8.constData(), static_cast<std::size_t>(utf8.size())));
+        for (const auto& cleanup : releaseClients) {
+            cleanupProjectClient(*session, cleanup);
         }
 
         if (subscription) session->unsubscribe(subscription);
@@ -7036,6 +7040,15 @@ struct StudioController::Worker {
 
     void runServiceRequest(const QString& method, const QJsonObject& input) {
         if (!session) { fail(QStringLiteral("没有打开的工程"), method); return; }
+        const bool readOnlyRequest =
+            method == QStringLiteral("branches") || method == QStringLiteral("history") ||
+            method == QStringLiteral("diff") || method == QStringLiteral("inspect");
+        if (cachedReadOnlyRecovery && !readOnlyRequest) {
+            fail(QStringLiteral(
+                "当前工程含未解析的外部设备，处于只读恢复状态；此操作未执行。"),
+                method);
+            return;
+        }
         if (method == QStringLiteral("edit") || method == QStringLiteral("commit")) {
             fail(QStringLiteral("请通过 dispatchOperation 提交编辑事务"), method);
             return;
@@ -8414,7 +8427,7 @@ struct StudioController::Worker {
             }
         }
     }
-    void cleanup(const QStringList& releaseClients = {}) {
+    void cleanup(const std::vector<std::pair<QString, bool>>& releaseClients = {}) {
         cancelAllTrialJobs();
         if (freezeWorkspace) {
             audioWorkspaceTransition = true;
@@ -8441,10 +8454,8 @@ struct StudioController::Worker {
         if (!tapDrainError.isEmpty()) lastError = tapDrainError;
         if (auditionLease) (void)stopAuditionForProjectReplacement();
         if (session) {
-            for (const QString& id : releaseClients) {
-                const QByteArray utf8 = id.toUtf8();
-                (void)session->revokeClient(std::string_view(
-                    utf8.constData(), static_cast<std::size_t>(utf8.size())));
+            for (const auto& client : releaseClients) {
+                cleanupProjectClient(*session, client);
             }
             const QByteArray trustedId = QByteArray::fromStdString(client.clientId);
             (void)session->releaseClient(std::string_view(
@@ -8660,16 +8671,41 @@ StudioController::StudioController(LaunchOptions options, QObject* parent)
             dispatchGatewayRequest(std::move(request), std::move(client), expectedEpoch,
                                    std::move(stopToken), std::move(completion));
         });
+    const auto terminalCleanupCompleter = access_->terminalClientCleanupCompleter();
+    const auto disconnectCleanupGuard = access_->disconnectedClientCleanupGuard();
     QObject::connect(access_, &AccessController::releaseClientRequested, this,
-        [this](const QString& clientId, const QString& reason, quint64 epoch) {
+        [this, terminalCleanupCompleter](const QString& clientId, const QString& reason,
+                                         quint64 epoch, bool reconnectable) {
             if (reason != QStringLiteral("GRANT_REVOKED") &&
                 reason != QStringLiteral("PROJECT_REPLACED") &&
                 reason != QStringLiteral("SERVICE_STOPPED")) return;
-            invokeWorker([clientId, epoch](Worker& worker) {
+            invokeWorker([clientId, epoch, reconnectable,
+                          terminalCleanupCompleter](Worker& worker) {
+                if (worker.session && worker.projectEpoch == epoch)
+                    cleanupProjectClient(*worker.session, {clientId, reconnectable});
+                const QByteArray utf8 = clientId.toUtf8();
+                terminalCleanupCompleter(
+                    std::string_view(utf8.constData(), static_cast<std::size_t>(utf8.size())),
+                    static_cast<std::uint64_t>(epoch));
+            });
+        }, Qt::QueuedConnection);
+    QObject::connect(access_, &AccessController::disconnectClientRequested, this,
+        [this, disconnectCleanupGuard](const QString& clientId, quint64 epoch,
+                                       quint64 generation, bool reconnectable) {
+            invokeWorker([clientId, epoch, generation, reconnectable,
+                          disconnectCleanupGuard](Worker& worker) {
                 if (!worker.session || worker.projectEpoch != epoch) return;
                 const QByteArray utf8 = clientId.toUtf8();
-                (void)worker.session->revokeClient(std::string_view(
-                    utf8.constData(), static_cast<std::size_t>(utf8.size())));
+                const std::string_view clientIdView(
+                    utf8.constData(), static_cast<std::size_t>(utf8.size()));
+                (void)disconnectCleanupGuard(
+                    clientIdView, static_cast<std::uint64_t>(epoch),
+                    static_cast<std::uint64_t>(generation), reconnectable, [&] {
+                        if (reconnectable)
+                            (void)worker.session->disconnectClient(clientIdView);
+                        else
+                            (void)worker.session->discardClient(clientIdView);
+                    });
             });
         }, Qt::QueuedConnection);
 
@@ -8715,12 +8751,13 @@ void StudioController::invokeWorker(std::function<void(Worker&)> task) {
         [worker = worker_, task = std::move(task)]() mutable { task(*worker); },
         Qt::QueuedConnection);
 }
-std::optional<QStringList> StudioController::prepareProjectReplacement(
+std::optional<std::vector<std::pair<QString, bool>>> StudioController::prepareProjectReplacement(
     quint64 nextEpoch, bool notifyReview) {
     const auto perform = [this, nextEpoch, notifyReview] {
-        if (!access_) return QStringList{};
+        if (!access_) return std::vector<std::pair<QString, bool>>{};
         const quint64 currentEpoch = projectEpoch();
-        if (nextEpoch < currentEpoch || nextEpoch <= access_->epoch()) return QStringList{};
+        if (nextEpoch < currentEpoch || nextEpoch <= access_->epoch())
+            return std::vector<std::pair<QString, bool>>{};
         if (nextEpoch > currentEpoch) {
             projectEpoch_.store(nextEpoch, std::memory_order_release);
             emit projectEpochChanged();
@@ -9054,8 +9091,11 @@ void StudioController::play() {
             liveGraphStatus_.value(QStringLiteral("active_branch")).toString() == branchName_ &&
             liveGraphStatus_.value(QStringLiteral("active_revision")).toString() == revisionId_;
         if (!frozenEligible || !currentGraph) {
-            setError(QStringLiteral("缺失外部设备：当前修订没有可安全播放的已验证冻结图；旧实时图已拒绝重播。"));
+            const QString message = QStringLiteral(
+                "缺失外部设备：当前修订没有可安全播放的已验证冻结图；旧实时图已拒绝重播。");
+            setError(message);
             setStatus(QStringLiteral("只允许检查、导出预检与另存为。"));
+            emit operationFinished(false, message);
             return;
         }
     }
@@ -9138,7 +9178,13 @@ void StudioController::setViewport(double start, double scale, double verticalOf
 }
 
 void StudioController::serviceRequest(const QString& method, const QJsonObject& params) {
-    if (rejectReadOnlyRecoveryEdit()) return;
+    if (readOnlyRecovery_) {
+        static const QSet<QString> readOnlyServiceMethods{
+            QStringLiteral("branches"), QStringLiteral("history"),
+            QStringLiteral("diff"), QStringLiteral("inspect")};
+        if (!readOnlyServiceMethods.contains(method) &&
+            rejectReadOnlyRecoveryEdit(method)) return;
+    }
     invokeWorker([method, params](Worker& worker) { worker.runServiceRequest(method, params); });
 }
 void StudioController::previewStagedMerge(const QString& targetBranch,
@@ -9345,11 +9391,13 @@ void StudioController::setAutomationWriteArmed(bool armed, const QString& target
     });
 }
 void StudioController::deleteSelection() {
+    if (rejectReadOnlyRecoveryEdit()) return;
     const QString clip = selectedClipId_;
     if (clip.isEmpty()) return;
     invokeWorker([clip](Worker& worker) { worker.deleteTimelineSelection(QStringLiteral("clip"), clip, {clip}); });
 }
 void StudioController::duplicateSelection() {
+    if (rejectReadOnlyRecoveryEdit()) return;
     const QString clip = selectedClipId_;
     if (clip.isEmpty()) return;
     invokeWorker([clip](Worker& worker) { worker.duplicateTimelineSelection(QStringLiteral("clip"), clip, {clip}); });
@@ -9379,8 +9427,14 @@ void StudioController::editClip(const QString& clipId, const QString& scope) {
             : QStringLiteral("Pattern 编辑将影响所有引用"));
     });
 }
-void StudioController::undo() { invokeWorker([](Worker& worker) { worker.runUndo(false); }); }
-void StudioController::redo() { invokeWorker([](Worker& worker) { worker.runUndo(true); }); }
+void StudioController::undo() {
+    if (rejectReadOnlyRecoveryEdit()) return;
+    invokeWorker([](Worker& worker) { worker.runUndo(false); });
+}
+void StudioController::redo() {
+    if (rejectReadOnlyRecoveryEdit()) return;
+    invokeWorker([](Worker& worker) { worker.runUndo(true); });
+}
 
 #define DIVISI_GETTER(name, member, type) type StudioController::name() const { return member; }
 DIVISI_GETTER(projectName, projectName_, QString)
@@ -9452,16 +9506,22 @@ void StudioController::setError(QString text) {
     errorText_ = std::move(text);
     emit errorChanged();
 }
-bool StudioController::rejectReadOnlyRecoveryEdit() {
+bool StudioController::rejectReadOnlyRecoveryEdit(const QString& serviceMethod) {
     if (!readOnlyRecovery_) return false;
-    setError(QStringLiteral("当前工程含未解析的外部设备，处于只读恢复状态；此编辑未执行。请检查缺失状态或另存为。"));
+    const QString message = QStringLiteral(
+        "当前工程含未解析的外部设备，处于只读恢复状态；此编辑未执行。请检查缺失状态或另存为。");
+    setError(message);
     setStatus(QStringLiteral("只允许检查、有效冻结音频预检与另存为。"));
+    if (serviceMethod.isEmpty()) emit operationFinished(false, message);
+    else emit serviceError(serviceMethod, message);
     return true;
 }
 
 void StudioController::applyState(State state) {
     if (state.projectEpoch < projectEpoch()) return;
-    const bool projectChanged = projectName_ != state.projectName || project_ != state.project;
+    const bool projectChanged = projectName_ != state.projectName || project_ != state.project ||
+        readOnlyRecovery_ != state.readOnlyRecovery ||
+        externalRecoveryStatus_ != state.externalRecoveryStatus;
     const bool pathChanged = projectPath_ != state.projectPath;
     const bool statusChanged = statusText_ != state.statusText;
     const bool errorChanged = errorText_ != state.errorText;

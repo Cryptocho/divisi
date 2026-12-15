@@ -492,6 +492,8 @@ DeliveryController::DeliveryController(StudioController* studio)
     if (studio) {
         connect(studio, &StudioController::projectPathChanged,
                 this, &DeliveryController::projectRootChanged);
+        connect(studio, &StudioController::projectEpochChanged,
+                this, &DeliveryController::projectRootChanged);
         connect(studio, &StudioController::revisionChanged,
                 this, &DeliveryController::projectRevisionChanged);
     }

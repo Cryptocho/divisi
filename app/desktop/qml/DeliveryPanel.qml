@@ -18,11 +18,20 @@ Rectangle {
     property string lastOperationContextKey: ""
     readonly property bool operationContextCurrent: lastOperationContextKey === projectContextKey
     readonly property var currentResult: operationContextCurrent && delivery ? delivery.result : ({})
-    readonly property string externalConsentContextKey: JSON.stringify([
-        String(studio.project?.id || ""), Number(studio.projectEpoch || 0),
-        String(studio.projectPath || ""), String(studio.branchName || ""),
+    readonly property string externalReadinessRequestContextKey: JSON.stringify([
+        projectContextKey, String(studio.projectPath || ""), String(studio.branchName || ""),
         String(studio.revisionId || ""), Number(sampleRate), String(endFrameText),
         !!exportDryStems
+    ])
+    readonly property string externalConsentContextKey: JSON.stringify([
+        projectContextKey, String(studio.projectPath || ""), String(studio.branchName || ""),
+        String(studio.revisionId || ""), Number(sampleRate),
+        String(startFrameText), String(endFrameText), String(destinationPath()),
+        !!exportMasterMix, !!exportMidi, !!exportDryStems, !!exportWetStems,
+        !!exportBuses, !!exportFxReturns, !!allTracksSelected,
+        allTracksSelected ? [] : selectedTrackIds.slice(),
+        String(tailMode), String(fixedTailText), String(minimumTailText),
+        String(thresholdDbText), String(quietFramesText), String(maxTailText)
     ])
     property bool externalFrozenConsent: false
     property string externalFrozenConsentContextKey: ""
@@ -141,12 +150,12 @@ Rectangle {
             externalFrozenConsent = false
             externalFrozenConsentContextKey = ''
         }
-        externalReadinessContextKey = externalConsentContextKey
+        externalReadinessContextKey = externalReadinessRequestContextKey
         delivery.inspectExternalFrozenSources(endFrameText, sampleRate, exportDryStems, !!force)
     }
     readonly property bool validRange: rangeInfo().valid
     readonly property bool externalReadinessCurrent:
-        externalReadinessContextKey === externalConsentContextKey &&
+        externalReadinessContextKey === externalReadinessRequestContextKey &&
         !!externalReadiness.available && !externalReadiness.pending &&
         String(externalReadiness.branch || '') === String(studio.branchName || '') &&
         String(externalReadiness.revision_id || '') === String(studio.revisionId || '') &&
@@ -184,7 +193,7 @@ Rectangle {
         if (reason.includes('no current validated freeze') ||
             reason.includes('freeze dependencies have changed'))
             return '至少一条受影响轨没有当前有效冻结绑定；先修复依赖或取消导出。'
-        if (reason.includes('could not validate frozen project PCM'))
+        if (reason.includes('could not verify frozen PCM for '))
             return '冻结音频缺失或 SHA-256 校验失败；请检查工程素材。'
         if (reason.includes('did not compile') || reason.includes('graph'))
             return '冻结音频图与当前工程不兼容；请取消或重新冻结。'
@@ -235,6 +244,8 @@ Rectangle {
     onExternalConsentContextKeyChanged: {
         externalFrozenConsent = false
         externalFrozenConsentContextKey = ''
+    }
+    onExternalReadinessRequestContextKeyChanged: {
         if (visible) Qt.callLater(() => root.refreshExternalReadiness(false))
     }
     function localPath(url) {

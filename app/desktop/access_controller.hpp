@@ -16,9 +16,11 @@
 #include <memory>
 #include <stop_token>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <map>
 #include <set>
+#include <utility>
 
 namespace divisi {
 struct GatewayActivityEvent;
@@ -31,6 +33,11 @@ namespace divisi::desktop {
 using AccessHostDispatch = std::function<void(
     nlohmann::json request, divisi::ClientContext client, std::uint64_t expectedEpoch,
     std::stop_token stopToken, divisi::GatewayCompletion completion)>;
+using ClientDisconnectCleanupGuard = std::function<bool(
+    std::string_view clientId, std::uint64_t epoch, std::uint64_t generation,
+    bool reconnectable, const std::function<void()>& cleanup)>;
+using TerminalClientCleanupCompleter =
+    std::function<void(std::string_view clientId, std::uint64_t epoch)>;
 
 /// Owns the only desktop LocalGateway instance. Bearer tokens are held only in
 /// private process memory and a new user-selected 0600 grant file.
@@ -84,7 +91,8 @@ public:
                              bool compareAvailable = false);
     /// Called synchronously before Session/root replacement. New epoch must be
     /// greater than the current epoch; all grants and sockets are invalidated.
-    [[nodiscard]] QStringList projectAboutToBeReplaced(quint64 nextEpoch);
+    [[nodiscard]] std::vector<std::pair<QString, bool>> projectAboutToBeReplaced(
+        quint64 nextEpoch);
     /// Called after the new Session is installed and its branch IDs are known.
     void projectReplaced(const QString& root, quint64 epoch, const QStringList& branches);
 
@@ -96,16 +104,32 @@ public:
     Q_INVOKABLE void revoke(const QString& id);
     /// Publishes a bounded, read-only Studio snapshot for eligible monitor grants.
     Q_INVOKABLE void publishStudioSnapshot(const QJsonObject& snapshot);
+    /// Run transient Session cleanup only if this is still the latest disconnected
+    /// generation for the client. The callback runs on the caller's owner thread.
+    [[nodiscard]] bool releaseDisconnectedClientIfCurrent(
+        std::string_view clientId, std::uint64_t epoch, std::uint64_t generation,
+        bool reconnectable,
+        const std::function<void()>& cleanup);
+    [[nodiscard]] ClientDisconnectCleanupGuard disconnectedClientCleanupGuard() const;
+    [[nodiscard]] TerminalClientCleanupCompleter terminalClientCleanupCompleter() const;
+    /// Release the admission reservation after a terminal Session cleanup request
+    /// has run (or was made stale by a project epoch change).
+    void completeTerminalClientCleanup(std::string_view clientId, std::uint64_t epoch);
 
 signals:
     void changed();
     void authorityEpochChanged();
     void grantIssued(const QString& id);
     void draftDiscarded();
-    /// Terminal grant/epoch/service cleanup only; ordinary transport disconnects
-    /// remain reconnectable and do not emit this signal.
-    /// Studio enqueues Session::revokeClient on the owner and re-checks the epoch.
-    void releaseClientRequested(const QString& clientId, const QString& reason, quint64 epoch);
+    /// Terminal grant/epoch/service cleanup, including anonymous connection scopes.
+    /// `reconnectable` selects Session::revokeClient versus anonymous discard.
+    /// Studio enqueues cleanup on the owner and re-checks the epoch.
+    void releaseClientRequested(const QString& clientId, const QString& reason,
+                                quint64 epoch, bool reconnectable);
+    /// Ordinary final socket disconnect; Studio selects reconnectable or anonymous
+    /// terminal cleanup on the Session owner thread.
+    void disconnectClientRequested(const QString& clientId, quint64 epoch,
+                                   quint64 generation, bool reconnectable);
 
 private:
     struct GrantRecord;
@@ -113,7 +137,7 @@ private:
 
     void startRuntime();
     void shutdownRuntime(bool clearActivity);
-    [[nodiscard]] QStringList takePendingReleaseClientIds();
+    [[nodiscard]] std::vector<std::pair<QString, bool>> takePendingReleaseClientIds();
     void advanceAuthorityEpoch() noexcept;
     void refreshGrantProjection();
     void setError(QString error);

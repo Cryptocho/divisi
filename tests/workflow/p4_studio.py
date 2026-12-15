@@ -2502,6 +2502,60 @@ class P4StudioHarness(Harness):
             "revision_before": before_revision, "revision_after": after_revision,
         })
         self._screenshot("p4-reference-fit-applied")
+        self._delivery_context_key_checks()
+
+    def _delivery_context_key_checks(self) -> None:
+        self._click("dock.delivery")
+        self.wait_for("Delivery panel visible for consent-context GUI checks", lambda: (
+            item if (item := self._bounds("delivery.panel")).get("visible") is True else None))
+        initial_key = str(self._read(
+            "delivery.panel", "externalConsentContextKey").get("externalConsentContextKey", ""))
+        require(initial_key, "DeliveryPanel did not expose its frozen-source consent context")
+        initial_context = json.loads(initial_key)
+
+        self._ensure_visible("delivery.range.frames")
+        self._click("delivery.range.frames")
+        self._ensure_visible("delivery.startFrame")
+        self._replace_text("delivery.startFrame", "1")
+        frame_context = json.loads(self._read(
+            "delivery.panel", "externalConsentContextKey").get("externalConsentContextKey", "[]"))
+        require(frame_context[5] == "1" and frame_context != initial_context,
+                "start-frame change did not invalidate/change the exact export-consent context")
+
+        self._ensure_visible("delivery.export.exportMidi")
+        self._click("delivery.export.exportMidi")
+        midi_context = json.loads(self._read(
+            "delivery.panel", "externalConsentContextKey").get("externalConsentContextKey", "[]"))
+        require(midi_context[9] is True and midi_context != frame_context,
+                "export selection change did not invalidate/change the exact export-consent context")
+
+        self._ensure_visible("delivery.tail.fixed")
+        self._click("delivery.tail.fixed")
+        tail_context = json.loads(self._read(
+            "delivery.panel", "externalConsentContextKey").get("externalConsentContextKey", "[]"))
+        require(tail_context[16] == "fixed" and tail_context != midi_context,
+                "tail-mode change did not invalidate/change the exact export-consent context")
+
+        tracks = [track for track in self._project().get("tracks", [])
+                  if track.get("kind") in {"instrument", "audio", "bus"}]
+        require(len(tracks) > 1, "Delivery consent-context check needs multiple exportable tracks")
+        changed_track_id = str(tracks[0].get("id", ""))
+        track_selector = "delivery.track." + changed_track_id
+        self._ensure_visible(track_selector)
+        self._click(track_selector)
+        track_context = json.loads(self._read(
+            "delivery.panel", "externalConsentContextKey").get("externalConsentContextKey", "[]"))
+        require(track_context[14] is False and changed_track_id not in track_context[15] and
+                track_context != tail_context,
+                "selectedTrackIds change did not invalidate/change the exact export-consent context")
+        self.delivery_context_before_project_switch = track_context
+        self.record("delivery_frozen_source_consent_context_changes", {
+            "context_fields_checked": [
+                "startFrame", "exportMidi", "tailMode", "selectedTrackIds",
+            ],
+            "every_change_changed_context_key": True,
+            "selected_tracks_after_click": track_context[15],
+        })
 
     def _faust_workflow(self) -> None:
         if not self.fixtures:

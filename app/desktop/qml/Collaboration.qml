@@ -6,6 +6,7 @@ import "ChangeLabels.js" as Labels
 
 Rectangle {
     id: root
+    objectName: 'collaboration.drawer'
     required property var studio
     signal dismiss()
     signal openAccess()
@@ -42,6 +43,13 @@ Rectangle {
     property var historySnapshots: []
     property var historySnapshotSelectors: []
     property int historySnapshotStage: -1
+    readonly property string historySnapshotStatus: {
+        if (!historical) return 'idle'
+        if (historySnapshotStage >= 0) return 'loading'
+        if (historySnapshots.length !== 2 || !Array.isArray(historySnapshots[0]) ||
+            !Array.isArray(historySnapshots[1])) return 'unavailable'
+        return 'ready:' + historySnapshots[0].length + ':' + historySnapshots[1].length
+    }
     property var reverseRecord: null
     property string reverseBranch: ''
     property string reverseHead: ''
@@ -186,7 +194,6 @@ Rectangle {
         target: root.studio
         function onProjectPathChanged() { root.refresh() }
         function onProjectEpochChanged() { root.refresh() }
-        function onBranchNameChanged() { if (root.historical) root.refresh() }
         function onRevisionChanged() {
             if (root.historical && root.pending !== 'rewind') root.refresh()
             else if (!root.comparing && !root.pending) root.refresh()
@@ -309,6 +316,7 @@ Rectangle {
     }
     Ink {
         id: message
+        objectName: 'collaboration.requestStatus'
         x: 12; y: tray.y + tray.height; width: parent.width - 24
         height: text ? (root.error ? 52 : 24) : 0; wrapMode: Text.Wrap; font.pixelSize: 12
         color: root.error || root.stale ? S.red : S.sub
@@ -320,11 +328,16 @@ Rectangle {
         id: normal
         y: message.y + message.height; height: parent.height - y; width: parent.width
         visible: !root.comparing
-        Ink { x: 13; height: 34; text: '分支    ' + root.branches.length; color: S.sub; font.pixelSize: 12 }
+        Ink {
+            objectName: 'collaboration.branchCount'
+            x: 13; height: 34; text: '分支    ' + root.branches.length; color: S.sub; font.pixelSize: 12
+        }
         Pad {
             objectName: 'branch.create'
             x: parent.width - 96; y: 3; icon: 'plus'; label: '新分支'; pixels: 12; flat: true; tint: S.lilac
-            enabled: !!root.studio.revisionId && !root.pending; onClicked: root.create(root.studio.revisionId)
+            enabled: !!root.studio.revisionId && !root.pending && !root.studio.readOnlyRecovery
+            hint: root.studio.readOnlyRecovery ? '只读恢复状态下无法创建分支' : '从当前修订新建分支'
+            onClicked: root.create(root.studio.revisionId)
         }
         ListView {
             id: branchList
@@ -401,14 +414,14 @@ Rectangle {
                 }
                 Pad {
                     x: parent.width - 40; y: 14; flat: true; icon: 'branch'; hint: '从此版本创建分支'
-                    enabled: !!record.modelData.revision && !root.pending
+                    enabled: !!record.modelData.revision && !root.pending && !root.studio.readOnlyRecovery
                     onClicked: root.create(record.modelData.revision)
                 }
                 Pad {
                     objectName: 'history.reverse:' + record.modelData.revision
                     x: parent.width - 76; y: 14; flat: true; icon: 'undo'
                     hint: '定向撤回：' + (record.modelData.label || '历史操作')
-                    enabled: !!record.modelData.parents?.length && !root.pending
+                    enabled: !!record.modelData.parents?.length && !root.pending && !root.studio.readOnlyRecovery
                     onClicked: root.askReverse(record.modelData)
                 }
             }
@@ -459,6 +472,7 @@ Rectangle {
             ScrollBar.vertical: ScrollBar { width: 6 }
             delegate: Rectangle {
                 id: change
+                required property int index
                 required property var modelData
                 readonly property var locator: modelData.selector
                 readonly property string key: root.stable(locator)
@@ -486,6 +500,7 @@ Rectangle {
                     ToolTip.visible: subjectHover.hovered && truncated; ToolTip.text: text
                 }
                 Ink {
+                    objectName: 'history.change.detail:' + change.key
                     x: 10; y: 52; width: parent.width - 20; height: 21; color: S.lilac; font.pixelSize: 12
                     text: root.labels.describe(change.locator,change.modelData.before,
                         root.historical ? root.historySnapshots[0] : undefined) + '  →  '
@@ -530,7 +545,8 @@ Rectangle {
             objectName: 'collaboration.apply'
             checked: true; solid: true; accent: S.lilac
             label: root.historical ? '从此版本创建分支' : '合并所选    ' + root.selection.length + ' / ' + root.changes.length
-            enabled: !root.pending && !root.error && !root.stale && (root.historical || (!!root.selection.length && !tray.count))
+            enabled: !root.studio.readOnlyRecovery && !root.pending && !root.error && !root.stale &&
+                     (root.historical || (!!root.selection.length && !tray.count))
             onClicked: if (root.historical) root.create(root.sourceHead); else root.merge()
         }
         Pad {
@@ -561,7 +577,9 @@ Rectangle {
         }
         Pad {
             objectName: 'branch.create.confirm'
-            y: 83; width: parent.width; label: '创建分支'; enabled: !!branchName.text.trim(); onClicked: createPopup.submit()
+            y: 83; width: parent.width; label: '创建分支'
+            enabled: !!branchName.text.trim() && !root.studio.readOnlyRecovery
+            onClicked: createPopup.submit()
         }
     }
     DockPopup {
@@ -611,7 +629,7 @@ Rectangle {
             width: (parent.width - 8) / 2; height: 32
             label: root.pending === 'rewind' ? '正在处理…' : '确认定向撤回'
             checked: true; solid: true; accent: S.red
-            enabled: !!root.reverseRecord && root.pending !== 'rewind'
+            enabled: !!root.reverseRecord && root.pending !== 'rewind' && !root.studio.readOnlyRecovery
             onClicked: reverseConfirmation.submit()
         }
     }

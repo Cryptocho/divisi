@@ -176,6 +176,37 @@ std::string makeExternalProject(const std::filesystem::path& root, const std::fi
     } catch (const std::exception& error) {
         throw std::runtime_error("committing synthetic missing-device project failed: " + std::string(error.what()));
     }
+    if (withFreeze) {
+        try {
+            divisi::Project historyProject =
+                repository.loadRevision(repository.head().headRevision);
+            auto historyTrack = std::find_if(
+                historyProject.tracks.begin(), historyProject.tracks.end(),
+                [](const divisi::Track& item) { return item.id == "track.external"; });
+            if (historyTrack == historyProject.tracks.end())
+                throw std::runtime_error("history fixture track is missing");
+            auto freeze = historyTrack->preFaderFreeze;
+            historyTrack->preFaderFreeze.reset();
+            historyTrack->name = "合成器轨（离线）·快照核对";
+            if (freeze) {
+                const divisi::FreezeCandidateInputs inputs =
+                    divisi::computeFreezeCandidateInputs(
+                        historyProject, historyTrack->id, freeze->algorithmVersion, freeze->seed);
+                if (!inputs.closure.supported || inputs.dependencyHash.empty())
+                    throw std::runtime_error("history fixture freeze became ineligible: " +
+                                             inputs.closure.failureReason);
+                freeze->dependencyHash = inputs.dependencyHash;
+                historyTrack->preFaderFreeze = std::move(freeze);
+            }
+            (void)repository.commit(
+                "main", repository.head().headRevision, std::move(historyProject),
+                divisi::CommitInfo{"P5 synthetic fixture",
+                                   "Set a stable history-inspection change", {}});
+        } catch (const std::exception& error) {
+            throw std::runtime_error("committing history-inspection fixture change failed: " +
+                                     std::string(error.what()));
+        }
+    }
     return stateHash;
 }
 

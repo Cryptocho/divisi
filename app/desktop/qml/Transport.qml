@@ -321,8 +321,8 @@ Rectangle {
             }
         }
         Rectangle { width: 1; height: 27; color: S.line; anchors.verticalCenter: parent.verticalCenter }
-        Pad { objectName: 'edit.undo'; icon: 'undo'; hint: '撤销    ' + root.keyText(objectName); enabled: root.studio.canUndo; flat: true; onClicked: root.studio.undo(); anchors.verticalCenter: parent.verticalCenter }
-        Pad { objectName: 'edit.redo'; icon: 'redo'; hint: '重做    ' + root.keyText(objectName); enabled: root.studio.canRedo; flat: true; onClicked: root.studio.redo(); anchors.verticalCenter: parent.verticalCenter }
-        Pad { icon: 'save'; hint: '保存工程    ' + root.keyText('project.save'); flat: true; enabled: root.available; onClicked: root.fileAction('save'); anchors.verticalCenter: parent.verticalCenter }
+        Pad { objectName: 'edit.undo'; icon: 'undo'; hint: '撤销    ' + root.keyText(objectName); enabled: !root.readOnlyRecovery && root.studio.canUndo; flat: true; onClicked: root.studio.undo(); anchors.verticalCenter: parent.verticalCenter }
+        Pad { objectName: 'edit.redo'; icon: 'redo'; hint: '重做    ' + root.keyText(objectName); enabled: !root.readOnlyRecovery && root.studio.canRedo; flat: true; onClicked: root.studio.redo(); anchors.verticalCenter: parent.verticalCenter }
+        Pad { icon: 'save'; hint: '保存工程    ' + root.keyText('project.save'); flat: true; enabled: root.available && !root.readOnlyRecovery; onClicked: root.fileAction('save'); anchors.verticalCenter: parent.verticalCenter }
     }
 }

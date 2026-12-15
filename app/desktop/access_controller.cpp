@@ -196,9 +196,27 @@ bool setDefaultScope(Options& options, std::optional<divisi::GatewayScope> scope
     return false;
 }
 template <typename Options, typename Handler>
-bool setReleaseClientHandler(Options& options, Handler handler) {
-    if constexpr (requires { options.releaseClientHandler = handler; }) {
-        options.releaseClientHandler = std::move(handler);
+bool setClientConnectionHandler(Options& options, Handler handler) {
+    if constexpr (requires { options.clientConnectionHandler = handler; }) {
+        options.clientConnectionHandler = std::move(handler);
+        return true;
+    }
+    return false;
+}
+
+template <typename Options, typename Handler>
+bool setClientTerminalHandler(Options& options, Handler handler) {
+    if constexpr (requires { options.clientTerminalHandler = handler; }) {
+        options.clientTerminalHandler = std::move(handler);
+        return true;
+    }
+    return false;
+}
+
+template <typename Options, typename Handler>
+bool setClientConnectionAdmissionHandler(Options& options, Handler handler) {
+    if constexpr (requires { options.clientConnectionAdmissionHandler = handler; }) {
+        options.clientConnectionAdmissionHandler = std::move(handler);
         return true;
     }
     return false;
@@ -561,7 +579,22 @@ struct AccessController::SharedState {
     std::atomic<std::uint64_t> runtimeGeneration{0};
     std::atomic<std::uint64_t> focusGeneration{0};
     std::mutex releaseClientMutex;
-    std::set<std::string, std::less<>> pendingReleaseClientIds;
+    struct ClientConnectionState {
+        std::uint64_t generation{};
+        std::size_t activeConnections{};
+        bool reconnectable{};
+        bool cleanupPending{};
+        bool cleanupInProgress{};
+    };
+    using ClientKey = std::pair<std::uint64_t, std::string>;
+    std::map<ClientKey, ClientConnectionState> clientConnectionStates;
+    std::map<ClientKey, bool> pendingProjectReleases;
+    std::map<ClientKey, bool> pendingTerminalClientCleanups;
+    std::size_t activeClientConnections{};
+    std::size_t pendingDisconnectCleanups{};
+    std::size_t queuedLifecycleCallbacks{};
+    std::size_t maxPendingDisconnectCleanups{32};
+    std::atomic<bool> projectReplacementInProgress{false};
     struct QueuedActivity {
         divisi::GatewayActivityEvent event;
         std::uint64_t focusGeneration{};
@@ -650,7 +683,9 @@ void AccessController::setHostCapabilities(const divisi::GatewayCapabilities& ca
     emit changed();
 }
 
-QStringList AccessController::projectAboutToBeReplaced(quint64 nextEpoch) {
+std::vector<std::pair<QString, bool>> AccessController::projectAboutToBeReplaced(
+    quint64 nextEpoch) {
+    shared_->projectReplacementInProgress.store(true, std::memory_order_release);
     if (nextEpoch <= epoch_) {
         clearStudioSnapshot();
         setError(QStringLiteral("工程 epoch 必须严格递增；拒绝保留网关授权"));
@@ -681,17 +716,113 @@ QStringList AccessController::projectAboutToBeReplaced(quint64 nextEpoch) {
     return takePendingReleaseClientIds();
 }
 
-QStringList AccessController::takePendingReleaseClientIds() {
-    QStringList result;
+std::vector<std::pair<QString, bool>> AccessController::takePendingReleaseClientIds() {
+    std::vector<std::pair<QString, bool>> result;
     std::lock_guard lock(shared_->releaseClientMutex);
-    result.reserve(static_cast<qsizetype>(shared_->pendingReleaseClientIds.size()));
-    for (const auto& clientId : shared_->pendingReleaseClientIds) {
+    for (const auto& [key, reconnectable] : shared_->pendingTerminalClientCleanups)
+        shared_->pendingProjectReleases.try_emplace(key, reconnectable);
+    shared_->pendingTerminalClientCleanups.clear();
+    for (const auto& [key, connection] : shared_->clientConnectionStates) {
+        shared_->pendingProjectReleases.try_emplace(key, connection.reconnectable);
+        shared_->activeClientConnections -= std::min(
+            shared_->activeClientConnections, connection.activeConnections);
+        if (connection.cleanupPending && shared_->pendingDisconnectCleanups != 0)
+            --shared_->pendingDisconnectCleanups;
+    }
+    result.reserve(shared_->pendingProjectReleases.size());
+    for (const auto& [key, reconnectable] : shared_->pendingProjectReleases) {
+        const auto& clientId = key.second;
         if (clientId.empty() || clientId.size() > 128 ||
             clientId.find_first_of("\r\n\0", 0, 3) != std::string::npos) continue;
-        result.append(fromUtf8(clientId));
+        result.emplace_back(fromUtf8(clientId), reconnectable);
     }
-    shared_->pendingReleaseClientIds.clear();
+    shared_->pendingProjectReleases.clear();
+    shared_->clientConnectionStates.clear();
+    shared_->pendingDisconnectCleanups = 0;
+    shared_->projectReplacementInProgress.store(false, std::memory_order_release);
     return result;
+}
+
+bool AccessController::releaseDisconnectedClientIfCurrent(
+    std::string_view clientId, std::uint64_t epoch, std::uint64_t generation,
+    bool reconnectable,
+    const std::function<void()>& cleanup) {
+    return disconnectedClientCleanupGuard()(
+        clientId, epoch, generation, reconnectable, cleanup);
+}
+
+ClientDisconnectCleanupGuard AccessController::disconnectedClientCleanupGuard() const {
+    const std::weak_ptr<SharedState> weak = shared_;
+    return [weak](std::string_view clientId, std::uint64_t epoch,
+                  std::uint64_t generation, bool reconnectable,
+                  const std::function<void()>& cleanup) {
+        const auto shared = weak.lock();
+        if (!shared || clientId.empty() || clientId.size() > 128 ||
+            generation == 0 || !cleanup ||
+            !shared->alive.load(std::memory_order_acquire) ||
+            shared->epoch.load(std::memory_order_acquire) != epoch) {
+            return false;
+        }
+        {
+            std::lock_guard activityLock(shared->activityMutex);
+            if (reconnectable &&
+                shared->revokedClientIds.contains(std::string(clientId))) return false;
+        }
+        const auto key = std::pair{epoch, std::string(clientId)};
+        {
+            std::lock_guard stateLock(shared->releaseClientMutex);
+            const auto found = shared->clientConnectionStates.find(key);
+            if (found == shared->clientConnectionStates.end() ||
+                found->second.generation != generation ||
+                found->second.activeConnections != 0 ||
+                found->second.reconnectable != reconnectable ||
+                !found->second.cleanupPending || found->second.cleanupInProgress) {
+                return false;
+            }
+            found->second.cleanupInProgress = true;
+        }
+        bool cleaned = true;
+        try {
+            cleanup();
+        } catch (...) {
+            cleaned = false;
+        }
+        if (!cleaned) {
+            std::lock_guard stateLock(shared->releaseClientMutex);
+            const auto found = shared->clientConnectionStates.find(key);
+            if (found != shared->clientConnectionStates.end() &&
+                found->second.generation == generation) {
+                found->second.cleanupInProgress = false;
+            }
+            return false;
+        }
+        {
+            std::lock_guard stateLock(shared->releaseClientMutex);
+            const auto found = shared->clientConnectionStates.find(key);
+            if (found != shared->clientConnectionStates.end() &&
+                found->second.generation == generation && found->second.cleanupInProgress) {
+                if (found->second.cleanupPending && shared->pendingDisconnectCleanups != 0)
+                    --shared->pendingDisconnectCleanups;
+                shared->clientConnectionStates.erase(found);
+            }
+        }
+        return true;
+    };
+}
+
+void AccessController::completeTerminalClientCleanup(
+    std::string_view clientId, std::uint64_t epoch) {
+    terminalClientCleanupCompleter()(clientId, epoch);
+}
+
+TerminalClientCleanupCompleter AccessController::terminalClientCleanupCompleter() const {
+    const std::weak_ptr<SharedState> weak = shared_;
+    return [weak](std::string_view clientId, std::uint64_t epoch) {
+        const auto shared = weak.lock();
+        if (!shared || clientId.empty() || clientId.size() > 128) return;
+        std::lock_guard lock(shared->releaseClientMutex);
+        shared->pendingTerminalClientCleanups.erase({epoch, std::string(clientId)});
+    };
 }
 
 void AccessController::projectReplaced(const QString& root, quint64 newEpoch,
@@ -720,6 +851,7 @@ void AccessController::projectReplaced(const QString& root, quint64 newEpoch,
         emit changed();
         return;
     }
+    shared_->epoch.store(newEpoch, std::memory_order_release);
     projectRoot_ = root;
     branches_ = branches;
     std::sort(branches_.begin(), branches_.end());
@@ -842,31 +974,164 @@ void AccessController::startRuntime() {
         const std::uint64_t runtimeEpoch = epoch_;
         const std::uint64_t runtimeGeneration =
             shared_->runtimeGeneration.fetch_add(1, std::memory_order_acq_rel) + 1;
-        auto releaseClientHandler = [weak](std::string clientId, std::string reason,
-                                           std::uint64_t releasedEpoch) {
+        {
+            std::lock_guard lock(shared_->releaseClientMutex);
+            shared_->maxPendingDisconnectCleanups = options.maxConnections;
+        }
+        auto clientTerminalHandler = [weak](std::string clientId, std::string reason,
+                                            std::uint64_t releasedEpoch,
+                                            bool reconnectable) {
             const auto state = weak.lock();
             if (!state || !state->alive.load(std::memory_order_acquire) ||
                 clientId.empty() || clientId.size() > 128 ||
                 (reason != "GRANT_REVOKED" && reason != "PROJECT_REPLACED" &&
                  reason != "SERVICE_STOPPED")) return;
+            const bool projectBarrier = reason == "PROJECT_REPLACED" ||
+                state->projectReplacementInProgress.load(std::memory_order_acquire);
             {
                 std::lock_guard lock(state->releaseClientMutex);
-                state->pendingReleaseClientIds.insert(clientId);
+                const auto key = std::pair{releasedEpoch, clientId};
+                const auto found = state->clientConnectionStates.find(key);
+                if (found != state->clientConnectionStates.end()) {
+                    state->activeClientConnections -= std::min(
+                        state->activeClientConnections, found->second.activeConnections);
+                    if (found->second.cleanupPending && state->pendingDisconnectCleanups != 0)
+                        --state->pendingDisconnectCleanups;
+                    state->clientConnectionStates.erase(found);
+                }
+                if (projectBarrier)
+                    state->pendingProjectReleases[key] = reconnectable;
+                else
+                    state->pendingTerminalClientCleanups[key] = reconnectable;
             }
+            if (reconnectable) {
+                std::lock_guard lock(state->activityMutex);
+                state->revokedClientIds.insert(clientId);
+            }
+            if (projectBarrier) return;
             auto* application = QCoreApplication::instance();
             if (!application) return;
             QMetaObject::invokeMethod(application,
                 [weak, clientId = std::move(clientId), reason = std::move(reason),
-                 releasedEpoch]() mutable {
+                 releasedEpoch, reconnectable]() mutable {
                     const auto current = weak.lock();
                     if (!current || !current->alive.load(std::memory_order_acquire) ||
                         !current->controller) return;
                     emit current->controller->releaseClientRequested(
-                        fromUtf8(clientId), fromUtf8(reason), static_cast<quint64>(releasedEpoch));
+                        fromUtf8(clientId), fromUtf8(reason), static_cast<quint64>(releasedEpoch),
+                        reconnectable);
                 }, Qt::QueuedConnection);
         };
-        if (!setReleaseClientHandler(options, std::move(releaseClientHandler)))
-            throw std::runtime_error("gateway runtime lacks the Session release lifecycle callback");
+        if (!setClientTerminalHandler(options, std::move(clientTerminalHandler)))
+            throw std::runtime_error("gateway runtime lacks the typed Session release lifecycle callback");
+
+        auto clientConnectionAdmissionHandler = [weak](
+            std::string_view clientId, std::uint64_t projectEpoch, bool reconnectable) {
+            (void)reconnectable;
+            const auto state = weak.lock();
+            if (!state || !state->alive.load(std::memory_order_acquire) ||
+                clientId.empty() || clientId.size() > 128 ||
+                state->epoch.load(std::memory_order_acquire) != projectEpoch) return false;
+            const auto key = std::pair{projectEpoch, std::string(clientId)};
+            std::lock_guard lock(state->releaseClientMutex);
+            const auto capacity = state->maxPendingDisconnectCleanups;
+            const auto active = state->activeClientConnections;
+            const auto pending = state->pendingDisconnectCleanups;
+            const auto queued = state->queuedLifecycleCallbacks;
+            const auto terminal = state->pendingTerminalClientCleanups.size();
+            if (active >= capacity || pending >= capacity - active ||
+                queued >= capacity - active - pending ||
+                terminal >= capacity - active - pending - queued)
+                return false;
+            const auto found = state->clientConnectionStates.find(key);
+            return found == state->clientConnectionStates.end() ||
+                   (!found->second.cleanupPending && !found->second.cleanupInProgress);
+        };
+        if (!setClientConnectionAdmissionHandler(options,
+                                                  std::move(clientConnectionAdmissionHandler)))
+            throw std::runtime_error("gateway runtime lacks bounded client lifecycle admission");
+
+        auto clientConnectionHandler = [weak, runtimeGeneration](
+            divisi::GatewayClientConnectionEvent event) mutable {
+            const auto state = weak.lock();
+            if (!state || !state->alive.load(std::memory_order_acquire) ||
+                (event.reconnectable &&
+                 state->runtimeGeneration.load(std::memory_order_acquire) != runtimeGeneration) ||
+                event.clientId.empty() || event.clientId.size() > 128 ||
+                event.generation == 0) return;
+            if (event.reconnectable) {
+                std::lock_guard lock(state->activityMutex);
+                if (state->revokedClientIds.contains(event.clientId)) return;
+            }
+            const auto key = std::pair{event.projectEpoch, event.clientId};
+            auto* application = event.activeConnections == 0
+                ? QCoreApplication::instance() : nullptr;
+            {
+                std::lock_guard lock(state->releaseClientMutex);
+                const auto found = state->clientConnectionStates.find(key);
+                if (found != state->clientConnectionStates.end() &&
+                    found->second.generation >= event.generation) return;
+                const std::size_t previousActive = found == state->clientConnectionStates.end()
+                    ? 0 : found->second.activeConnections;
+                const bool previousCleanupPending = found != state->clientConnectionStates.end() &&
+                    found->second.cleanupPending;
+                if (event.activeConnections >= previousActive) {
+                    state->activeClientConnections += event.activeConnections - previousActive;
+                } else {
+                    state->activeClientConnections -= std::min(
+                        state->activeClientConnections, previousActive - event.activeConnections);
+                }
+                if (previousCleanupPending && event.activeConnections != 0 &&
+                    state->pendingDisconnectCleanups != 0) --state->pendingDisconnectCleanups;
+                SharedState::ClientConnectionState next;
+                next.generation = event.generation;
+                next.activeConnections = event.activeConnections;
+                next.reconnectable = event.reconnectable;
+                next.cleanupPending = event.activeConnections == 0;
+                if (next.cleanupPending && !previousCleanupPending)
+                    ++state->pendingDisconnectCleanups;
+                if (next.cleanupPending && application)
+                    ++state->queuedLifecycleCallbacks;
+                state->clientConnectionStates[key] = next;
+            }
+            if (event.activeConnections != 0) return;
+            if (!application) return;
+            const bool queued = QMetaObject::invokeMethod(application,
+                [weak, runtimeGeneration, event = std::move(event)]() mutable {
+                    const auto current = weak.lock();
+                    if (!current) return;
+                    {
+                        std::lock_guard lock(current->releaseClientMutex);
+                        if (current->queuedLifecycleCallbacks != 0)
+                            --current->queuedLifecycleCallbacks;
+                    }
+                    if (!current->alive.load(std::memory_order_acquire) ||
+                        (event.reconnectable &&
+                         current->runtimeGeneration.load(std::memory_order_acquire) != runtimeGeneration))
+                        return;
+                    const auto key = std::pair{event.projectEpoch, event.clientId};
+                    {
+                        std::lock_guard lock(current->releaseClientMutex);
+                        const auto found = current->clientConnectionStates.find(key);
+                        if (found == current->clientConnectionStates.end() ||
+                            found->second.generation != event.generation ||
+                            found->second.activeConnections != 0 ||
+                            !found->second.cleanupPending) return;
+                    }
+                    auto* controller = current->controller.data();
+                    if (!controller) return;
+                    emit controller->disconnectClientRequested(
+                        fromUtf8(event.clientId), static_cast<quint64>(event.projectEpoch),
+                        static_cast<quint64>(event.generation), event.reconnectable);
+                }, Qt::QueuedConnection);
+            if (!queued) {
+                std::lock_guard lock(state->releaseClientMutex);
+                if (state->queuedLifecycleCallbacks != 0)
+                    --state->queuedLifecycleCallbacks;
+            }
+        };
+        if (!setClientConnectionHandler(options, std::move(clientConnectionHandler)))
+            throw std::runtime_error("gateway runtime lacks the transient client lifecycle callback");
 
         auto activityHandler = [weak, runtimeGeneration](divisi::GatewayActivityEvent event) mutable {
             const auto state = weak.lock();

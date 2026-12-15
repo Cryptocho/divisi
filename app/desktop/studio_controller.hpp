@@ -16,6 +16,7 @@
 #include <condition_variable>
 #include <mutex>
 #include <optional>
+#include <utility>
 #include <vector>
 
 #include <functional>
@@ -390,10 +391,10 @@ private:
     struct WaveformCache;
     void setStatus(QString text);
     void setError(QString text);
-    [[nodiscard]] bool rejectReadOnlyRecoveryEdit();
+    [[nodiscard]] bool rejectReadOnlyRecoveryEdit(const QString& serviceMethod = {});
     void applyState(State state);
     void invokeWorker(std::function<void(Worker&)> task);
-    [[nodiscard]] std::optional<QStringList> prepareProjectReplacement(
+    [[nodiscard]] std::optional<std::vector<std::pair<QString, bool>>> prepareProjectReplacement(
         quint64 nextEpoch, bool notifyReview);
     void cancelPendingProjectReplacementWaiters() noexcept;
     void applyStagedMergeState(QJsonObject stage, bool busy, QString error);

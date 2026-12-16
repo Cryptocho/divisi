@@ -117,7 +117,9 @@ target_link_libraries(divisi_live PUBLIC divisi::audition divisi::engine divisi:
     divisi::catalog divisi::freeze divisi::recording divisi::take Threads::Threads)
 
 divisi_library(session
-    src/session/session.cpp src/session/protocol.cpp src/session/assets.cpp
+    src/session/session.cpp src/session/assets.cpp
+    src/session/protocol.cpp src/session/protocol_edit.cpp src/session/protocol_history.cpp
+    src/session/protocol_observation.cpp src/session/protocol_tap.cpp
     src/session/device_assets.cpp src/session/kit.cpp src/session/save_as.cpp
     src/session/audio_recording.cpp src/session/elastic_edit.cpp src/session/freeze_edit.cpp
     src/session/trial_lab.cpp)

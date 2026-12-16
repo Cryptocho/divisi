@@ -11,12 +11,24 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
 namespace divisi {
+struct LiveTapContext;
+
+struct SnapshotChoice {
+    Project project;
+    std::string branch;
+    std::string revision;
+    std::string baseRevision;
+    std::string transactionId;
+    bool preview{false};
+};
+
 /// Private commit authority. Transport data/labels cannot construct this enum;
 /// callers must validate the corresponding typed operation before use.
 enum class VerifiedMutationCapability : std::uint8_t {
@@ -122,6 +134,15 @@ struct Session::Impl {
         bool trustedUser{};
     };
 
+    struct DispatchRequest {
+        const nlohmann::json& id;
+        std::string_view method;
+        const nlohmann::json& params;
+        const ClientContext& client;
+        std::chrono::steady_clock::time_point now;
+        bool& cacheMutationResponse;
+    };
+
     std::unique_ptr<Repository> repository;
     SessionOptions options;
     bool initialLivePublicationActivated{true};
@@ -220,6 +241,20 @@ struct Session::Impl {
     [[nodiscard]] std::size_t transactionLimitPerClient() const noexcept;
     [[nodiscard]] std::size_t transactionLimitGlobal() const noexcept;
     void expireStagedTransactions(std::chrono::steady_clock::time_point now);
+    [[nodiscard]] std::string requestedBranch(const DispatchRequest& request,
+                                              std::string_view key) const;
+    [[nodiscard]] SnapshotChoice chooseSnapshot(const DispatchRequest& request,
+                                                const nlohmann::json& selection);
+    [[nodiscard]] LiveTapContext requireLiveTapContext(
+        const DispatchRequest& request, const SnapshotChoice& chosen) const;
+    [[nodiscard]] bool dispatchEdit(const DispatchRequest& request,
+                                   nlohmann::json& response);
+    [[nodiscard]] bool dispatchHistory(const DispatchRequest& request,
+                                      nlohmann::json& response);
+    [[nodiscard]] bool dispatchTap(const DispatchRequest& request,
+                                  nlohmann::json& response);
+    [[nodiscard]] bool dispatchObservation(const DispatchRequest& request,
+                                          nlohmann::json& response);
     [[nodiscard]] nlohmann::json dispatch(const nlohmann::json& request,
                                           const ClientContext& client);
     [[nodiscard]] SessionResult undoOrRedo(const ClientContext& client,

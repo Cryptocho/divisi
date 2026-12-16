@@ -1835,6 +1835,25 @@ TEST_CASE("empty new project gets a fresh Master and replaces the prior Live sna
     CHECK(live.publications.size() == 3);
     CHECK(live.projectIds.back() == initial.id);
 }
+
+TEST_CASE("Session keeps unknown methods outside all protocol domain handlers") {
+    ScratchRepository scratch("session-unknown-method");
+    auto provider = std::make_shared<RecordingObservationProvider>();
+    auto options = testOptions();
+    options.observations = provider;
+    auto session = divisi::Session::createDemo(scratch.root, options);
+    const auto trusted = divisi::ClientContext::trustedStudio();
+    const auto head = session->state(trusted).headRevision;
+
+    const auto response = rpc(*session, "observation.unknown", {
+        {"branch", "main"},
+    }, trusted, "unknown-method");
+    REQUIRE(response.contains("error"));
+    CHECK(response.at("error").at("code") == -32601);
+    CHECK(provider->submitCount == 0);
+    CHECK(session->state(trusted).headRevision == head);
+}
+
 TEST_CASE("observation job controls require the job owner, not a repeated branch") {
     ScratchRepository scratch("observation-controls");
     auto provider = std::make_shared<ScopedObservationProvider>();

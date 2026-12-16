@@ -133,7 +133,8 @@ divisi_library(observation_views src/observation/views.cpp)
 target_link_libraries(divisi_observation_views PUBLIC divisi::analysis divisi::engine PRIVATE
     divisi::catalog PkgConfig::Cairo PkgConfig::PangoCairo)
 
-divisi_library(observation src/observation/observation.cpp)
+divisi_library(observation
+    src/observation/observation.cpp src/observation/rendering.cpp)
 target_link_libraries(divisi_observation PUBLIC divisi::audition divisi::session PRIVATE
     divisi::analysis divisi::authorized_jobs divisi::engine
     divisi::external_dependencies divisi::freeze divisi::media

@@ -722,7 +722,7 @@ struct Engine::Impl {
     void stop(bool preserveEffectTails) noexcept;
     void processRange(float* left, float* right, std::uint32_t frames,
                       bool loopEnabled, bool advanceOutputFrame, bool monitorOnly = false) noexcept;
-    void renderDiscard(std::uint64_t frames) noexcept;
+    void renderDiscard(std::uint64_t frames, const std::stop_token& stopToken = {}) noexcept;
     void dispatchEvents() noexcept;
     void drainControlQueue() noexcept;
     void applyPendingControls() noexcept;
@@ -768,10 +768,13 @@ struct Engine::Impl {
     [[nodiscard]] Stereo readClip(const RuntimeClip& clip, std::uint64_t frame) noexcept;
     [[nodiscard]] Stereo faderPan(const RuntimeTrack& track, Stereo input) const noexcept;
     [[nodiscard]] bool resetState(bool keepInput = false) noexcept;
-    [[nodiscard]] bool replayTo(std::uint64_t target, bool keepInput = false) noexcept;
-    [[nodiscard]] bool replayFromLoopCheckpointTo(std::uint64_t target) noexcept;
+    [[nodiscard]] bool replayTo(std::uint64_t target, bool keepInput = false,
+                                const std::stop_token& stopToken = {}) noexcept;
+    [[nodiscard]] bool replayFromLoopCheckpointTo(
+        std::uint64_t target, const std::stop_token& stopToken) noexcept;
     [[nodiscard]] bool prepareLoopControlState(LoopRegion requested) noexcept;
-    [[nodiscard]] bool prepareCheckpoint(LoopRegion requested) noexcept;
+    [[nodiscard]] bool prepareCheckpoint(LoopRegion requested,
+                                          const std::stop_token& stopToken) noexcept;
     void restoreCheckpoint() noexcept;
     void copyRuntimeStateFrom(const Impl& source) noexcept;
     void publishParameter(std::size_t index, bool initial = false) noexcept;
@@ -4965,10 +4968,11 @@ void Engine::Impl::processRange(float* left, float* right, std::uint32_t frames,
         }
     }
 }
-void Engine::Impl::renderDiscard(std::uint64_t frames) noexcept {
+void Engine::Impl::renderDiscard(std::uint64_t frames,
+                                 const std::stop_token& stopToken) noexcept {
     performanceEventCount = 0;
     performanceEventCursor = 0;
-    while (frames != 0) {
+    while (frames != 0 && !stopToken.stop_requested()) {
         const std::uint32_t amount = static_cast<std::uint32_t>(std::min<std::uint64_t>(frames, config.maxFrames));
         processRange(seekLeft.data(), seekRight.data(), amount, false, false);
         frames -= amount;
@@ -5137,20 +5141,24 @@ void Engine::Impl::stop(bool preserveEffectTails) noexcept {
     }
 }
 
-bool Engine::Impl::replayTo(std::uint64_t target, bool keepInput) noexcept {
-    if (target > std::numeric_limits<std::uint64_t>::max() - kMaxGraphLatency - 1) return false;
+bool Engine::Impl::replayTo(std::uint64_t target, bool keepInput,
+                            const std::stop_token& stopToken) noexcept {
+    if (stopToken.stop_requested() ||
+        target > std::numeric_limits<std::uint64_t>::max() - kMaxGraphLatency - 1) return false;
     (void)resetState(keepInput);
     if (pdc && !options.monitorOnly) {
-        renderDiscard(target + pdc->latency);
+        renderDiscard(target + pdc->latency, stopToken);
         lastTapFrames = 0;
         publishedTimeline.store(timelineFrame, std::memory_order_release);
     } else {
-        renderDiscard(target);
+        renderDiscard(target, stopToken);
     }
-    return timelineFrame == target;
+    return !stopToken.stop_requested() && timelineFrame == target;
 }
-bool Engine::Impl::replayFromLoopCheckpointTo(std::uint64_t target) noexcept {
-    if (!loopCheckpoint || loopCheckpointBaseRevision != baseRevision ||
+bool Engine::Impl::replayFromLoopCheckpointTo(
+    std::uint64_t target, const std::stop_token& stopToken) noexcept {
+    if (stopToken.stop_requested() ||
+        !loopCheckpoint || loopCheckpointBaseRevision != baseRevision ||
         target < loop.startFrame || target >= loop.endFrame ||
         loop.mode != LoopMode::restartFromPreRoll ||
         loopCheckpoint->devices.size() != devices.size() ||
@@ -5162,8 +5170,8 @@ bool Engine::Impl::replayFromLoopCheckpointTo(std::uint64_t target) noexcept {
     for (std::size_t index = 0; index < parameters.size(); ++index) {
         updateParameter(index, timelineFrame);
     }
-    renderDiscard(target - loop.startFrame);
-    return timelineFrame == target;
+    renderDiscard(target - loop.startFrame, stopToken);
+    return !stopToken.stop_requested() && timelineFrame == target;
 }
 bool Engine::Impl::prepareLoopControlState(LoopRegion requested) noexcept {
     try {
@@ -5205,7 +5213,8 @@ bool Engine::Impl::prepareLoopControlState(LoopRegion requested) noexcept {
 }
 
 
-bool Engine::Impl::prepareCheckpoint(LoopRegion requested) noexcept {
+bool Engine::Impl::prepareCheckpoint(LoopRegion requested,
+                                      const std::stop_token& stopToken) noexcept {
     try {
         std::vector<std::string_view> soloViews;
         std::vector<std::string_view> mutedViews;
@@ -5256,7 +5265,7 @@ bool Engine::Impl::prepareCheckpoint(LoopRegion requested) noexcept {
             plan.savedParameters.resize(parameters.size());
             checkpoint->loop = requested;
             checkpoint->exclusiveEnd = requested.endFrame;
-            if (!checkpoint->replayTo(requested.startFrame + 1)) return false;
+            if (!checkpoint->replayTo(requested.startFrame + 1, false, stopToken)) return false;
             // The compact snapshot outlives this temporary graph. Wavetable
             // views must point to immutable storage in the owning graph.
             for (std::size_t i = 0; i < devices.size(); ++i) {
@@ -5268,7 +5277,7 @@ bool Engine::Impl::prepareCheckpoint(LoopRegion requested) noexcept {
                     if (!synth->bind_wavetable(static_cast<std::uint8_t>(slot), view)) return false;
                 }
             }
-        } else if (!checkpoint->replayTo(requested.startFrame)) return false;
+        } else if (!checkpoint->replayTo(requested.startFrame, false, stopToken)) return false;
         // Faulted pre-roll omits locally isolated voices and private diagnostics;
         // refuse this checkpoint rather than silently using incomplete state.
         const bool hasPrivateFaults =
@@ -5462,11 +5471,16 @@ bool Engine::prepare_playback(std::uint64_t startFrame,
 }
 
 bool Engine::seek(std::uint64_t absoluteFrame) noexcept {
-    if (!impl_) return false;
+    return seekInterruptible(absoluteFrame, {});
+}
+
+bool Engine::seekInterruptible(std::uint64_t absoluteFrame,
+                               const std::stop_token& stopToken) noexcept {
+    if (!impl_ || stopToken.stop_requested()) return false;
     if (impl_->options.monitorOnly || (impl_->exclusiveEnd && absoluteFrame > *impl_->exclusiveEnd)) return false;
     if (impl_->pdc) {
         if (impl_->loopActive && absoluteFrame >= impl_->loop.endFrame) return false;
-        return impl_->replayTo(absoluteFrame);
+        return impl_->replayTo(absoluteFrame, false, stopToken);
     }
     const bool hadLoop = impl_->loopActive;
     const bool validLoopCheckpoint =
@@ -5477,14 +5491,19 @@ bool Engine::seek(std::uint64_t absoluteFrame) noexcept {
     impl_->loopActive = false;
     impl_->stopped = false;
     const bool success = validLoopCheckpoint
-        ? impl_->replayFromLoopCheckpointTo(absoluteFrame)
-        : impl_->replayTo(absoluteFrame);
+        ? impl_->replayFromLoopCheckpointTo(absoluteFrame, stopToken)
+        : impl_->replayTo(absoluteFrame, false, stopToken);
     impl_->loopActive = hadLoop;
     return success;
 }
 
 bool Engine::set_loop(LoopRegion loop) noexcept {
-    if (!impl_ || loop.endFrame <= loop.startFrame || loop.mode > LoopMode::carryEffectTails) return false;
+    return setLoopInterruptible(loop, {});
+}
+
+bool Engine::setLoopInterruptible(LoopRegion loop, const std::stop_token& stopToken) noexcept {
+    if (!impl_ || stopToken.stop_requested() ||
+        loop.endFrame <= loop.startFrame || loop.mode > LoopMode::carryEffectTails) return false;
     if (impl_->options.monitorOnly || impl_->exclusiveEnd) return false;
     if (impl_->frozenProgramEnd &&
         (loop.mode == LoopMode::carryEffectTails || loop.endFrame < impl_->frozenProgramEnd)) return false;
@@ -5495,7 +5514,7 @@ bool Engine::set_loop(LoopRegion loop) noexcept {
         (impl_->pdc->liveHistory || target > std::numeric_limits<std::uint64_t>::max() - kMaxGraphLatency - 1))
         return false;
     if (loop.mode == LoopMode::restartFromPreRoll) {
-        if (!impl_->prepareCheckpoint(loop)) return false;
+        if (!impl_->prepareCheckpoint(loop, stopToken)) return false;
     } else {
         if (!impl_->prepareLoopControlState(loop)) return false;
         impl_->loop = loop;
@@ -5517,7 +5536,7 @@ bool Engine::set_loop(LoopRegion loop) noexcept {
         }
         return true;
     }
-    return impl_->replayTo(target, true);
+    return impl_->replayTo(target, true, stopToken);
 }
 void Engine::stop(bool preserveEffectTails) noexcept {
     if (impl_) impl_->stop(preserveEffectTails);

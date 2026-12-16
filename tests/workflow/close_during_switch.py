@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Private-QHD regressions for closing Divisi during project/analysis transitions.
 
-Requires an explicit frozen pilot binary in DIVISI_WORKFLOW_BINARY. This harness
-uses only DebugBridge real QtTest input and an ICCCM WM_DELETE_WINDOW request on
-the launched process's private Xvfb. It never enables Gateway or an SDK client.
+Uses the desktop-dev binary by default, or DIVISI_WORKFLOW_BINARY when explicitly
+overridden. This harness uses only DebugBridge real QtTest input and an ICCCM
+WM_DELETE_WINDOW request on the launched process's private Xvfb. It never enables
+Gateway or an SDK client.
 """
 from __future__ import annotations
 
@@ -453,24 +454,23 @@ def analysis_scenario(out: Path) -> dict[str, Any]:
         if "workspace.analyze" not in names:
             relevant_names = sorted(name for name in names
                                     if "analysis" in name.lower() or "analy" in name.lower())
-            close_request = shared.request_native_window_close(launch["app_pid"])
-            result["native_close_request"] = close_request
-            result["shutdown"] = wait_for_clean_shutdown(launch, close_request)
-            result["unsupported_pilot_ui"] = {
+            result["unsupported_scenario"] = {
                 "required_control": "workspace.analyze",
                 "tree_truncated": tree_truncated,
                 "observed_analysis_controls": relevant_names,
-                "reason": "frozen pilot binary does not expose the requested analysis workspace",
+                "reason": "desktop binary does not expose the analysis workspace required by this scenario",
             }
             result["steps"].append({
                 "step": "analysis_workspace_preflight",
                 "expected": "workspace.analyze and analysis.run available for the image-cancellation case",
-                "observed": result["unsupported_pilot_ui"],
-                "status": "SKIP",
+                "observed": result["unsupported_scenario"],
+                "status": "FAIL",
             })
-            result["status"] = "SKIP"
             write_json(out / f"{name}.partial.json", result)
-            return result
+            raise CheckFailure(
+                "analysis-image-close is unsupported by this desktop binary: "
+                "workspace.analyze is missing; see unsupported_scenario for observed controls"
+            )
         write_json(out / f"{name}.partial.json", result)
         loaded = image_switch_close(launch["bridge"], out, launch["proc"])
         result["analysis_switch_observation"] = loaded
@@ -599,10 +599,9 @@ def main() -> int:
             parser.error("--out is required for a private scenario")
         return private_child(args.out, args.private_scenario)
 
-    require(bool(os.environ.get("DIVISI_WORKFLOW_BINARY")),
-            "set DIVISI_WORKFLOW_BINARY to the frozen pilot executable; desktop-dev fallback is disabled")
     require(DESKTOP.is_file() and os.access(DESKTOP, os.X_OK),
-            f"pilot desktop binary unavailable: {DESKTOP}")
+            f"desktop binary unavailable: {DESKTOP}; build with `cmake --build --preset desktop-dev` "
+            "or set DIVISI_WORKFLOW_BINARY to an executable override")
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + f"-{os.getpid()}"
     out = OUT_ROOT / f"cr-{stamp}"
     shared.mkdir_private(out)

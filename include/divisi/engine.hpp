@@ -8,6 +8,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -449,6 +450,13 @@ public:
                                                  ProbeSample& sample) const noexcept;
 
 private:
+    friend class LiveRuntime;
+    // Only for disposable Live candidate graphs. A cancelled replay can leave
+    // this Engine partially prepared and the caller must discard it.
+    [[nodiscard]] bool seekInterruptible(std::uint64_t absoluteFrame,
+                                         const std::stop_token& stopToken) noexcept;
+    [[nodiscard]] bool setLoopInterruptible(LoopRegion loop,
+                                            const std::stop_token& stopToken) noexcept;
     struct Impl;
     explicit Engine(std::unique_ptr<Impl> impl) noexcept;
     std::unique_ptr<Impl> impl_;

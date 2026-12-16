@@ -14,6 +14,7 @@
 #include <cstring>
 #include <limits>
 #include <mutex>
+#include <stop_token>
 #include <thread>
 #include <unordered_map>
 #include <utility>
@@ -1300,8 +1301,7 @@ struct LiveRuntime::Impl {
     mutable std::mutex faultMutex;
     LiveFaultDiagnostics faultDiagnosticSnapshot;
     std::condition_variable workerWake;
-    std::thread worker;
-    bool workerExit{};
+    std::jthread worker;
     std::optional<BuildRequest> queuedBuild;
     std::unordered_map<std::uint64_t, std::shared_ptr<const LiveCommittedSnapshot>> requestSnapshots;
     std::vector<std::string> requestedProbeSources;
@@ -1404,7 +1404,7 @@ struct LiveRuntime::Impl {
         midiNoteQueues = std::make_unique<MidiNotePairQueue[]>(kMidiKeyQueueCapacity);
         for (auto& allowed : liveMidiRouteAllowed)
             allowed.store(true, std::memory_order_relaxed);
-        worker = std::thread([this] { workerLoop(); });
+        worker = std::jthread([this](const std::stop_token& stopToken) { workerLoop(stopToken); });
     }
 
     ~Impl() {
@@ -1416,7 +1416,7 @@ struct LiveRuntime::Impl {
         }
         {
             std::lock_guard lock(workerMutex);
-            workerExit = true;
+            worker.request_stop();
         }
         workerWake.notify_all();
         if (worker.joinable()) worker.join();
@@ -2006,20 +2006,19 @@ struct LiveRuntime::Impl {
         }
     }
 
-    void workerLoop() noexcept {
+    void workerLoop(const std::stop_token& stopToken) noexcept {
         for (;;) {
             BuildRequest request;
             bool haveRequest = false;
             {
                 std::unique_lock lock(workerMutex);
-                workerWake.wait_for(lock, std::chrono::milliseconds(5), [this] {
-                    return workerExit || queuedBuild.has_value() ||
+                workerWake.wait_for(lock, std::chrono::milliseconds(5), [this, &stopToken] {
+                    return stopToken.stop_requested() || queuedBuild.has_value() ||
                         pendingRuntimeSampleRate.load(std::memory_order_acquire) != 0 ||
                         reprepareDeferredGraph.load(std::memory_order_acquire);
                 });
-                if (workerExit) break;
+                if (stopToken.stop_requested()) break;
                 queuePendingRuntimeRateLocked();
-                if (workerExit) break;
                 const bool refreshRequested =
                     reprepareDeferredGraph.exchange(false, std::memory_order_acq_rel);
                 if (refreshRequested && !queuedBuild)
@@ -2032,12 +2031,13 @@ struct LiveRuntime::Impl {
             }
             drainActiveFaults();
             drainRetired();
+            if (stopToken.stop_requested()) break;
             if (!haveRequest) continue;
             const std::uint64_t requestId = request.id;
             if (requestId != desiredRequest.load(std::memory_order_acquire)) continue;
             try {
                 if (!request.forceCompile && tryParameterOnly(request)) continue;
-                compileRequest(std::move(request));
+                compileRequest(std::move(request), stopToken);
             } catch (...) {
                 reportCompileFailure(requestId, "live graph worker allocation/processing failure");
             }
@@ -2284,7 +2284,7 @@ struct LiveRuntime::Impl {
     }
 
 
-    void compileRequest(BuildRequest request) {
+    void compileRequest(BuildRequest request, const std::stop_token& stopToken) {
         auto graph = std::make_unique<Graph>();
         graph->source = request.source;
         graph->branch = request.source->branch;
@@ -2582,8 +2582,9 @@ struct LiveRuntime::Impl {
             return;
         }
 
-        if (graph->loop && !graph->engine->set_loop(*graph->loop)) {
-            reportCompileFailure(request.id, "could not prepare loop pre-roll checkpoint");
+        if (graph->loop && !graph->engine->setLoopInterruptible(*graph->loop, stopToken)) {
+            if (!stopToken.stop_requested())
+                reportCompileFailure(request.id, "could not prepare loop pre-roll checkpoint");
             return;
         }
         const LiveTransportSnapshot origin = transportSnapshot();
@@ -2628,8 +2629,9 @@ struct LiveRuntime::Impl {
             targetLoopPass += loopWrapCount(*rebasedOrigin, lead, graph->loop);
         }
         std::uint64_t adoptAt = origin.monotonicFrame + (playingAtOrigin ? lead : 1U);
-        if (!graph->engine->seek(target)) {
-            reportCompileFailure(request.id, "live graph pre-roll seek failed");
+        if (!graph->engine->seekInterruptible(target, stopToken)) {
+            if (!stopToken.stop_requested())
+                reportCompileFailure(request.id, "live graph pre-roll seek failed");
             return;
         }
 
@@ -2637,7 +2639,8 @@ struct LiveRuntime::Impl {
             const std::uint64_t representedOrigin = adoptAt;
             bool prepared = false;
             for (unsigned int attempt = 0; attempt < 16; ++attempt) {
-                if (request.id != desiredRequest.load(std::memory_order_acquire)) return;
+                if (stopToken.stop_requested() ||
+                    request.id != desiredRequest.load(std::memory_order_acquire)) return;
                 const LiveTransportSnapshot now = transportSnapshot();
                 if (now.state != LiveTransportSnapshot::State::playing) {
                     const auto rebasedNow = rebaseFrame(now.timelineFrame);
@@ -2650,8 +2653,9 @@ struct LiveRuntime::Impl {
                     const std::uint64_t pausedTarget = restartNow
                         ? (graph->loop ? graph->loop->startFrame : *rebasedAnchor)
                         : *rebasedNow;
-                    if (!graph->engine->seek(pausedTarget)) {
-                        reportCompileFailure(request.id, "live graph paused-state pre-roll failed");
+                    if (!graph->engine->seekInterruptible(pausedTarget, stopToken)) {
+                        if (!stopToken.stop_requested())
+                            reportCompileFailure(request.id, "live graph paused-state pre-roll failed");
                         return;
                     }
                     target = pausedTarget;
@@ -2677,7 +2681,8 @@ struct LiveRuntime::Impl {
                 }
                 std::uint64_t advance = desiredGlobal - representedGlobal;
                 while (advance != 0) {
-                    if (request.id != desiredRequest.load(std::memory_order_acquire)) return;
+                    if (stopToken.stop_requested() ||
+                        request.id != desiredRequest.load(std::memory_order_acquire)) return;
                     const std::uint32_t amount = static_cast<std::uint32_t>(
                         std::min<std::uint64_t>(advance, maxFrames));
                     if (!graph->engine->render(graph->scratchLeft.data(),
@@ -2725,7 +2730,8 @@ struct LiveRuntime::Impl {
             reportCompileFailure(request.id, "live probe descriptor allocation failed");
             return;
         }
-        if (request.id != desiredRequest.load(std::memory_order_acquire)) return;
+        if (stopToken.stop_requested() ||
+            request.id != desiredRequest.load(std::memory_order_acquire)) return;
         Graph* raw = graph.release();
         if (!readyQueue.push(raw)) {
             delete raw;

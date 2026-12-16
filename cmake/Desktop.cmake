@@ -40,7 +40,8 @@ target_link_libraries(divisi PRIVATE
     divisi::audition divisi::authorized_jobs divisi::commands divisi::delivery
     divisi::demo divisi::effects divisi::gateway
     divisi::journal divisi::live divisi::media divisi::observation divisi::pipewire
-    divisi::sampler divisi::script divisi::session divisi::synth divisi::take divisi::recording
+    divisi::external_dependencies divisi::sampler divisi::script
+    divisi::session divisi::synth divisi::take divisi::recording
 )
 divisi_target_options(divisi)
 add_dependencies(divisi divisi-faust-supervisor)
@@ -157,7 +158,8 @@ if(BUILD_TESTING)
     set_tests_properties(desktop.display_profiles.unit PROPERTIES LABELS "desktop;unit" TIMEOUT 15)
     if(DIVISI_DEV_BRIDGE)
         add_executable(divisi-p5-fixture-cli tests/p5_fixture_cli.cpp)
-        target_link_libraries(divisi-p5-fixture-cli PRIVATE divisi::journal divisi::media)
+        target_link_libraries(divisi-p5-fixture-cli PRIVATE
+            divisi::freeze divisi::journal divisi::media)
         divisi_target_options(divisi-p5-fixture-cli)
         add_test(NAME p5.missing.gui COMMAND "${CMAKE_COMMAND}" -E env
             --unset=GIT_PAT --unset=DISPLAY --unset=WAYLAND_DISPLAY --unset=XAUTHORITY

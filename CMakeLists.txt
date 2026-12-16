@@ -30,8 +30,8 @@ function(divisi_library name)
     divisi_target_options(divisi_${name})
 endfunction()
 
-divisi_library(model src/model/model.cpp src/model/external.cpp src/model/json.cpp src/model/timeline_clock.cpp src/model/freeze.cpp)
-target_link_libraries(divisi_model PUBLIC nlohmann_json::nlohmann_json PRIVATE OpenSSL::Crypto)
+include(cmake/Model.cmake)
+divisi_add_model_target()
 
 divisi_library(synth
     src/synth/synth.cpp src/synth/synth_parameters.cpp src/synth/synth_modulation.cpp
@@ -61,10 +61,16 @@ target_link_libraries(divisi_catalog PUBLIC nlohmann_json::nlohmann_json PRIVATE
 divisi_library(modular_codec src/commands/modular_codec.cpp)
 target_link_libraries(divisi_modular_codec PUBLIC
     divisi::modular nlohmann_json::nlohmann_json)
-target_link_libraries(divisi_model PRIVATE divisi::catalog divisi::modular_codec)
+
+divisi_library(freeze src/model/freeze.cpp)
+target_link_libraries(divisi_freeze PUBLIC divisi::model PRIVATE
+    divisi::catalog divisi::modular_codec OpenSSL::Crypto)
+
+divisi_library(external_dependencies src/model/external_dependencies.cpp)
+target_link_libraries(divisi_external_dependencies PUBLIC divisi::model PRIVATE divisi::freeze)
 
 divisi_library(engine src/engine/engine.cpp)
-target_link_libraries(divisi_engine PUBLIC divisi::model PRIVATE
+target_link_libraries(divisi_engine PUBLIC divisi::model PRIVATE divisi::freeze
     divisi::modular divisi::modular_codec divisi::synth divisi::effects divisi::sampler divisi::catalog)
 
 divisi_library(demo src/demo/demo.cpp)
@@ -96,17 +102,18 @@ target_include_directories(divisi_analysis SYSTEM PRIVATE "${DIVISI_POCKETFFT_IN
 target_link_libraries(divisi_analysis PRIVATE Threads::Threads)
 
 divisi_library(delivery src/delivery/delivery.cpp)
-target_link_libraries(divisi_delivery PUBLIC divisi::media)
+target_link_libraries(divisi_delivery PUBLIC divisi::media PRIVATE
+    divisi::freeze divisi::external_dependencies)
 
 # Session and Gateway consume independent revocable authority; the
 # observation provider remains a higher layer.
 divisi_library(authorized_jobs src/observation/authorized_jobs.cpp)
 target_link_libraries(divisi_authorized_jobs PUBLIC divisi::model PRIVATE
-    divisi::commands divisi::delivery divisi::script)
+    divisi::commands divisi::delivery divisi::external_dependencies divisi::script)
 
 divisi_library(live src/live/live.cpp src/live/audio_capture.cpp)
 target_link_libraries(divisi_live PUBLIC divisi::audition divisi::engine divisi::pipewire PRIVATE
-    divisi::catalog divisi::recording divisi::take Threads::Threads)
+    divisi::catalog divisi::freeze divisi::recording divisi::take Threads::Threads)
 
 divisi_library(session
     src/session/session.cpp src/session/protocol.cpp src/session/assets.cpp
@@ -114,7 +121,8 @@ divisi_library(session
     src/session/audio_recording.cpp src/session/elastic_edit.cpp src/session/freeze_edit.cpp
     src/session/trial_lab.cpp)
 target_link_libraries(divisi_session PUBLIC divisi::model PRIVATE
-    divisi::authorized_jobs divisi::catalog divisi::commands divisi::demo divisi::engine divisi::history divisi::journal
+    divisi::authorized_jobs divisi::catalog divisi::commands divisi::demo divisi::engine
+    divisi::external_dependencies divisi::freeze divisi::history divisi::journal
     divisi::live divisi::media divisi::analysis divisi::faust_lab divisi::recording divisi::sampler divisi::synth Threads::Threads OpenSSL::Crypto)
 add_dependencies(divisi_session divisi-faust-supervisor)
 
@@ -124,7 +132,8 @@ target_link_libraries(divisi_observation_views PUBLIC divisi::analysis divisi::e
 
 divisi_library(observation src/observation/observation.cpp)
 target_link_libraries(divisi_observation PUBLIC divisi::audition divisi::session PRIVATE
-    divisi::analysis divisi::authorized_jobs divisi::engine divisi::media
+    divisi::analysis divisi::authorized_jobs divisi::engine
+    divisi::external_dependencies divisi::freeze divisi::media
     divisi::observation_views OpenSSL::Crypto PkgConfig::Cairo PkgConfig::PangoCairo
     Threads::Threads)
 
@@ -142,7 +151,7 @@ add_executable(divisi-cli
     app/cli/pack.cpp
 )
 target_link_libraries(divisi-cli PRIVATE
-    divisi_cli_options divisi::demo divisi::delivery divisi::journal divisi::media divisi::pipewire Threads::Threads)
+    divisi_cli_options divisi::demo divisi::delivery divisi::freeze divisi::journal divisi::media divisi::pipewire Threads::Threads)
 divisi_target_options(divisi-cli)
 
 # Opt-in benchmark; it is neither a default build product nor a default test.
@@ -167,7 +176,8 @@ if(DIVISI_BUILD_AGENT)
 endif()
 
 set(divisi_production_targets
-    divisi_model divisi_synth divisi_modular divisi_effects divisi_engine divisi_modular_codec divisi_demo divisi_media
+    divisi_model divisi_synth divisi_modular divisi_effects divisi_engine divisi_freeze divisi_external_dependencies
+    divisi_modular_codec divisi_demo divisi_media
     divisi_audition divisi_script divisi_faust_lab
     divisi_sampler divisi_catalog divisi_pipewire divisi_commands divisi_journal divisi_history divisi_take divisi_recording divisi_analysis divisi_delivery divisi_live
     divisi_authorized_jobs divisi_session divisi_observation_views divisi_observation
@@ -266,7 +276,8 @@ if(BUILD_TESTING)
     )
     target_include_directories(divisi-tests PRIVATE "${PROJECT_SOURCE_DIR}/app/cli")
     target_link_libraries(divisi-tests PRIVATE
-        doctest::doctest divisi::model divisi::synth divisi::modular divisi::modular_codec divisi::effects divisi::engine
+        doctest::doctest divisi::model divisi::freeze divisi::external_dependencies
+        divisi::synth divisi::modular divisi::modular_codec divisi::effects divisi::engine
         divisi::demo divisi::media divisi::pipewire PkgConfig::PipeWire divisi_cli_options Threads::Threads
         divisi::commands divisi::journal divisi::history divisi::live
         divisi::authorized_jobs divisi::session divisi::observation divisi::observation_views divisi::gateway

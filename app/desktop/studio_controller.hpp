@@ -29,6 +29,7 @@ class ProjectMusicTime;
 
 class AccessController;
 class ReviewController;
+class StudioReview;
 class StudioTrials;
 
 struct LaunchOptions {
@@ -392,6 +393,7 @@ signals:
 
 private:
     friend class StudioTrials;
+    friend class StudioReview;
 
     struct State;
     struct Worker;

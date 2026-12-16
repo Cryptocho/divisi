@@ -32,6 +32,8 @@ add_executable(divisi
     app/desktop/trial_workspace.hpp
     app/desktop/studio_trials.cpp
     app/desktop/studio_trials.hpp
+    app/desktop/studio_review.cpp
+    app/desktop/studio_review.hpp
 )
 set_target_properties(divisi PROPERTIES AUTOMOC ON)
 target_link_libraries(divisi PRIVATE

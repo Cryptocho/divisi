@@ -5,6 +5,7 @@
 #include "delivery_controller.hpp"
 #include "access_controller.hpp"
 #include "review_controller.hpp"
+#include "studio_review.hpp"
 #include "studio_trials.hpp"
 
 #include <divisi/commands.hpp>
@@ -23,9 +24,7 @@
 #include <nlohmann/json.hpp>
 
 #include <QByteArray>
-#include <QBuffer>
 #include <QCryptographicHash>
-#include <QImageReader>
 #include <QUrl>
 #include <QDir>
 #include <QJsonDocument>
@@ -58,7 +57,6 @@
 #include <span>
 #include <stdexcept>
 #include <random>
-#include <bit>
 #include <thread>
 
 namespace divisi::desktop {
@@ -810,32 +808,6 @@ struct StudioController::Worker {
         QString lossReason;
         QString terminationReason;
     };
-    struct ReviewArtifact {
-        QString mimeType;
-        QString sha256;
-        std::uint64_t byteCount{};
-        int width{};
-        int height{};
-    };
-    struct ReviewJob {
-        QString requestId;
-        QString method;
-        QString providerJobId;
-        QString observationId;
-        QString groupId;
-        QString branch;
-        QString revision;
-        QString projectRoot;
-        std::uint64_t epoch{};
-        QJsonObject frozenRequest;
-        QJsonObject result;
-        std::map<std::string, ReviewArtifact, std::less<>> artifacts;
-        std::chrono::steady_clock::time_point deadline{};
-        std::chrono::steady_clock::time_point nextPoll{};
-        std::chrono::steady_clock::time_point artifactExpiry{};
-        double lastProgress{-1.0};
-        bool completed{};
-    };
     struct TapJob {
         QString requestId;
         QString tapId;
@@ -862,31 +834,6 @@ struct StudioController::Worker {
         bool cancelAccepted{};
         bool cancelledByUser{};
         bool suppressDelivery{};
-    };
-    struct AudibleMember {
-        QString branch;
-        QString revision;
-        QString baseRevision;
-        QString transactionId;
-        bool preview{};
-    };
-    struct AuditionLease {
-        QString groupId;
-        QString providerJobId;
-        QString projectRoot;
-        QString kind;
-        std::uint64_t epoch{};
-        std::shared_ptr<const divisi::AuditionGroup> group;
-        std::vector<AudibleMember> members;
-        std::uint64_t stopFenceSequence{};
-        std::uint64_t startFenceSequence{};
-        bool stopRequested{};
-    };
-    struct ImageCacheEntry {
-        QImage image;
-        QString projectRoot;
-        std::chrono::steady_clock::time_point expires{};
-        std::size_t bytes{};
     };
     QJsonArray assetStatuses;
     StudioController* owner{};
@@ -994,11 +941,8 @@ struct StudioController::Worker {
     QString stagedMergeBaseRevision;
     QString stagedMergeExpectedHead;
     bool stagedMergeBusy{};
-    std::map<std::string, ReviewJob, std::less<>> reviewJobs;
+    StudioReview review;
     std::map<std::string, TapJob, std::less<>> tapJobs;
-    std::optional<AuditionLease> auditionLease;
-    std::map<std::string, ImageCacheEntry, std::less<>> reviewImageCache;
-    std::size_t reviewImageCacheBytes{};
     bool realtimePressure{};
     double callbackLoadFraction{};
     bool visualRefreshBackoff{};
@@ -1148,58 +1092,6 @@ struct StudioController::Worker {
         return fallback;
     }
 
-    void postReviewProgress(const QString& method, const QString& requestId,
-                            std::uint64_t epoch, double progress, const QString& status) {
-        if (!owner || owner->shuttingDown_.load(std::memory_order_acquire)) return;
-        const QPointer<StudioController> guard(owner);
-        QMetaObject::invokeMethod(owner, [guard, method, requestId, epoch, progress, status] {
-            if (!guard || !guard->review_) return;
-            if (method == QStringLiteral("analyze"))
-                guard->review_->deliverAnalysisProgress(requestId, epoch, progress, status);
-            else
-                guard->review_->deliverComparisonProgress(requestId, epoch, progress, status);
-        }, Qt::QueuedConnection);
-    }
-
-    void postReviewResult(const QString& method, const QString& requestId,
-                          std::uint64_t epoch, const QJsonObject& result) {
-        if (!owner || owner->shuttingDown_.load(std::memory_order_acquire)) return;
-        const QPointer<StudioController> guard(owner);
-        QMetaObject::invokeMethod(owner, [guard, method, requestId, epoch, result] {
-            if (!guard || !guard->review_) return;
-            if (method == QStringLiteral("analyze"))
-                guard->review_->deliverAnalysisResult(requestId, epoch, result);
-            else
-                guard->review_->deliverComparisonResult(requestId, epoch, result);
-        }, Qt::QueuedConnection);
-    }
-
-    void postReviewError(const QString& method, const QString& requestId,
-                         std::uint64_t epoch, const QString& error) {
-        if (!owner || owner->shuttingDown_.load(std::memory_order_acquire)) return;
-        const QPointer<StudioController> guard(owner);
-        QMetaObject::invokeMethod(owner, [guard, method, requestId, epoch, error] {
-            if (!guard || !guard->review_) return;
-            if (method == QStringLiteral("analyze"))
-                guard->review_->deliverAnalysisError(requestId, epoch, error);
-            else
-                guard->review_->deliverComparisonError(requestId, epoch, error);
-        }, Qt::QueuedConnection);
-    }
-
-    void postReviewCancelled(const QString& method, const QString& requestId,
-                             std::uint64_t epoch) {
-        if (!owner || owner->shuttingDown_.load(std::memory_order_acquire)) return;
-        const QPointer<StudioController> guard(owner);
-        QMetaObject::invokeMethod(owner, [guard, method, requestId, epoch] {
-            if (!guard || !guard->review_) return;
-            if (method == QStringLiteral("analyze"))
-                guard->review_->deliverAnalysisCancelled(requestId, epoch);
-            else
-                guard->review_->deliverComparisonCancelled(requestId, epoch);
-        }, Qt::QueuedConnection);
-    }
-
     void postTapProgress(const QString& requestId, std::uint64_t epoch,
                          double progress, const QString& status) {
         if (!owner || owner->shuttingDown_.load(std::memory_order_acquire)) return;
@@ -1237,54 +1129,6 @@ struct StudioController::Worker {
                 guard->review_->deliverTapCancelled(requestId, epoch);
         }, Qt::QueuedConnection);
     }
-
-    void postMonitorReport(const QString& groupId, std::uint64_t epoch,
-                           const QJsonObject& report) {
-        if (!owner || owner->shuttingDown_.load(std::memory_order_acquire)) return;
-        const QPointer<StudioController> guard(owner);
-        QMetaObject::invokeMethod(owner, [guard, groupId, epoch, report] {
-            if (guard && guard->review_)
-                guard->review_->deliverMonitorReport(groupId, epoch, report);
-        }, Qt::QueuedConnection);
-    }
-    void postMonitorPending(const QString& groupId, std::uint64_t epoch,
-                            const QString& kind) {
-        if (!owner || owner->shuttingDown_.load(std::memory_order_acquire)) return;
-        const QPointer<StudioController> guard(owner);
-        QMetaObject::invokeMethod(owner, [guard, groupId, epoch, kind] {
-            if (guard && guard->review_)
-                guard->review_->deliverMonitorPending(groupId, epoch, kind);
-        }, Qt::QueuedConnection);
-    }
-    void postMonitorTerminalUnavailable(const QString& groupId, std::uint64_t epoch,
-                                        const QString& reason) {
-        postMonitorReport(groupId, epoch, QJsonObject{
-            {QStringLiteral("terminal"), true},
-            {QStringLiteral("terminationReason"), reason},
-            {QStringLiteral("requested"), false},
-            {QStringLiteral("audible"), false},
-        });
-    }
-
-    void postMonitorError(const QString& groupId, std::uint64_t epoch, const QString& error) {
-        if (!owner || owner->shuttingDown_.load(std::memory_order_acquire)) return;
-        const QPointer<StudioController> guard(owner);
-        QMetaObject::invokeMethod(owner, [guard, groupId, epoch, error] {
-            if (guard && guard->review_)
-                guard->review_->deliverMonitorError(groupId, epoch, error);
-        }, Qt::QueuedConnection);
-    }
-
-    void postAudibleIdentity(const QString& branch, const QString& revision,
-                             std::uint64_t epoch) {
-        if (!owner || owner->shuttingDown_.load(std::memory_order_acquire)) return;
-        const QPointer<StudioController> guard(owner);
-        QMetaObject::invokeMethod(owner, [guard, branch, revision, epoch] {
-            if (guard && guard->review_)
-                guard->review_->deliverAudibleIdentity(branch, revision, epoch);
-        }, Qt::QueuedConnection);
-    }
-
 
     QJsonObject currentProject() const {
         if (!session) return {};
@@ -1456,7 +1300,7 @@ struct StudioController::Worker {
             !timelineGestureLeaseToken.empty();
         host.transportPending = deferredTransportAction || deferredLiveActivationPending ||
             demoTransportPending;
-        host.auditionOrBlind = auditionLease.has_value() ||
+        host.auditionOrBlind = review.hasAuditionLease() ||
             (owner && owner->reviewBlind_.load(std::memory_order_acquire));
         host.replacingOrShuttingDown = audioWorkspaceTransition ||
             (owner && owner->shuttingDown_.load(std::memory_order_acquire));
@@ -1690,233 +1534,9 @@ struct StudioController::Worker {
     }
 
 
-    void submitReviewJob(const QString& method, const QString& requestId,
-                         std::uint64_t epoch, const QJsonObject& input) {
-        if (epoch != projectEpoch) return;
-        if (!session) {
-            postReviewError(method, requestId, epoch, QStringLiteral("工程服务当前不可用"));
-            return;
-        }
-        if (method != QStringLiteral("analyze") && method != QStringLiteral("compare")) {
-            postReviewError(method, requestId, epoch, QStringLiteral("不支持此观察任务"));
-            return;
-        }
-        if (!owner) return;
-        if (owner->reviewBlind_.load(std::memory_order_acquire) &&
-            method != QStringLiteral("compare")) {
-            postReviewError(method, requestId, epoch, QStringLiteral("盲听期间此观察任务不可用"));
-            return;
-        }
-        try {
-            Json params = fromQJsonObject(input);
-            if (!params.is_object()) throw std::invalid_argument("invalid review request");
-            if (method == QStringLiteral("compare")) {
-                const auto signal = params.value("signal", Json::object());
-                const std::string kind = signal.value("kind", std::string{});
-                const auto outputs = params.value("outputs", Json::array());
-                const bool audioRequested = outputs.is_array() &&
-                    std::find(outputs.begin(), outputs.end(), Json("audio")) != outputs.end();
-                if (kind != "probe" || audioRequested) params["audition_group"] = true;
-            }
-            const QString root = pathString(session->projectRoot());
-            const auto service = session->state(client);
-            Json response = rpc(method, params);
-            const QString errorText = rpcErrorText(response);
-            if (!errorText.isEmpty()) {
-                postReviewError(method, requestId, epoch,
-                    safeReviewError(response, QStringLiteral("观察请求未能提交")));
-                return;
-            }
-            const Json result = response.value("result", Json::object());
-            const std::string providerJob = result.value("job_id", std::string{});
-            const std::string observation = result.value("observation_id", providerJob);
-            if (!result.is_object() || !result.value("accepted", false) ||
-                providerJob.empty() || observation.empty()) {
-                postReviewError(method, requestId, epoch, QStringLiteral("观察服务未接受该任务"));
-                return;
-            }
-            ReviewJob job;
-            job.requestId = requestId;
-            job.method = method;
-            job.providerJobId = qString(providerJob);
-            job.observationId = qString(observation);
-            job.groupId = qString(result.value("group_id", std::string{}));
-            job.branch = qString(params.value("branch", service.activeBranch));
-            job.revision = qString(params.value("revision", service.headRevision));
-            job.projectRoot = root;
-            job.epoch = epoch;
-            job.frozenRequest = toQJsonObject(params);
-            const auto now = std::chrono::steady_clock::now();
-            job.deadline = now + std::chrono::minutes(5);
-            job.nextPoll = now + std::chrono::milliseconds(80);
-            reviewJobs.insert_or_assign(requestId.toStdString(), std::move(job));
-            postReviewProgress(method, requestId, epoch, 0.0, QStringLiteral("queued"));
-        } catch (const std::exception& error) {
-            postReviewError(method, requestId, epoch,
-                QStringLiteral("无法提交观察任务：%1").arg(QString::fromUtf8(error.what())));
-        }
-    }
 
-    void cancelReviewJob(const QString& method, const QString& requestId,
-                        std::uint64_t epoch) {
-        const auto found = reviewJobs.find(requestId.toStdString());
-        if (found == reviewJobs.end() || found->second.epoch != epoch ||
-            found->second.method != method) return;
-        if (session && !found->second.observationId.isEmpty()) {
-            try {
-                (void)rpcResult(QStringLiteral("observation.cancel"),
-                    Json{{"observation_id", found->second.observationId.toStdString()}});
-            } catch (...) {
-                // Cancellation is best effort; the provider has its own job expiry.
-            }
-        }
-        reviewJobs.erase(found);
-    }
 
-    void rememberReviewArtifacts(ReviewJob& job, const QJsonObject& result) {
-        const auto remember = [&](const QJsonArray& artifacts) {
-            for (const auto& value : artifacts) {
-                if (!value.isObject()) continue;
-                const QJsonObject descriptor = value.toObject();
-                const QString artifactId = descriptor.value(QStringLiteral("artifact_id")).toString();
-                const QString mime = descriptor.value(QStringLiteral("mime_type")).toString();
-                const qint64 byteCount = descriptor.value(QStringLiteral("bytes")).toVariant().toLongLong();
-                const QString sha = descriptor.value(QStringLiteral("sha256")).toString();
-                if (artifactId.isEmpty() || !mime.contains(QLatin1Char('/')) ||
-                    byteCount <= 0 || static_cast<std::uint64_t>(byteCount) > 256ULL * 1024ULL * 1024ULL ||
-                    sha.size() != 64) continue;
-                ReviewArtifact artifact;
-                artifact.mimeType = mime;
-                artifact.sha256 = sha;
-                artifact.byteCount = static_cast<std::uint64_t>(byteCount);
-                artifact.width = descriptor.value(QStringLiteral("width")).toInt();
-                artifact.height = descriptor.value(QStringLiteral("height")).toInt();
-                job.artifacts.insert_or_assign(artifactId.toStdString(), std::move(artifact));
-            }
-        };
-        if (job.method == QStringLiteral("analyze")) {
-            remember(result.value(QStringLiteral("artifacts")).toArray());
-            return;
-        }
-        for (const QJsonValue memberValue : result.value(QStringLiteral("members")).toArray()) {
-            remember(memberValue.toObject().value(QStringLiteral("artifacts")).toArray());
-        }
-    }
 
-    void pollReviewJobs() {
-        if (!session || reviewJobs.empty()) return;
-        const auto now = std::chrono::steady_clock::now();
-        for (auto it = reviewJobs.begin(); it != reviewJobs.end();) {
-            ReviewJob& job = it->second;
-            if (job.epoch != projectEpoch) {
-                ++it;
-                continue;
-            }
-            if (job.completed) {
-                if (now >= job.artifactExpiry) {
-                    if (auditionLease && auditionLease->providerJobId == job.providerJobId)
-                        (void)stopAuditionLease(false);
-                    it = reviewJobs.erase(it);
-                } else {
-                    ++it;
-                }
-                continue;
-            }
-            if (now >= job.deadline) {
-                try {
-                    (void)rpcResult(QStringLiteral("observation.cancel"),
-                        Json{{"observation_id", job.observationId.toStdString()}});
-                } catch (...) {}
-                postReviewError(job.method, job.requestId, job.epoch,
-                                QStringLiteral("观察任务超时，已请求取消"));
-                it = reviewJobs.erase(it);
-                continue;
-            }
-            if (now < job.nextPoll) {
-                ++it;
-                continue;
-            }
-            job.nextPoll = now + std::chrono::milliseconds(120);
-            Json statusResponse;
-            try {
-                statusResponse = rpc(QStringLiteral("observation.status"),
-                    Json{{"observation_id", job.observationId.toStdString()}});
-            } catch (const std::exception&) {
-                postReviewError(job.method, job.requestId, job.epoch,
-                                QStringLiteral("无法读取观察任务状态"));
-                it = reviewJobs.erase(it);
-                continue;
-            }
-            const QString statusError = rpcErrorText(statusResponse);
-            if (!statusError.isEmpty()) {
-                postReviewError(job.method, job.requestId, job.epoch,
-                    safeReviewError(statusResponse, QStringLiteral("观察任务已过期或不可用")));
-                it = reviewJobs.erase(it);
-                continue;
-            }
-            const Json status = statusResponse.value("result", Json::object());
-            const std::string state = status.value("state", std::string{});
-            const double progress = status.value("progress", 0.0);
-            if (std::isfinite(progress) && progress != job.lastProgress) {
-                job.lastProgress = progress;
-                postReviewProgress(job.method, job.requestId, job.epoch, progress,
-                                   QString::fromStdString(state));
-            }
-            if (state == "failed") {
-                const Json error = status.value("error", Json::object());
-                QString message = QString::fromStdString(error.value("message", std::string{}));
-                if (message.isEmpty() || message.contains(QLatin1Char('/')) ||
-                    message.contains(QStringLiteral("file:"), Qt::CaseInsensitive))
-                    message = QStringLiteral("观察任务执行失败，请检查素材状态与请求参数");
-                postReviewError(job.method, job.requestId, job.epoch, message.left(512));
-                it = reviewJobs.erase(it);
-                continue;
-            }
-            if (state == "cancelled") {
-                postReviewCancelled(job.method, job.requestId, job.epoch);
-                it = reviewJobs.erase(it);
-                continue;
-            }
-            if (state != "completed") {
-                ++it;
-                continue;
-            }
-            Json getResponse;
-            try {
-                getResponse = rpc(QStringLiteral("observation.get"),
-                    Json{{"observation_id", job.observationId.toStdString()}});
-            } catch (...) {
-                postReviewError(job.method, job.requestId, job.epoch,
-                                QStringLiteral("无法读取已完成的观察结果"));
-                it = reviewJobs.erase(it);
-                continue;
-            }
-            const QString getError = rpcErrorText(getResponse);
-            if (!getError.isEmpty()) {
-                postReviewError(job.method, job.requestId, job.epoch,
-                    safeReviewError(getResponse, QStringLiteral("观察结果不可用")));
-                it = reviewJobs.erase(it);
-                continue;
-            }
-            const Json envelope = getResponse.value("result", Json::object());
-            const Json output = envelope.value("result", Json::object());
-            if (!output.is_object()) {
-                postReviewError(job.method, job.requestId, job.epoch,
-                                QStringLiteral("观察服务返回了无效结果"));
-                it = reviewJobs.erase(it);
-                continue;
-            }
-            job.result = toQJsonObject(output);
-            rememberReviewArtifacts(job, job.result);
-            job.completed = true;
-            job.artifactExpiry = now + std::chrono::minutes(15);
-            job.deadline = job.artifactExpiry;
-            job.nextPoll = {};
-            postReviewResult(job.method, job.requestId, job.epoch,
-                             toQJsonObject(envelope));
-            ++it;
-        }
-    }
 
     bool startTapCapture(TapJob& job, QString& error) {
         if (!session || !live || job.startParams.empty()) {
@@ -2436,760 +2056,25 @@ struct StudioController::Worker {
             ++it;
         }
     }
-    void postReviewImage(std::function<void(QImage, QString)> completion,
-                         QImage image, QString error, std::uint64_t expectedEpoch,
-                         const QString& expectedRoot) {
-        if (!owner || owner->shuttingDown_.load(std::memory_order_acquire) || !completion) return;
-        const QPointer<StudioController> guard(owner);
-        QMetaObject::invokeMethod(owner,
-            [guard, completion = std::move(completion), image = std::move(image),
-             error = std::move(error), expectedEpoch, root = expectedRoot]() mutable {
-                if (!guard || guard->shuttingDown_.load(std::memory_order_acquire) ||
-                    !completion) return;
-                if (guard->projectEpoch() != expectedEpoch ||
-                    (!root.isEmpty() && guard->projectPath() != root)) {
-                    completion({}, QStringLiteral("图像请求已过期"));
-                    return;
-                }
-                if (guard->reviewBlind_.load(std::memory_order_acquire)) {
-                    completion({}, QStringLiteral("盲听期间图像不可用"));
-                    return;
-                }
-                completion(std::move(image), std::move(error));
-            }, Qt::QueuedConnection);
-    }
 
 
-    void fetchReviewImage(const QString& jobId, const QString& artifactId,
-                          std::uint64_t requestEpoch,
-                          std::function<void(QImage, QString)> completion) {
-        if (!completion) return;
-        const QString requestRoot = session ? pathString(session->projectRoot()) : QString{};
-        const auto failImage = [&](QString message) {
-            postReviewImage(std::move(completion), {}, std::move(message),
-                            requestEpoch, requestRoot);
+    [[nodiscard]] StudioReview::Host reviewHost() {
+        StudioReview::Host host;
+        host.session = session.get();
+        host.live = live.get();
+        host.client = &client;
+        host.projectEpoch = projectEpoch;
+        host.audioAvailable = audioAvailable;
+        host.audioRecordingActive = audioRecordingActive();
+        host.dispatch = [this](const QString& method, const Json& params) {
+            return rpc(method, params);
         };
-        if (requestEpoch != projectEpoch) {
-            failImage(QStringLiteral("图像请求已过期"));
-            return;
-        }
-        if (!session || owner->reviewBlind_.load(std::memory_order_acquire)) {
-            failImage(QStringLiteral("当前状态不允许读取分析图像"));
-            return;
-        }
-        ReviewJob* job = nullptr;
-        for (auto& [requestId, candidate] : reviewJobs) {
-            (void)requestId;
-            if (candidate.providerJobId == jobId) {
-                job = &candidate;
-                break;
-            }
-        }
-        if (!job || !job->completed || job->epoch != projectEpoch ||
-            std::chrono::steady_clock::now() >= job->artifactExpiry ||
-            job->projectRoot != pathString(session->projectRoot())) {
-            failImage(QStringLiteral("分析图像已过期或不再属于当前工程"));
-            return;
-        }
-        const auto descriptor = job->artifacts.find(artifactId.toStdString());
-        if (descriptor == job->artifacts.end() ||
-            !descriptor->second.mimeType.startsWith(QStringLiteral("image/"))) {
-            failImage(QStringLiteral("图像工件未登记于此分析任务"));
-            return;
-        }
-        const QString cacheKey = jobId + QLatin1Char('|') + artifactId;
-        const auto cached = reviewImageCache.find(cacheKey.toStdString());
-        if (cached != reviewImageCache.end() &&
-            cached->second.projectRoot == job->projectRoot &&
-            cached->second.expires > std::chrono::steady_clock::now()) {
-            postReviewImage(std::move(completion), cached->second.image, {},
-                            job->epoch, job->projectRoot);
-            return;
-        }
-        const ReviewArtifact artifact = descriptor->second;
-        if (artifact.byteCount == 0 || artifact.byteCount > 64ULL * 1024ULL * 1024ULL ||
-            artifact.width < 0 || artifact.height < 0 ||
-            artifact.width > 4096 || artifact.height > 4096 ||
-            (artifact.width > 0 && artifact.height > 0 &&
-             static_cast<std::uint64_t>(artifact.width) *
-                 static_cast<std::uint64_t>(artifact.height) > 16'000'000ULL)) {
-            failImage(QStringLiteral("图像工件超过宿主安全读取范围"));
-            return;
-        }
-        QByteArray bytes;
-        bytes.reserve(static_cast<qsizetype>(artifact.byteCount));
-        QCryptographicHash hash(QCryptographicHash::Sha256);
-        std::uint64_t offset = 0;
-        while (offset < artifact.byteCount) {
-            const std::uint64_t wanted = std::min<std::uint64_t>(
-                524288ULL, artifact.byteCount - offset);
-            Json response;
-            try {
-                response = rpc(QStringLiteral("media.chunk"), Json{
-                    {"job_id", job->providerJobId.toStdString()},
-                    {"artifact_id", artifactId.toStdString()},
-                    {"offset", offset},
-                    {"max_bytes", wanted},
-                });
-            } catch (...) {
-                failImage(QStringLiteral("无法读取已授权图像数据"));
-                return;
-            }
-            if (!rpcErrorText(response).isEmpty()) {
-                failImage(safeReviewError(response, QStringLiteral("图像工件读取失败或已过期")));
-                return;
-            }
-            const Json chunk = response.value("result", Json::object());
-            if (chunk.value("job_id", std::string{}) != job->providerJobId.toStdString() ||
-                chunk.value("artifact_id", std::string{}) != artifactId.toStdString() ||
-                chunk.value("offset", std::uint64_t{}) != offset ||
-                chunk.value("total_bytes", std::uint64_t{}) != artifact.byteCount ||
-                chunk.value("sha256", std::string{}) != artifact.sha256.toStdString() ||
-                chunk.value("mime_type", std::string{}) != artifact.mimeType.toStdString()) {
-                failImage(QStringLiteral("图像分块元数据与登记工件不匹配"));
-                return;
-            }
-            const std::string encodedText = chunk.value("data_base64", std::string{});
-            if (encodedText.size() > 700000U) {
-                failImage(QStringLiteral("图像分块编码超过安全范围"));
-                return;
-            }
-            const QByteArray encoded(encodedText.data(),
-                                     static_cast<qsizetype>(encodedText.size()));
-            const auto decoded = QByteArray::fromBase64Encoding(
-                encoded, QByteArray::AbortOnBase64DecodingErrors);
-            if (!decoded) {
-                failImage(QStringLiteral("图像分块不是有效的Base64数据"));
-                return;
-            }
-            const QByteArray part = decoded.decoded;
-            if (part.isEmpty() || static_cast<std::uint64_t>(part.size()) > wanted ||
-                bytes.size() > static_cast<qsizetype>(artifact.byteCount) - part.size()) {
-                failImage(QStringLiteral("图像分块长度超出登记范围"));
-                return;
-            }
-            hash.addData(part);
-            bytes.append(part);
-            const std::uint64_t nextOffset = chunk.value("next_offset", offset);
-            const bool done = chunk.value("done", false);
-            if (nextOffset != offset + static_cast<std::uint64_t>(part.size()) ||
-                nextOffset <= offset || nextOffset > artifact.byteCount ||
-                (done && nextOffset != artifact.byteCount)) {
-                failImage(QStringLiteral("图像分块游标无效"));
-                return;
-            }
-            offset = nextOffset;
-        }
-        if (static_cast<std::uint64_t>(bytes.size()) != artifact.byteCount ||
-            QString::fromLatin1(hash.result().toHex()) != artifact.sha256.toLower()) {
-            failImage(QStringLiteral("图像工件SHA-256校验失败"));
-            return;
-        }
-        QBuffer buffer(&bytes);
-        if (!buffer.open(QIODevice::ReadOnly)) {
-            failImage(QStringLiteral("无法打开图像解码缓冲区"));
-            return;
-        }
-        QImageReader reader(&buffer);
-        reader.setDecideFormatFromContent(true);
-        const QSize size = reader.size();
-        if (!size.isValid() || size.width() <= 0 || size.height() <= 0 ||
-            size.width() > 4096 || size.height() > 4096 ||
-            static_cast<std::uint64_t>(size.width()) *
-                static_cast<std::uint64_t>(size.height()) > 16'000'000ULL ||
-            (artifact.width > 0 && artifact.width != size.width()) ||
-            (artifact.height > 0 && artifact.height != size.height())) {
-            failImage(QStringLiteral("图像尺寸与安全限制或工件元数据不匹配"));
-            return;
-        }
-        QImage image = reader.read();
-        if (image.isNull()) {
-            failImage(QStringLiteral("无法解码已授权图像工件"));
-            return;
-        }
-        if (owner->reviewBlind_.load(std::memory_order_acquire)) {
-            failImage(QStringLiteral("盲听期间图像不可用"));
-            return;
-        }
-        const std::size_t imageBytes = static_cast<std::size_t>(image.sizeInBytes());
-        const auto previousCache = reviewImageCache.find(cacheKey.toStdString());
-        if (previousCache != reviewImageCache.end()) {
-            reviewImageCacheBytes = reviewImageCacheBytes > previousCache->second.bytes
-                ? reviewImageCacheBytes - previousCache->second.bytes : 0;
-        }
-        reviewImageCacheBytes += imageBytes;
-        reviewImageCache.insert_or_assign(cacheKey.toStdString(), ImageCacheEntry{
-            image, job->projectRoot, job->artifactExpiry, imageBytes});
-        while (reviewImageCache.size() > 32U ||
-               reviewImageCacheBytes > 128ULL * 1024ULL * 1024ULL) {
-            auto oldest = reviewImageCache.begin();
-            if (oldest == reviewImageCache.end()) break;
-            reviewImageCacheBytes = reviewImageCacheBytes > oldest->second.bytes
-                ? reviewImageCacheBytes - oldest->second.bytes : 0;
-            reviewImageCache.erase(oldest);
-        }
-        postReviewImage(std::move(completion), std::move(image), {},
-                        job->epoch, job->projectRoot);
-    }
-    void fetchReviewImageSafely(const QString& jobId, const QString& artifactId,
-                                std::uint64_t requestEpoch,
-                                std::function<void(QImage, QString)> completion) {
-        if (!completion) return;
-        const QString requestRoot = session ? pathString(session->projectRoot()) : QString{};
-        auto callback = std::make_shared<std::function<void(QImage, QString)>>(
-            std::move(completion));
-        try {
-            fetchReviewImage(jobId, artifactId, requestEpoch,
-                [callback](QImage image, QString error) mutable {
-                    if (!*callback) return;
-                    auto deliver = std::move(*callback);
-                    deliver(std::move(image), std::move(error));
-                });
-        } catch (...) {
-            if (*callback) {
-                auto deliver = std::move(*callback);
-                postReviewImage(std::move(deliver), {},
-                                QStringLiteral("读取授权图像失败"),
-                                requestEpoch, requestRoot);
-            }
-        }
-    }
-
-
-    QJsonObject auditionReportProjection(const divisi::AuditionReport& report) const {
-        return {
-            {QStringLiteral("requested"), report.requested},
-            {QStringLiteral("transportPlaying"), report.transportPlaying},
-            {QStringLiteral("audible"), report.audible},
-            {QStringLiteral("matchingEnabled"), report.matchingEnabled},
-            {QStringLiteral("repeating"), report.repeating},
-            {QStringLiteral("selectedMember"), report.selectedMember},
-            {QStringLiteral("sampleRate"), static_cast<int>(report.sampleRate)},
-            {QStringLiteral("cursor"), static_cast<qint64>(std::min<std::uint64_t>(
-                report.cursor, static_cast<std::uint64_t>(std::numeric_limits<qint64>::max())))},
-            {QStringLiteral("appliedGain"), report.appliedGain},
-            {QStringLiteral("matchGain"), report.matchGain},
-            {QStringLiteral("candidatePeak"), report.candidatePeak},
-            {QStringLiteral("peakAfterGain"), report.peakAfterGain},
-            {QStringLiteral("additionalHeadroomDb"), report.additionalHeadroomDb},
-            {QStringLiteral("remainingHeadroomDb"), report.remainingHeadroomDb},
-            {QStringLiteral("fadeProgress"), report.fadeProgress},
+        host.safeError = [this](const Json& response, const QString& fallback) {
+            return safeReviewError(response, fallback);
         };
-    }
-    QJsonObject terminalAuditionReportProjection(
-        const divisi::LiveAuditionStatus& status) const {
-        QJsonObject report = auditionReportProjection(status.report);
-        report.insert(QStringLiteral("terminal"), true);
-        report.insert(QStringLiteral("reportSequence"), static_cast<qint64>(
-            std::min<std::uint64_t>(status.reportSequence,
-                static_cast<std::uint64_t>(std::numeric_limits<qint64>::max()))));
-        return report;
+        return host;
     }
 
-    ReviewJob* reviewJobForProviderId(const QString& providerJobId) {
-        for (auto& [requestId, job] : reviewJobs) {
-            (void)requestId;
-            if (job.providerJobId == providerJobId) return &job;
-        }
-        return nullptr;
-    }
-
-    ReviewJob* reviewJobForGroupId(const QString& groupId) {
-        for (auto& [requestId, job] : reviewJobs) {
-            (void)requestId;
-            if (job.method == QStringLiteral("compare") &&
-                job.groupId == groupId && job.completed) return &job;
-        }
-        return nullptr;
-    }
-
-    void publishMainAudibleIdentity() {
-        if (!live || !session || !audioAvailable ||
-            live->stats().pipewire.state != divisi::PipeWireState::streaming ||
-            live->transport().state != divisi::LiveTransportSnapshot::State::playing) {
-            postAudibleIdentity({}, {}, projectEpoch);
-            return;
-        }
-        const divisi::LiveGraphStatus graph = live->graph_status();
-        const auto service = session->state(client);
-        if (graph.activeProjectId != service.projectId ||
-            graph.activeBranch.empty() || graph.activeRevision.empty()) {
-            postAudibleIdentity({}, {}, projectEpoch);
-            return;
-        }
-        postAudibleIdentity(qString(graph.activeBranch), qString(graph.activeRevision),
-                            projectEpoch);
-    }
-
-    void pollAuditionStatus() {
-        if (!live) {
-            postAudibleIdentity({}, {}, projectEpoch);
-            return;
-        }
-        const divisi::LiveAuditionStatus status = live->audition_status();
-        if (!auditionLease) {
-            publishMainAudibleIdentity();
-            return;
-        }
-        AuditionLease& lease = *auditionLease;
-        const bool oldForProject = lease.epoch != projectEpoch;
-        if (oldForProject && status.groupId.empty() && !lease.stopRequested) {
-            lease.stopRequested = true;
-            lease.stopFenceSequence = lease.startFenceSequence;
-        }
-        const bool groupMatches = status.groupId == lease.groupId.toStdString();
-        const bool clearedByProjectStop =
-            oldForProject && status.groupId.empty() && lease.stopRequested;
-        const auto& report = status.report;
-        const bool freshLeaseReport = groupMatches &&
-            status.reportSequence > lease.startFenceSequence;
-        const bool terminalAfterStop = (groupMatches || clearedByProjectStop) &&
-            lease.stopRequested && status.reportSequence > lease.stopFenceSequence &&
-            !report.requested && !report.audible && report.fadeProgress >= 1.0F;
-        const bool naturalCompletion = freshLeaseReport && !lease.stopRequested &&
-            !report.repeating && !report.requested && !report.audible &&
-            report.fadeProgress >= 1.0F;
-        if (terminalAfterStop || naturalCompletion) {
-            postMonitorReport(lease.groupId, lease.epoch,
-                              terminalAuditionReportProjection(status));
-            const bool retiringLease = lease.epoch != projectEpoch;
-            auditionLease.reset();
-            postAudibleIdentity({}, {}, projectEpoch);
-            if (!retiringLease) publishMainAudibleIdentity();
-            return;
-        }
-        if (freshLeaseReport && lease.epoch == projectEpoch)
-            postMonitorReport(lease.groupId, lease.epoch,
-                              auditionReportProjection(report));
-        if (!freshLeaseReport || lease.epoch != projectEpoch ||
-            !report.audible ||
-            report.fadeProgress < 1.0F || report.selectedMember < 0 ||
-            static_cast<std::size_t>(report.selectedMember) >= lease.members.size()) {
-            postAudibleIdentity({}, {}, projectEpoch);
-            return;
-        }
-        const AudibleMember& member =
-            lease.members[static_cast<std::size_t>(report.selectedMember)];
-        if (member.branch.isEmpty() || member.revision.isEmpty())
-            postAudibleIdentity({}, {}, projectEpoch);
-        else
-            postAudibleIdentity(member.branch, member.revision, projectEpoch);
-    }
-
-    bool startComparisonAudition(const QString& groupId, std::uint64_t epoch,
-                                 int memberIndex, qint64 startFrame,
-                                 bool matching, bool repeat) {
-        if (epoch != projectEpoch) return false;
-        if (audioRecordingActive()) {
-            postMonitorError(groupId, epoch, QStringLiteral("音频录制期间不能开始 Compare 试听"));
-            return false;
-        }
-        if (!owner) {
-            postMonitorError(groupId, epoch, QStringLiteral("比较试听宿主不可用"));
-            return false;
-        }
-        if (!session || !live || !audioAvailable ||
-            live->stats().pipewire.state != divisi::PipeWireState::streaming) {
-            postMonitorError(groupId, epoch, QStringLiteral("PipeWire输出当前不可用"));
-            return false;
-        }
-        if (auditionLease) {
-            postMonitorError(groupId, epoch, QStringLiteral("上一段试听仍在安全淡出"));
-            return false;
-        }
-        ReviewJob* job = reviewJobForGroupId(groupId);
-        if (!job || job->epoch != epoch || job->projectRoot != pathString(session->projectRoot()) ||
-            job->providerJobId.isEmpty() ||
-            !job->result.value(QStringLiteral("audition_group_available")).toBool(false)) {
-            postMonitorError(groupId, epoch, QStringLiteral("比较音频组已过期或不可用"));
-            return false;
-        }
-        const auto typedGroup = session->auditionGroup(
-            job->providerJobId.toStdString(), client);
-        if (!typedGroup) {
-            postMonitorError(groupId, epoch, qString(typedGroup.error().message));
-            return false;
-        }
-        const auto& group = *typedGroup;
-        if (!group || group->member_count() == 0 ||
-            static_cast<std::size_t>(memberIndex) >= group->member_count() ||
-            startFrame < 0 || static_cast<std::uint64_t>(startFrame) >= group->frame_count()) {
-            postMonitorError(groupId, epoch, QStringLiteral("比较成员或片段起点超出有效范围"));
-            return false;
-        }
-        const auto stats = live->stats();
-        if (group->sample_rate() != stats.pipewire.sample_rate) {
-            postMonitorError(groupId, epoch, QStringLiteral("比较音频采样率与当前输出不匹配"));
-            return false;
-        }
-        AuditionLease lease;
-        lease.groupId = groupId;
-        lease.providerJobId = job->providerJobId;
-        lease.projectRoot = job->projectRoot;
-        lease.kind = QStringLiteral("comparison");
-        lease.epoch = epoch;
-        lease.group = group;
-        const QJsonArray memberMetadata = job->result.value(QStringLiteral("members")).toArray();
-        lease.members.reserve(group->member_count());
-        for (std::size_t index = 0; index < group->member_count(); ++index) {
-            AudibleMember identity;
-            if (index < static_cast<std::size_t>(memberMetadata.size())) {
-                const QJsonObject item = memberMetadata.at(static_cast<qsizetype>(index)).toObject();
-                identity.branch = item.value(QStringLiteral("branch")).toString();
-                identity.revision = item.value(QStringLiteral("revision")).toString();
-                identity.baseRevision = item.value(QStringLiteral("base_revision")).toString();
-                identity.transactionId = item.value(QStringLiteral("transaction_id")).toString();
-                identity.preview = item.value(QStringLiteral("preview")).toBool(false);
-            }
-            lease.members.push_back(std::move(identity));
-        }
-        lease.startFenceSequence = live->audition_status().reportSequence;
-        divisi::LiveAuditionGroup liveGroup{groupId.toStdString(), group};
-        if (!live->start_audition(std::move(liveGroup),
-                                  static_cast<std::uint64_t>(startFrame),
-                                  static_cast<std::size_t>(memberIndex), repeat, 5U)) {
-            postMonitorError(groupId, epoch, QStringLiteral("Live拒绝开始试听；请确认主音频图已就绪"));
-            return false;
-        }
-        auditionLease = std::move(lease);
-        postMonitorPending(groupId, epoch, QStringLiteral("comparison"));
-        if (!live->set_audition_matching(matching)) {
-            const auto status = live->audition_status();
-            auditionLease->stopFenceSequence = status.reportSequence;
-            auditionLease->stopRequested = true;
-            (void)live->stop_audition();
-            postMonitorError(groupId, epoch, QStringLiteral("无法应用响度匹配设置，已请求停止试听"));
-            return false;
-        }
-        return true;
-    }
-
-    void selectComparisonMember(const QString& groupId, std::uint64_t epoch, int member) {
-        if (epoch != projectEpoch || !auditionLease ||
-            auditionLease->epoch != epoch || auditionLease->groupId != groupId ||
-            !live || member < 0 ||
-            static_cast<std::size_t>(member) >= auditionLease->members.size()) return;
-        if (!live->select_audition_member(static_cast<std::size_t>(member)))
-            postMonitorError(groupId, epoch, QStringLiteral("Live无法切换到该比较成员"));
-    }
-
-    void setComparisonMatching(const QString& groupId, std::uint64_t epoch, bool enabled) {
-        if (epoch != projectEpoch || !auditionLease ||
-            auditionLease->epoch != epoch || auditionLease->groupId != groupId || !live) return;
-        if (!live->set_audition_matching(enabled))
-            postMonitorError(groupId, epoch, QStringLiteral("Live无法更改响度匹配设置"));
-    }
-
-    void setComparisonRepeating(const QString& groupId, std::uint64_t epoch, bool enabled) {
-        if (epoch != projectEpoch || !auditionLease ||
-            auditionLease->epoch != epoch || auditionLease->groupId != groupId || !live) return;
-        if (!live->set_audition_repeat(enabled))
-            postMonitorError(groupId, epoch, QStringLiteral("Live无法更改循环试听设置"));
-    }
-
-    void stopComparisonAudition(const QString& groupId, std::uint64_t epoch) {
-        if (epoch != projectEpoch || !auditionLease ||
-            auditionLease->epoch != epoch || auditionLease->groupId != groupId) return;
-        if (!stopAuditionLease(false))
-            postMonitorError(groupId, epoch, QStringLiteral("Live尚未接受停止试听命令"));
-    }
-
-    void setAuditionPaused(const QString& groupId, std::uint64_t epoch, bool paused) {
-        if (epoch != projectEpoch || !auditionLease ||
-            auditionLease->epoch != epoch || auditionLease->groupId != groupId || !live) return;
-        if (!live->set_audition_paused(paused))
-            postMonitorError(groupId, epoch, QStringLiteral("Live无法更改试听暂停状态"));
-    }
-
-    bool readReviewAudioArtifact(ReviewJob& job, const QString& artifactId,
-                                 QByteArray& bytes, QString& error) {
-        const auto descriptor = job.artifacts.find(artifactId.toStdString());
-        if (descriptor == job.artifacts.end() ||
-            !descriptor->second.mimeType.startsWith(QStringLiteral("audio/")) ||
-            descriptor->second.byteCount == 0 ||
-            descriptor->second.byteCount > 64ULL * 1024ULL * 1024ULL) {
-            error = QStringLiteral("分析任务没有可安全读取的音频试听工件");
-            return false;
-        }
-        const ReviewArtifact artifact = descriptor->second;
-        bytes.clear();
-        bytes.reserve(static_cast<qsizetype>(artifact.byteCount));
-        QCryptographicHash hash(QCryptographicHash::Sha256);
-        std::uint64_t offset = 0;
-        while (offset < artifact.byteCount) {
-            const std::uint64_t wanted = std::min<std::uint64_t>(
-                524288ULL, artifact.byteCount - offset);
-            Json response;
-            try {
-                response = rpc(QStringLiteral("media.chunk"), Json{
-                    {"job_id", job.providerJobId.toStdString()},
-                    {"artifact_id", artifactId.toStdString()},
-                    {"offset", offset},
-                    {"max_bytes", wanted},
-                });
-            } catch (...) {
-                error = QStringLiteral("无法读取已授权音频数据");
-                return false;
-            }
-            if (!rpcErrorText(response).isEmpty()) {
-                error = safeReviewError(response, QStringLiteral("音频工件读取失败或已过期"));
-                return false;
-            }
-            const Json chunk = response.value("result", Json::object());
-            if (chunk.value("job_id", std::string{}) != job.providerJobId.toStdString() ||
-                chunk.value("artifact_id", std::string{}) != artifactId.toStdString() ||
-                chunk.value("offset", std::uint64_t{}) != offset ||
-                chunk.value("total_bytes", std::uint64_t{}) != artifact.byteCount ||
-                chunk.value("sha256", std::string{}) != artifact.sha256.toStdString() ||
-                chunk.value("mime_type", std::string{}) != artifact.mimeType.toStdString()) {
-                error = QStringLiteral("音频分块元数据与登记工件不匹配");
-                return false;
-            }
-            const std::string encodedText = chunk.value("data_base64", std::string{});
-            if (encodedText.size() > 700000U) {
-                error = QStringLiteral("音频分块编码超过安全范围");
-                return false;
-            }
-            const QByteArray encoded(encodedText.data(),
-                                     static_cast<qsizetype>(encodedText.size()));
-            const auto decoded = QByteArray::fromBase64Encoding(
-                encoded, QByteArray::AbortOnBase64DecodingErrors);
-            if (!decoded) {
-                error = QStringLiteral("音频分块不是有效的Base64数据");
-                return false;
-            }
-            const QByteArray part = decoded.decoded;
-            if (part.isEmpty() || static_cast<std::uint64_t>(part.size()) > wanted ||
-                bytes.size() > static_cast<qsizetype>(artifact.byteCount) - part.size()) {
-                error = QStringLiteral("音频分块长度超出登记范围");
-                return false;
-            }
-            hash.addData(part);
-            bytes.append(part);
-            const std::uint64_t nextOffset = chunk.value("next_offset", offset);
-            const bool done = chunk.value("done", false);
-            if (nextOffset != offset + static_cast<std::uint64_t>(part.size()) ||
-                nextOffset <= offset || nextOffset > artifact.byteCount ||
-                (done && nextOffset != artifact.byteCount)) {
-                error = QStringLiteral("音频分块游标无效");
-                return false;
-            }
-            offset = nextOffset;
-        }
-        if (static_cast<std::uint64_t>(bytes.size()) != artifact.byteCount ||
-            QString::fromLatin1(hash.result().toHex()) != artifact.sha256.toLower()) {
-            error = QStringLiteral("音频工件SHA-256校验失败");
-            return false;
-        }
-        return true;
-    }
-
-    static bool decodeAuditionWav(const QByteArray& bytes, std::uint32_t& sampleRate,
-                                  std::vector<divisi::Stereo>& samples, QString& error) {
-        const auto u8 = [&bytes](std::size_t offset) {
-            return static_cast<std::uint8_t>(bytes.at(static_cast<qsizetype>(offset)));
-        };
-        const auto u16 = [&u8](std::size_t offset) {
-            return static_cast<std::uint16_t>(u8(offset)) |
-                static_cast<std::uint16_t>(u8(offset + 1U) << 8U);
-        };
-        const auto u32 = [&u8](std::size_t offset) {
-            return static_cast<std::uint32_t>(u8(offset)) |
-                (static_cast<std::uint32_t>(u8(offset + 1U)) << 8U) |
-                (static_cast<std::uint32_t>(u8(offset + 2U)) << 16U) |
-                (static_cast<std::uint32_t>(u8(offset + 3U)) << 24U);
-        };
-        const auto tag = [&bytes](std::size_t offset, const char* value) {
-            return bytes.mid(static_cast<qsizetype>(offset), 4) == QByteArray(value, 4);
-        };
-        if (bytes.size() < 44 || !tag(0, "RIFF") || !tag(8, "WAVE")) {
-            error = QStringLiteral("试听工件不是受支持的WAV音频");
-            return false;
-        }
-        std::uint16_t format = 0, channels = 0, bitsPerSample = 0, blockAlign = 0;
-        std::uint32_t rate = 0;
-        std::size_t dataOffset = 0;
-        std::uint32_t dataSize = 0;
-        bool haveFormat = false, haveData = false;
-        const std::size_t total = static_cast<std::size_t>(bytes.size());
-        for (std::size_t offset = 12; offset + 8U <= total;) {
-            const std::uint32_t chunkSize = u32(offset + 4U);
-            const std::size_t content = offset + 8U;
-            if (chunkSize > total - content) break;
-            if (tag(offset, "fmt ") && chunkSize >= 16U) {
-                format = u16(content);
-                channels = u16(content + 2U);
-                rate = u32(content + 4U);
-                blockAlign = u16(content + 12U);
-                bitsPerSample = u16(content + 14U);
-                haveFormat = true;
-            } else if (tag(offset, "data")) {
-                dataOffset = content;
-                dataSize = chunkSize;
-                haveData = true;
-            }
-            const std::size_t advance = static_cast<std::size_t>(chunkSize) +
-                static_cast<std::size_t>(chunkSize & 1U);
-            if (advance > total - content) break;
-            offset = content + advance;
-        }
-        const bool supportedSamples = (format == 1U &&
-            (bitsPerSample == 16U || bitsPerSample == 24U || bitsPerSample == 32U)) ||
-            (format == 3U && bitsPerSample == 32U);
-        if (!haveFormat || !haveData || channels != 2U ||
-            rate < 8000U || rate > 96000U || !supportedSamples ||
-            blockAlign != channels * (bitsPerSample / 8U) ||
-            dataSize == 0U || dataSize % blockAlign != 0U) {
-            error = QStringLiteral("试听WAV格式必须为双声道、8–96 kHz的PCM或float32");
-            return false;
-        }
-        const std::uint64_t frames = dataSize / blockAlign;
-        if (frames == 0 || frames > static_cast<std::uint64_t>(rate) * 30ULL ||
-            dataOffset + dataSize > total) {
-            error = QStringLiteral("试听WAV帧数超出30秒安全范围");
-            return false;
-        }
-        samples.clear();
-        samples.reserve(static_cast<std::size_t>(frames));
-        const std::size_t bytesPerSample = bitsPerSample / 8U;
-        const auto readSample = [&](std::size_t offset) -> float {
-            if (format == 3U) {
-                const std::uint32_t bits = u32(offset);
-                return std::bit_cast<float>(bits);
-            }
-            if (bitsPerSample == 16U) {
-                const auto value = static_cast<std::int16_t>(u16(offset));
-                return static_cast<float>(value) / 32768.0F;
-            }
-            if (bitsPerSample == 24U) {
-                std::int32_t value = static_cast<std::int32_t>(u8(offset)) |
-                    (static_cast<std::int32_t>(u8(offset + 1U)) << 8U) |
-                    (static_cast<std::int32_t>(u8(offset + 2U)) << 16U);
-                if ((value & 0x00800000) != 0) value |= static_cast<std::int32_t>(0xff000000U);
-                return static_cast<float>(value) / 8388608.0F;
-            }
-            const auto value = static_cast<std::int32_t>(u32(offset));
-            return static_cast<float>(static_cast<double>(value) / 2147483648.0);
-        };
-        for (std::uint64_t frame = 0; frame < frames; ++frame) {
-            const std::size_t base = dataOffset + static_cast<std::size_t>(frame) * blockAlign;
-            const float left = readSample(base);
-            const float right = readSample(base + bytesPerSample);
-            if (!std::isfinite(left) || !std::isfinite(right)) {
-                samples.clear();
-                error = QStringLiteral("试听WAV包含非有限采样");
-                return false;
-            }
-            samples.push_back({left, right});
-        }
-        sampleRate = rate;
-        return true;
-    }
-
-    void startAnalysisAudition(const QString& providerJobId,
-                               const QString& observationId, std::uint64_t epoch) {
-        if (epoch != projectEpoch) return;
-        if (audioRecordingActive()) {
-            postMonitorError(providerJobId, epoch, QStringLiteral("音频录制期间不能开始 Analysis 试听"));
-            return;
-        }
-        if (!owner) {
-            postMonitorError(providerJobId, epoch, QStringLiteral("分析试听宿主不可用"));
-            return;
-        }
-        if (owner->reviewBlind_.load(std::memory_order_acquire)) {
-            postMonitorError(providerJobId, epoch, QStringLiteral("盲听期间分析试听不可用"));
-            return;
-        }
-        if (!session || !live || !audioAvailable ||
-            live->stats().pipewire.state != divisi::PipeWireState::streaming) {
-            postMonitorError(providerJobId, epoch, QStringLiteral("PipeWire输出当前不可用"));
-            return;
-        }
-        if (auditionLease) {
-            postMonitorError(providerJobId, epoch, QStringLiteral("上一段试听仍在安全淡出"));
-            return;
-        }
-        ReviewJob* job = reviewJobForProviderId(providerJobId);
-        if (!job || !job->completed || job->epoch != epoch ||
-            job->method != QStringLiteral("analyze") ||
-            (!observationId.isEmpty() && job->observationId != observationId) ||
-            job->projectRoot != pathString(session->projectRoot())) {
-            postMonitorError(providerJobId, epoch, QStringLiteral("分析试听工件已过期或不属于当前工程"));
-            return;
-        }
-        if (job->branch.isEmpty() || job->revision.isEmpty()) {
-            postMonitorError(providerJobId, epoch,
-                             QStringLiteral("分析任务缺少固定的分支或版本身份"));
-            return;
-        }
-        QString audioArtifactId;
-        for (const auto& [artifactId, artifact] : job->artifacts) {
-            if (artifact.mimeType.startsWith(QStringLiteral("audio/"))) {
-                audioArtifactId = QString::fromStdString(artifactId);
-                break;
-            }
-        }
-        if (audioArtifactId.isEmpty()) {
-            postMonitorError(providerJobId, epoch, QStringLiteral("分析结果没有可试听的授权音频工件"));
-            return;
-        }
-        QByteArray encodedAudio;
-        QString readError;
-        if (!readReviewAudioArtifact(*job, audioArtifactId, encodedAudio, readError)) {
-            postMonitorError(providerJobId, epoch, readError);
-            return;
-        }
-        std::uint32_t sampleRate = 0;
-        std::vector<divisi::Stereo> pcm;
-        if (!decodeAuditionWav(encodedAudio, sampleRate, pcm, readError)) {
-            postMonitorError(providerJobId, epoch, readError);
-            return;
-        }
-        if (sampleRate != live->stats().pipewire.sample_rate) {
-            postMonitorError(providerJobId, epoch, QStringLiteral("试听音频采样率与当前输出不匹配"));
-            return;
-        }
-        std::vector<divisi::AuditionMember> members;
-        members.push_back({std::move(pcm), 1.0F});
-        auto audioGroup = divisi::make_audition_group(sampleRate, std::move(members));
-        if (!audioGroup) {
-            postMonitorError(providerJobId, epoch, qString(audioGroup.error().message));
-            return;
-        }
-        const QString& groupId = providerJobId;
-        AuditionLease lease;
-        lease.groupId = groupId;
-        lease.providerJobId = providerJobId;
-        lease.projectRoot = job->projectRoot;
-        lease.kind = QStringLiteral("analysis");
-        lease.epoch = epoch;
-        lease.group = *audioGroup;
-        // ReviewJob pins these at submission; do not substitute the current project head.
-        AudibleMember audibleMember;
-        audibleMember.branch = job->branch;
-        audibleMember.revision = job->revision;
-        lease.members.push_back(std::move(audibleMember));
-        lease.startFenceSequence = live->audition_status().reportSequence;
-        divisi::LiveAuditionGroup liveGroup{groupId.toStdString(), *audioGroup};
-        const std::uint64_t startFrame = 0;
-        if (startFrame >= (*audioGroup)->frame_count() ||
-            !live->start_audition(std::move(liveGroup), startFrame, 0U, true, 5U)) {
-            postMonitorError(providerJobId, epoch, QStringLiteral("Live无法开始分析结果试听"));
-            return;
-        }
-        auditionLease = std::move(lease);
-        postMonitorPending(groupId, epoch, QStringLiteral("analysis"));
-        postAudibleIdentity({}, {}, projectEpoch);
-    }
-
-    void stopAnalysisAudition(const QString& providerJobId, std::uint64_t epoch) {
-        if (epoch != projectEpoch || !auditionLease ||
-            auditionLease->epoch != epoch || auditionLease->kind != QStringLiteral("analysis") ||
-            auditionLease->providerJobId != providerJobId) return;
-        if (!stopAuditionLease(false))
-            postMonitorError(providerJobId, epoch, QStringLiteral("Live尚未接受停止试听命令"));
-    }
     std::pair<QString, QString> defaultSelection(const QJsonObject& project) const {
         const QJsonArray devices = project.value(QStringLiteral("devices")).toArray();
         QSet<QString> filters;
@@ -3762,7 +2647,8 @@ struct StudioController::Worker {
                 midiMonitorEnabled = false;
                 metronomeEnabled = false;
                 (void)live->release_keyboard_notes();
-                if (auditionLease) (void)stopAuditionLease(false);
+                if (review.hasAuditionLease())
+                    (void)review.stopAuditionLease(reviewHost(), false);
                 live->stop_pipewire();
                 audioAvailable = false;
                 const QString disconnectedTransportLabel = std::move(deferredTransportLabel);
@@ -4230,9 +3116,9 @@ struct StudioController::Worker {
 
     void controlTick() {
         drainTakeCapture();
-        pollReviewJobs();
+        review.pollJobs(reviewHost());
         pollTapJobs();
-        pollAuditionStatus();
+        review.pollAuditionStatus(reviewHost());
         updateRealtimePressure();
         bool workspaceProjectChanged = false;
         bool workspaceUserVisibleChanged = false;
@@ -4420,15 +3306,8 @@ struct StudioController::Worker {
     QString cancelOldReviewWork() {
         const auto drainDeadline =
             std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        review.cancelJobs(reviewHost());
         if (session) {
-            for (const auto& [key, job] : reviewJobs) {
-                (void)key;
-                if (job.completed || job.observationId.isEmpty()) continue;
-                try {
-                    (void)rpcResult(QStringLiteral("observation.cancel"),
-                        Json{{"observation_id", job.observationId.toStdString()}});
-                } catch (...) {}
-            }
             for (auto it = tapJobs.begin(); it != tapJobs.end();) {
                 TapJob& tap = it->second;
                 tap.suppressDelivery = true;
@@ -4459,106 +3338,16 @@ struct StudioController::Worker {
                             pending.cancelSent = true;
                         }
                     }
-                    reviewJobs.clear();
-                    reviewImageCache.clear();
-                    reviewImageCacheBytes = 0;
                     return error;
                 }
                 it = tapJobs.erase(it);
             }
         }
-        reviewJobs.clear();
         tapJobs.clear();
-        reviewImageCache.clear();
-        reviewImageCacheBytes = 0;
         return {};
     }
 
-    bool stopAuditionLease(bool waitForFade) {
-        if (!auditionLease) return true;
-        if (!live) {
-            const QString groupId = auditionLease->groupId;
-            const std::uint64_t epoch = auditionLease->epoch;
-            postMonitorTerminalUnavailable(groupId, epoch, QStringLiteral("host_shutdown"));
-            auditionLease.reset();
-            return true;
-        }
 
-        const auto outputStreaming = [this] {
-            return audioAvailable &&
-                live->stats().pipewire.state == divisi::PipeWireState::streaming;
-        };
-        LiveAuditionStatus status = live->audition_status();
-        const QString groupId = auditionLease->groupId;
-        const std::uint64_t epoch = auditionLease->epoch;
-        const bool oldForProject = epoch != projectEpoch;
-        bool groupMatches = status.groupId == groupId.toStdString();
-        bool groupClearedForProject = oldForProject && status.groupId.empty();
-        if (!auditionLease->stopRequested) {
-            if (!groupMatches && !groupClearedForProject && outputStreaming()) return false;
-            if (groupClearedForProject) {
-                // Live already queued its project-change stop and cleared the public group id.
-                auditionLease->stopFenceSequence = auditionLease->startFenceSequence;
-                auditionLease->stopRequested = true;
-            } else {
-                auditionLease->stopFenceSequence = status.reportSequence;
-                auditionLease->stopRequested = true;
-                if (groupMatches && !live->stop_audition()) {
-                    status = live->audition_status();
-                    groupMatches = status.groupId == groupId.toStdString();
-                    groupClearedForProject = oldForProject && status.groupId.empty();
-                    const bool terminalNow = (groupMatches || groupClearedForProject) &&
-                        status.reportSequence > auditionLease->stopFenceSequence &&
-                        !status.report.requested && !status.report.audible &&
-                        status.report.fadeProgress >= 1.0F;
-                    if (terminalNow) {
-                        postMonitorReport(groupId, epoch,
-                                          terminalAuditionReportProjection(status));
-                        auditionLease.reset();
-                        postAudibleIdentity({}, {}, projectEpoch);
-                        return true;
-                    }
-                    if (outputStreaming()) return false;
-                }
-            }
-        }
-        if (!outputStreaming()) {
-            postMonitorTerminalUnavailable(groupId, epoch,
-                                           QStringLiteral("output_unavailable"));
-            auditionLease.reset();
-            postAudibleIdentity({}, {}, projectEpoch);
-            return true;
-        }
-        if (!waitForFade) return true;
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
-        while (std::chrono::steady_clock::now() < deadline) {
-            status = live->audition_status();
-            groupMatches = status.groupId == groupId.toStdString();
-            groupClearedForProject = oldForProject && status.groupId.empty();
-            if ((groupMatches || groupClearedForProject) &&
-                status.reportSequence > auditionLease->stopFenceSequence &&
-                !status.report.requested && !status.report.audible &&
-                status.report.fadeProgress >= 1.0F) {
-                postMonitorReport(groupId, epoch, terminalAuditionReportProjection(status));
-                auditionLease.reset();
-                postAudibleIdentity({}, {}, projectEpoch);
-                return true;
-            }
-            if (!outputStreaming()) {
-                postMonitorTerminalUnavailable(groupId, epoch,
-                                               QStringLiteral("output_unavailable"));
-                auditionLease.reset();
-                postAudibleIdentity({}, {}, projectEpoch);
-                return true;
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(5));
-        }
-        return false;
-    }
-
-    bool stopAuditionForProjectReplacement() {
-        return stopAuditionLease(true);
-    }
     QString activateDeferredSessionLive(std::string_view expectedBranch = {},
                                         std::string_view expectedRevision = {}) {
         if (!session) return QStringLiteral("工程服务当前不可用");
@@ -4661,7 +3450,7 @@ struct StudioController::Worker {
             if (session) {
                 const QString tapDrainError = cancelOldReviewWork();
                 if (!tapDrainError.isEmpty()) {
-                    (void)stopAuditionForProjectReplacement();
+                    (void)review.stopAuditionLease(reviewHost(), true);
                     for (const auto& cleanup : releaseClients) {
                         cleanupProjectClient(*session, cleanup);
                     }
@@ -4669,7 +3458,7 @@ struct StudioController::Worker {
                     publishState(false, true);
                     return QStringLiteral("工程切换已阻止：%1").arg(tapDrainError);
                 }
-                if (!stopAuditionForProjectReplacement()) {
+                if (!review.stopAuditionLease(reviewHost(), true)) {
                     for (const auto& cleanup : releaseClients) {
                         cleanupProjectClient(*session, cleanup);
                     }
@@ -5486,7 +4275,7 @@ struct StudioController::Worker {
         clearStagedMerge();
         const QString tapDrainError = cancelOldReviewWork();
         if (!tapDrainError.isEmpty()) {
-            (void)stopAuditionForProjectReplacement();
+            (void)review.stopAuditionLease(reviewHost(), true);
             for (const auto& cleanup : releaseClients) {
                 cleanupProjectClient(*session, cleanup);
             }
@@ -5494,7 +4283,7 @@ struct StudioController::Worker {
             publishState(false, true);
             return;
         }
-        if (!stopAuditionForProjectReplacement()) {
+        if (!review.stopAuditionLease(reviewHost(), true)) {
             for (const auto& cleanup : releaseClients) {
                 cleanupProjectClient(*session, cleanup);
             }
@@ -8050,7 +6839,8 @@ struct StudioController::Worker {
             tapDrainError = cancelOldReviewWork();
         }
         if (!tapDrainError.isEmpty()) lastError = tapDrainError;
-        if (auditionLease) (void)stopAuditionForProjectReplacement();
+        if (review.hasAuditionLease())
+            (void)review.stopAuditionLease(reviewHost(), true);
         if (session) {
             for (const auto& client : releaseClients) {
                 cleanupProjectClient(*session, client);
@@ -8078,9 +6868,10 @@ struct StudioController::Worker {
         session.reset();
         if (live) {
             live->stop_pipewire();
-            if (auditionLease) (void)stopAuditionLease(false);
+            if (review.hasAuditionLease())
+                (void)review.stopAuditionLease(reviewHost(), false);
         }
-        auditionLease.reset();
+        review.resetAuditionLease();
         if (live) live.reset();
         observations.reset();
     }
@@ -8108,6 +6899,7 @@ StudioController::StudioController(LaunchOptions options, QObject* parent)
     trialPool_.setMaxThreadCount(1);
     trialPool_.setExpiryTimeout(-1);
     worker_->owner = this;
+    worker_->review.setOwner(this);
     worker_->options = options_;
     worker_->projectEpoch = projectEpoch();
     worker_->context = new QObject;
@@ -8180,12 +6972,13 @@ StudioController::StudioController(LaunchOptions options, QObject* parent)
     callbacks.submitAnalysis = [this](const QString& id, qulonglong epoch,
                                       const QJsonObject& request) {
         invokeWorker([id, epoch, request](Worker& worker) {
-            worker.submitReviewJob(QStringLiteral("analyze"), id, epoch, request);
+            worker.review.submitJob(worker.reviewHost(), QStringLiteral("analyze"), id, epoch,
+                                    request);
         });
     };
     callbacks.cancelAnalysis = [this](const QString& id, qulonglong epoch) {
         invokeWorker([id, epoch](Worker& worker) {
-            worker.cancelReviewJob(QStringLiteral("analyze"), id, epoch);
+            worker.review.cancelJob(worker.reviewHost(), QStringLiteral("analyze"), id, epoch);
         });
     };
     callbacks.submitTap = [this](const QString& id, qulonglong epoch,
@@ -8200,27 +6993,30 @@ StudioController::StudioController(LaunchOptions options, QObject* parent)
     callbacks.submitComparison = [this](const QString& id, qulonglong epoch,
                                         const QJsonObject& request) {
         invokeWorker([id, epoch, request](Worker& worker) {
-            worker.submitReviewJob(QStringLiteral("compare"), id, epoch, request);
+            worker.review.submitJob(worker.reviewHost(), QStringLiteral("compare"), id, epoch,
+                                    request);
         });
     };
     callbacks.cancelComparison = [this](const QString& id, qulonglong epoch) {
         invokeWorker([id, epoch](Worker& worker) {
-            worker.cancelReviewJob(QStringLiteral("compare"), id, epoch);
+            worker.review.cancelJob(worker.reviewHost(), QStringLiteral("compare"), id, epoch);
         });
     };
     callbacks.auditionAnalysis = [this](const QString& jobId, const QString& observationId,
                                         qulonglong epoch) {
         invokeWorker([jobId, observationId, epoch](Worker& worker) {
             try {
-                worker.startAnalysisAudition(jobId, observationId, epoch);
+                worker.review.startAnalysisAudition(worker.reviewHost(), jobId, observationId,
+                                                    epoch);
             } catch (...) {
-                worker.postMonitorError(jobId, epoch, QStringLiteral("无法准备分析试听"));
+                worker.review.postMonitorError(jobId, epoch,
+                                               QStringLiteral("无法准备分析试听"));
             }
         });
     };
     callbacks.stopAnalysisAudition = [this](const QString& jobId, qulonglong epoch) {
         invokeWorker([jobId, epoch](Worker& worker) {
-            worker.stopAnalysisAudition(jobId, epoch);
+            worker.review.stopAnalysisAudition(worker.reviewHost(), jobId, epoch);
         });
     };
     callbacks.startComparisonAudition = [this](const QString& groupId, qulonglong epoch,
@@ -8228,36 +7024,37 @@ StudioController::StudioController(LaunchOptions options, QObject* parent)
                                                bool matching, bool repeating) {
         invokeWorker([groupId, epoch, member, startFrame, matching, repeating](Worker& worker) {
             try {
-                (void)worker.startComparisonAudition(groupId, epoch, member, startFrame,
-                                                     matching, repeating);
+                (void)worker.review.startComparisonAudition(
+                    worker.reviewHost(), groupId, epoch, member, startFrame, matching, repeating);
             } catch (...) {
-                worker.postMonitorError(groupId, epoch, QStringLiteral("无法准备比较试听"));
+                worker.review.postMonitorError(groupId, epoch,
+                                               QStringLiteral("无法准备比较试听"));
             }
         });
     };
     callbacks.selectComparisonMember = [this](const QString& groupId, qulonglong epoch, int member) {
         invokeWorker([groupId, epoch, member](Worker& worker) {
-            worker.selectComparisonMember(groupId, epoch, member);
+            worker.review.selectComparisonMember(worker.reviewHost(), groupId, epoch, member);
         });
     };
     callbacks.setComparisonMatching = [this](const QString& groupId, qulonglong epoch, bool enabled) {
         invokeWorker([groupId, epoch, enabled](Worker& worker) {
-            worker.setComparisonMatching(groupId, epoch, enabled);
+            worker.review.setComparisonMatching(worker.reviewHost(), groupId, epoch, enabled);
         });
     };
     callbacks.setComparisonRepeating = [this](const QString& groupId, qulonglong epoch, bool enabled) {
         invokeWorker([groupId, epoch, enabled](Worker& worker) {
-            worker.setComparisonRepeating(groupId, epoch, enabled);
+            worker.review.setComparisonRepeating(worker.reviewHost(), groupId, epoch, enabled);
         });
     };
     callbacks.stopAudition = [this](const QString& groupId, qulonglong epoch) {
         invokeWorker([groupId, epoch](Worker& worker) {
-            worker.stopComparisonAudition(groupId, epoch);
+            worker.review.stopComparisonAudition(worker.reviewHost(), groupId, epoch);
         });
     };
     callbacks.setAuditionPaused = [this](const QString& groupId, qulonglong epoch, bool paused) {
         invokeWorker([groupId, epoch, paused](Worker& worker) {
-            worker.setAuditionPaused(groupId, epoch, paused);
+            worker.review.setAuditionPaused(worker.reviewHost(), groupId, epoch, paused);
         });
     };
     review_->setHostCallbacks(std::move(callbacks));
@@ -8896,8 +7693,8 @@ void StudioController::requestReviewImage(
                 [worker, jobId, artifactId, requestEpoch, callback]() mutable {
                     if (!*callback) return;
                     auto deliver = std::move(*callback);
-                    worker->fetchReviewImageSafely(jobId, artifactId, requestEpoch,
-                                                   std::move(deliver));
+                    worker->review.fetchImageSafely(worker->reviewHost(), jobId, artifactId,
+                                                    requestEpoch, std::move(deliver));
                 }, Qt::QueuedConnection);
             if (!workerQueued)
                 failRequest(QStringLiteral("无法启动授权图像读取"));

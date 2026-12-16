@@ -2,3 +2,4 @@
 /.venv/
 /CMakeUserPresets.json
 __pycache__/
+/tests/results/

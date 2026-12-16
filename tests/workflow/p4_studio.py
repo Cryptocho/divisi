@@ -2820,6 +2820,20 @@ class P4StudioHarness(Harness):
                 "verified Faust digest does not match the exact text visible in the source editor")
         require(_digest(self._project()) == before_digest,
                 "Faust verification changed project content before explicit Print")
+        cancelled_run_count = self._discard_prepared_faust_result(before_digest)
+        self._authorize_faust_run()
+        self._run_faust_user_action(timeout=150)
+        fresh_run_count = self._run_count()
+        require(fresh_run_count > cancelled_run_count,
+                "fresh Faust trial after cancellation did not start a new worker run")
+        require(_digest(self._project()) == before_digest,
+                "fresh Faust trial changed project content before explicit Print")
+        self.record("faust_fresh_trial_after_discard", {
+            "run_count_after_discard": cancelled_run_count,
+            "run_count_after_fresh_trial": fresh_run_count,
+            "fresh_authorization_required": True,
+            "project_unchanged_before_print": True,
+        })
         self._verify_faust_controls()
         gain_slider = "trial.faust.parameter:gain"
         self._ensure_visible(gain_slider)
@@ -2994,6 +3008,61 @@ class P4StudioHarness(Harness):
             "frames": printed_asset.get("frames"), "sample_rate": printed_asset.get("sample_rate"),
             "revision": print_revision,
         })
+
+    def _discard_prepared_faust_result(self, expected_project_digest: str) -> int:
+        self._ensure_visible("trial.cancel")
+        verified = self._bounds("trial.faust.verified.parameters")
+        print_button = self._bounds("trial.faust.print")
+        cancel_button = self._bounds("trial.cancel")
+        require(verified.get("visible") is True and print_button.get("enabled") is True and
+                cancel_button.get("visible") is True and cancel_button.get("enabled") is True,
+                "verified Faust result is not available for a real pre-print discard")
+        run_count = self._run_count()
+        revision = self._revision()
+        click = self._click("trial.cancel")
+        require(click.get("sent") == "click",
+                f"DebugBridge did not send the real discard-result click: {click!r}")
+
+        def discarded() -> dict[str, Any] | None:
+            status = str(self._read("trial.faust.status", "text").get("text", ""))
+            cancel = self._bounds("trial.cancel")
+            parameters = self._bounds("trial.faust.verified.parameters")
+            print_control = self._bounds("trial.faust.print")
+            authorization = self._read("trial.faust.authorize", "checked").get("checked")
+            run = self._bounds("trial.faust.run")
+            current_run_count = self._run_count()
+            if (cancel.get("visible") is False and parameters.get("visible") is False and
+                    print_control.get("enabled") is False and authorization is False and
+                    run.get("enabled") is False and "已取消" in status and
+                    current_run_count == run_count):
+                return {
+                    "status": status,
+                    "cancel_visible": cancel.get("visible"),
+                    "verified_parameters_visible": parameters.get("visible"),
+                    "print_enabled": print_control.get("enabled"),
+                    "authorization_checked": authorization,
+                    "run_enabled": run.get("enabled"),
+                    "run_count": current_run_count,
+                }
+            return None
+
+        state = self.wait_for(
+            "discarding prepared Faust result removes stale controls and consumed authority",
+            discarded)
+        after_project = self._project()
+        after_revision = self._revision()
+        require(_digest(after_project) == expected_project_digest,
+                "discarding a prepared Faust result changed trial-branch project content")
+        require(after_revision == revision,
+                "discarding a prepared Faust result created a trial-branch revision")
+        self.record("faust_prepared_result_discarded_before_print", {
+            "click_sent": True,
+            "project_content_unchanged": True,
+            "revision_unchanged": True,
+            "stale_commit_unavailable": state["print_enabled"] is False,
+            **state,
+        })
+        return run_count
 
     def _authorize_faust_run(self) -> None:
         name = "trial.faust.authorize"
@@ -3246,7 +3315,7 @@ class P4StudioHarness(Harness):
             lambda: (text if (text := str(self._read("trial.recipe.status", "text").get("text", ""))) and
                      "未执行" in text else None), timeout=20)
         before_count = self._run_count()
-        require(before_count == self.faust_run_count + 2,
+        require(before_count == self.faust_run_count + 3,
                 f"unexpected explicit Faust worker count before reopen: {before_count} vs {self.faust_run_count}")
         current_revision = self._revision(self.trial_branch)
         before_reopen_meta, before_reopen_samples = self._listen(
@@ -3546,8 +3615,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(
         description="Run real Studio P4 workflow in the existing private QHD Xvfb/PipeWire harness.",
         epilog=(
-            "No GUI/build run is performed by --self-test. After source freeze and Main approval, "
-            "run with DIVISI_WORKFLOW_BINARY=build/desktop-dev/divisi."
+            "No GUI/build run is performed by --self-test. Run with "
+            "DIVISI_WORKFLOW_BINARY=build/desktop-dev/divisi."
         ),
     )
     parser.add_argument("--slice", choices=SLICES, default="all",

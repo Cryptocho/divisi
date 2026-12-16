@@ -29,6 +29,7 @@ class ProjectMusicTime;
 
 class AccessController;
 class ReviewController;
+class StudioTrials;
 
 struct LaunchOptions {
     QString projectPath;
@@ -390,6 +391,8 @@ signals:
     void serviceError(const QString& method, const QString& error);
 
 private:
+    friend class StudioTrials;
+
     struct State;
     struct Worker;
     struct ReplacementHandshake;

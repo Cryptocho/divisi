@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Black-box display-density/text-size acceptance for the integrated desktop.
 
-Run only after Main signals that the current desktop build is ready:
+Build the desktop target first, then run:
     .venv/bin/python tests/screen/acceptance.py
 
 All UI actions use DebugBridge QtTest mouse/key events. App state is private to

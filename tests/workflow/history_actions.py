@@ -2,6 +2,7 @@
 """隔离桌面中的历史事务、定向撤回和固定前后试听实测。"""
 from __future__ import annotations
 
+import argparse
 import base64
 import json
 import os
@@ -10,6 +11,7 @@ import signal
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -22,11 +24,11 @@ if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from divisi.sdk import DivisiClient, DivisiError  # noqa: E402
+from acceptance import BINARY as DEFAULT_BINARY, PIPEWIRE_RUNNER  # noqa: E402
 from workflowctl import DebugBridgeClient  # noqa: E402
 from compare import CompareWorkflow as _CompareWorkflow  # noqa: E402
 
-PIPEWIRE_RUNNER = ROOT / "tests/pipewire/run-private.sh"
-SCRATCH = ROOT / "build/r2-history_actions"
+SCRATCH = ROOT / "build/workflow/history-actions"
 _PRIVATE_ENV_REMOVALS = (
     "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "QT_QUICK_BACKEND",
     "PIPEWIRE_REMOTE", "PIPEWIRE_CORE", "PIPEWIRE_CONFIG_DIR", "PIPEWIRE_CONFIG_PREFIX",
@@ -59,23 +61,15 @@ def _transport_signature(value: dict[str, Any]) -> dict[str, Any]:
 
 
 def validate_configuration(screen: str) -> tuple[Path, str]:
-    binary_text = os.environ.get("DIVISI_WORKFLOW_BINARY", "")
-    if not binary_text:
-        raise WorkflowFailure("请设置 DIVISI_WORKFLOW_BINARY 为本次集成桌面可执行文件")
-    expected_scratch = ROOT / "build/r2-history_actions"
-    if SCRATCH.is_symlink() or SCRATCH.resolve() != expected_scratch.resolve():
-        raise WorkflowFailure("拒绝被重定向的 build/r2-history_actions 路径")
+    binary = DEFAULT_BINARY
+    expected_scratch = ROOT / "build/workflow/history-actions"
+    if SCRATCH.is_symlink() or SCRATCH.resolve() != expected_scratch:
+        raise WorkflowFailure("拒绝被重定向的历史事务工作流输出路径")
     if SCRATCH.exists() and not SCRATCH.is_dir():
-        raise WorkflowFailure("build/r2-history_actions 已存在但不是目录")
-    binary = Path(binary_text).expanduser()
-    if not binary.is_absolute():
-        raise WorkflowFailure("DIVISI_WORKFLOW_BINARY 必须是绝对路径")
+        raise WorkflowFailure("历史事务工作流输出路径不是目录")
     binary = binary.resolve(strict=True)
     if not binary.is_file() or not os.access(binary, os.X_OK):
         raise WorkflowFailure(f"桌面可执行文件无效：{binary}")
-    for protected in ((ROOT / "build/m1-desk").resolve(), (ROOT / "build/M1").resolve()):
-        if binary == protected or protected in binary.parents:
-            raise WorkflowFailure(f"拒绝使用受保护的交付构建：{protected}")
     match = re.fullmatch(r"(\d+)x(\d+)x(16|24|32)", screen)
     if not match or int(match.group(1)) < 2560 or int(match.group(2)) < 1440:
         raise WorkflowFailure("历史 UI 验收必须使用不低于 2560×1440 的隔离 Xvfb")
@@ -87,7 +81,7 @@ def validate_configuration(screen: str) -> tuple[Path, str]:
 
 
 class HistoryActionsWorkflow:
-    def __init__(self, binary: Path, screen: str) -> None:
+    def __init__(self, binary: Path, screen: str, socket_runtime: Path) -> None:
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         self.run_id = f"{stamp}-{os.getpid()}"
         self.branch_name = "history-actions-" + self.run_id.replace("-", "")
@@ -95,9 +89,10 @@ class HistoryActionsWorkflow:
         self.private = self.out / "private"
         self.home = self.private / "home"
         self.xdg = self.private / "xdg"
-        self.gateway_dir = self.private
+        self.socket_runtime = socket_runtime
+        self.gateway_dir = self.socket_runtime
         self.gateway_socket = self.gateway_dir / "gateway.sock"
-        self.debug_socket = self.private / "debug.sock"
+        self.debug_socket = self.socket_runtime / "debug.sock"
         self.log_path = self.out / "desktop.log"
         self.evidence_path = self.out / "evidence.json"
         self.binary = binary
@@ -114,6 +109,7 @@ class HistoryActionsWorkflow:
             "binary": str(binary),
             "display": {"xvfb_screen": screen, "minimum": "2560x1440x24"},
             "isolation": {"scratch": str(self.out), "private_home": str(self.home),
+                          "socket_runtime": str(self.socket_runtime),
                           "gateway_socket": str(self.gateway_socket),
                           "debug_socket": str(self.debug_socket),
                           "audio": "private tests/pipewire/run-private.sh only"},
@@ -275,10 +271,10 @@ class HistoryActionsWorkflow:
 
     def start(self) -> None:
         if SCRATCH.is_symlink() or (SCRATCH.exists() and not SCRATCH.is_dir()):
-            raise WorkflowFailure("拒绝使用被重定向的 build/r2-history_actions 路径")
+            raise WorkflowFailure("拒绝使用被重定向的历史事务工作流输出路径")
         self.out.mkdir(mode=0o700, parents=True, exist_ok=False)
         for directory in (self.home, self.xdg / "config", self.xdg / "data", self.xdg / "cache",
-                          self.xdg / "state", self.gateway_dir):
+                          self.xdg / "state"):
             directory.mkdir(mode=0o700, parents=True, exist_ok=True)
             directory.chmod(0o700)
         self.log_file = self.log_path.open("wb")
@@ -603,31 +599,36 @@ class HistoryActionsWorkflow:
             if self.bridge is not None:
                 try:
                     self.click("compare.stop", timeout=1)
-                except BaseException:
+                except Exception:
                     pass
-                self.bridge.close()
-        finally:
-            self.bridge = None
-        if self.client is not None:
-            try:
-                self.client.close()
-            except BaseException:
-                pass
-            self.client = None
-        if self.proc is not None and self.proc.poll() is None:
-            try:
-                os.killpg(self.proc.pid, signal.SIGTERM)
-                self.proc.wait(timeout=8)
-            except (OSError, subprocess.TimeoutExpired):
                 try:
-                    os.killpg(self.proc.pid, signal.SIGKILL)
+                    self.bridge.close()
                 except OSError:
                     pass
-                self.proc.wait(timeout=5)
-        self.proc = None
-        if self.log_file is not None:
-            self.log_file.close()
-            self.log_file = None
+        finally:
+            self.bridge = None
+        try:
+            if self.client is not None:
+                try:
+                    self.client.close()
+                except Exception:
+                    pass
+                self.client = None
+            if self.proc is not None and self.proc.poll() is None:
+                try:
+                    os.killpg(self.proc.pid, signal.SIGTERM)
+                    self.proc.wait(timeout=8)
+                except (OSError, subprocess.TimeoutExpired):
+                    try:
+                        os.killpg(self.proc.pid, signal.SIGKILL)
+                    except OSError:
+                        pass
+                    self.proc.wait(timeout=5)
+            self.proc = None
+        finally:
+            if self.log_file is not None:
+                self.log_file.close()
+                self.log_file = None
 
 
 def _formatter_probes() -> dict[str, str]:
@@ -751,23 +752,13 @@ def self_test() -> int:
     return 0
 
 
-def main(argv: list[str] | None = None) -> int:
-    import argparse
-
-    parser = argparse.ArgumentParser(description=__doc__)
-    mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--run", action="store_true", help="运行隔离桌面与真实 GUI/事务验收")
-    mode.add_argument("--self-test", action="store_true", help="只运行离线辅助函数检查")
-    parser.add_argument("--screen", default=os.environ.get("DIVISI_WORKFLOW_XVFB_SCREEN", "2560x1440x24"))
-    args = parser.parse_args(argv)
-    if not args.run:
-        return self_test()
+def _run_with_socket_runtime(args: argparse.Namespace, socket_runtime: Path) -> int:
     workflow: HistoryActionsWorkflow | None = None
     try:
         binary, screen = validate_configuration(args.screen)
         SCRATCH.mkdir(mode=0o700, parents=True, exist_ok=True)
         SCRATCH.chmod(0o700)
-        workflow = HistoryActionsWorkflow(binary, screen)
+        workflow = HistoryActionsWorkflow(binary, screen, socket_runtime)
         workflow.start()
         workflow.run()
         print(json.dumps({"status": "PASSED", "evidence": str(workflow.evidence_path)}, ensure_ascii=False))
@@ -784,6 +775,19 @@ def main(argv: list[str] | None = None) -> int:
     finally:
         if workflow is not None:
             workflow.close()
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--run", action="store_true", help="运行隔离桌面与真实 GUI/事务验收")
+    mode.add_argument("--self-test", action="store_true", help="只运行离线辅助函数检查")
+    parser.add_argument("--screen", default=os.environ.get("DIVISI_WORKFLOW_XVFB_SCREEN", "2560x1440x24"))
+    args = parser.parse_args(argv)
+    if not args.run:
+        return self_test()
+    with tempfile.TemporaryDirectory(prefix="divisi-history-", dir="/tmp") as socket_runtime:
+        return _run_with_socket_runtime(args, Path(socket_runtime))
 
 
 if __name__ == "__main__":

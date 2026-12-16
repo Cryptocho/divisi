@@ -161,7 +161,7 @@ class RecordingHarness(ProductionHarness):
 
     def start_desktop(self) -> None:
         require(BINARY.is_file() and os.access(BINARY, os.X_OK),
-                f"集成桌面尚未就绪：{BINARY}（须在 Main relink 后运行）")
+                f"集成桌面尚未就绪：{BINARY}（须先构建 desktop-dev）")
         require(self.proc is None or self.proc.poll() is not None,
                 "不能在上一隔离桌面仍运行时重复启动")
         for path in (self.debug_socket, self.gateway_socket):
@@ -426,7 +426,7 @@ class RecordingHarness(ProductionHarness):
     def start_desktop(self) -> None:
         """Start only the private X11 desktop; inherit, never nest, the caller's fresh PW graph."""
         require(BINARY.is_file() and os.access(BINARY, os.X_OK),
-                f"集成桌面尚未就绪：{BINARY}（须在 Main relink 后运行）")
+                f"集成桌面尚未就绪：{BINARY}（须先构建 desktop-dev）")
         self.private.mkdir(mode=0o700, parents=True, exist_ok=True)
         home = self.private / "home"
         xdg = self.private / "xdg"

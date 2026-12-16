@@ -19,6 +19,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -27,13 +28,14 @@ from typing import Any, Callable
 ROOT = Path(__file__).resolve().parents[2]
 PYTHON = ROOT / ".venv/bin/python"
 PIPEWIRE_RUNNER = ROOT / "tests/pipewire/run-private.sh"
-SCRATCH = ROOT / "build/CompareProof"
+SCRATCH = ROOT / "build/workflow/compare"
 if str(ROOT / "python") not in sys.path:
     sys.path.insert(0, str(ROOT / "python"))
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from workflowctl import DebugBridgeClient  # noqa: E402
+from acceptance import BINARY as DEFAULT_BINARY  # noqa: E402
 
 _PRIVATE_ENV_REMOVALS = {
     "GIT_PAT", "GIT_CREDENTIALS", "GIT_CREDENTIALS_FILE", "CREDENTIALS", "CREDENTIALS_FILE",
@@ -421,7 +423,8 @@ def _normalized_text(value: str) -> str:
 
 
 class CompareWorkflow:
-    def __init__(self, binary: Path, cli_binary: Path, screen: str) -> None:
+    def __init__(self, binary: Path, cli_binary: Path, screen: str,
+                 socket_runtime: Path) -> None:
         self.binary = binary.resolve(strict=True)
         self.cli_binary = cli_binary.resolve(strict=True)
         self.screen = screen
@@ -431,9 +434,10 @@ class CompareWorkflow:
         self.private = self.out / "private"
         self.home = self.private / "home"
         self.xdg = self.private / "xdg"
-        self.gateway_dir = self.private / "gateway"
+        self.socket_runtime = socket_runtime
+        self.gateway_dir = self.socket_runtime
         self.gateway_socket = self.gateway_dir / "gateway.sock"
-        self.debug_socket = self.private / "debug.sock"
+        self.debug_socket = self.socket_runtime / "debug.sock"
         self.log_path = self.out / "desktop.log"
         self.evidence_path = self.out / "evidence.json"
         self.prefix = "cp-" + self.started.strftime("%H%M%S") + "-" + str(os.getpid())
@@ -460,7 +464,7 @@ class CompareWorkflow:
             "isolation": {
                 "scratch": str(self.out), "private_home": str(self.home),
                 "private_xdg": str(self.xdg), "gateway_socket": str(self.gateway_socket),
-                "debug_socket": str(self.debug_socket),
+                "debug_socket": str(self.debug_socket), "socket_runtime": str(self.socket_runtime),
                 "pipewire": "tests/pipewire/run-private.sh; private silent null sink",
                 "display_server": "xvfb-run; no user display/audio session",
                 "snapshot_access": "read-only standalone divisi-cli against this run's private .divisi root",
@@ -572,7 +576,7 @@ class CompareWorkflow:
         self.out.mkdir(mode=0o700, parents=True, exist_ok=False)
         self.out.chmod(0o700)
         for path in (self.private, self.home, self.xdg, self.xdg / "config", self.xdg / "data",
-                     self.xdg / "cache", self.xdg / "state", self.gateway_dir):
+                     self.xdg / "cache", self.xdg / "state"):
             path.mkdir(mode=0o700, parents=True, exist_ok=True)
             path.chmod(0o700)
         self.log_file = self.log_path.open("wb")
@@ -1556,7 +1560,7 @@ class CompareWorkflow:
         slot_boxes = self.visible_compare_slots(3)
         screenshot = self.capture("compare-nonblind-ready")
         self.skipped("nonblind_compare_screenshot_manual_review",
-                     "screenshot retained for Main visual review; slot refs are chosen by typed public picker state")
+                     "screenshot retained for manual visual review; slot refs are chosen by typed public picker state")
         after = {"active": self.active_ref(), "transport": self.transport(), "engine": self.engine_ref()}
         self.require(after["active"] == self.before_monitor["active"]
                      and after["engine"] == self.before_monitor["engine"]
@@ -2815,63 +2819,54 @@ class CompareWorkflow:
         return self.finalize("run")
 
     def close(self) -> None:
-        if self.bridge is not None:
-            try:
-                self.bridge.close()
-            except OSError:
-                pass
-            self.bridge = None
-        if self.proc is not None and self.proc.poll() is None:
-            try:
-                os.killpg(self.proc.pid, signal.SIGTERM)
-                self.proc.wait(timeout=12)
-            except (ProcessLookupError, subprocess.TimeoutExpired):
+        try:
+            if self.bridge is not None:
                 try:
-                    os.killpg(self.proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
+                    self.bridge.close()
+                except OSError:
                     pass
+                self.bridge = None
+            if self.proc is not None and self.proc.poll() is None:
                 try:
-                    self.proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    pass
-        if self.log_file is not None and not self.log_file.closed:
-            self.log_file.flush()
-            self.log_file.close()
-        if self.out.exists():
-            for path in self.out.rglob("*"):
-                if path.is_file():
+                    os.killpg(self.proc.pid, signal.SIGTERM)
+                    self.proc.wait(timeout=12)
+                except (ProcessLookupError, subprocess.TimeoutExpired):
                     try:
-                        path.chmod(0o600)
-                    except OSError:
+                        os.killpg(self.proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
                         pass
+                    self.proc.wait(timeout=5)
+        finally:
+            if self.log_file is not None and not self.log_file.closed:
+                self.log_file.flush()
+                self.log_file.close()
+            if self.out.exists():
+                for path in self.out.rglob("*"):
+                    if path.is_file():
+                        try:
+                            path.chmod(0o600)
+                        except OSError:
+                            pass
 
 
 def validate_run_configuration(screen: str) -> tuple[Path, Path, str]:
-    binary_value = os.environ.get("DIVISI_WORKFLOW_BINARY", "")
-    expected_scratch = ROOT / "build/CompareProof"
+    binary = DEFAULT_BINARY
+    expected_scratch = ROOT / "build/workflow/compare"
     if SCRATCH.is_symlink() or SCRATCH.resolve() != expected_scratch:
-        raise WorkflowFailure("refusing a redirected CompareProof scratch path")
+        raise WorkflowFailure("refusing a redirected compare workflow scratch path")
     if SCRATCH.exists() and not SCRATCH.is_dir():
-        raise WorkflowFailure("CompareProof scratch path is not a directory")
-    if not binary_value:
-        raise WorkflowFailure("set DIVISI_WORKFLOW_BINARY to the integrated desktop binary; no default build is used")
-    binary = Path(binary_value).expanduser()
-    if not binary.is_absolute():
-        raise WorkflowFailure("DIVISI_WORKFLOW_BINARY must be an absolute path")
+        raise WorkflowFailure("compare workflow scratch path is not a directory")
     binary = binary.resolve(strict=True)
     if not binary.is_file() or not os.access(binary, os.X_OK):
-        raise WorkflowFailure(f"DIVISI_WORKFLOW_BINARY is not an executable file: {binary}")
+        raise WorkflowFailure(
+            f"desktop binary is not executable: {binary}; build with `cmake --build --preset desktop-dev` "
+            "or set DIVISI_WORKFLOW_BINARY to an executable override"
+        )
     cli_value = os.environ.get("DIVISI_WORKFLOW_CLI_BINARY", "")
     cli_binary = Path(cli_value).expanduser() if cli_value else binary.with_name("divisi-cli")
-    if not cli_binary.is_absolute():
-        raise WorkflowFailure("DIVISI_WORKFLOW_CLI_BINARY must be an absolute path")
     cli_binary = cli_binary.resolve(strict=True)
     if not cli_binary.is_file() or not os.access(cli_binary, os.X_OK):
         raise WorkflowFailure(f"standalone divisi-cli is not an executable file: {cli_binary}")
-    forbidden = [(ROOT / "build/m1-desk").resolve(), (ROOT / "build/M1").resolve()]
-    for root in forbidden:
-        if any(path == root or root in path.parents for path in (binary, cli_binary)):
-            raise WorkflowFailure(f"refusing a protected Main build/delivery executable: {root}")
     match = re.fullmatch(r"(\d+)x(\d+)x(16|24|32)", screen)
     if not match or int(match.group(1)) < 2560 or int(match.group(2)) < 1440:
         raise WorkflowFailure("DIVISI_WORKFLOW_XVFB_SCREEN must be at least 2560x1440x24 for QHD validation")
@@ -2880,27 +2875,14 @@ def validate_run_configuration(screen: str) -> tuple[Path, Path, str]:
     return binary, cli_binary, screen
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--run", action="store_true",
-                      help="run full QHD automation; exit 0 means automated checks passed only, review screenshots listed in evidence")
-    mode.add_argument("--smoke", action="store_true",
-                      help="run optional nonblind staged-preview smoke; remains PARTIAL and exits 2")
-    mode.add_argument("--self-test", action="store_true",
-                      help="run offline parser and result-classification checks (default)")
-    parser.add_argument("--screen", default=os.environ.get("DIVISI_WORKFLOW_XVFB_SCREEN", "2560x1440x24"),
-                        help="isolated Xvfb WIDTHxHEIGHTx16|24|32; must be at least QHD")
-    args = parser.parse_args(argv)
-    if not args.run and not args.smoke:
-        return _parser_self_test()
+def _run_with_socket_runtime(args: argparse.Namespace, socket_runtime: Path) -> int:
     workflow: CompareWorkflow | None = None
     evidence_path: str | None = None
     try:
         binary, cli_binary, screen = validate_run_configuration(args.screen)
         SCRATCH.mkdir(mode=0o700, parents=True, exist_ok=True)
         SCRATCH.chmod(0o700)
-        workflow = CompareWorkflow(binary, cli_binary, screen)
+        workflow = CompareWorkflow(binary, cli_binary, screen, socket_runtime)
         result = workflow.run_smoke() if args.smoke else workflow.run()
         evidence_path = str(workflow.evidence_path.resolve())
         return result
@@ -2949,6 +2931,24 @@ def main(argv: list[str] | None = None) -> int:
                     "optional_feature_gap_count": len(evidence.get("optional_feature_gaps", [])),
                     "evidence": evidence_path,
                 }, ensure_ascii=False, separators=(",", ":")))
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--run", action="store_true",
+                      help="run full QHD automation; exit 0 means automated checks passed only, review screenshots listed in evidence")
+    mode.add_argument("--smoke", action="store_true",
+                      help="run optional nonblind staged-preview smoke; remains PARTIAL and exits 2")
+    mode.add_argument("--self-test", action="store_true",
+                      help="run offline parser and result-classification checks (default)")
+    parser.add_argument("--screen", default=os.environ.get("DIVISI_WORKFLOW_XVFB_SCREEN", "2560x1440x24"),
+                        help="isolated Xvfb WIDTHxHEIGHTx16|24|32; must be at least QHD")
+    args = parser.parse_args(argv)
+    if not args.run and not args.smoke:
+        return _parser_self_test()
+    with tempfile.TemporaryDirectory(prefix="divisi-compare-", dir="/tmp") as socket_runtime:
+        return _run_with_socket_runtime(args, Path(socket_runtime))
 
 
 if __name__ == "__main__":

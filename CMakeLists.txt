@@ -69,7 +69,7 @@ target_link_libraries(divisi_freeze PUBLIC divisi::model PRIVATE
 divisi_library(external_dependencies src/model/external_dependencies.cpp)
 target_link_libraries(divisi_external_dependencies PUBLIC divisi::model PRIVATE divisi::freeze)
 
-divisi_library(engine src/engine/engine.cpp)
+divisi_library(engine src/engine/engine.cpp src/engine/engine_builder.cpp)
 target_link_libraries(divisi_engine PUBLIC divisi::model PRIVATE divisi::freeze
     divisi::modular divisi::modular_codec divisi::synth divisi::effects divisi::sampler divisi::catalog)
 

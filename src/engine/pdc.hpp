@@ -1,9 +1,9 @@
-// Private to engine.cpp. All storage is owned by the compiled graph. In
+// Private to the engine implementation. All storage is owned by the compiled graph. In
 // particular, checkpoints and candidates do not share mutable history.
 constexpr std::uint32_t kMaxGraphLatency = 8192;
 constexpr std::size_t kGraphHistoryBytes = 64U << 20U;
 constexpr std::size_t kProcessHistoryBytes = 512U << 20U;
-std::atomic<std::size_t> reservedHistoryBytes{};
+inline std::atomic<std::size_t> reservedHistoryBytes{};
 
 struct PdcBudget {
     std::size_t bytes{};

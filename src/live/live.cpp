@@ -728,43 +728,463 @@ struct CapturedOverrideValue {
     std::uint64_t generation{};
     double value{};
 };
-struct TapCaptureState {
-    std::uint64_t id{};
-    std::string projectId;
-    std::string branch;
-    std::uint64_t branchId{};
-    std::string revision;
-    std::string sourceId;
-    std::uint32_t sampleRate{};
-    std::atomic<std::uint32_t> delayCompensationFrames{};
-    std::uint64_t requestedFrames{};
-    std::atomic<std::uint64_t> compileRequest{};
-    std::atomic<std::uint64_t> versionRequest{};
-    std::uint64_t graphRequest{};    // audio-thread-only
-    std::vector<ProbeSample> samples;
-    std::unique_ptr<CapturedOverrideValue[]> overrides;
-    std::size_t overrideCapacity{};
-    std::atomic<std::size_t> overrideCount{};
-    std::atomic<LiveTapCaptureState> state{LiveTapCaptureState::preparing};
-    std::atomic<LiveTapCaptureEndReason> endReason{LiveTapCaptureEndReason::none};
-    std::atomic<ProbeValueKind> kind{ProbeValueKind::stereo};
-    std::atomic<std::uint64_t> capturedFrames{};
-    std::atomic<std::uint64_t> lostFrames{};
-    std::atomic<std::uint64_t> droppedFrames{};
-    std::atomic<std::uint64_t> firstTimelineFrame{};
-    std::atomic<std::uint64_t> firstMonotonicFrame{};
-    std::atomic<std::uint64_t> lastTimelineFrame{};
-    std::atomic<std::uint64_t> lastMonotonicFrame{};
-    std::atomic<std::uint64_t> loopPassStart{};
-    std::atomic<std::uint64_t> loopPassEnd{};
-    std::atomic<bool> truncated{};
-    std::atomic<bool> cancelRequested{};
-    std::uint64_t lastBlockSequence{}; // audio-thread-only
-    std::uint64_t lastProbeDropped{};  // audio-thread-only
-    bool captureStarted{};             // audio-thread-only
-    bool subscribedMain{};             // audio-thread-only
-    bool subscribedMonitor{};          // audio-thread-only
-    bool selectedMonitor{};           // audio-thread-only
+class TapCaptureOwner {
+private:
+    struct Capture {
+        std::uint64_t id{};
+        std::string projectId;
+        std::string branch;
+        std::uint64_t branchId{};
+        std::string revision;
+        std::string sourceId;
+        std::uint32_t sampleRate{};
+        std::atomic<std::uint32_t> delayCompensationFrames{};
+        std::uint64_t requestedFrames{};
+        std::atomic<std::uint64_t> compileRequest{};
+        std::atomic<std::uint64_t> versionRequest{};
+        std::uint64_t graphRequest{};    // audio-thread-only
+        std::vector<ProbeSample> samples;
+        std::unique_ptr<CapturedOverrideValue[]> overrides;
+        std::size_t overrideCapacity{};
+        std::atomic<std::size_t> overrideCount{};
+        std::atomic<LiveTapCaptureState> state{LiveTapCaptureState::preparing};
+        std::atomic<LiveTapCaptureEndReason> endReason{LiveTapCaptureEndReason::none};
+        std::atomic<ProbeValueKind> kind{ProbeValueKind::stereo};
+        std::atomic<std::uint64_t> capturedFrames{};
+        std::atomic<std::uint64_t> lostFrames{};
+        std::atomic<std::uint64_t> droppedFrames{};
+        std::atomic<std::uint64_t> firstTimelineFrame{};
+        std::atomic<std::uint64_t> firstMonotonicFrame{};
+        std::atomic<std::uint64_t> lastTimelineFrame{};
+        std::atomic<std::uint64_t> lastMonotonicFrame{};
+        std::atomic<std::uint64_t> loopPassStart{};
+        std::atomic<std::uint64_t> loopPassEnd{};
+        std::atomic<bool> truncated{};
+        std::atomic<bool> cancelRequested{};
+        std::uint64_t lastBlockSequence{}; // audio-thread-only
+        std::uint64_t lastProbeDropped{};  // audio-thread-only
+        bool captureStarted{};             // audio-thread-only
+        bool subscribedMain{};             // audio-thread-only
+        bool subscribedMonitor{};          // audio-thread-only
+        bool selectedMonitor{};            // audio-thread-only
+    };
+
+public:
+    [[nodiscard]] static bool validRequest(const LiveTapCaptureRequest& request) noexcept {
+        return !request.sourceId.empty() && !request.expectedProjectId.empty() &&
+            !request.expectedBranch.empty() && !request.expectedRevision.empty() &&
+            request.durationMs != 0 && request.durationMs <= kTapCaptureMaxDurationMs;
+    }
+
+    template <class Prepare>
+    [[nodiscard]] bool begin(const LiveTapCaptureRequest& request,
+                             std::uint32_t sampleRate, std::uint32_t delayCompensationFrames,
+                             std::uint64_t activeRequest, bool predeclared,
+                             Prepare&& prepare, std::uint64_t& captureId) {
+        captureId = 0;
+        const std::uint64_t requestedFrames =
+            (static_cast<std::uint64_t>(sampleRate) * request.durationMs + 999U) / 1000U;
+        if (requestedFrames == 0) return false;
+        const std::size_t storedFrames = static_cast<std::size_t>(
+            std::min<std::uint64_t>(requestedFrames, kTapCaptureMaxFrames));
+
+        std::unique_ptr<Capture> capture;
+        try {
+            capture = std::make_unique<Capture>();
+            capture->projectId = request.expectedProjectId;
+            capture->branch = request.expectedBranch;
+            capture->branchId = branchHash(request.expectedBranch);
+            capture->revision = request.expectedRevision;
+            capture->sourceId = request.sourceId;
+            capture->sampleRate = sampleRate;
+            capture->delayCompensationFrames.store(
+                delayCompensationFrames, std::memory_order_relaxed);
+            capture->requestedFrames = requestedFrames;
+            capture->samples.resize(storedFrames);
+            capture->overrides = std::make_unique<CapturedOverrideValue[]>(kTargetCapacity);
+            capture->overrideCapacity = kTargetCapacity;
+            capture->truncated.store(requestedFrames > storedFrames,
+                                     std::memory_order_relaxed);
+        } catch (...) {
+            return false;
+        }
+
+        // Serialize snapshot identity checks with publication; prepare takes workerMutex.
+        std::lock_guard lock(mutex_);
+        if (capture_ != nullptr || active_.load(std::memory_order_acquire) != nullptr)
+            return false;
+        const std::optional<std::uint64_t> compileRequest = prepare();
+        if (!compileRequest) return false;
+        capture->compileRequest.store(predeclared ? 0 : *compileRequest,
+                                      std::memory_order_relaxed);
+        capture->versionRequest.store(predeclared ? activeRequest : *compileRequest,
+                                      std::memory_order_relaxed);
+        capture->id = ++nextId_;
+        captureId = capture->id;
+        capture_ = std::move(capture);
+        active_.store(capture_.get(), std::memory_order_release);
+        return true;
+    }
+
+    void compileFailed(std::uint64_t request, LiveTapCaptureEndReason reason) noexcept {
+        compileFailureReason_.store(reason, std::memory_order_relaxed);
+        compileFailureRequest_.store(request, std::memory_order_release);
+    }
+
+    template <class Action>
+    decltype(auto) withLifecycleLock(Action&& action) {
+        std::lock_guard lock(mutex_);
+        return std::forward<Action>(action)();
+    }
+
+    void revisionChangedLocked(bool projectChanged) noexcept {
+        if (Capture* capture = active_.load(std::memory_order_acquire)) {
+            requestRevisionCancellation(*capture, projectChanged);
+        }
+    }
+
+private:
+    static void requestRevisionCancellation(Capture& capture, bool projectChanged) noexcept {
+        capture.endReason.store(
+            projectChanged ? LiveTapCaptureEndReason::projectChanged
+                           : LiveTapCaptureEndReason::revisionChanged,
+            std::memory_order_release);
+        capture.cancelRequested.store(true, std::memory_order_release);
+    }
+
+public:
+    [[nodiscard]] bool cancel(std::uint64_t captureId) noexcept {
+        std::lock_guard lock(mutex_);
+        if (capture_ == nullptr || capture_->id != captureId) return false;
+        if (active_.load(std::memory_order_acquire) == capture_.get()) {
+            capture_->endReason.store(LiveTapCaptureEndReason::cancelled,
+                                      std::memory_order_release);
+            capture_->cancelRequested.store(true, std::memory_order_release);
+        }
+        return true;
+    }
+
+    template <class RemoveProbe>
+    [[nodiscard]] bool release(std::uint64_t captureId, RemoveProbe&& removeProbe) {
+        std::lock_guard lock(mutex_);
+        if (capture_ == nullptr || capture_->id != captureId ||
+            active_.load(std::memory_order_acquire) == capture_.get()) return false;
+        const LiveTapCaptureState state = capture_->state.load(std::memory_order_acquire);
+        if (state == LiveTapCaptureState::preparing || state == LiveTapCaptureState::capturing)
+            return false;
+        removeProbe(capture_->sourceId);
+        capture_.reset();
+        return true;
+    }
+
+    template <class GraphStatusProvider, class AppendOverrides>
+    [[nodiscard]] bool read(std::uint64_t captureId, std::uint64_t offset,
+                            std::uint32_t limit, LiveTapCapturePage& page,
+                            GraphStatusProvider&& graphStatus,
+                            AppendOverrides&& appendOverrides) const {
+        if (limit == 0) return false;
+        std::lock_guard lock(mutex_);
+        if (capture_ == nullptr || capture_->id != captureId) return false;
+        const LiveGraphStatus graph = graphStatus();
+        if (graph.activeProjectId != capture_->projectId ||
+            graph.activeBranch != capture_->branch ||
+            graph.activeRevision != capture_->revision) {
+            requestRevisionCancellation(*capture_,
+                graph.activeProjectId != capture_->projectId);
+            return false;
+        }
+        const Capture& capture = *capture_;
+        const std::uint64_t captured = capture.capturedFrames.load(std::memory_order_acquire);
+        if (offset > captured) return false;
+        const std::uint32_t count = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+            std::min(limit, kTapCapturePageLimit), captured - offset));
+        page = LiveTapCapturePage{};
+        page.samples.assign(capture.samples.begin() + static_cast<std::ptrdiff_t>(offset),
+                            capture.samples.begin() +
+                                static_cast<std::ptrdiff_t>(offset + count));
+        page.nextOffset = offset + count;
+        LiveTapCaptureStatus& status = page.status;
+        status.captureId = capture.id;
+        status.state = capture.state.load(std::memory_order_acquire);
+        status.endReason = capture.endReason.load(std::memory_order_acquire);
+        if (capture.cancelRequested.load(std::memory_order_acquire) &&
+            (status.state == LiveTapCaptureState::preparing ||
+             status.state == LiveTapCaptureState::capturing)) {
+            status.state = status.endReason == LiveTapCaptureEndReason::compileFailed ||
+                           status.endReason == LiveTapCaptureEndReason::unsupportedSource ||
+                           status.endReason == LiveTapCaptureEndReason::sourceUnavailable
+                ? LiveTapCaptureState::failed : LiveTapCaptureState::cancelled;
+        }
+        status.projectId = capture.projectId;
+        status.branch = capture.branch;
+        status.revision = capture.revision;
+        status.sourceId = capture.sourceId;
+        status.kind = capture.kind.load(std::memory_order_relaxed);
+        status.sampleRate = capture.sampleRate;
+        status.firstTimelineFrame = capture.firstTimelineFrame.load(std::memory_order_relaxed);
+        status.firstMonotonicFrame =
+            capture.firstMonotonicFrame.load(std::memory_order_relaxed);
+        status.lastTimelineFrame = capture.lastTimelineFrame.load(std::memory_order_relaxed);
+        status.lastMonotonicFrame = capture.lastMonotonicFrame.load(std::memory_order_relaxed);
+        status.loopPassStart = capture.loopPassStart.load(std::memory_order_relaxed);
+        status.loopPassEnd = capture.loopPassEnd.load(std::memory_order_relaxed);
+        status.requestedFrames = capture.requestedFrames;
+        status.capturedFrames = captured;
+        status.lostFrames = capture.lostFrames.load(std::memory_order_relaxed);
+        status.droppedFrames = capture.droppedFrames.load(std::memory_order_relaxed);
+        status.truncated = capture.truncated.load(std::memory_order_relaxed);
+        if (status.state == LiveTapCaptureState::failed)
+            status.error = graph.error.empty() ? "live probe capture failed" : graph.error;
+        appendOverrides(capture.overrides.get(),
+                        capture.overrideCount.load(std::memory_order_acquire),
+                        status.activeOverrides);
+        status.delayCompensationFrames =
+            capture.delayCompensationFrames.load(std::memory_order_acquire);
+        return true;
+    }
+
+    void refresh(Graph* graph,
+                 const std::atomic<std::uint64_t>& activeRequest) noexcept {
+        (void)validate(graph, activeRequest);
+    }
+
+private:
+    [[nodiscard]] Capture* validate(
+        Graph* graph, const std::atomic<std::uint64_t>& activeRequest) noexcept {
+        Capture* capture = active_.load(std::memory_order_acquire);
+        if (capture == nullptr) return nullptr;
+        if (capture->cancelRequested.load(std::memory_order_acquire)) {
+            const LiveTapCaptureEndReason reason =
+                capture->endReason.load(std::memory_order_acquire);
+            const bool failed = reason == LiveTapCaptureEndReason::unsupportedSource ||
+                reason == LiveTapCaptureEndReason::compileFailed ||
+                reason == LiveTapCaptureEndReason::sourceUnavailable;
+            finish(graph, *capture,
+                failed ? LiveTapCaptureState::failed : LiveTapCaptureState::cancelled,
+                reason == LiveTapCaptureEndReason::none
+                    ? LiveTapCaptureEndReason::cancelled : reason);
+            return nullptr;
+        }
+        if (graph == nullptr) return capture;
+        if (graph->source->project->id != capture->projectId) {
+            finish(graph, *capture, LiveTapCaptureState::cancelled,
+                   LiveTapCaptureEndReason::projectChanged);
+            return nullptr;
+        }
+        if (graph->branch != capture->branch) {
+            finish(graph, *capture, LiveTapCaptureState::cancelled,
+                   LiveTapCaptureEndReason::revisionChanged);
+            return nullptr;
+        }
+        const std::uint64_t compileRequest =
+            capture->compileRequest.load(std::memory_order_acquire);
+        if (compileRequest != 0 &&
+            compileFailureRequest_.load(std::memory_order_acquire) == compileRequest) {
+            finish(graph, *capture, LiveTapCaptureState::failed,
+                   compileFailureReason_.load(std::memory_order_acquire));
+            return nullptr;
+        }
+        const std::uint64_t versionRequest =
+            capture->versionRequest.load(std::memory_order_acquire);
+        const std::uint64_t activeVersion = activeRequest.load(std::memory_order_acquire);
+        if (activeVersion != versionRequest) {
+            if (activeVersion < versionRequest) return nullptr;
+            finish(graph, *capture, LiveTapCaptureState::cancelled,
+                   LiveTapCaptureEndReason::revisionChanged);
+            return nullptr;
+        }
+        if (capture->captureStarted && capture->graphRequest != graph->request) {
+            finish(graph, *capture, LiveTapCaptureState::cancelled,
+                   LiveTapCaptureEndReason::revisionChanged);
+            return nullptr;
+        }
+        return capture;
+    }
+
+public:
+    [[nodiscard]] ProbeBinding* prepare(
+        Graph& graph, bool monitorEngine,
+        const std::atomic<std::uint64_t>& activeRequest) noexcept {
+        Capture* capture = validate(&graph, activeRequest);
+        if (capture == nullptr) return nullptr;
+        ProbeBinding* binding = findBinding(graph, capture->sourceId);
+        if (binding == nullptr) return nullptr;
+        capture->kind.store(binding->kind, std::memory_order_relaxed);
+        if (capture->captureStarted && capture->graphRequest != graph.request) {
+            finish(&graph, *capture, LiveTapCaptureState::cancelled,
+                   LiveTapCaptureEndReason::revisionChanged);
+            return nullptr;
+        }
+        if ((capture->subscribedMain && monitorEngine) ||
+            (capture->subscribedMonitor && !monitorEngine)) {
+            capture->lastBlockSequence = 0;
+            capture->lastProbeDropped = 0;
+        }
+        if (capture->subscribedMain && monitorEngine) {
+            (void)graph.engine->unsubscribe_probe(binding->handle);
+            capture->subscribedMain = false;
+        }
+        if (capture->subscribedMonitor && !monitorEngine) {
+            (void)graph.monitorEngine->unsubscribe_probe(binding->monitorHandle);
+            capture->subscribedMonitor = false;
+        }
+        if (monitorEngine && !capture->subscribedMonitor) {
+            if (!graph.monitorEngine->subscribe_probe(binding->monitorHandle)) {
+                finish(&graph, *capture, LiveTapCaptureState::failed,
+                       LiveTapCaptureEndReason::sourceUnavailable);
+                return nullptr;
+            }
+            capture->subscribedMonitor = true;
+        } else if (!monitorEngine && !capture->subscribedMain) {
+            if (!graph.engine->subscribe_probe(binding->handle)) {
+                finish(&graph, *capture, LiveTapCaptureState::failed,
+                       LiveTapCaptureEndReason::sourceUnavailable);
+                return nullptr;
+            }
+            capture->subscribedMain = true;
+        }
+        capture->selectedMonitor = monitorEngine;
+        if (!capture->captureStarted) {
+            capture->graphRequest = graph.request;
+            capture->delayCompensationFrames.store(
+                graph.delayCompensationFrames, std::memory_order_relaxed);
+        }
+        return binding;
+    }
+
+    void captureBlock(Graph& graph, ProbeBinding& binding, bool monitorEngine,
+                      std::uint64_t monotonicStart, std::uint64_t timelineStart,
+                      std::uint64_t loopPassStart, bool playing, std::uint32_t frames,
+                      const std::atomic<std::uint64_t>& activeRequest,
+                      const std::array<TargetRecord, kTargetCapacity>& targets,
+                      const std::atomic<std::size_t>& targetCount) noexcept {
+        Capture* capture = validate(&graph, activeRequest);
+        if (capture == nullptr) return;
+        Engine& engine = monitorEngine ? *graph.monitorEngine : *graph.engine;
+        const ProbeHandle handle = monitorEngine ? binding.monitorHandle : binding.handle;
+        const ProbeBlockView view = engine.probe_buffer(handle);
+        if (!view.subscribed || view.samples.empty() ||
+            (capture->lastBlockSequence != 0 &&
+             view.blockSequence == capture->lastBlockSequence)) return;
+        if (capture->lastBlockSequence != 0 &&
+            view.blockSequence > capture->lastBlockSequence + 1U) {
+            capture->lostFrames.fetch_add(
+                (view.blockSequence - capture->lastBlockSequence - 1U) *
+                    std::max<std::uint32_t>(view.frameCount, 1U),
+                std::memory_order_relaxed);
+        }
+        capture->lastBlockSequence = view.blockSequence;
+        if (view.droppedFrames > capture->lastProbeDropped)
+            capture->droppedFrames.fetch_add(view.droppedFrames - capture->lastProbeDropped,
+                                             std::memory_order_relaxed);
+        capture->lastProbeDropped = view.droppedFrames;
+        capture->kind.store(view.kind, std::memory_order_relaxed);
+        const std::uint64_t captured = capture->capturedFrames.load(std::memory_order_relaxed);
+        const std::uint64_t remaining = captured < capture->requestedFrames
+            ? capture->requestedFrames - captured : 0;
+        const std::size_t storageRemaining = captured < capture->samples.size()
+            ? capture->samples.size() - static_cast<std::size_t>(captured) : 0;
+        const std::size_t count = std::min<std::size_t>(
+            view.samples.size(), std::min<std::uint64_t>(remaining, storageRemaining));
+        if (count == 0) {
+            const bool sampleLimit = captured < capture->requestedFrames;
+            finish(&graph, *capture, LiveTapCaptureState::complete,
+                sampleLimit ? LiveTapCaptureEndReason::sampleLimit :
+                              LiveTapCaptureEndReason::durationReached);
+            return;
+        }
+        const std::uint64_t passEnd = loopPassStart +
+            (playing ? loopWrapCount(timelineStart, frames, graph.loop) : 0U);
+        if (!capture->captureStarted) {
+            capture->graphRequest = graph.request;
+            capture->loopPassStart.store(loopPassStart, std::memory_order_relaxed);
+            snapshotOverrides(*capture, targets,
+                              targetCount.load(std::memory_order_acquire));
+        }
+        for (std::size_t i = 0; i < count; ++i) {
+            ProbeSample sample = view.samples[i];
+            sample.monotonicFrame = monotonicStart + i;
+            if (!playing) sample.timelineFrame = timelineStart;
+            capture->samples[static_cast<std::size_t>(captured) + i] = sample;
+        }
+        if (!capture->captureStarted) {
+            const ProbeSample& first = capture->samples[static_cast<std::size_t>(captured)];
+            capture->firstTimelineFrame.store(first.timelineFrame, std::memory_order_relaxed);
+            capture->firstMonotonicFrame.store(first.monotonicFrame, std::memory_order_relaxed);
+            capture->captureStarted = true;
+            capture->state.store(LiveTapCaptureState::capturing, std::memory_order_release);
+        }
+        const ProbeSample& last = capture->samples[static_cast<std::size_t>(captured) + count - 1U];
+        capture->lastTimelineFrame.store(last.timelineFrame, std::memory_order_relaxed);
+        capture->lastMonotonicFrame.store(last.monotonicFrame, std::memory_order_relaxed);
+        capture->loopPassEnd.store(passEnd, std::memory_order_relaxed);
+        capture->capturedFrames.store(captured + count, std::memory_order_release);
+        if (view.frameCount > view.samples.size())
+            capture->lostFrames.fetch_add(view.frameCount - view.samples.size(),
+                                          std::memory_order_relaxed);
+        if (captured + count >= capture->requestedFrames) {
+            finish(&graph, *capture, LiveTapCaptureState::complete,
+                   LiveTapCaptureEndReason::durationReached);
+        } else if (captured + count >= capture->samples.size()) {
+            finish(&graph, *capture, LiveTapCaptureState::complete,
+                   LiveTapCaptureEndReason::sampleLimit);
+        }
+    }
+
+private:
+    static void snapshotOverrides(
+        Capture& capture, const std::array<TargetRecord, kTargetCapacity>& targets,
+        std::size_t count) noexcept {
+        std::size_t write = 0;
+        for (std::size_t i = 0; i < count && write < capture.overrideCapacity; ++i) {
+            const TargetRecord& target = targets[i];
+            if (!target.registered.load(std::memory_order_acquire) ||
+                target.branchId != capture.branchId ||
+                target.trackFaderTarget.load(std::memory_order_acquire) ||
+                !target.hasManualValue.load(std::memory_order_acquire)) continue;
+            capture.overrides[write++] = {
+                static_cast<std::uint32_t>(i),
+                target.generation.load(std::memory_order_acquire),
+                target.manualValue.load(std::memory_order_relaxed)};
+        }
+        capture.overrideCount.store(write, std::memory_order_release);
+    }
+
+    [[nodiscard]] static ProbeBinding* findBinding(Graph& graph,
+                                                   std::string_view sourceId) noexcept {
+        for (ProbeBinding& binding : graph.probes)
+            if (binding.sourceId == sourceId) return &binding;
+        return nullptr;
+    }
+
+    void finish(Graph* graph, Capture& capture, LiveTapCaptureState state,
+                LiveTapCaptureEndReason reason) noexcept {
+        if (graph != nullptr && capture.graphRequest == graph->request) {
+            if (ProbeBinding* binding = findBinding(*graph, capture.sourceId)) {
+                if (capture.subscribedMain)
+                    (void)graph->engine->unsubscribe_probe(binding->handle);
+                if (capture.subscribedMonitor)
+                    (void)graph->monitorEngine->unsubscribe_probe(binding->monitorHandle);
+            }
+        }
+        const std::uint64_t captured = capture.capturedFrames.load(std::memory_order_relaxed);
+        if (captured < capture.requestedFrames || reason == LiveTapCaptureEndReason::sampleLimit ||
+            state != LiveTapCaptureState::complete)
+            capture.truncated.store(true, std::memory_order_relaxed);
+        capture.endReason.store(reason, std::memory_order_relaxed);
+        capture.state.store(state, std::memory_order_release);
+        Capture* expected = &capture;
+        (void)active_.compare_exchange_strong(
+            expected, nullptr, std::memory_order_acq_rel, std::memory_order_acquire);
+    }
+
+    mutable std::mutex mutex_;
+    std::unique_ptr<Capture> capture_;
+    std::atomic<Capture*> active_{};
+    std::atomic<std::uint64_t> compileFailureRequest_{};
+    std::atomic<LiveTapCaptureEndReason> compileFailureReason_{
+        LiveTapCaptureEndReason::compileFailed};
+    std::uint64_t nextId_{};
 };
 } // namespace
 
@@ -911,13 +1331,7 @@ struct LiveRuntime::Impl {
     mutable std::mutex statusMutex;
     std::unordered_map<std::uint64_t, GraphRequestInfo> requestNames;
     std::string lastError;
-    mutable std::mutex tapCaptureMutex;
-    std::unique_ptr<TapCaptureState> tapCaptureOwner;
-    std::atomic<TapCaptureState*> activeTapCapture{};
-    std::atomic<std::uint64_t> tapCompileFailureRequest{};
-    std::atomic<LiveTapCaptureEndReason> tapCompileFailureReason{
-        LiveTapCaptureEndReason::compileFailed};
-    std::uint64_t nextTapCaptureId{};
+    TapCaptureOwner tapCapture;
 
     std::atomic<LiveTransportSnapshot::State> transportState{LiveTransportSnapshot::State::stopped};
     std::atomic<std::uint64_t> transportSequence{};
@@ -1257,8 +1671,7 @@ struct LiveRuntime::Impl {
         bool sampleRateChanged = false;
         bool logicalRevisionChanged = false;
         bool queued = false;
-        std::unique_lock tapCaptureLock(tapCaptureMutex);
-        {
+        tapCapture.withLifecycleLock([&] {
             std::lock_guard lock(workerMutex);
             projectChanged = latestSnapshot != nullptr &&
                 latestSnapshot->project->id != stored->project->id;
@@ -1268,23 +1681,14 @@ struct LiveRuntime::Impl {
             logicalRevisionChanged = latestSnapshot != nullptr &&
                 (latestSnapshot->branch != stored->branch ||
                  latestSnapshot->revision != stored->revision);
-            if (projectChanged || sampleRateChanged || logicalRevisionChanged) {
-                if (TapCaptureState* capture =
-                        activeTapCapture.load(std::memory_order_acquire)) {
-                    capture->endReason.store(
-                        projectChanged ? LiveTapCaptureEndReason::projectChanged
-                                       : LiveTapCaptureEndReason::revisionChanged,
-                        std::memory_order_release);
-                    capture->cancelRequested.store(true, std::memory_order_release);
-                }
-            }
+            if (projectChanged || sampleRateChanged || logicalRevisionChanged)
+                tapCapture.revisionChangedLocked(projectChanged);
             latestSnapshot = std::move(stored);
             latestProjectHash.store(hashText(latestSnapshot->project->id), std::memory_order_release);
             latestBranchHash.store(branchHash(latestSnapshot->branch), std::memory_order_release);
             latestRevisionHash.store(hashText(latestSnapshot->revision), std::memory_order_release);
             queued = queueBuildLocked(std::nullopt, std::nullopt);
-        }
-        tapCaptureLock.unlock();
+        });
         if (projectChanged || sampleRateChanged) stopAuditionForProjectChange();
         return queued;
     }
@@ -2343,8 +2747,7 @@ struct LiveRuntime::Impl {
         const auto captureFailureReason = error.find("unsupported") != std::string::npos
             ? LiveTapCaptureEndReason::unsupportedSource
             : LiveTapCaptureEndReason::compileFailed;
-        tapCompileFailureReason.store(captureFailureReason, std::memory_order_relaxed);
-        tapCompileFailureRequest.store(request, std::memory_order_release);
+        tapCapture.compileFailed(request, captureFailureReason);
         if (request == desiredRequest.load(std::memory_order_acquire)) {
             requestedBranchId.store(activeBranchId.load(std::memory_order_acquire), std::memory_order_release);
             failedRequest.store(request, std::memory_order_release);
@@ -2945,228 +3348,19 @@ struct LiveRuntime::Impl {
         publishAuditionReport(report);
         return true;
     }
-    [[nodiscard]] ProbeBinding* findProbeBinding(Graph& graph,
-                                                 std::string_view sourceId) noexcept {
-        for (ProbeBinding& binding : graph.probes)
-            if (binding.sourceId == sourceId) return &binding;
-        return nullptr;
-    }
-
-    void finishTapCapture(Graph* graph, TapCaptureState& capture,
-                          LiveTapCaptureState state,
-                          LiveTapCaptureEndReason reason) noexcept {
-        if (graph != nullptr && capture.graphRequest == graph->request) {
-            if (ProbeBinding* binding = findProbeBinding(*graph, capture.sourceId)) {
-                if (capture.subscribedMain)
-                    (void)graph->engine->unsubscribe_probe(binding->handle);
-                if (capture.subscribedMonitor)
-                    (void)graph->monitorEngine->unsubscribe_probe(binding->monitorHandle);
-            }
-        }
-        const std::uint64_t captured = capture.capturedFrames.load(std::memory_order_relaxed);
-        if (captured < capture.requestedFrames || reason == LiveTapCaptureEndReason::sampleLimit ||
-            state != LiveTapCaptureState::complete)
-            capture.truncated.store(true, std::memory_order_relaxed);
-        capture.endReason.store(reason, std::memory_order_relaxed);
-        capture.state.store(state, std::memory_order_release);
-        TapCaptureState* expected = &capture;
-        (void)activeTapCapture.compare_exchange_strong(
-            expected, nullptr, std::memory_order_acq_rel, std::memory_order_acquire);
-    }
-
-    [[nodiscard]] TapCaptureState* validateTapCapture(Graph* graph) noexcept {
-        TapCaptureState* capture = activeTapCapture.load(std::memory_order_acquire);
-        if (capture == nullptr) return nullptr;
-        if (capture->cancelRequested.load(std::memory_order_acquire)) {
-            const LiveTapCaptureEndReason reason =
-                capture->endReason.load(std::memory_order_acquire);
-            const bool failed = reason == LiveTapCaptureEndReason::unsupportedSource ||
-                reason == LiveTapCaptureEndReason::compileFailed ||
-                reason == LiveTapCaptureEndReason::sourceUnavailable;
-            finishTapCapture(graph, *capture,
-                failed ? LiveTapCaptureState::failed : LiveTapCaptureState::cancelled,
-                reason == LiveTapCaptureEndReason::none
-                    ? LiveTapCaptureEndReason::cancelled : reason);
-            return nullptr;
-        }
-        if (graph == nullptr) return capture;
-        if (graph->source->project->id != capture->projectId) {
-            finishTapCapture(graph, *capture, LiveTapCaptureState::cancelled,
-                             LiveTapCaptureEndReason::projectChanged);
-            return nullptr;
-        }
-        if (graph->branch != capture->branch) {
-            finishTapCapture(graph, *capture, LiveTapCaptureState::cancelled,
-                             LiveTapCaptureEndReason::revisionChanged);
-            return nullptr;
-        }
-        const std::uint64_t compileRequest =
-            capture->compileRequest.load(std::memory_order_acquire);
-        if (compileRequest != 0 &&
-            tapCompileFailureRequest.load(std::memory_order_acquire) == compileRequest) {
-            const LiveTapCaptureEndReason reason =
-                tapCompileFailureReason.load(std::memory_order_acquire);
-            finishTapCapture(graph, *capture, LiveTapCaptureState::failed, reason);
-            return nullptr;
-        }
-        const std::uint64_t versionRequest =
-            capture->versionRequest.load(std::memory_order_acquire);
-        const std::uint64_t activeVersion =
-            activeRequest.load(std::memory_order_acquire);
-        if (activeVersion != versionRequest) {
-            if (activeVersion < versionRequest) return nullptr;
-            finishTapCapture(graph, *capture, LiveTapCaptureState::cancelled,
-                             LiveTapCaptureEndReason::revisionChanged);
-            return nullptr;
-        }
-        if (capture->captureStarted && capture->graphRequest != graph->request) {
-            finishTapCapture(graph, *capture, LiveTapCaptureState::cancelled,
-                             LiveTapCaptureEndReason::revisionChanged);
-            return nullptr;
-        }
-        return capture;
-    }
-
     [[nodiscard]] ProbeBinding* prepareTapCapture(Graph& graph,
                                                   bool monitorEngine) noexcept {
-        TapCaptureState* capture = validateTapCapture(&graph);
-        if (capture == nullptr) return nullptr;
-        ProbeBinding* binding = findProbeBinding(graph, capture->sourceId);
-        if (binding == nullptr) return nullptr;
-        capture->kind.store(binding->kind, std::memory_order_relaxed);
-        if (capture->captureStarted && capture->graphRequest != graph.request) {
-            finishTapCapture(&graph, *capture, LiveTapCaptureState::cancelled,
-                             LiveTapCaptureEndReason::revisionChanged);
-            return nullptr;
-        }
-        if ((capture->subscribedMain && monitorEngine) ||
-            (capture->subscribedMonitor && !monitorEngine)) {
-            capture->lastBlockSequence = 0;
-            capture->lastProbeDropped = 0;
-        }
-        if (capture->subscribedMain && monitorEngine) {
-            (void)graph.engine->unsubscribe_probe(binding->handle);
-            capture->subscribedMain = false;
-        }
-        if (capture->subscribedMonitor && !monitorEngine) {
-            (void)graph.monitorEngine->unsubscribe_probe(binding->monitorHandle);
-            capture->subscribedMonitor = false;
-        }
-        if (monitorEngine && !capture->subscribedMonitor) {
-            if (!graph.monitorEngine->subscribe_probe(binding->monitorHandle)) {
-                finishTapCapture(&graph, *capture, LiveTapCaptureState::failed,
-                                 LiveTapCaptureEndReason::sourceUnavailable);
-                return nullptr;
-            }
-            capture->subscribedMonitor = true;
-        } else if (!monitorEngine && !capture->subscribedMain) {
-            if (!graph.engine->subscribe_probe(binding->handle)) {
-                finishTapCapture(&graph, *capture, LiveTapCaptureState::failed,
-                                 LiveTapCaptureEndReason::sourceUnavailable);
-                return nullptr;
-            }
-            capture->subscribedMain = true;
-        }
-        capture->selectedMonitor = monitorEngine;
-        if (!capture->captureStarted) {
-            capture->graphRequest = graph.request;
-            capture->delayCompensationFrames.store(
-                graph.delayCompensationFrames, std::memory_order_relaxed);
-        }
-        return binding;
-    }
-
-    void snapshotCaptureOverrides(TapCaptureState& capture) noexcept {
-        const std::size_t count = targetCount.load(std::memory_order_acquire);
-        std::size_t write = 0;
-        for (std::size_t i = 0; i < count && write < capture.overrideCapacity; ++i) {
-            const TargetRecord& target = targets[i];
-            if (!target.registered.load(std::memory_order_acquire) ||
-                target.branchId != capture.branchId ||
-                target.trackFaderTarget.load(std::memory_order_acquire) ||
-                !target.hasManualValue.load(std::memory_order_acquire)) continue;
-            capture.overrides[write++] = {
-                static_cast<std::uint32_t>(i),
-                target.generation.load(std::memory_order_acquire),
-                target.manualValue.load(std::memory_order_relaxed)};
-        }
-        capture.overrideCount.store(write, std::memory_order_release);
+        return tapCapture.prepare(
+            graph, monitorEngine, activeRequest);
     }
 
     void captureProbeBlock(Graph& graph, ProbeBinding& binding, bool monitorEngine,
                            std::uint64_t monotonicStart, std::uint64_t timelineStart,
                            std::uint64_t loopPassStart, bool playing,
                            std::uint32_t frames) noexcept {
-        TapCaptureState* capture = validateTapCapture(&graph);
-        if (capture == nullptr) return;
-        Engine& engine = monitorEngine ? *graph.monitorEngine : *graph.engine;
-        const ProbeHandle handle = monitorEngine ? binding.monitorHandle : binding.handle;
-        const ProbeBlockView view = engine.probe_buffer(handle);
-        if (!view.subscribed || view.samples.empty() ||
-            (capture->lastBlockSequence != 0 &&
-             view.blockSequence == capture->lastBlockSequence)) return;
-        if (capture->lastBlockSequence != 0 &&
-            view.blockSequence > capture->lastBlockSequence + 1U) {
-            capture->lostFrames.fetch_add(
-                (view.blockSequence - capture->lastBlockSequence - 1U) *
-                    std::max<std::uint32_t>(view.frameCount, 1U),
-                std::memory_order_relaxed);
-        }
-        capture->lastBlockSequence = view.blockSequence;
-        if (view.droppedFrames > capture->lastProbeDropped)
-            capture->droppedFrames.fetch_add(view.droppedFrames - capture->lastProbeDropped,
-                                             std::memory_order_relaxed);
-        capture->lastProbeDropped = view.droppedFrames;
-        capture->kind.store(view.kind, std::memory_order_relaxed);
-        const std::uint64_t captured = capture->capturedFrames.load(std::memory_order_relaxed);
-        const std::uint64_t remaining = captured < capture->requestedFrames
-            ? capture->requestedFrames - captured : 0;
-        const std::size_t storageRemaining = captured < capture->samples.size()
-            ? capture->samples.size() - static_cast<std::size_t>(captured) : 0;
-        const std::size_t count = std::min<std::size_t>(
-            view.samples.size(), std::min<std::uint64_t>(remaining, storageRemaining));
-        if (count == 0) {
-            const bool sampleLimit = captured < capture->requestedFrames;
-            finishTapCapture(&graph, *capture, LiveTapCaptureState::complete,
-                sampleLimit ? LiveTapCaptureEndReason::sampleLimit :
-                              LiveTapCaptureEndReason::durationReached);
-            return;
-        }
-        const std::uint64_t passEnd = loopPassStart +
-            (playing ? loopWrapCount(timelineStart, frames, graph.loop) : 0U);
-        if (!capture->captureStarted) {
-            capture->graphRequest = graph.request;
-            capture->loopPassStart.store(loopPassStart, std::memory_order_relaxed);
-            snapshotCaptureOverrides(*capture);
-        }
-        for (std::size_t i = 0; i < count; ++i) {
-            ProbeSample sample = view.samples[i];
-            sample.monotonicFrame = monotonicStart + i;
-            if (!playing) sample.timelineFrame = timelineStart;
-            capture->samples[static_cast<std::size_t>(captured) + i] = sample;
-        }
-        if (!capture->captureStarted) {
-            const ProbeSample& first = capture->samples[static_cast<std::size_t>(captured)];
-            capture->firstTimelineFrame.store(first.timelineFrame, std::memory_order_relaxed);
-            capture->firstMonotonicFrame.store(first.monotonicFrame, std::memory_order_relaxed);
-            capture->captureStarted = true;
-            capture->state.store(LiveTapCaptureState::capturing, std::memory_order_release);
-        }
-        const ProbeSample& last = capture->samples[static_cast<std::size_t>(captured) + count - 1U];
-        capture->lastTimelineFrame.store(last.timelineFrame, std::memory_order_relaxed);
-        capture->lastMonotonicFrame.store(last.monotonicFrame, std::memory_order_relaxed);
-        capture->loopPassEnd.store(passEnd, std::memory_order_relaxed);
-        capture->capturedFrames.store(captured + count, std::memory_order_release);
-        if (view.frameCount > view.samples.size())
-            capture->lostFrames.fetch_add(view.frameCount - view.samples.size(),
-                                          std::memory_order_relaxed);
-        if (captured + count >= capture->requestedFrames) {
-            finishTapCapture(&graph, *capture, LiveTapCaptureState::complete,
-                             LiveTapCaptureEndReason::durationReached);
-        } else if (captured + count >= capture->samples.size()) {
-            finishTapCapture(&graph, *capture, LiveTapCaptureState::complete,
-                             LiveTapCaptureEndReason::sampleLimit);
-        }
+        tapCapture.captureBlock(
+            graph, binding, monitorEngine, monotonicStart, timelineStart, loopPassStart,
+            playing, frames, activeRequest, targets, targetCount);
     }
     void requestDeferredGraphRefresh(std::uint64_t request) noexcept {
         if (deferredRefreshRequest == request) return;
@@ -3549,7 +3743,7 @@ struct LiveRuntime::Impl {
         const auto previousState = transportState.load(std::memory_order_acquire);
         const bool transportStopped = processTransportCommands(blockStart);
         adoptGraphIfReady(blockStart);
-        (void)validateTapCapture(activeGraph);
+        tapCapture.refresh(activeGraph, activeRequest);
         const auto state = transportState.load(std::memory_order_acquire);
         const bool playing = state == LiveTransportSnapshot::State::playing;
         const bool monitor = midiMonitorEnabled.load(std::memory_order_acquire);
@@ -6338,10 +6532,7 @@ struct LiveRuntime::Impl {
     [[nodiscard]] bool beginLiveTapCapture(const LiveTapCaptureRequest& request,
                                            std::uint64_t& captureId) {
         captureId = 0;
-        if (request.sourceId.empty() || request.expectedProjectId.empty() ||
-            request.expectedBranch.empty() || request.expectedRevision.empty() ||
-            request.durationMs == 0 || request.durationMs > kTapCaptureMaxDurationMs)
-            return false;
+        if (!TapCaptureOwner::validRequest(request)) return false;
         const LiveGraphStatus status = graphStatus();
         if (status.compiling || status.activeRequest == 0 ||
             status.activeRequest != status.request ||
@@ -6350,171 +6541,65 @@ struct LiveRuntime::Impl {
             status.activeRevision != request.expectedRevision) return false;
         const std::uint32_t sampleRate = activeGraphSampleRate.load(std::memory_order_acquire);
         if (sampleRate == 0) return false;
-        const std::uint64_t requestedFrames =
-            (static_cast<std::uint64_t>(sampleRate) * request.durationMs + 999U) / 1000U;
-        if (requestedFrames == 0) return false;
-        const std::size_t storedFrames = static_cast<std::size_t>(
-            std::min<std::uint64_t>(requestedFrames, kTapCaptureMaxFrames));
-        std::unique_ptr<TapCaptureState> capture;
-        try {
-            capture = std::make_unique<TapCaptureState>();
-            capture->projectId = request.expectedProjectId;
-            capture->branch = request.expectedBranch;
-            capture->branchId = branchHash(request.expectedBranch);
-            capture->revision = request.expectedRevision;
-            capture->sourceId = request.sourceId;
-            capture->sampleRate = sampleRate;
-            capture->delayCompensationFrames.store(
-                activeGraphDelayCompensationFrames.load(std::memory_order_acquire),
-                std::memory_order_relaxed);
-            capture->requestedFrames = requestedFrames;
-            capture->versionRequest.store(status.activeRequest, std::memory_order_relaxed);
-            capture->samples.resize(storedFrames);
-            capture->overrides = std::make_unique<CapturedOverrideValue[]>(kTargetCapacity);
-            capture->overrideCapacity = kTargetCapacity;
-            capture->truncated.store(requestedFrames > storedFrames, std::memory_order_relaxed);
-        } catch (...) {
-            return false;
-        }
         const std::vector<LiveProbeDescriptor> descriptors = probeDescriptors();
         const bool predeclared = std::any_of(descriptors.begin(), descriptors.end(),
             [&](const LiveProbeDescriptor& descriptor) {
                 return descriptor.sourceId == request.sourceId;
             });
-
-        std::lock_guard captureLock(tapCaptureMutex);
-        if (tapCaptureOwner != nullptr ||
-            activeTapCapture.load(std::memory_order_acquire) != nullptr) return false;
-        {
-            std::lock_guard workerLock(workerMutex);
-            if (!latestSnapshot || latestSnapshot->project->id != request.expectedProjectId ||
-                latestSnapshot->branch != request.expectedBranch ||
-                latestSnapshot->revision != request.expectedRevision ||
-                activeRequest.load(std::memory_order_acquire) != status.activeRequest ||
-                desiredRequest.load(std::memory_order_acquire) != status.activeRequest ||
-                compiling.load(std::memory_order_acquire)) return false;
-            const bool sourceAlreadyRequested = std::find(
-                requestedProbeSources.begin(), requestedProbeSources.end(), request.sourceId) !=
-                requestedProbeSources.end();
-            if (!sourceAlreadyRequested) requestedProbeSources.push_back(request.sourceId);
-            if (!predeclared && !queueBuildLocked(std::nullopt, std::nullopt, true)) {
-                if (!sourceAlreadyRequested)
-                    requestedProbeSources.erase(std::remove(requestedProbeSources.begin(),
-                        requestedProbeSources.end(), request.sourceId), requestedProbeSources.end());
-                return false;
-            }
-            capture->compileRequest.store(predeclared ? 0 :
-                desiredRequest.load(std::memory_order_acquire), std::memory_order_relaxed);
-            capture->versionRequest.store(predeclared ? status.activeRequest :
-                desiredRequest.load(std::memory_order_acquire), std::memory_order_relaxed);
-        }
-        capture->id = ++nextTapCaptureId;
-        captureId = capture->id;
-        tapCaptureOwner = std::move(capture);
-        activeTapCapture.store(tapCaptureOwner.get(), std::memory_order_release);
-        return true;
+        return tapCapture.begin(
+            request, sampleRate,
+            activeGraphDelayCompensationFrames.load(std::memory_order_acquire),
+            status.activeRequest, predeclared, [&]() -> std::optional<std::uint64_t> {
+                std::lock_guard workerLock(workerMutex);
+                if (!latestSnapshot || latestSnapshot->project->id != request.expectedProjectId ||
+                    latestSnapshot->branch != request.expectedBranch ||
+                    latestSnapshot->revision != request.expectedRevision ||
+                    activeRequest.load(std::memory_order_acquire) != status.activeRequest ||
+                    desiredRequest.load(std::memory_order_acquire) != status.activeRequest ||
+                    compiling.load(std::memory_order_acquire)) return std::nullopt;
+                const bool sourceAlreadyRequested = std::find(
+                    requestedProbeSources.begin(), requestedProbeSources.end(), request.sourceId) !=
+                    requestedProbeSources.end();
+                if (!sourceAlreadyRequested) requestedProbeSources.push_back(request.sourceId);
+                if (!predeclared && !queueBuildLocked(std::nullopt, std::nullopt, true)) {
+                    if (!sourceAlreadyRequested)
+                        requestedProbeSources.erase(std::remove(requestedProbeSources.begin(),
+                            requestedProbeSources.end(), request.sourceId),
+                            requestedProbeSources.end());
+                    return std::nullopt;
+                }
+                return predeclared ? status.activeRequest
+                                   : desiredRequest.load(std::memory_order_acquire);
+            }, captureId);
     }
     [[nodiscard]] bool cancelLiveTapCapture(std::uint64_t captureId) noexcept {
-        std::lock_guard lock(tapCaptureMutex);
-        if (tapCaptureOwner == nullptr || tapCaptureOwner->id != captureId) return false;
-        if (activeTapCapture.load(std::memory_order_acquire) == tapCaptureOwner.get()) {
-            tapCaptureOwner->endReason.store(LiveTapCaptureEndReason::cancelled,
-                                             std::memory_order_release);
-            tapCaptureOwner->cancelRequested.store(true, std::memory_order_release);
-        }
-        return true;
+        return tapCapture.cancel(captureId);
     }
 
     [[nodiscard]] bool releaseLiveTapCapture(std::uint64_t captureId) noexcept {
-        std::lock_guard captureLock(tapCaptureMutex);
-        if (tapCaptureOwner == nullptr || tapCaptureOwner->id != captureId ||
-            activeTapCapture.load(std::memory_order_acquire) == tapCaptureOwner.get()) return false;
-        const LiveTapCaptureState state = tapCaptureOwner->state.load(std::memory_order_acquire);
-        if (state == LiveTapCaptureState::preparing || state == LiveTapCaptureState::capturing)
-            return false;
-        const std::string& sourceId = tapCaptureOwner->sourceId;
-        {
+        return tapCapture.release(captureId, [&](const std::string& sourceId) {
             std::lock_guard workerLock(workerMutex);
             requestedProbeSources.erase(std::remove(requestedProbeSources.begin(),
                 requestedProbeSources.end(), sourceId), requestedProbeSources.end());
-        }
-        tapCaptureOwner.reset();
-        return true;
+        });
     }
 
     [[nodiscard]] bool readLiveTapCapture(std::uint64_t captureId, std::uint64_t offset,
                                           std::uint32_t limit,
                                           LiveTapCapturePage& page) const {
-        if (limit == 0) return false;
-        std::lock_guard captureLock(tapCaptureMutex);
-        if (tapCaptureOwner == nullptr || tapCaptureOwner->id != captureId) return false;
-        const TapCaptureState& capture = *tapCaptureOwner;
-        const LiveGraphStatus graph = graphStatus();
-        if (graph.activeProjectId != capture.projectId || graph.activeBranch != capture.branch ||
-            graph.activeRevision != capture.revision) {
-            TapCaptureState& mutableCapture = *tapCaptureOwner;
-            mutableCapture.endReason.store(
-                graph.activeProjectId != capture.projectId
-                    ? LiveTapCaptureEndReason::projectChanged
-                    : LiveTapCaptureEndReason::revisionChanged,
-                std::memory_order_release);
-            mutableCapture.cancelRequested.store(true, std::memory_order_release);
-            return false;
-        }
-        const std::uint64_t captured = capture.capturedFrames.load(std::memory_order_acquire);
-        if (offset > captured) return false;
-        const std::uint32_t count = static_cast<std::uint32_t>(std::min<std::uint64_t>(
-            std::min(limit, kTapCapturePageLimit), captured - offset));
-        page.samples.assign(capture.samples.begin() + static_cast<std::ptrdiff_t>(offset),
-                            capture.samples.begin() +
-                                static_cast<std::ptrdiff_t>(offset + count));
-        page.nextOffset = offset + count;
-        LiveTapCaptureStatus& status = page.status;
-        status.captureId = capture.id;
-        status.state = capture.state.load(std::memory_order_acquire);
-        status.endReason = capture.endReason.load(std::memory_order_acquire);
-        if (capture.cancelRequested.load(std::memory_order_acquire) &&
-            (status.state == LiveTapCaptureState::preparing ||
-             status.state == LiveTapCaptureState::capturing)) {
-            status.state = status.endReason == LiveTapCaptureEndReason::compileFailed ||
-                           status.endReason == LiveTapCaptureEndReason::unsupportedSource ||
-                           status.endReason == LiveTapCaptureEndReason::sourceUnavailable
-                ? LiveTapCaptureState::failed : LiveTapCaptureState::cancelled;
-        }
-        status.projectId = capture.projectId;
-        status.branch = capture.branch;
-        status.revision = capture.revision;
-        status.sourceId = capture.sourceId;
-        status.kind = capture.kind.load(std::memory_order_relaxed);
-        status.sampleRate = capture.sampleRate;
-        status.firstTimelineFrame = capture.firstTimelineFrame.load(std::memory_order_relaxed);
-        status.firstMonotonicFrame = capture.firstMonotonicFrame.load(std::memory_order_relaxed);
-        status.lastTimelineFrame = capture.lastTimelineFrame.load(std::memory_order_relaxed);
-        status.lastMonotonicFrame = capture.lastMonotonicFrame.load(std::memory_order_relaxed);
-        status.loopPassStart = capture.loopPassStart.load(std::memory_order_relaxed);
-        status.loopPassEnd = capture.loopPassEnd.load(std::memory_order_relaxed);
-        status.requestedFrames = capture.requestedFrames;
-        status.capturedFrames = captured;
-        status.lostFrames = capture.lostFrames.load(std::memory_order_relaxed);
-        status.droppedFrames = capture.droppedFrames.load(std::memory_order_relaxed);
-        status.truncated = capture.truncated.load(std::memory_order_relaxed);
-        if (status.state == LiveTapCaptureState::failed) {
-            status.error = graph.error.empty() ? "live probe capture failed" : graph.error;
-        }
-        const std::size_t overrideCount = capture.overrideCount.load(std::memory_order_acquire);
-        {
-            std::lock_guard registryLock(registryMutex);
-            const std::size_t targetsAvailable = targetCount.load(std::memory_order_acquire);
-            for (std::size_t i = 0; i < overrideCount; ++i) {
-                const CapturedOverrideValue& value = capture.overrides[i];
-                if (value.target >= targetsAvailable) continue;
-                status.activeOverrides.push_back(
-                    {targets[value.target].target, value.generation, value.value});
-            }
-        }
-        status.delayCompensationFrames =
-            capture.delayCompensationFrames.load(std::memory_order_acquire);
-        return true;
+        return tapCapture.read(
+            captureId, offset, limit, page, [this] { return graphStatus(); },
+            [this](const CapturedOverrideValue* overrides, std::size_t overrideCount,
+                   auto& activeOverrides) {
+                std::lock_guard registryLock(registryMutex);
+                const std::size_t targetsAvailable = targetCount.load(std::memory_order_acquire);
+                for (std::size_t i = 0; i < overrideCount; ++i) {
+                    const CapturedOverrideValue& value = overrides[i];
+                    if (value.target >= targetsAvailable) continue;
+                    activeOverrides.push_back(
+                        {targets[value.target].target, value.generation, value.value});
+                }
+            });
     }
 
 

@@ -1755,6 +1755,16 @@ TEST_CASE("Live probe capture is opt-in, bounded, provenance-pinned, and cancell
             return value.target.address.deviceId == cutoff.address.deviceId &&
                    value.target.address.key == cutoff.address.key;
         }));
+    const std::size_t activeOverrideCount = page.status.activeOverrides.size();
+    REQUIRE(activeOverrideCount > 0);
+    page.status.error = "stale failure";
+    CHECK_FALSE(live.read_live_tap_capture(
+        captureId, page.status.capturedFrames + 1, 4'096, page));
+    CHECK(page.status.error == "stale failure");
+    CHECK(page.status.activeOverrides.size() == activeOverrideCount);
+    REQUIRE(live.read_live_tap_capture(captureId, 0, 4'096, page));
+    CHECK(page.status.error.empty());
+    CHECK(page.status.activeOverrides.size() == activeOverrideCount);
     REQUIRE(live.release_live_tap_capture(captureId));
 
     request.durationMs = 1'000;

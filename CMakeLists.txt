@@ -111,7 +111,8 @@ divisi_library(authorized_jobs src/observation/authorized_jobs.cpp)
 target_link_libraries(divisi_authorized_jobs PUBLIC divisi::model PRIVATE
     divisi::commands divisi::delivery divisi::external_dependencies divisi::script)
 
-divisi_library(live src/live/live.cpp src/live/audio_capture.cpp)
+divisi_library(live
+    src/live/live.cpp src/live/audio_capture.cpp src/live/midi_runtime.cpp)
 target_link_libraries(divisi_live PUBLIC divisi::audition divisi::engine divisi::pipewire PRIVATE
     divisi::catalog divisi::freeze divisi::recording divisi::take Threads::Threads)
 

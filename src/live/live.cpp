@@ -4,6 +4,9 @@
 #include <divisi/live_audio_capture.hpp>
 #include <divisi/freeze.hpp>
 
+#include "live_graph.hpp"
+#include "midi_runtime.hpp"
+
 #include <algorithm>
 #include <bit>
 #include <array>
@@ -21,106 +24,20 @@
 #include <nlohmann/json.hpp>
 
 namespace divisi {
+using namespace live_detail;
 namespace {
 
-constexpr std::size_t kTargetCapacity = 4096;
-constexpr std::size_t kMeterCapacity = 1024;
 constexpr std::size_t kTapCapacity = 256;
-constexpr std::size_t kQueueCapacity = 2048;
 constexpr std::size_t kRetireCapacity = 1024;
 constexpr std::size_t kFaultHistoryCapacity = 32;
 constexpr std::size_t kActiveFaultDrainBudgetPerEngine = 32;
 constexpr std::size_t kPendingEventCapacity = 4096;
-constexpr std::size_t kMidiSourceCapacity = 64;
-constexpr std::size_t kMidiTrackCapacity = 1024;
-constexpr std::size_t kMidiPendingCapacity = 4096;
-constexpr std::size_t kMidiCriticalCapacity = 512;
-constexpr std::size_t kMidiActiveNoteCapacity = 2048;
-constexpr std::size_t kMidiKeyQueueCapacity = kMidiSourceCapacity * 16U * 128U;
-constexpr std::size_t kTakeCaptureCapacity = 8192;
 constexpr std::uint32_t kTapCaptureMaxDurationMs = 5'000;
 constexpr std::size_t kTapCaptureMaxFrames = 262'144;
 constexpr std::uint32_t kTapCapturePageLimit = 4'096;
-constexpr std::size_t kTakeCaptureReserved = 8;
-constexpr std::size_t kTransportHistoryCapacity = 128;
 constexpr std::uint32_t kMaxTapFrames = 8192;
 constexpr std::size_t kCallbackHistoryCapacity = 16;
 constexpr std::uint64_t kNoFrame = std::numeric_limits<std::uint64_t>::max();
-
-// Bounded multi-producer/single-consumer (or single-producer/single-consumer)
-// queue. The sequence protocol keeps all callback operations lock-free.
-template <class T, std::size_t Capacity>
-class BoundedQueue final {
-    static_assert(Capacity >= 2 && (Capacity & (Capacity - 1)) == 0);
-    struct Cell {
-        std::atomic<std::size_t> sequence{};
-        T value{};
-    };
-
-public:
-    BoundedQueue() {
-        for (std::size_t i = 0; i < Capacity; ++i)
-            cells_[i].sequence.store(i, std::memory_order_relaxed);
-    }
-    BoundedQueue(const BoundedQueue&) = delete;
-    BoundedQueue& operator=(const BoundedQueue&) = delete;
-
-    [[nodiscard]] bool push(const T& value) noexcept {
-        std::size_t position = enqueue_.load(std::memory_order_relaxed);
-        for (;;) {
-            Cell& cell = cells_[position & (Capacity - 1)];
-            const std::size_t sequence = cell.sequence.load(std::memory_order_acquire);
-            const std::intptr_t difference = static_cast<std::intptr_t>(sequence) -
-                                             static_cast<std::intptr_t>(position);
-            if (difference == 0) {
-                if (enqueue_.compare_exchange_weak(position, position + 1,
-                                                   std::memory_order_relaxed)) {
-                    cell.value = value;
-                    cell.sequence.store(position + 1, std::memory_order_release);
-                    return true;
-                }
-            } else if (difference < 0) {
-                return false;
-            } else {
-                position = enqueue_.load(std::memory_order_relaxed);
-            }
-        }
-    }
-
-    [[nodiscard]] bool pop(T& value) noexcept {
-        std::size_t position = dequeue_.load(std::memory_order_relaxed);
-        for (;;) {
-            Cell& cell = cells_[position & (Capacity - 1)];
-            const std::size_t sequence = cell.sequence.load(std::memory_order_acquire);
-            const std::intptr_t difference = static_cast<std::intptr_t>(sequence) -
-                                             static_cast<std::intptr_t>(position + 1);
-            if (difference == 0) {
-                if (dequeue_.compare_exchange_weak(position, position + 1,
-                                                   std::memory_order_relaxed)) {
-                    value = cell.value;
-                    cell.sequence.store(position + Capacity, std::memory_order_release);
-                    return true;
-                }
-            } else if (difference < 0) {
-                return false;
-            } else {
-                position = dequeue_.load(std::memory_order_relaxed);
-            }
-        }
-    }
-    [[nodiscard]] std::size_t available() const noexcept {
-        const std::size_t written = enqueue_.load(std::memory_order_acquire);
-        const std::size_t read = dequeue_.load(std::memory_order_acquire);
-        const std::size_t used = written - read;
-        return used >= Capacity ? 0 : Capacity - used;
-    }
-    [[nodiscard]] bool has_space() const noexcept { return available() != 0; }
-
-private:
-    alignas(64) std::array<Cell, Capacity> cells_{};
-    alignas(64) std::atomic<std::size_t> enqueue_{};
-    alignas(64) std::atomic<std::size_t> dequeue_{};
-};
 
 [[nodiscard]] std::uint64_t hashText(std::string_view text) noexcept {
     std::uint64_t hash = 1469598103934665603ULL;
@@ -177,39 +94,6 @@ private:
     }
 }
 
-[[nodiscard]] std::uint64_t advancedTimeline(std::uint64_t frame, std::uint64_t amount,
-                                             const std::optional<LoopRegion>& loop) noexcept {
-    if (!loop) return frame + amount;
-    if (frame < loop->startFrame) {
-        const std::uint64_t untilStart = loop->startFrame - frame;
-        if (amount < untilStart) return frame + amount;
-        amount -= untilStart;
-        frame = loop->startFrame;
-    }
-    const std::uint64_t length = loop->endFrame - loop->startFrame;
-    if (length == 0) return frame + amount;
-    if (frame >= loop->endFrame) frame = loop->startFrame + (frame - loop->startFrame) % length;
-    const std::uint64_t offset = frame - loop->startFrame;
-    return loop->startFrame + (offset + amount) % length;
-}
-
-[[nodiscard]] std::uint64_t loopWrapCount(std::uint64_t frame, std::uint64_t amount,
-                                          const std::optional<LoopRegion>& loop) noexcept {
-    if (!loop || amount == 0 || loop->endFrame <= loop->startFrame) return 0;
-    if (frame < loop->startFrame) {
-        const std::uint64_t untilLoop = loop->startFrame - frame;
-        if (amount <= untilLoop) return 0;
-        amount -= untilLoop;
-        frame = loop->startFrame;
-    }
-    const std::uint64_t length = loop->endFrame - loop->startFrame;
-    if (frame >= loop->endFrame)
-        frame = loop->startFrame + (frame - loop->startFrame) % length;
-    const std::uint64_t untilEnd = loop->endFrame - frame;
-    if (amount < untilEnd) return 0;
-    amount -= untilEnd;
-    return 1U + amount / length;
-}
 struct ParameterValueChange {
     ParameterAddress address;
     double value{};
@@ -350,12 +234,6 @@ struct ParameterValueChange {
     return true;
 }
 
-struct SourceValueRecord {
-    std::string sourceDeviceId;
-    std::string sourcePort{"out"};
-    std::atomic<double> value{};
-};
-
 constexpr std::size_t kMaxSourcesPerParameter = 16;
 
 struct TargetRecord {
@@ -388,17 +266,6 @@ struct MeterRecord {
     std::atomic<float> rmsRight{};
 };
 
-struct TapRecord {
-    std::string nodeId;
-    std::uint32_t capacity{};
-    std::unique_ptr<std::atomic<float>[]> left;
-    std::unique_ptr<std::atomic<float>[]> right;
-    std::atomic<std::uint64_t> sequence{};
-    std::atomic<std::uint64_t> firstFrame{};
-    std::atomic<std::uint32_t> frames{};
-    std::atomic<std::uint32_t> delayCompensationFrames{};
-};
-
 struct ParameterEvent {
     std::uint32_t target{};
     std::uint64_t generation{};
@@ -420,113 +287,24 @@ struct ParameterEvent {
     bool commitHandoff{};
 };
 
-struct QueuedMidiEvent {
-    std::uint64_t frame{};
-    std::uint64_t sequence{};
-    std::uint64_t token{};
-    std::uint32_t sourceSlot{};
-    MidiInputKind kind{MidiInputKind::noteOn};
-    std::uint8_t channel{};
-    std::uint8_t data1{};
-    std::uint8_t data2{};
-    std::uint32_t routeSlot{std::numeric_limits<std::uint32_t>::max()};
-    std::uint64_t keyboardGeneration{};
-    std::uint64_t droppedEvents{};
-    std::uint64_t lossStartFrame{};
-    std::uint64_t lossEndFrame{};
-    std::uint64_t lossFirstSequence{};
-    std::uint64_t lossLastSequence{};
-    MidiCaptureLossReason lossReason{};
-    MidiSourceTerminationReason terminationReason{};
-    bool droppedEventsExact{true};
-};
-
-struct RawMidiEvent {
-    MidiInputEvent event{};
-    std::uint64_t order{};
-    std::uint32_t routeSlot{std::numeric_limits<std::uint32_t>::max()};
-    std::uint64_t keyboardGeneration{};
-    bool ordinaryQueueItem{};
-};
-
-struct MidiSourceClock {
-    std::uint64_t sourceAnchor{};
-    std::uint64_t monotonicAnchor{};
-    std::uint64_t lastSourceSequence{};
-    std::uint32_t sourceClockId{};
-    std::uint32_t sourceSampleRate{};
-    std::uint32_t outputSampleRate{};
-    std::uint64_t watermarkFrame{};
-    bool initialized{};
-    bool connected{};
-    bool terminalSeen{};
-    MidiSourceTerminationReason terminationReason{};
-    std::array<bool, 16> sustainDown{};
-    std::array<std::uint32_t, 16> sustainTrackSlot{};
-};
-struct MidiChannelControls {
-    std::array<std::uint8_t, 128> ccValues{};
-    std::array<std::uint8_t, 128> ccSources{};
-    std::array<std::uint64_t, 2> touchedCC{};
-    std::uint64_t pitchBendSequence{};
-    std::uint64_t resetSequence{};
-    std::uint64_t replaySequence{};
-    std::uint16_t pitchBend{8192};
-    std::uint8_t pitchBendSource{};
-    bool pitchBendTouched{};
-    bool mainDirty{};
-    bool monitorDirty{};
-};
-struct MidiSourceChannelControls {
-    std::array<std::uint8_t, 128> ccValues{};
-    std::array<std::uint64_t, 128> ccSequences{};
-    std::array<std::uint64_t, 2> touchedCC{};
-    std::uint32_t trackSlot{std::numeric_limits<std::uint32_t>::max()};
-    std::uint16_t pitchBend{8192};
-    std::uint64_t pitchBendSequence{};
-    bool pitchBendTouched{};
-};
-
-
-struct TransportFrameStamp {
-    std::uint64_t monotonicStart{};
-    std::uint64_t monotonicEnd{};
-    std::uint64_t timelineStart{};
-    std::uint64_t loopPass{};
-    std::optional<LoopRegion> loop;
-    bool playing{};
-};
-
-struct MidiNotePairQueue {
-    std::int32_t head{-1};
-    std::int32_t tail{-1};
-};
-
-struct MidiActiveNote {
-    std::int32_t next{-1};
-    std::uint64_t token{};
-    std::uint64_t sequence{};
-    std::uint32_t sourceSlot{};
-    std::uint32_t trackSlot{std::numeric_limits<std::uint32_t>::max()};
-    std::uint8_t channel{};
-    std::uint8_t pitch{};
-    std::uint8_t velocity{};
-    bool active{};
-};
-
-enum class TakeCommandKind : std::uint8_t { begin, end };
-struct TakeCommand {
-    TakeCommandKind kind{TakeCommandKind::begin};
-    std::uint64_t takeId{};
-};
-
 struct CommitBatchState {
     std::uint64_t request{};
     std::uint32_t remaining{};
     bool failed{};
     bool active{};
 };
-struct Graph;
+enum class TransportCommandType : std::uint8_t { play, pause, stop };
+struct TransportCommand {
+    TransportCommandType type{TransportCommandType::pause};
+    bool preserveTails{};
+    std::uint64_t sequence{};
+    std::uint64_t restartEpoch{};
+};
+struct MusicalLoopIntent {
+    MusicalTime start;
+    MusicalTime end;
+    LoopMode mode{LoopMode::restartFromPreRoll};
+};
 template <std::size_t Capacity>
 class RetireQueue final {
 public:
@@ -553,156 +331,10 @@ public:
         read_.store(read + 1, std::memory_order_release);
         return true;
     }
-
 private:
     alignas(64) std::array<Graph*, Capacity> values_{};
     alignas(64) std::atomic<std::size_t> write_{};
     alignas(64) std::atomic<std::size_t> read_{};
-};
-
-enum class TransportCommandType : std::uint8_t { play, pause, stop };
-struct TransportCommand {
-    TransportCommandType type{TransportCommandType::pause};
-    bool preserveTails{};
-    std::uint64_t sequence{};
-    std::uint64_t restartEpoch{};
-};
-
-struct ParameterBinding {
-    std::uint32_t target{};
-    ParameterHandle handle{};
-    std::vector<SourceValueRecord*> modulationSources;
-    ParameterHandle monitorHandle{};
-    double mainBaseValue{};
-    double monitorBaseValue{};
-    bool mainOverrideActive{};
-    bool monitorOverrideActive{};
-    double mainOverrideValue{};
-    double monitorOverrideValue{};
-    bool liveWriteAllowed{true};
-};
-struct FaderBinding {
-    std::uint32_t target{};
-    TrackHandle handle{};
-    TrackHandle monitorHandle{};
-    double mainBaseDb{};
-    double monitorBaseDb{};
-    bool mainOverrideActive{};
-    bool monitorOverrideActive{};
-    double mainOverrideDb{};
-    double monitorOverrideDb{};
-};
-struct MeterBinding {
-    std::uint32_t meter{};
-    TapHandle tap{};
-    TapHandle monitorTap{};
-};
-struct TapBinding {
-    TapRecord* record{};
-    TapHandle tap{};
-    TapHandle monitorTap{};
-};
-struct ProbeBinding {
-    std::string sourceId;
-    ProbeHandle handle{};
-    ProbeHandle monitorHandle{};
-    ProbeValueKind kind{ProbeValueKind::stereo};
-};
-struct WetTailTap {
-    TapHandle inputTap{};
-    TapHandle effectTap{};
-    ParameterHandle wetParameter{};
-    ParameterHandle timeParameter{};
-    ParameterHandle feedbackParameter{};
-    ParameterHandle syncParameter{};
-    ParameterHandle divisionParameter{};
-    ParameterHandle roomSizeParameter{};
-    TapHandle monitorInputTap{};
-    TapHandle monitorEffectTap{};
-    ParameterHandle monitorWetParameter{};
-    ParameterHandle monitorTimeParameter{};
-    ParameterHandle monitorFeedbackParameter{};
-    ParameterHandle monitorSyncParameter{};
-    ParameterHandle monitorDivisionParameter{};
-    ParameterHandle monitorRoomSizeParameter{};
-    double minimumTempoBpm{120.0};
-    std::uint64_t periodFrames{};
-    std::uint64_t tailFrames{};
-    bool delay{};
-};
-struct WetTailMonitor {
-    std::uint32_t trackSlot{};
-    std::uint64_t quietFramesRequired{};
-    std::uint64_t maximumTailFrames{};
-    std::vector<WetTailTap> taps;
-    bool tapsComplete{true};
-};
-
-struct MusicalLoopIntent {
-    MusicalTime start;
-    MusicalTime end;
-    LoopMode mode{LoopMode::restartFromPreRoll};
-};
-
-struct MetronomeTick {
-    std::uint32_t frameOffset{};
-    bool accent{};
-};
-
-struct Graph {
-
-    std::unique_ptr<Engine> engine;
-    std::unique_ptr<Engine> monitorEngine;
-    EnginePerformanceStateMetadata performanceStateMetadata;
-    EnginePerformanceStateMetadata monitorPerformanceStateMetadata;
-    std::shared_ptr<const LiveCommittedSnapshot> source;
-    std::unique_ptr<TimelineClock> clock;
-    std::string branch;
-    std::string revision;
-    std::uint64_t branchId{};
-    std::uint64_t projectHash{};
-    std::uint64_t revisionHash{};
-    std::uint64_t topologyHash{};
-    std::uint64_t request{};
-    std::uint64_t mainFaultDropsSeen{};
-    std::uint64_t monitorFaultDropsSeen{};
-    std::uint64_t transportSequenceAtBuild{};
-    std::uint64_t restartEpochAtBuild{};
-    std::uint64_t adoptAt{};
-    std::uint64_t targetTimeline{};
-    std::uint64_t targetLoopPass{};
-    std::optional<LoopRegion> loop;
-    std::uint32_t delayCompensationFrames{};
-    std::uint32_t monitorDelayCompensationFrames{};
-    bool renderingOriginalSources{};
-    bool supportsLiveStateTransfer{};
-    std::optional<LiveTransportSnapshot::State> stateAfterAdoption;
-    bool anchorTransport{};
-    bool clearsRestart{};
-    bool explicitSeek{};
-    std::uint64_t transferSourceRequest{};
-    bool transferPrepared{};
-    std::array<bool, kMidiTrackCapacity> liveMidiControlStateCompatible{};
-    std::vector<std::uint32_t> targetSlots;
-    std::vector<ParameterBinding> parameters;
-    std::vector<FaderBinding> faders;
-    std::vector<MeterBinding> meters;
-    std::vector<TapBinding> taps;
-    std::array<bool, kMeterCapacity> activeMeterSlots{};
-    std::array<bool, kMidiTrackCapacity> liveWetTrackSlots{};
-    std::uint32_t masterMeter{std::numeric_limits<std::uint32_t>::max()};
-    std::vector<TrackHandle> inputTrackHandles;
-    std::vector<TrackHandle> monitorInputTrackHandles;
-    std::vector<bool> liveMidiInputAllowed;
-    std::vector<PerformanceEvent> performanceEvents;
-    std::vector<PerformanceEvent> monitorPerformanceEvents;
-    std::vector<std::uint16_t> pausedLiveChannels;
-    std::vector<float> scratchLeft;
-    std::vector<float> scratchRight;
-    std::vector<Stereo> auditionMix;
-    std::vector<ProbeBinding> probes;
-    std::vector<MetronomeTick> metronomeTicks;
-    std::vector<WetTailMonitor> liveWetTailMonitors;
 };
 
 struct BuildRequest {
@@ -1225,69 +857,17 @@ struct LiveRuntime::Impl {
     std::unordered_map<std::string, std::uint32_t> meterLookup;
     std::vector<std::unique_ptr<TapRecord>> tapRecords;
     std::unordered_map<std::string, TapRecord*> tapLookup;
-    std::array<std::string, kMidiTrackCapacity> midiTrackIds{};
-    std::atomic<std::size_t> midiTrackCount{};
-    std::unordered_map<std::string, std::uint32_t> midiTrackLookup;
-    std::atomic<std::uint32_t> activeMidiTrackSlot{std::numeric_limits<std::uint32_t>::max()};
-    std::array<bool, kMidiTrackCapacity> wetLiveStateDirty{};
-    std::array<std::uint64_t, kMidiTrackCapacity> wetLiveQuietFrames{};
-    std::array<std::uint64_t, kMidiTrackCapacity> wetLiveElapsedFrames{};
-    std::array<bool, kMidiTrackCapacity> wetLiveTailClockStarted{};
-    std::atomic<bool> midiRouteChangePending{};
-    std::atomic<bool> midiPanicAllPending{};
-    std::atomic<bool> midiMonitorEnabled{true};
     std::atomic<bool> metronomeEnabled{};
     mutable std::mutex registryMutex;
 
     BoundedQueue<ParameterEvent, kQueueCapacity> manualQueue;
     BoundedQueue<ParameterEvent, kQueueCapacity> agentQueue;
     BoundedQueue<ParameterEvent, kQueueCapacity> baseParameterQueue;
-    BoundedQueue<RawMidiEvent, kQueueCapacity> midiInputQueue;
-    std::atomic<std::size_t> ordinaryMidiQueued{};
-    std::array<std::atomic<std::uint64_t>, kMidiSourceCapacity> midiDroppedPending{};
-    std::array<std::atomic<bool>, kMidiSourceCapacity> midiDroppedUnknown{};
-    std::array<std::atomic<bool>, kMidiSourceCapacity> midiTerminalPending{};
-    std::array<std::atomic<MidiSourceTerminationReason>, kMidiSourceCapacity>
-        midiTerminalReason{};
-    BoundedQueue<TakeCommand, 64> takeCommandQueue;
-    BoundedQueue<LiveTakeCaptureEvent, kTakeCaptureCapacity> takeCaptureQueue;
-    std::vector<RawMidiEvent> rawMidiEvents;
-    std::vector<QueuedMidiEvent> pendingMidiEvents;
-    std::array<MidiSourceClock, kMidiSourceCapacity> midiSourceClocks{};
-    std::array<std::array<MidiSourceChannelControls, 16>, kMidiSourceCapacity>
-        sourceMidiControls{};
-    std::array<std::array<MidiChannelControls, 16>, kMidiTrackCapacity> liveMidiControls{};
-    std::array<std::atomic<bool>, kMidiSourceCapacity> midiPanicPending{};
-    std::array<std::atomic<bool>, kMidiSourceCapacity> midiDisconnectPending{};
-    std::unique_ptr<MidiNotePairQueue[]> midiNoteQueues;
-    std::array<MidiActiveNote, kMidiActiveNoteCapacity> activeMidiNotes{};
-    std::uint64_t nextMidiToken{1};
+    MidiRuntime midi;
     std::uint64_t loopPass{};
     std::uint32_t metronomeRemaining{};
-    bool keyboardAuditionTailActive{};
-    std::uint64_t keyboardAuditionSilentFrames{};
-    bool monitorPerformanceTarget{};
     float metronomeAmplitude{};
     std::uint32_t metronomeNoise{0x13579bdfU};
-    std::array<TransportFrameStamp, kTransportHistoryCapacity> transportHistory{};
-    std::size_t transportHistoryWrite{};
-    std::uint64_t activeTakeId{};
-    std::uint64_t takeStartFrame{};
-    std::uint32_t takeTrackSlot{std::numeric_limits<std::uint32_t>::max()};
-    std::uint64_t takeStopFrame{};
-    bool takeStopPending{};
-    std::uint64_t pendingTakeDropped{};
-    std::uint64_t takeDroppedForCurrent{};
-    bool takePartial{};
-    bool takeSourceTerminal{};
-    bool takeDroppedExact{true};
-    MidiCaptureLossReason pendingTakeLossReason{};
-    std::uint64_t pendingTakeLossStartFrame{};
-    std::uint64_t pendingTakeLossEndFrame{};
-    std::uint64_t pendingTakeLossFirstSequence{};
-    std::uint64_t pendingTakeLossLastSequence{};
-    bool pendingTakeLossExact{true};
-    MidiSourceTerminationReason takeTerminationReason{MidiSourceTerminationReason::none};
     BoundedQueue<TransportCommand, 64> transportQueue;
     BoundedQueue<Graph*, 8> readyQueue; // worker -> render callback
     RetireQueue<kRetireCapacity> retiredQueue; // render callback -> worker
@@ -1322,7 +902,6 @@ struct LiveRuntime::Impl {
     std::atomic<std::uint32_t> activeGraphSampleRate{};
     std::atomic<std::uint32_t> activeGraphDelayCompensationFrames{};
     std::atomic<bool> activeGraphRenderingOriginalSources{};
-    std::array<std::atomic<bool>, kMidiTrackCapacity> liveMidiRouteAllowed{};
     std::atomic<std::uint64_t> failedRequest{};
     std::atomic<bool> compiling{};
     std::atomic<bool> reprepareDeferredGraph{};
@@ -1369,41 +948,14 @@ struct LiveRuntime::Impl {
     std::atomic<std::uint64_t> renderFailures{};
     std::atomic<std::uint64_t> parameterEventsApplied{};
     std::atomic<std::uint64_t> lastParameterAppliedMonotonicFrame{};
-    std::atomic<std::uint64_t> midiInputAppliedEvents{};
-    std::atomic<std::uint64_t> lastMidiAppliedMonotonicFrame{};
-    std::atomic<std::uint64_t> midiEventSequence{};
-    std::atomic<std::uint64_t> midiInputEvents{};
-    std::atomic<std::uint64_t> midiInputRejectedEvents{};
-    std::atomic<std::uint64_t> midiInputDroppedEvents{};
-    std::atomic<std::uint64_t> midiLateEvents{};
-    std::atomic<std::uint64_t> midiPanicReleases{};
-    std::atomic<std::uint64_t> midiActiveNotes{};
-    std::atomic<std::uint64_t> midiMonitorBlocks{};
     std::atomic<std::uint64_t> metronomeClicks{};
-    std::atomic<std::uint64_t> takeCapturedEvents{};
-    std::atomic<std::uint64_t> takeDroppedEvents{};
-    std::atomic<std::uint64_t> takeOverflowPending{};
-    std::atomic<std::uint64_t> takeOverflowTakeId{};
-    std::atomic<bool> takeCaptureActive{};
-    std::uint64_t takeCaptureSequence{};
-    std::atomic<std::uint64_t> requestedTakeId{};
-    std::atomic<std::uint32_t> requestedTakeTrackSlot{
-        std::numeric_limits<std::uint32_t>::max()};
-    std::atomic<std::uint64_t> keyboardGeneration{1};
-    std::atomic<std::uint64_t> keyboardSourceSequence{1};
     std::atomic<std::uint32_t> liveSampleRate{};
     std::atomic<std::uint32_t> requestedRuntimeSampleRate{};
     std::atomic<std::uint32_t> pendingRuntimeSampleRate{};
-    std::atomic<bool> takeStopRequested{};
 
     explicit Impl(LiveRuntime* instance) : owner(instance) {
         pendingEvents.reserve(kPendingEventCapacity);
-        pendingMidiEvents.reserve(kMidiPendingCapacity);
-        rawMidiEvents.reserve(kMidiPendingCapacity);
         faultDiagnosticSnapshot.recent.reserve(kFaultHistoryCapacity);
-        midiNoteQueues = std::make_unique<MidiNotePairQueue[]>(kMidiKeyQueueCapacity);
-        for (auto& allowed : liveMidiRouteAllowed)
-            allowed.store(true, std::memory_order_relaxed);
         worker = std::jthread([this](const std::stop_token& stopToken) { workerLoop(stopToken); });
     }
 
@@ -1501,27 +1053,6 @@ struct LiveRuntime::Impl {
             return std::numeric_limits<std::uint32_t>::max();
         }
     }
-
-    [[nodiscard]] std::uint32_t findMidiTrackSlot(std::string_view trackId,
-                                                   bool create) noexcept {
-        try {
-            std::string key(trackId);
-            std::lock_guard lock(registryMutex);
-            if (const auto it = midiTrackLookup.find(key); it != midiTrackLookup.end())
-                return it->second;
-            const std::size_t count = midiTrackCount.load(std::memory_order_relaxed);
-            if (!create || count >= kMidiTrackCapacity)
-                return std::numeric_limits<std::uint32_t>::max();
-            const std::uint32_t index = static_cast<std::uint32_t>(count);
-            midiTrackIds[index] = key;
-            midiTrackLookup.emplace(std::move(key), index);
-            midiTrackCount.store(count + 1, std::memory_order_release);
-            return index;
-        } catch (...) {
-            return std::numeric_limits<std::uint32_t>::max();
-        }
-    }
-
 
     [[nodiscard]] TapRecord* findTapRecord(std::string_view nodeId, std::uint32_t maxFrames,
                                            bool create) noexcept {
@@ -2125,7 +1656,7 @@ struct LiveRuntime::Impl {
         pending.reserve(project.tracks.size());
         for (std::size_t sourceIndex = 0; sourceIndex < project.tracks.size(); ++sourceIndex) {
             const std::uint32_t sourceSlot =
-                findMidiTrackSlot(project.tracks[sourceIndex].id, false);
+                midi.findTrackSlot(project.tracks[sourceIndex].id, false);
             if (sourceSlot >= graph.liveWetTrackSlots.size()) continue;
             std::fill(reached.begin(), reached.end(), false);
             pending.clear();
@@ -2439,8 +1970,8 @@ struct LiveRuntime::Impl {
             graph->performanceEvents.reserve(config.engine.performanceEventCapacity);
             graph->monitorPerformanceEvents.reserve(config.engine.performanceEventCapacity);
             for (const Track& track : request.source->project->tracks)
-                (void)findMidiTrackSlot(track.id, true);
-            const std::size_t trackSlots = midiTrackCount.load(std::memory_order_acquire);
+                (void)midi.findTrackSlot(track.id, true);
+            const std::size_t trackSlots = midi.trackCount();
             graph->inputTrackHandles.resize(trackSlots);
             graph->monitorInputTrackHandles.resize(trackSlots);
             graph->liveMidiInputAllowed.assign(trackSlots, false);
@@ -2449,7 +1980,7 @@ struct LiveRuntime::Impl {
                 graph->transferPrepared &&
                 graph->transferSourceRequest == transferSource->request;
             for (const Track& track : request.source->project->tracks) {
-                const std::uint32_t trackSlot = findMidiTrackSlot(track.id, false);
+                const std::uint32_t trackSlot = midi.findTrackSlot(track.id, false);
                 const TrackHandle mainTrack = graph->engine->find_track(track.id);
                 const TrackHandle monitorTrack = graph->monitorEngine->find_track(track.id);
                 if (trackSlot < graph->inputTrackHandles.size()) {
@@ -3008,29 +2539,29 @@ struct LiveRuntime::Impl {
                     completeBaseEvent(pending, false);
                     continue;
                 }
-                const std::uint64_t frame = monitorPerformanceTarget
+                const std::uint64_t frame = midi.monitorTarget()
                     ? activeGraph->monitorEngine->monotonic_frame_position()
                     : activeGraph->engine->monotonic_frame_position();
                 bool accepted = false;
                 if (pending.baseUpdate) {
-                    accepted = monitorPerformanceTarget
+                    accepted = midi.monitorTarget()
                         ? activeGraph->monitorEngine->enqueue_track_fader_commit(
                             binding->monitorHandle, frame, pending.value)
                         : activeGraph->engine->enqueue_track_fader_commit(
                             binding->handle, frame, pending.value);
                 } else if (pending.phase == LiveGesturePhase::cancel) {
-                    accepted = monitorPerformanceTarget
+                    accepted = midi.monitorTarget()
                         ? activeGraph->monitorEngine->enqueue_track_fader_cancel(
                             binding->monitorHandle, frame)
                         : activeGraph->engine->enqueue_track_fader_cancel(binding->handle, frame);
                 } else if (pending.phase == LiveGesturePhase::end) {
-                    accepted = monitorPerformanceTarget
+                    accepted = midi.monitorTarget()
                         ? activeGraph->monitorEngine->enqueue_track_fader_commit(
                             binding->monitorHandle, frame, pending.value)
                         : activeGraph->engine->enqueue_track_fader_commit(
                             binding->handle, frame, pending.value);
                 } else {
-                    accepted = monitorPerformanceTarget
+                    accepted = midi.monitorTarget()
                         ? activeGraph->monitorEngine->enqueue_track_fader_preview(
                             binding->monitorHandle, frame, pending.value)
                         : activeGraph->engine->enqueue_track_fader_preview(
@@ -3041,11 +2572,11 @@ struct LiveRuntime::Impl {
                     completeBaseEvent(pending, false);
                     continue;
                 }
-                bool& overrideActive = monitorPerformanceTarget
+                bool& overrideActive = midi.monitorTarget()
                     ? binding->monitorOverrideActive : binding->mainOverrideActive;
-                double& overrideValue = monitorPerformanceTarget
+                double& overrideValue = midi.monitorTarget()
                     ? binding->monitorOverrideDb : binding->mainOverrideDb;
-                double& baseValue = monitorPerformanceTarget
+                double& baseValue = midi.monitorTarget()
                     ? binding->monitorBaseDb : binding->mainBaseDb;
                 if (pending.baseUpdate || pending.phase == LiveGesturePhase::end) {
                     baseValue = pending.value;
@@ -3074,7 +2605,7 @@ struct LiveRuntime::Impl {
                 continue;
             }
             const ParameterHandle handle = binding == nullptr ? ParameterHandle{} :
-                (monitorPerformanceTarget ? binding->monitorHandle : binding->handle);
+                (midi.monitorTarget() ? binding->monitorHandle : binding->handle);
             if (!handle) {
                 if (!pending.baseUpdate &&
                     target.branchId == requestedBranchId.load(std::memory_order_acquire) &&
@@ -3089,7 +2620,7 @@ struct LiveRuntime::Impl {
                 }
                 continue;
             }
-            Engine& parameterEngine = monitorPerformanceTarget
+            Engine& parameterEngine = midi.monitorTarget()
                 ? *activeGraph->monitorEngine : *activeGraph->engine;
             const std::uint64_t engineFrame = parameterEngine.monotonic_frame_position();
             const bool accepted = pending.baseUpdate
@@ -3104,11 +2635,11 @@ struct LiveRuntime::Impl {
                 completeBaseEvent(pending, false);
                 continue;
             }
-            bool& overrideActive = monitorPerformanceTarget
+            bool& overrideActive = midi.monitorTarget()
                 ? binding->monitorOverrideActive : binding->mainOverrideActive;
-            double& overrideValue = monitorPerformanceTarget
+            double& overrideValue = midi.monitorTarget()
                 ? binding->monitorOverrideValue : binding->mainOverrideValue;
-            double& baseValue = monitorPerformanceTarget
+            double& baseValue = midi.monitorTarget()
                 ? binding->monitorBaseValue : binding->mainBaseValue;
             if (pending.baseUpdate) {
                 baseValue = pending.value;
@@ -3144,11 +2675,9 @@ struct LiveRuntime::Impl {
         std::uint64_t next = currentFrame + remaining;
         for (const ParameterEvent& event : pendingEvents)
             if (event.frame > currentFrame && event.frame < next) next = event.frame;
-        for (std::size_t i = midiCursor; i < pendingMidiEvents.size(); ++i) {
-            const std::uint64_t frame = pendingMidiEvents[i].frame;
-            if (frame > currentFrame && frame < next) next = frame;
-            if (frame >= next) break;
-        }
+        if (const auto midiFrame = midi.nextMidiEventAfter(midiCursor, currentFrame);
+            midiFrame && *midiFrame < next)
+            next = *midiFrame;
         return static_cast<std::uint32_t>(next - currentFrame);
     }
 
@@ -3403,7 +2932,7 @@ struct LiveRuntime::Impl {
                 const bool canTransferState = activeGraph->supportsLiveStateTransfer &&
                     stagedGraph->supportsLiveStateTransfer;
                 if (canTransferState) {
-                    stopDeletedTrackMidi(*activeGraph, *stagedGraph, currentFrame,
+                    midi.stopDeletedTrackMidi(*activeGraph, *stagedGraph, currentFrame,
                         activeGraph->engine->frame_position(), loopPass, activeGraph->loop,
                         playing, activeGraph->engine->sample_rate());
                     if (!stagedGraph->transferPrepared ||
@@ -3412,12 +2941,7 @@ struct LiveRuntime::Impl {
                         return;
                     }
                 }
-                for (std::size_t slot = 0; slot < wetLiveStateDirty.size(); ++slot) {
-                    if (wetLiveStateDirty[slot] &&
-                        (activeGraph->liveWetTrackSlots[slot] ||
-                         stagedGraph->liveWetTrackSlots[slot]))
-                        return;
-                }
+                if (midi.hasWetStateForGraph(*activeGraph, *stagedGraph)) return;
                 if (canTransferState) {
                     const bool mainCompatible =
                         stagedGraph->engine->can_apply_live_performance_state_transfer_from(
@@ -3426,8 +2950,9 @@ struct LiveRuntime::Impl {
                         stagedGraph->monitorEngine->can_apply_live_performance_state_transfer_from(
                             *activeGraph->monitorEngine);
                     if (!mainCompatible || !monitorCompatible) return;
-                } else if (livePdcDrainFrames != 0 || (!playing && keyboardAuditionTailActive) ||
-                           hasActiveGraphPerformance(*activeGraph)) {
+                } else if (livePdcDrainFrames != 0 ||
+                           (!playing && midi.keyboardTailActive()) ||
+                           midi.hasActiveGraphPerformance(*activeGraph, playing)) {
                     // PDC/frozen graphs cannot copy DSP state. Keep the old graph running
                     // until live input, release envelopes and delayed samples have drained.
                     // Refresh an expired pre-roll only after this gate, not on every block.
@@ -3459,7 +2984,7 @@ struct LiveRuntime::Impl {
                         return;
                     }
                 }
-                clearUntransferableMidiControlState(*stagedGraph);
+                midi.clearUntransferableMidiControlState(*stagedGraph);
             }
         } else {
             clearMidiTokens();
@@ -3532,11 +3057,7 @@ struct LiveRuntime::Impl {
             targets[i].activeSourceCount.store(0, std::memory_order_release);
             targets[i].acceptsLiveWrites.store(false, std::memory_order_relaxed);
         }
-        for (std::size_t slot = 0; slot < liveMidiRouteAllowed.size(); ++slot) {
-            const bool allowed = slot < activeGraph->liveMidiInputAllowed.size() &&
-                activeGraph->liveMidiInputAllowed[slot];
-            liveMidiRouteAllowed[slot].store(allowed, std::memory_order_release);
-        }
+        midi.updateRouteAllowed(*activeGraph);
         for (const std::uint32_t slot : activeGraph->targetSlots)
             if (slot < count) targets[slot].registered.store(true, std::memory_order_release);
         for (ParameterBinding& binding : activeGraph->parameters) {
@@ -3604,6 +3125,11 @@ struct LiveRuntime::Impl {
         (void)retireFromCallback(previous);
     }
 
+    void clearMidiTokens() noexcept {
+        livePdcDrainFrames = 0;
+        midi.clearTokens(activeGraph);
+    }
+
     [[nodiscard]] bool processTransportCommands(std::uint64_t blockStart) noexcept {
         bool stopped = false;
         TransportCommand command;
@@ -3638,10 +3164,7 @@ struct LiveRuntime::Impl {
                     activeGraph->monitorEngine->stop(false);
                 }
                 clearMidiTokens();
-                if (activeTakeId != 0) {
-                    takeStopPending = true;
-                    takeStopFrame = blockStart;
-                }
+                midi.requestTakeStop(blockStart);
                 break;
             }
         }
@@ -3752,11 +3275,10 @@ struct LiveRuntime::Impl {
         tapCapture.refresh(activeGraph, activeRequest);
         const auto state = transportState.load(std::memory_order_acquire);
         const bool playing = state == LiveTransportSnapshot::State::playing;
-        const bool monitor = midiMonitorEnabled.load(std::memory_order_acquire);
+        const bool monitor = midi.monitorEnabled();
         const bool enteringPause = previousState == LiveTransportSnapshot::State::playing &&
             state == LiveTransportSnapshot::State::paused;
         const bool resuming = previousState != LiveTransportSnapshot::State::playing && playing;
-        monitorPerformanceTarget = !playing;
         const bool validGraph = activeGraph != nullptr &&
             activeGraph->engine->sample_rate() == sampleRate &&
             activeGraph->monitorEngine->sample_rate() == sampleRate &&
@@ -3770,79 +3292,30 @@ struct LiveRuntime::Impl {
         const std::uint64_t blockLoopPass = loopPass;
         const std::optional<LoopRegion> loop = activeGraph != nullptr
             ? activeGraph->loop : std::optional<LoopRegion>{};
-        rememberTransportBlock(blockStart, blockEnd, timelineStart, blockLoopPass, loop, playing);
-        if (activeGraph != nullptr) {
-            activeGraph->performanceEvents.clear();
-            activeGraph->monitorPerformanceEvents.clear();
-        }
-
-        processTakeCommands(blockStart, timelineStart, blockLoopPass, loop, playing,
-                            sampleRate, transportStopped);
-        for (std::uint32_t source = 0; source < kMidiSourceCapacity; ++source) {
-            if (midiDisconnectPending[source].load(std::memory_order_acquire)) {
-                midiSourceClocks[source].initialized = false;
-                midiSourceClocks[source].connected = false;
-                midiSourceClocks[source].lastSourceSequence = 0;
-            }
-        }
-        collectMidiInputs(blockStart, sampleRate);
+        const MidiBlockContext midiContext{
+            activeGraph, blockStart, timelineStart, blockLoopPass,
+            loop, playing, monitor, sampleRate};
+        midi.rememberTransportBlock(blockStart, blockEnd, timelineStart,
+                                    blockLoopPass, loop, playing);
+        midi.clearGraphPerformance(activeGraph);
+        midi.prepareBlock(midiContext, transportStopped);
         if (enteringPause && activeGraph != nullptr)
-            capturePausedLiveChannels(*activeGraph);
-        const bool routeChanged = midiRouteChangePending.exchange(false, std::memory_order_acq_rel);
-        const bool panicRequested = midiPanicAllPending.exchange(false, std::memory_order_acq_rel);
-        const std::uint32_t route = activeMidiTrackSlot.load(std::memory_order_acquire);
-        if (routeChanged)
-            releaseRoutedInputMidi(activeGraph, route, blockStart, timelineStart,
-                                   blockLoopPass, loop, playing, sampleRate);
-        if (panicRequested)
-            panicExternalMidi(activeGraph, blockStart, timelineStart, blockLoopPass,
-                              loop, playing, sampleRate);
-        for (std::uint32_t source = 0; source < kMidiSourceCapacity; ++source) {
-            const bool disconnect = midiDisconnectPending[source].exchange(
-                false, std::memory_order_acq_rel);
-            const bool panic = midiPanicPending[source].exchange(false, std::memory_order_acq_rel);
-            const bool terminalFallback = midiTerminalPending[source].exchange(
-                false, std::memory_order_acq_rel);
-            MidiSourceClock& sourceClock = midiSourceClocks[source];
-            const bool hadTerminal = sourceClock.terminalSeen || terminalFallback;
-            const MidiSourceTerminationReason reason = terminalFallback
-                ? midiTerminalReason[source].load(std::memory_order_relaxed)
-                : (disconnect && sourceClock.terminationReason == MidiSourceTerminationReason::none
-                    ? MidiSourceTerminationReason::disconnected
-                    : sourceClock.terminationReason);
-            if (terminalFallback) {
-                sourceClock.terminalSeen = true;
-                sourceClock.terminationReason = reason;
-                sourceClock.connected = false;
-            }
-            if (disconnect || panic)
-                releaseSourceMidi(source, -1, activeGraph, true, true, disconnect,
-                                  blockStart, timelineStart, blockLoopPass, loop, playing, sampleRate, 0);
-            if (panic && !disconnect)
-                resetSourceControlState(source, activeGraph, 0);
-            if (terminalFallback || (disconnect && !hadTerminal)) {
-                sourceClock.terminalSeen = true;
-                sourceClock.terminationReason = reason;
-                sourceClock.connected = false;
-                const auto [timeline, pass] = transportAtFrame(
-                    blockStart, timelineStart, blockLoopPass, loop, playing);
-                recordSourceTerminal(source, reason, blockStart, timeline, pass, sampleRate);
-            }
-        }
+            midi.capturePausedLiveChannels(*activeGraph);
+        midi.processSourceTransitions(midiContext);
         if (validGraph && enteringPause) {
             activeGraph->monitorEngine->stop(false);
-            markControlStateDirtyForTarget(true);
+            midi.markControlStateDirtyForTarget(true);
             synchronizeParameters(*activeGraph, false);
-            (void)replayActiveMidiNotes(*activeGraph, true, monitor);
+            (void)midi.replayActiveMidiNotes(*activeGraph, true, monitor);
         }
         if (validGraph && resuming) {
             synchronizeParameters(*activeGraph, true);
             activeGraph->monitorEngine->stop(false);
-            markControlStateDirtyForTarget(true);
-            if (appendPausedArrangementAllNotesOff(*activeGraph)) {
+            midi.markControlStateDirtyForTarget(true);
+            if (midi.appendPausedArrangementAllNotesOff(*activeGraph)) {
                 std::fill(activeGraph->pausedLiveChannels.begin(),
                           activeGraph->pausedLiveChannels.end(), 0);
-                (void)replayActiveMidiNotes(*activeGraph, false, monitor);
+                (void)midi.replayActiveMidiNotes(*activeGraph, false, monitor);
             }
         }
 
@@ -3852,8 +3325,7 @@ struct LiveRuntime::Impl {
         std::size_t metronomeTickCount = 0;
         std::size_t midiCursor = 0;
         if (validGraph) {
-            auto& performanceEvents = monitorPerformanceTarget
-                ? activeGraph->monitorPerformanceEvents : activeGraph->performanceEvents;
+            auto& performanceEvents = midi.performanceEvents(*activeGraph);
             std::uint32_t offset = 0;
             while (offset < frames) {
                 const std::uint64_t cursor = blockStart + offset;
@@ -3862,8 +3334,8 @@ struct LiveRuntime::Impl {
                     performanceEvents.clear();
                 }
                 applyDueEvents(cursor, blockEnd);
-                applyPendingMidi(cursor, midiCursor, activeGraph, monitor, blockStart,
-                                 timelineStart, blockLoopPass, loop, playing, sampleRate);
+                midi.applyPendingMidi(cursor, midiCursor, activeGraph, monitor,
+                    blockStart, timelineStart, blockLoopPass, loop, playing, sampleRate);
                 const std::uint32_t amount =
                     nextSegmentLength(cursor, frames - offset, midiCursor);
                 if (amount == 0) continue;
@@ -3871,14 +3343,14 @@ struct LiveRuntime::Impl {
                 const bool tailActive = state == LiveTransportSnapshot::State::stopped &&
                     tailRendering.load(std::memory_order_acquire) &&
                     tailFramesLeft.load(std::memory_order_relaxed) != 0;
-                const bool keyboardVoiceActive = hasActiveKeyboardMidiNotes();
-                const bool keyboardTailActive = keyboardAuditionTailActive;
+                const bool keyboardVoiceActive = midi.hasActiveKeyboardMidiNotes();
+                const bool keyboardTailActive = midi.keyboardTailActive();
                 const bool tapMonitorEngine = !playing && !tailActive;
                 ProbeBinding* captureBinding =
                     prepareTapCapture(*activeGraph, tapMonitorEngine);
                 const std::uint64_t loopPassSegmentStart = loopPass;
                 const bool shouldRender = playing || monitor || tailActive ||
-                    keyboardVoiceActive || keyboardTailActive || hasPendingWetLiveState() ||
+                    keyboardVoiceActive || keyboardTailActive || midi.hasPendingWetLiveState() ||
                     captureBinding != nullptr || pendingParameterApplications != 0 ||
                     livePdcDrainFrames != 0 || !performanceEvents.empty();
                 const std::uint32_t liveDelay = tapMonitorEngine
@@ -3886,7 +3358,8 @@ struct LiveRuntime::Impl {
                     : activeGraph->delayCompensationFrames;
                 const bool livePdcInput = liveDelay != 0 &&
                     (!performanceEvents.empty() ||
-                     (livePdcDrainFrames != 0 && hasActiveGraphPerformance(*activeGraph)));
+                     (livePdcDrainFrames != 0 &&
+                      midi.hasActiveGraphPerformance(*activeGraph, playing)));
                 const std::uint64_t timelineSegmentStart = activeGraph->engine->frame_position();
                 const std::size_t appliedMidiCount = performanceEvents.size();
                 if (shouldRender) {
@@ -3913,7 +3386,7 @@ struct LiveRuntime::Impl {
                             left + offset, right + offset, amount, performanceEvents);
                     }
                     if (!playing && (monitor || appliedMidiCount != 0))
-                        midiMonitorBlocks.fetch_add(1, std::memory_order_relaxed);
+                        midi.noteMonitorBlock();
                     if (!rendered) break;
                     blockHadAudioRender = true;
                     if (livePdcInput) {
@@ -3921,9 +3394,9 @@ struct LiveRuntime::Impl {
                     } else {
                         livePdcDrainFrames -= std::min(livePdcDrainFrames, amount);
                     }
-                    if (!playing && keyboardAuditionTailActive)
-                        updateKeyboardAuditionTail(left + offset, right + offset,
-                                                  amount, sampleRate);
+                    if (!playing && midi.keyboardTailActive())
+                        midi.updateKeyboardAuditionTail(left + offset, right + offset,
+                                                       amount, sampleRate);
                     if (pendingParameterApplications != 0) {
                         parameterEventsApplied.fetch_add(pendingParameterApplications,
                                                          std::memory_order_relaxed);
@@ -3931,8 +3404,7 @@ struct LiveRuntime::Impl {
                         pendingParameterApplications = 0;
                     }
                     if (appliedMidiCount != 0) {
-                        midiInputAppliedEvents.fetch_add(appliedMidiCount, std::memory_order_relaxed);
-                        lastMidiAppliedMonotonicFrame.store(cursor, std::memory_order_relaxed);
+                        midi.noteAppliedEvents(appliedMidiCount, cursor);
                     }
                     if (captureBinding != nullptr)
                         captureProbeBlock(*activeGraph, *captureBinding, tapMonitorEngine,
@@ -3944,8 +3416,8 @@ struct LiveRuntime::Impl {
                     const bool wetTailMonitorEngine = !playing;
                     Engine& wetTailEngine = wetTailMonitorEngine
                         ? *activeGraph->monitorEngine : *activeGraph->engine;
-                    updateWetLiveTailState(*activeGraph, wetTailEngine,
-                                           wetTailMonitorEngine, amount);
+                    midi.updateWetLiveTailState(*activeGraph, wetTailEngine,
+                        wetTailMonitorEngine, amount, playing);
                     for (const MeterBinding& binding : activeGraph->meters) {
                         const TapHandle tap = tapMonitorEngine ? binding.monitorTap : binding.tap;
                         if (tap && !auditionMetersIsolated &&
@@ -3977,8 +3449,8 @@ struct LiveRuntime::Impl {
         } else {
             if (activeGraph != nullptr) renderFailures.fetch_add(1, std::memory_order_relaxed);
             collectQueuedEvents(blockStart);
-            applyPendingMidi(blockEnd - 1U, midiCursor, nullptr, false, blockStart,
-                             timelineStart, blockLoopPass, loop, playing, sampleRate);
+            midi.applyPendingMidi(blockEnd - 1U, midiCursor, nullptr, false,
+                blockStart, timelineStart, blockLoopPass, loop, playing, sampleRate);
         }
         if (!metronomeEnabled.load(std::memory_order_acquire) || !playing) {
             metronomeRemaining = 0;
@@ -4015,10 +3487,7 @@ struct LiveRuntime::Impl {
                  !activeGraph->activeMeterSlots[i]))
                 publishMeter(static_cast<std::uint32_t>(i), std::span<const Stereo>{});
         }
-        finishTakeIfReady(timelineStart, blockLoopPass, loop, playing, sampleRate);
-        if (midiCursor != 0)
-            pendingMidiEvents.erase(pendingMidiEvents.begin(),
-                pendingMidiEvents.begin() + static_cast<std::ptrdiff_t>(midiCursor));
+        midi.finishBlock(midiContext, midiCursor);
         if (!rendered) {
             std::fill_n(left, frames, 0.0F);
             std::fill_n(right, frames, 0.0F);
@@ -4301,97 +3770,19 @@ struct LiveRuntime::Impl {
         return transportQueue.push(command);
     }
 
-    [[nodiscard]] bool enqueueMidiInput(const MidiInputEvent& event, std::uint32_t routeSlot,
+    [[nodiscard]] bool enqueueMidiInput(const MidiInputEvent& event,
+                                        std::uint32_t routeSlot,
                                         std::uint64_t keyGeneration,
-                                        bool keyboard, bool callbackOrigin = false) noexcept {
-        const auto reject = [this]() noexcept {
-            midiInputRejectedEvents.fetch_add(1, std::memory_order_relaxed);
-            return false;
-        };
-        if (event.sourceSlot >= kMidiSourceCapacity ||
-            (!keyboard && event.sourceSlot == liveKeyboardSourceSlot) ||
-            (keyboard && event.sourceSlot != liveKeyboardSourceSlot) ||
-            event.sourceSampleRate == 0 || event.sourceFrame < event.cycleStartFrame ||
-            event.sourceFrame - event.cycleStartFrame != event.frameOffset ||
-            event.channel > 15 || event.data1 > 127 || event.data2 > 127)
-            return reject();
-        const bool bookkeepingOnly = event.kind == MidiInputKind::watermark ||
-            event.kind == MidiInputKind::captureLoss ||
-            event.kind == MidiInputKind::sourceTerminated;
-        if (!bookkeepingOnly && routeSlot < liveMidiRouteAllowed.size() &&
-            !liveMidiRouteAllowed[routeSlot].load(std::memory_order_acquire))
-            return reject();
-        if (keyboard && requestedTakeId.load(std::memory_order_acquire) != 0 &&
-            routeSlot != requestedTakeTrackSlot.load(std::memory_order_acquire))
-            return false;
-        const std::uint64_t order =
-            midiEventSequence.fetch_add(1, std::memory_order_relaxed) + 1U;
-        const bool controlReset = event.kind == MidiInputKind::controlChange &&
-                                  event.data1 == 121;
-        const bool critical = event.kind == MidiInputKind::noteOff ||
-            event.kind == MidiInputKind::allNotesOff ||
-            (event.kind == MidiInputKind::sustain && event.data2 < 64) ||
-            controlReset || event.kind == MidiInputKind::watermark ||
-            event.kind == MidiInputKind::captureLoss ||
-            event.kind == MidiInputKind::sourceTerminated;
-        bool ordinaryReserved = false;
-        if (!critical) {
-            std::size_t queued = ordinaryMidiQueued.load(std::memory_order_relaxed);
-            while (queued < kQueueCapacity - kMidiCriticalCapacity) {
-                if (ordinaryMidiQueued.compare_exchange_weak(
-                        queued, queued + 1U, std::memory_order_acq_rel,
-                        std::memory_order_relaxed)) {
-                    ordinaryReserved = true;
-                    break;
-                }
-            }
-            if (!ordinaryReserved) {
-                if (!callbackOrigin) {
-                    midiInputDroppedEvents.fetch_add(1, std::memory_order_relaxed);
-                    storeMidiLossFallback(event.sourceSlot, 1, true);
-                }
-                midiPanicPending[event.sourceSlot].store(true, std::memory_order_release);
-                return false;
-            }
-        }
-        const RawMidiEvent raw{event, order, routeSlot, keyGeneration, ordinaryReserved};
-        if (!midiInputQueue.push(raw)) {
-            if (ordinaryReserved) ordinaryMidiQueued.fetch_sub(1, std::memory_order_release);
-            const std::uint64_t reportedDrops =
-                event.droppedEventCount == std::numeric_limits<std::uint64_t>::max()
-                    ? 1U : std::max<std::uint64_t>(event.droppedEventCount, 1U);
-            if (event.kind == MidiInputKind::watermark) return false;
-            const bool localLossOwner = !callbackOrigin ||
-                event.kind == MidiInputKind::captureLoss;
-            if (localLossOwner)
-                midiInputDroppedEvents.fetch_add(reportedDrops, std::memory_order_relaxed);
-            if (event.kind == MidiInputKind::captureLoss) {
-                storeMidiLossFallback(event.sourceSlot, reportedDrops,
-                                      event.droppedEventCountExact);
-                midiPanicPending[event.sourceSlot].store(true, std::memory_order_release);
-            } else if (event.kind == MidiInputKind::sourceTerminated) {
-                midiTerminalReason[event.sourceSlot].store(event.terminationReason,
-                                                             std::memory_order_relaxed);
-                midiTerminalPending[event.sourceSlot].store(true, std::memory_order_release);
-                midiDisconnectPending[event.sourceSlot].store(true, std::memory_order_release);
-            } else {
-                if (localLossOwner)
-                    storeMidiLossFallback(event.sourceSlot, reportedDrops, true);
-                midiPanicPending[event.sourceSlot].store(true, std::memory_order_release);
-            }
-            return false;
-        }
-        if (event.kind != MidiInputKind::watermark &&
-            event.kind != MidiInputKind::captureLoss &&
-            event.kind != MidiInputKind::sourceTerminated)
-            midiInputEvents.fetch_add(1, std::memory_order_relaxed);
-        return true;
+                                        bool keyboard,
+                                        bool callbackOrigin = false) noexcept {
+        return midi.enqueueMidiInput(event, routeSlot, keyGeneration,
+                                     keyboard, callbackOrigin);
     }
 
     [[nodiscard]] bool submitMidiInput(const MidiInputEvent& event,
                                        bool callbackOrigin = false) noexcept {
-        return enqueueMidiInput(event,
-            activeMidiTrackSlot.load(std::memory_order_acquire), 0, false, callbackOrigin);
+        return enqueueMidiInput(event, midi.activeTrackSlot(), 0, false,
+                                callbackOrigin);
     }
 
     [[nodiscard]] bool submitKeyboardNote(std::string_view trackId, std::uint8_t pitch,
@@ -4407,16 +3798,15 @@ struct LiveRuntime::Impl {
             if (!snapshot) return false;
             const Track* track = findTrack(*snapshot->project, trackId);
             if (track == nullptr || track->kind != TrackKind::instrument) return false;
-            const std::uint32_t route = findMidiTrackSlot(trackId, true);
-            if (route == std::numeric_limits<std::uint32_t>::max()) return false;
-            if (!liveMidiRouteAllowed[route].load(std::memory_order_acquire)) return false;
-            if (requestedTakeId.load(std::memory_order_acquire) != 0 &&
-                route != requestedTakeTrackSlot.load(std::memory_order_acquire)) return false;
+            const std::uint32_t route = midi.findTrackSlot(trackId, true);
+            if (route == std::numeric_limits<std::uint32_t>::max() ||
+                !midi.routeAllowed(route) || midi.takeRequestedForOtherTrack(route))
+                return false;
             const std::uint64_t frame = publishedMonotonic.load(std::memory_order_acquire);
             MidiInputEvent event;
             event.cycleStartFrame = frame;
             event.sourceFrame = frame;
-            event.sourceSequence = keyboardSourceSequence.fetch_add(1, std::memory_order_relaxed);
+            event.sourceSequence = midi.nextKeyboardSequence();
             event.frameOffset = 0;
             const std::uint32_t outputRate = liveSampleRate.load(std::memory_order_acquire);
             event.sourceSampleRate = outputRate != 0 ? outputRate : snapshot->project->sampleRate;
@@ -4426,22 +3816,19 @@ struct LiveRuntime::Impl {
             event.channel = 0;
             event.data1 = pitch;
             event.data2 = pressed ? velocity : 0;
-            return enqueueMidiInput(event, route,
-                keyboardGeneration.load(std::memory_order_acquire), true);
+            return enqueueMidiInput(event, route, midi.keyboardGeneration(), true);
         } catch (...) {
-            midiInputRejectedEvents.fetch_add(1, std::memory_order_relaxed);
+            midi.noteRejectedInput();
             return false;
         }
     }
 
     [[nodiscard]] bool releaseKeyboardNotes() noexcept {
-        keyboardGeneration.fetch_add(1, std::memory_order_acq_rel);
-        midiPanicPending[liveKeyboardSourceSlot].store(true, std::memory_order_release);
-        return true;
+        return midi.releaseKeyboardNotes();
     }
 
     [[nodiscard]] bool setActiveInputTrack(std::string_view trackId) {
-        if (trackId.empty() || requestedTakeId.load(std::memory_order_acquire) != 0) return false;
+        if (trackId.empty() || midi.takeRequested()) return false;
         std::shared_ptr<const LiveCommittedSnapshot> snapshot;
         {
             std::lock_guard lock(workerMutex);
@@ -4450,63 +3837,27 @@ struct LiveRuntime::Impl {
         if (!snapshot) return false;
         const Track* track = findTrack(*snapshot->project, trackId);
         if (track == nullptr || track->kind != TrackKind::instrument) return false;
-        const std::uint32_t slot = findMidiTrackSlot(trackId, true);
+        const std::uint32_t slot = midi.findTrackSlot(trackId, true);
         if (slot == std::numeric_limits<std::uint32_t>::max() ||
-            !liveMidiRouteAllowed[slot].load(std::memory_order_acquire)) return false;
-        const std::uint32_t previous = activeMidiTrackSlot.exchange(slot, std::memory_order_acq_rel);
-        if (previous != slot) midiRouteChangePending.store(true, std::memory_order_release);
+            !midi.routeAllowed(slot)) return false;
+        midi.setActiveTrackSlot(slot);
         return true;
     }
 
     [[nodiscard]] bool disconnectMidiSource(std::uint32_t sourceSlot) noexcept {
-        if (sourceSlot >= kMidiSourceCapacity) return false;
-        midiDisconnectPending[sourceSlot].store(true, std::memory_order_release);
-        midiPanicPending[sourceSlot].store(true, std::memory_order_release);
-        return true;
+        return midi.disconnectSource(sourceSlot);
     }
 
     [[nodiscard]] bool beginTake(std::uint64_t takeId) noexcept {
-        const std::uint32_t route = activeMidiTrackSlot.load(std::memory_order_acquire);
-        if (takeId == 0 || route == std::numeric_limits<std::uint32_t>::max() ||
-            !liveMidiRouteAllowed[route].load(std::memory_order_acquire) ||
-            takeCaptureQueue.available() < kTakeCaptureReserved)
-            return false;
-        std::uint64_t expected = 0;
-        if (!requestedTakeId.compare_exchange_strong(expected, takeId,
-                std::memory_order_acq_rel, std::memory_order_acquire)) return false;
-        requestedTakeTrackSlot.store(route, std::memory_order_release);
-        takeStopRequested.store(false, std::memory_order_release);
-        if (takeCommandQueue.push({TakeCommandKind::begin, takeId})) return true;
-        requestedTakeTrackSlot.store(std::numeric_limits<std::uint32_t>::max(),
-                                     std::memory_order_release);
-        requestedTakeId.store(0, std::memory_order_release);
-        return false;
+        return midi.beginTake(takeId);
     }
 
     [[nodiscard]] bool endTake(std::uint64_t takeId) noexcept {
-        if (takeId == 0 || requestedTakeId.load(std::memory_order_acquire) != takeId) return false;
-        bool expected = false;
-        if (!takeStopRequested.compare_exchange_strong(expected, true,
-                std::memory_order_acq_rel, std::memory_order_acquire)) return false;
-        if (takeCommandQueue.push({TakeCommandKind::end, takeId})) return true;
-        takeStopRequested.store(false, std::memory_order_release);
-        return false;
+        return midi.endTake(takeId);
     }
 
     [[nodiscard]] bool finalizeInterruptedTake(std::uint64_t takeId) noexcept {
         if (takeId == 0) return false;
-        bool pendingBegin = false;
-        bool pendingEnd = false;
-        TakeCommand command;
-        while (takeCommandQueue.pop(command)) {
-            if (command.takeId != takeId) continue;
-            pendingBegin = pendingBegin || command.kind == TakeCommandKind::begin;
-            pendingEnd = pendingEnd || command.kind == TakeCommandKind::end;
-        }
-        const std::uint64_t requested = requestedTakeId.load(std::memory_order_acquire);
-        if (requested != takeId && activeTakeId != takeId && !pendingBegin) return false;
-        if (activeTakeId != 0 && activeTakeId != takeId) return false;
-
         std::uint64_t endFrame = 0;
         std::uint64_t timelineFrame = 0;
         std::uint64_t endLoopPass = 0;
@@ -4524,1926 +3875,22 @@ struct LiveRuntime::Impl {
         const std::optional<LoopRegion> loop = activeGraph != nullptr
             ? activeGraph->loop : std::optional<LoopRegion>{};
         const std::uint32_t sampleRate = liveSampleRate.load(std::memory_order_acquire);
-        const bool wasActive = activeTakeId == takeId;
-        if (!wasActive) {
-            if (!pendingBegin && !pendingEnd && requested != takeId) return false;
-            if (takeCaptureQueue.available() < 2U) return false;
-            activeTakeId = takeId;
-            takeTrackSlot = requestedTakeTrackSlot.load(std::memory_order_acquire);
-            takeStartFrame = endFrame;
-            pendingTakeDropped = 0;
-            pendingTakeLossStartFrame = 0;
-            pendingTakeLossEndFrame = 0;
-            pendingTakeLossFirstSequence = 0;
-            pendingTakeLossLastSequence = 0;
-            pendingTakeLossReason = MidiCaptureLossReason::none;
-            pendingTakeLossExact = true;
-            takeOverflowPending.store(0, std::memory_order_release);
-            takeDroppedForCurrent = 0;
-            takePartial = false;
-            takeSourceTerminal = false;
-            takeDroppedExact = true;
-            takeTerminationReason = MidiSourceTerminationReason::none;
-            LiveTakeCaptureEvent start;
-            start.captureKind = LiveTakeCaptureKind::startBoundary;
-            start.takeId = takeId;
-            start.monotonicFrame = endFrame;
-            start.timelineFrame = timelineFrame;
-            start.loopPass = endLoopPass;
-            start.sampleRate = sampleRate;
-            start.sequence = ++takeCaptureSequence;
-            if (!takeCaptureQueue.push(start)) {
-                activeTakeId = 0;
-                takeTrackSlot = std::numeric_limits<std::uint32_t>::max();
-                return false;
-            }
-            takeCaptureActive.store(true, std::memory_order_release);
-        }
-
-        // The host has quiesced both stream families. Drain their accepted tail
-        // without rendering or forwarding performance events to the Engine.
-        collectMidiInputs(endFrame, sampleRate);
-        std::size_t cursor = 0;
-        const bool playing = state == LiveTransportSnapshot::State::playing;
-        for (; cursor < pendingMidiEvents.size(); ++cursor) {
-            QueuedMidiEvent event = pendingMidiEvents[cursor];
-            if (event.frame < endFrame || event.kind == MidiInputKind::captureLoss ||
-                event.kind == MidiInputKind::sourceTerminated) {
-                if (event.frame > endFrame) event.frame = endFrame;
-                dispatchMidiEvent(event, nullptr, false, endFrame, timelineFrame,
-                                  endLoopPass, loop, playing, sampleRate);
-            } else if (event.frame > endFrame && event.kind != MidiInputKind::watermark) {
-                noteTakeCaptureDrop(takeId, 1, true);
-            }
-        }
-        pendingMidiEvents.clear();
-        rawMidiEvents.clear();
-
-        for (std::uint32_t source = 0; source < kMidiSourceCapacity; ++source) {
-            const std::uint64_t dropped =
-                midiDroppedPending[source].exchange(0, std::memory_order_acq_rel);
-            if (dropped != 0)
-                noteTakeCaptureDrop(takeId, dropped,
-                    !midiDroppedUnknown[source].exchange(false, std::memory_order_acq_rel));
-            if (midiDisconnectPending[source].load(std::memory_order_acquire))
-                continue;
-            const bool terminal = midiTerminalPending[source].exchange(
-                false, std::memory_order_acq_rel);
-            const bool disconnect = midiDisconnectPending[source].exchange(
-                false, std::memory_order_acq_rel);
-            const bool panic = midiPanicPending[source].exchange(false, std::memory_order_acq_rel);
-            MidiSourceClock& clock = midiSourceClocks[source];
-            const bool hadTerminal = clock.terminalSeen || terminal;
-            const MidiSourceTerminationReason reason = terminal
-                ? midiTerminalReason[source].load(std::memory_order_relaxed)
-                : (disconnect && clock.terminationReason == MidiSourceTerminationReason::none
-                    ? MidiSourceTerminationReason::disconnected : clock.terminationReason);
-            if (terminal || disconnect || panic)
-                releaseSourceMidi(source, -1, nullptr, false, false, disconnect, endFrame,
-                                  timelineFrame, endLoopPass, loop, playing, sampleRate, 0);
-            if (terminal || (disconnect && !hadTerminal)) {
-                clock.terminalSeen = true;
-                clock.terminationReason = reason;
-                clock.connected = false;
-                recordSourceTerminal(source, reason, endFrame, timelineFrame,
-                                     endLoopPass, sampleRate);
-            }
-            clock.connected = false;
-            clock.initialized = false;
-            clock.lastSourceSequence = 0;
-            clock.sustainDown.fill(false);
-        }
-        RawMidiEvent discarded;
-        while (midiInputQueue.pop(discarded)) {}
-        ordinaryMidiQueued.store(0, std::memory_order_release);
-        midiRouteChangePending.store(false, std::memory_order_release);
-        midiPanicAllPending.store(false, std::memory_order_release);
-        clearMidiTokens();
+        const MidiBlockContext context{
+            activeGraph, endFrame, timelineFrame, endLoopPass, loop,
+            state == LiveTransportSnapshot::State::playing, false, sampleRate};
+        if (!midi.beginInterruptedTake(takeId, context)) return false;
+        midi.drainInterruptedTake(context);
+        livePdcDrainFrames = 0;
         if (activeGraph != nullptr) {
-            activeGraph->performanceEvents.clear();
-            activeGraph->monitorPerformanceEvents.clear();
+            midi.clearGraphPerformance(activeGraph);
             activeGraph->engine->stop(false);
             activeGraph->monitorEngine->stop(false);
         }
-
-        const auto [boundaryTimeline, boundaryPass] = transportAtFrame(
-            endFrame, timelineFrame, endLoopPass, loop, playing);
-        if (!flushTakeOverflow(endFrame, boundaryTimeline, boundaryPass, sampleRate, 2U))
-            return false;
-        if (takeCaptureQueue.available() == 0) return false;
-        LiveTakeCaptureEvent terminal;
-        terminal.captureKind = LiveTakeCaptureKind::stopBoundary;
-        terminal.takeId = takeId;
-        terminal.monotonicFrame = endFrame;
-        terminal.timelineFrame = boundaryTimeline;
-        terminal.loopPass = boundaryPass;
-        terminal.sampleRate = sampleRate;
-        terminal.sequence = ++takeCaptureSequence;
-        terminal.droppedEvents = takeDroppedForCurrent;
-        terminal.droppedEventsExact = takeDroppedExact;
-        terminal.interrupted = true;
-        terminal.partial = true;
-        terminal.sourceTerminal = takeSourceTerminal;
-        terminal.terminationReason = takeTerminationReason;
-        terminal.lossReason = pendingTakeLossReason;
-        terminal.lossStartFrame = pendingTakeLossStartFrame;
-        terminal.lossEndFrame = pendingTakeLossEndFrame;
-        terminal.lossFirstSequence = pendingTakeLossFirstSequence;
-        terminal.lossLastSequence = pendingTakeLossLastSequence;
-        if (!takeCaptureQueue.push(terminal)) return false;
-
-        activeTakeId = 0;
-        takeTrackSlot = std::numeric_limits<std::uint32_t>::max();
-        takeStopFrame = endFrame;
-        takeStopPending = false;
-        pendingTakeDropped = 0;
-        pendingTakeLossStartFrame = 0;
-        pendingTakeLossEndFrame = 0;
-        pendingTakeLossFirstSequence = 0;
-        pendingTakeLossLastSequence = 0;
-        pendingTakeLossReason = MidiCaptureLossReason::none;
-        pendingTakeLossExact = true;
-        takeDroppedForCurrent = 0;
-        takePartial = false;
-        takeSourceTerminal = false;
-        takeDroppedExact = true;
-        takeTerminationReason = MidiSourceTerminationReason::none;
-        takeCaptureActive.store(false, std::memory_order_release);
-        requestedTakeId.store(0, std::memory_order_release);
-        requestedTakeTrackSlot.store(std::numeric_limits<std::uint32_t>::max(),
-                                     std::memory_order_release);
-        takeStopRequested.store(false, std::memory_order_release);
-        return true;
+        return midi.finishInterruptedTake(takeId, context);
     }
 
     [[nodiscard]] bool pollTakeCapture(LiveTakeCaptureEvent& event) noexcept {
-        return takeCaptureQueue.pop(event);
-    }
-
-    void rememberTransportBlock(std::uint64_t monotonicStart, std::uint64_t monotonicEnd,
-                                std::uint64_t timelineStart, std::uint64_t blockLoopPass,
-                                std::optional<LoopRegion> loop, bool playing) noexcept {
-        TransportFrameStamp& stamp = transportHistory[transportHistoryWrite % kTransportHistoryCapacity];
-        stamp.monotonicStart = monotonicStart;
-        stamp.monotonicEnd = monotonicEnd;
-        stamp.timelineStart = timelineStart;
-        stamp.loopPass = blockLoopPass;
-        stamp.loop = loop;
-        stamp.playing = playing;
-        ++transportHistoryWrite;
-    }
-
-    [[nodiscard]] std::pair<std::uint64_t, std::uint64_t> transportAtFrame(
-        std::uint64_t frame, std::uint64_t fallbackTimeline, std::uint64_t fallbackLoopPass,
-        std::optional<LoopRegion> fallbackLoop, bool fallbackPlaying) noexcept {
-        const std::size_t available = std::min<std::size_t>(transportHistoryWrite,
-                                                            kTransportHistoryCapacity);
-        for (std::size_t age = 0; age < available; ++age) {
-            const std::size_t index = (transportHistoryWrite - 1U - age) % kTransportHistoryCapacity;
-            const TransportFrameStamp& stamp = transportHistory[index];
-            if (frame < stamp.monotonicStart || frame >= stamp.monotonicEnd) continue;
-            const std::uint64_t offset = frame - stamp.monotonicStart;
-            if (!stamp.playing) return {stamp.timelineStart, stamp.loopPass};
-            return {advancedTimeline(stamp.timelineStart, offset, stamp.loop),
-                    stamp.loopPass + loopWrapCount(stamp.timelineStart, offset, stamp.loop)};
-        }
-        if (frame < publishedMonotonic.load(std::memory_order_relaxed))
-            midiLateEvents.fetch_add(1, std::memory_order_relaxed);
-        if (!fallbackPlaying) return {fallbackTimeline, fallbackLoopPass};
-        const std::uint64_t now = publishedMonotonic.load(std::memory_order_relaxed);
-        const std::uint64_t offset = frame >= now ? frame - now : 0;
-        return {advancedTimeline(fallbackTimeline, offset, fallbackLoop),
-                fallbackLoopPass + loopWrapCount(fallbackTimeline, offset, fallbackLoop)};
-    }
-
-    void accumulatePendingTakeLoss(const LiveTakeCaptureEvent& loss) noexcept {
-        const std::uint64_t count = loss.droppedEventsExact &&
-            loss.droppedEvents != midiInputDroppedEventCountUnknown
-                ? std::max<std::uint64_t>(loss.droppedEvents, 1U) : 1U;
-        if (pendingTakeDropped == 0) {
-            pendingTakeLossStartFrame = loss.lossStartFrame;
-            pendingTakeLossEndFrame = loss.lossEndFrame;
-            pendingTakeLossFirstSequence = loss.lossFirstSequence;
-            pendingTakeLossLastSequence = loss.lossLastSequence;
-            pendingTakeLossReason = loss.lossReason;
-            pendingTakeLossExact = loss.droppedEventsExact;
-        } else {
-            if (loss.lossStartFrame != 0 &&
-                (pendingTakeLossStartFrame == 0 ||
-                 loss.lossStartFrame < pendingTakeLossStartFrame))
-                pendingTakeLossStartFrame = loss.lossStartFrame;
-            pendingTakeLossEndFrame = std::max(pendingTakeLossEndFrame, loss.lossEndFrame);
-            if (loss.lossFirstSequence != 0 &&
-                (pendingTakeLossFirstSequence == 0 ||
-                 loss.lossFirstSequence < pendingTakeLossFirstSequence))
-                pendingTakeLossFirstSequence = loss.lossFirstSequence;
-            pendingTakeLossLastSequence = std::max(
-                pendingTakeLossLastSequence, loss.lossLastSequence);
-            if (pendingTakeLossReason != loss.lossReason)
-                pendingTakeLossReason = MidiCaptureLossReason::none;
-            pendingTakeLossExact = pendingTakeLossExact && loss.droppedEventsExact;
-        }
-        pendingTakeDropped += count;
-        takeOverflowPending.fetch_add(count, std::memory_order_release);
-        takeOverflowTakeId.store(loss.takeId, std::memory_order_release);
-    }
-
-    void noteTakeCaptureDrop(std::uint64_t takeId, std::uint64_t dropped = 1,
-                             bool exact = true) noexcept {
-        if (takeId == 0) return;
-        const std::uint64_t count = exact && dropped != midiInputDroppedEventCountUnknown
-            ? std::max<std::uint64_t>(dropped, 1U) : 1U;
-        takeDroppedEvents.fetch_add(count, std::memory_order_relaxed);
-        takeOverflowPending.fetch_add(count, std::memory_order_release);
-        takeOverflowTakeId.store(takeId, std::memory_order_release);
-        pendingTakeDropped += count;
-        takePartial = true;
-        takeDroppedForCurrent += count;
-        takeDroppedExact = takeDroppedExact && exact &&
-            dropped != midiInputDroppedEventCountUnknown;
-        pendingTakeLossReason = MidiCaptureLossReason::downstreamRejected;
-        pendingTakeLossExact = takeDroppedExact;
-    }
-
-    [[nodiscard]] bool pushTakeCapture(const LiveTakeCaptureEvent& event) noexcept {
-        const std::size_t available = takeCaptureQueue.available();
-        if (event.captureKind == LiveTakeCaptureKind::midi &&
-            available <= kTakeCaptureReserved + 2U) {
-            noteTakeCaptureDrop(event.takeId);
-            return false;
-        }
-        if ((event.captureKind == LiveTakeCaptureKind::overflow ||
-             event.captureKind == LiveTakeCaptureKind::sourceTerminal) && available <= 2U)
-            return false;
-        if (event.captureKind == LiveTakeCaptureKind::stopBoundary && available == 0)
-            return false;
-        if (!takeCaptureQueue.push(event)) {
-            if (event.captureKind == LiveTakeCaptureKind::midi) noteTakeCaptureDrop(event.takeId);
-            return false;
-        }
-        if (event.captureKind == LiveTakeCaptureKind::midi)
-            takeCapturedEvents.fetch_add(1, std::memory_order_relaxed);
-        return true;
-    }
-
-    [[nodiscard]] bool flushTakeOverflow(std::uint64_t frame, std::uint64_t timelineFrame,
-                                         std::uint64_t eventLoopPass,
-                                         std::uint32_t sampleRate,
-                                         std::size_t minimumAvailable = 3U) noexcept {
-        const std::uint64_t dropped = takeOverflowPending.load(std::memory_order_acquire);
-        if (dropped == 0) return true;
-        if (takeCaptureQueue.available() < minimumAvailable) return false;
-        takeOverflowPending.fetch_sub(dropped, std::memory_order_acq_rel);
-        LiveTakeCaptureEvent event;
-        event.captureKind = LiveTakeCaptureKind::overflow;
-        event.takeId = activeTakeId != 0 ? activeTakeId :
-            takeOverflowTakeId.load(std::memory_order_acquire);
-        event.monotonicFrame = frame;
-        event.timelineFrame = timelineFrame;
-        event.loopPass = eventLoopPass;
-        event.sampleRate = sampleRate;
-        event.droppedEvents = pendingTakeDropped != 0 ? pendingTakeDropped : dropped;
-        event.lossStartFrame = pendingTakeLossStartFrame;
-        event.lossEndFrame = pendingTakeLossEndFrame;
-        event.lossFirstSequence = pendingTakeLossFirstSequence;
-        event.lossLastSequence = pendingTakeLossLastSequence;
-        event.lossReason = pendingTakeLossReason;
-        event.droppedEventsExact = pendingTakeLossExact;
-        event.partial = true;
-        event.sequence = ++takeCaptureSequence;
-        if (!takeCaptureQueue.push(event)) {
-            takeOverflowPending.fetch_add(dropped, std::memory_order_release);
-            return false;
-        }
-        pendingTakeDropped = 0;
-        pendingTakeLossStartFrame = 0;
-        pendingTakeLossEndFrame = 0;
-        pendingTakeLossFirstSequence = 0;
-        pendingTakeLossLastSequence = 0;
-        pendingTakeLossReason = MidiCaptureLossReason::none;
-        pendingTakeLossExact = true;
-        return true;
-    }
-
-    void recordTakeOverflow(const QueuedMidiEvent& queued, std::uint64_t timelineFrame,
-                            std::uint64_t eventLoopPass, std::uint32_t sampleRate) noexcept {
-        if (activeTakeId == 0 || queued.frame < takeStartFrame ||
-            (takeStopPending && queued.frame >= takeStopFrame)) return;
-        const std::uint64_t count = queued.droppedEventsExact &&
-            queued.droppedEvents != midiInputDroppedEventCountUnknown
-                ? std::max<std::uint64_t>(queued.droppedEvents, 1U) : 1U;
-        takeDroppedEvents.fetch_add(count, std::memory_order_relaxed);
-        takeDroppedForCurrent += count;
-        takePartial = true;
-        takeDroppedExact = takeDroppedExact && queued.droppedEventsExact &&
-            queued.droppedEvents != midiInputDroppedEventCountUnknown;
-        LiveTakeCaptureEvent event;
-        event.captureKind = LiveTakeCaptureKind::overflow;
-        event.takeId = activeTakeId;
-        event.monotonicFrame = queued.frame;
-        event.timelineFrame = timelineFrame;
-        event.loopPass = eventLoopPass;
-        event.sequence = ++takeCaptureSequence;
-        event.droppedEvents = queued.droppedEvents;
-        event.lossStartFrame = queued.lossStartFrame;
-        event.lossEndFrame = queued.lossEndFrame;
-        event.lossFirstSequence = queued.lossFirstSequence;
-        event.lossLastSequence = queued.lossLastSequence;
-        event.sourceSlot = queued.sourceSlot;
-        event.sampleRate = sampleRate;
-        event.lossReason = queued.lossReason;
-        event.droppedEventsExact = queued.droppedEventsExact;
-        event.partial = true;
-        if (pushTakeCapture(event)) return;
-        accumulatePendingTakeLoss(event);
-    }
-
-    void recordSourceTerminal(std::uint32_t sourceSlot, MidiSourceTerminationReason reason,
-                              std::uint64_t frame, std::uint64_t timelineFrame,
-                              std::uint64_t eventLoopPass, std::uint32_t sampleRate) noexcept {
-        if (activeTakeId == 0 || frame < takeStartFrame ||
-            (takeStopPending && frame >= takeStopFrame)) return;
-        takeSourceTerminal = true;
-        takeTerminationReason = reason;
-        LiveTakeCaptureEvent event;
-        event.captureKind = LiveTakeCaptureKind::sourceTerminal;
-        event.takeId = activeTakeId;
-        event.monotonicFrame = frame;
-        event.timelineFrame = timelineFrame;
-        event.loopPass = eventLoopPass;
-        event.sequence = ++takeCaptureSequence;
-        event.sourceSlot = sourceSlot;
-        event.sampleRate = sampleRate;
-        event.terminationReason = reason;
-        event.sourceTerminal = true;
-        (void)pushTakeCapture(event);
-    }
-
-    void recordMidiForTake(const QueuedMidiEvent& event, std::uint64_t token,
-                           std::uint64_t timelineFrame, std::uint64_t eventLoopPass,
-                           std::uint32_t sampleRate) noexcept {
-        if (activeTakeId == 0 || event.frame < takeStartFrame ||
-            (takeStopPending && event.frame >= takeStopFrame)) return;
-        LiveTakeCaptureEvent capture;
-        capture.captureKind = LiveTakeCaptureKind::midi;
-        capture.midiKind = event.kind;
-        capture.takeId = activeTakeId;
-        capture.monotonicFrame = event.frame;
-        capture.timelineFrame = timelineFrame;
-        capture.loopPass = eventLoopPass;
-        capture.token = token;
-        capture.sequence = ++takeCaptureSequence;
-        capture.sourceSlot = event.sourceSlot;
-        capture.sampleRate = sampleRate;
-        capture.channel = event.channel;
-        capture.pitch = event.data1;
-        capture.velocity = event.data2;
-        if (event.kind == MidiInputKind::controlChange) {
-            capture.controller = event.data1;
-            capture.value = event.data2;
-        } else if (event.kind == MidiInputKind::pitchBend) {
-            capture.controller = 0;
-            capture.value = static_cast<std::uint16_t>(event.data1 |
-                (static_cast<std::uint16_t>(event.data2) << 7U));
-        }
-        (void)pushTakeCapture(capture);
-    }
-
-    [[nodiscard]] std::uint64_t mapSourceFrame(const MidiInputEvent& event,
-                                                MidiSourceClock& clock,
-                                                std::uint64_t blockStart,
-                                                std::uint32_t outputRate) noexcept {
-        if (!clock.initialized || clock.sourceClockId != event.sourceClockId ||
-            clock.sourceSampleRate != event.sourceSampleRate ||
-            clock.outputSampleRate != outputRate) {
-            if (clock.initialized && clock.connected)
-                midiPanicPending[event.sourceSlot].store(true, std::memory_order_release);
-            clock.sourceAnchor = event.cycleStartFrame;
-            clock.monotonicAnchor = blockStart;
-            clock.sourceClockId = event.sourceClockId;
-            clock.sourceSampleRate = event.sourceSampleRate;
-            clock.outputSampleRate = outputRate;
-            clock.watermarkFrame = blockStart;
-            clock.lastSourceSequence = 0;
-            clock.sustainDown.fill(false);
-            clock.sustainTrackSlot.fill(std::numeric_limits<std::uint32_t>::max());
-            clock.initialized = true;
-            clock.terminalSeen = false;
-            clock.terminationReason = MidiSourceTerminationReason::none;
-        }
-        clock.connected = !clock.terminalSeen;
-        const bool afterAnchor = event.sourceFrame >= clock.sourceAnchor;
-        const std::uint64_t delta = afterAnchor
-            ? event.sourceFrame - clock.sourceAnchor
-            : clock.sourceAnchor - event.sourceFrame;
-        const std::uint64_t scaled = static_cast<std::uint64_t>(
-            (static_cast<unsigned __int128>(delta) * outputRate) / event.sourceSampleRate);
-        if (afterAnchor)
-            return clock.monotonicAnchor > std::numeric_limits<std::uint64_t>::max() - scaled
-                ? std::numeric_limits<std::uint64_t>::max()
-                : clock.monotonicAnchor + scaled;
-        return scaled > clock.monotonicAnchor ? 0 : clock.monotonicAnchor - scaled;
-    }
-
-
-    void storeMidiLossFallback(std::uint32_t sourceSlot, std::uint64_t dropped,
-                               bool exact) noexcept {
-        if (sourceSlot >= kMidiSourceCapacity) return;
-        const std::uint64_t count = exact && dropped != midiInputDroppedEventCountUnknown
-            ? std::max<std::uint64_t>(dropped, 1U) : 1U;
-        midiDroppedPending[sourceSlot].fetch_add(count, std::memory_order_release);
-        if (!exact || dropped == midiInputDroppedEventCountUnknown)
-            midiDroppedUnknown[sourceSlot].store(true, std::memory_order_release);
-    }
-
-    void collectMidiInputs(std::uint64_t blockStart, std::uint32_t outputRate) noexcept {
-        rawMidiEvents.clear();
-        RawMidiEvent raw;
-        while (midiInputQueue.pop(raw)) {
-            if (raw.ordinaryQueueItem)
-                ordinaryMidiQueued.fetch_sub(1, std::memory_order_release);
-            if (rawMidiEvents.size() < kMidiPendingCapacity) {
-                rawMidiEvents.push_back(raw);
-                continue;
-            }
-            const MidiInputEvent& lost = raw.event;
-            const std::uint64_t lostCount = lost.kind == MidiInputKind::captureLoss &&
-                lost.droppedEventCountExact &&
-                lost.droppedEventCount != midiInputDroppedEventCountUnknown
-                    ? std::max<std::uint64_t>(lost.droppedEventCount, 1U) : 1U;
-            midiInputDroppedEvents.fetch_add(lostCount, std::memory_order_relaxed);
-            if (lost.kind == MidiInputKind::captureLoss) {
-                storeMidiLossFallback(lost.sourceSlot, lost.droppedEventCount,
-                                       lost.droppedEventCountExact);
-            } else if (lost.kind == MidiInputKind::sourceTerminated) {
-                midiTerminalReason[lost.sourceSlot].store(lost.terminationReason,
-                                                           std::memory_order_relaxed);
-                midiTerminalPending[lost.sourceSlot].store(true, std::memory_order_release);
-                midiDisconnectPending[lost.sourceSlot].store(true, std::memory_order_release);
-            } else if (lost.kind == MidiInputKind::noteOff ||
-                       lost.kind == MidiInputKind::allNotesOff ||
-                       (lost.kind == MidiInputKind::sustain && lost.data2 < 64)) {
-                midiPanicPending[lost.sourceSlot].store(true, std::memory_order_release);
-            } else if (lost.kind != MidiInputKind::watermark) {
-                storeMidiLossFallback(lost.sourceSlot, 1, true);
-            }
-        }
-        std::sort(rawMidiEvents.begin(), rawMidiEvents.end(), [](const RawMidiEvent& a,
-                                                                 const RawMidiEvent& b) {
-            if (a.event.sourceSlot != b.event.sourceSlot)
-                return a.event.sourceSlot < b.event.sourceSlot;
-            if (a.event.sourceSequence != 0 && b.event.sourceSequence != 0 &&
-                a.event.sourceSequence != b.event.sourceSequence)
-                return a.event.sourceSequence < b.event.sourceSequence;
-            return a.order < b.order;
-        });
-        for (const RawMidiEvent& rawEvent : rawMidiEvents) {
-            const MidiInputEvent& input = rawEvent.event;
-            const bool keyboard = input.sourceSlot == liveKeyboardSourceSlot;
-            if (keyboard && rawEvent.keyboardGeneration !=
-                keyboardGeneration.load(std::memory_order_acquire)) continue;
-            MidiSourceClock& clock = midiSourceClocks[input.sourceSlot];
-            const std::uint64_t frame = keyboard ? input.sourceFrame
-                : mapSourceFrame(input, clock, blockStart, outputRate);
-            if (!keyboard && clock.terminalSeen &&
-                input.kind != MidiInputKind::watermark) {
-                midiInputRejectedEvents.fetch_add(1, std::memory_order_relaxed);
-                continue;
-            }
-            if (!keyboard && input.sourceSequence != 0) {
-                if (clock.lastSourceSequence != 0 &&
-                    input.sourceSequence <= clock.lastSourceSequence) {
-                    midiInputRejectedEvents.fetch_add(1, std::memory_order_relaxed);
-                    if (input.kind == MidiInputKind::noteOff ||
-                        input.kind == MidiInputKind::allNotesOff ||
-                        (input.kind == MidiInputKind::sustain && input.data2 < 64))
-                        midiPanicPending[input.sourceSlot].store(true, std::memory_order_release);
-                    continue;
-                }
-                clock.lastSourceSequence = input.sourceSequence;
-            }
-            if (input.kind == MidiInputKind::watermark) {
-                if (!keyboard) clock.watermarkFrame = std::max(clock.watermarkFrame, frame);
-                continue;
-            }
-            if (input.kind == MidiInputKind::sourceTerminated) {
-                clock.watermarkFrame = std::max(clock.watermarkFrame, frame);
-                clock.connected = false;
-                clock.terminalSeen = true;
-                clock.terminationReason = input.terminationReason;
-            }
-            const std::uint64_t inputLossCount =
-                input.kind == MidiInputKind::captureLoss
-                    ? (input.droppedEventCountExact &&
-                       input.droppedEventCount != midiInputDroppedEventCountUnknown
-                        ? std::max<std::uint64_t>(input.droppedEventCount, 1U) : 1U)
-                    : 0U;
-            if (inputLossCount != 0)
-                midiInputDroppedEvents.fetch_add(inputLossCount, std::memory_order_relaxed);
-            if (pendingMidiEvents.size() >= kMidiPendingCapacity) {
-                if (input.kind == MidiInputKind::captureLoss) {
-                    storeMidiLossFallback(input.sourceSlot, input.droppedEventCount,
-                                          input.droppedEventCountExact);
-                } else if (input.kind == MidiInputKind::sourceTerminated) {
-                    midiTerminalReason[input.sourceSlot].store(input.terminationReason,
-                                                               std::memory_order_relaxed);
-                    midiTerminalPending[input.sourceSlot].store(true, std::memory_order_release);
-                    midiDisconnectPending[input.sourceSlot].store(true, std::memory_order_release);
-                } else if (input.kind == MidiInputKind::noteOff ||
-                           input.kind == MidiInputKind::allNotesOff ||
-                           (input.kind == MidiInputKind::sustain && input.data2 < 64)) {
-                    midiPanicPending[input.sourceSlot].store(true, std::memory_order_release);
-                } else if (input.kind != MidiInputKind::watermark) {
-                    storeMidiLossFallback(input.sourceSlot, 1, true);
-                }
-                continue;
-            }
-            QueuedMidiEvent queued;
-            queued.frame = frame;
-            queued.sequence = rawEvent.order;
-            queued.sourceSlot = input.sourceSlot;
-            queued.kind = input.kind;
-            queued.channel = input.channel;
-            queued.data1 = input.data1;
-            queued.data2 = input.data2;
-            queued.routeSlot = rawEvent.routeSlot;
-            queued.keyboardGeneration = rawEvent.keyboardGeneration;
-            queued.droppedEvents = input.droppedEventCount;
-            queued.lossStartFrame = input.lossStartFrame;
-            queued.lossEndFrame = input.lossEndFrame;
-            queued.lossFirstSequence = input.lossFirstSequence;
-            queued.lossLastSequence = input.lossLastSequence;
-            queued.lossReason = input.lossReason;
-            queued.terminationReason = input.terminationReason;
-            queued.droppedEventsExact = input.droppedEventCountExact;
-            pendingMidiEvents.push_back(queued);
-        }
-        for (std::uint32_t source = 0; source < kMidiSourceCapacity; ++source) {
-            const std::uint64_t dropped =
-                midiDroppedPending[source].exchange(0, std::memory_order_acq_rel);
-            if (dropped == 0) continue;
-            if (pendingMidiEvents.size() >= kMidiPendingCapacity) {
-                midiDroppedPending[source].fetch_add(dropped, std::memory_order_release);
-                continue;
-            }
-            QueuedMidiEvent fallback;
-            fallback.frame = blockStart;
-            fallback.sequence =
-                midiEventSequence.fetch_add(1, std::memory_order_relaxed) + 1U;
-            fallback.sourceSlot = source;
-            fallback.kind = MidiInputKind::captureLoss;
-            fallback.droppedEvents = dropped;
-            fallback.droppedEventsExact =
-                !midiDroppedUnknown[source].exchange(false, std::memory_order_acq_rel);
-            if (!fallback.droppedEventsExact)
-                fallback.droppedEvents = midiInputDroppedEventCountUnknown;
-            fallback.lossReason = MidiCaptureLossReason::downstreamRejected;
-            pendingMidiEvents.push_back(fallback);
-        }
-        std::sort(pendingMidiEvents.begin(), pendingMidiEvents.end(),
-            [](const QueuedMidiEvent& a, const QueuedMidiEvent& b) {
-                if (a.frame != b.frame) return a.frame < b.frame;
-                return a.sequence < b.sequence;
-            });
-    }
-
-    [[nodiscard]] bool captureSourcesWatermarked(std::uint64_t stopFrame) const noexcept {
-        for (const MidiSourceClock& clock : midiSourceClocks)
-            if (clock.connected && clock.watermarkFrame < stopFrame) return false;
-        return true;
-    }
-
-    void processTakeCommands(std::uint64_t blockStart, std::uint64_t timelineStart,
-                             std::uint64_t blockLoopPass, std::optional<LoopRegion> loop,
-                             bool playing, std::uint32_t sampleRate,
-                             bool transportStopped) noexcept {
-        TakeCommand command;
-        while (takeCommandQueue.pop(command)) {
-            if (command.kind == TakeCommandKind::begin) {
-                if (activeTakeId != 0) {
-                    takeDroppedEvents.fetch_add(1, std::memory_order_relaxed);
-                    takeOverflowPending.fetch_add(1, std::memory_order_release);
-                    continue;
-                }
-                activeTakeId = command.takeId;
-                takeTrackSlot = requestedTakeTrackSlot.load(std::memory_order_acquire);
-                takeStartFrame = blockStart;
-                pendingTakeDropped = 0;
-                pendingTakeLossStartFrame = 0;
-                pendingTakeLossEndFrame = 0;
-                pendingTakeLossFirstSequence = 0;
-                pendingTakeLossLastSequence = 0;
-                pendingTakeLossReason = MidiCaptureLossReason::none;
-                pendingTakeLossExact = true;
-                takeOverflowPending.store(0, std::memory_order_release);
-                takeDroppedForCurrent = 0;
-                takePartial = false;
-                takeSourceTerminal = false;
-                takeDroppedExact = true;
-                takeTerminationReason = MidiSourceTerminationReason::none;
-                takeStopPending = false;
-                takeCaptureActive.store(true, std::memory_order_release);
-                takeOverflowTakeId.store(activeTakeId, std::memory_order_release);
-                const auto [timeline, pass] = transportAtFrame(
-                    blockStart, timelineStart, blockLoopPass, loop, playing);
-                LiveTakeCaptureEvent marker;
-                marker.captureKind = LiveTakeCaptureKind::startBoundary;
-                marker.takeId = activeTakeId;
-                marker.monotonicFrame = blockStart;
-                marker.timelineFrame = timeline;
-                marker.loopPass = pass;
-                marker.sequence = ++takeCaptureSequence;
-                marker.sampleRate = sampleRate;
-                if (!takeCaptureQueue.push(marker)) {
-                    takeCaptureActive.store(false, std::memory_order_release);
-                    activeTakeId = 0;
-                    requestedTakeId.store(0, std::memory_order_release);
-                    requestedTakeTrackSlot.store(std::numeric_limits<std::uint32_t>::max(),
-                                                 std::memory_order_release);
-                    takeDroppedEvents.fetch_add(1, std::memory_order_relaxed);
-                    takeOverflowPending.fetch_add(1, std::memory_order_release);
-                }
-            } else if (activeTakeId == command.takeId) {
-                takeStopPending = true;
-                takeStopFrame = blockStart;
-            }
-        }
-        if (transportStopped && activeTakeId != 0) {
-            takeStopPending = true;
-            takeStopFrame = blockStart;
-        }
-    }
-
-    void finishTakeIfReady(std::uint64_t timelineStart, std::uint64_t blockLoopPass,
-                           std::optional<LoopRegion> loop,
-                           bool playing, std::uint32_t sampleRate) noexcept {
-        if (activeTakeId == 0 || !takeStopPending ||
-            !captureSourcesWatermarked(takeStopFrame)) return;
-        const auto [timeline, pass] = transportAtFrame(
-            takeStopFrame, timelineStart, blockLoopPass, loop, playing);
-        if (!flushTakeOverflow(takeStopFrame, timeline, pass, sampleRate) ||
-            takeOverflowPending.load(std::memory_order_acquire) != 0 ||
-            takeCaptureQueue.available() == 0) return;
-        LiveTakeCaptureEvent marker;
-        marker.captureKind = LiveTakeCaptureKind::stopBoundary;
-        marker.takeId = activeTakeId;
-        marker.monotonicFrame = takeStopFrame;
-        marker.timelineFrame = timeline;
-        marker.loopPass = pass;
-        marker.sequence = ++takeCaptureSequence;
-        marker.sampleRate = sampleRate;
-        marker.droppedEvents = takeDroppedForCurrent;
-        marker.droppedEventsExact = takeDroppedExact;
-        marker.partial = takePartial;
-        marker.sourceTerminal = takeSourceTerminal;
-        marker.terminationReason = takeTerminationReason;
-        if (!takeCaptureQueue.push(marker)) return;
-        activeTakeId = 0;
-        takeTrackSlot = std::numeric_limits<std::uint32_t>::max();
-        takeStopPending = false;
-        pendingTakeDropped = 0;
-        takeDroppedForCurrent = 0;
-        takePartial = false;
-        takeSourceTerminal = false;
-        takeDroppedExact = true;
-        takeTerminationReason = MidiSourceTerminationReason::none;
-        takeCaptureActive.store(false, std::memory_order_release);
-        requestedTakeId.store(0, std::memory_order_release);
-        requestedTakeTrackSlot.store(std::numeric_limits<std::uint32_t>::max(),
-                                     std::memory_order_release);
-        takeStopRequested.store(false, std::memory_order_release);
-    }
-
-    [[nodiscard]] std::uint64_t allocateMidiToken() noexcept {
-        constexpr std::uint64_t kIdentityMask = (std::uint64_t{1} << 63U) - 1U;
-        if (nextMidiToken == 0 || nextMidiToken > kIdentityMask) nextMidiToken = 1;
-        return nextMidiToken++;
-    }
-
-    [[nodiscard]] static std::size_t midiKeyIndex(std::uint32_t sourceSlot,
-                                                  std::uint8_t channel,
-                                                  std::uint8_t pitch) noexcept {
-        return (static_cast<std::size_t>(sourceSlot) * 16U + channel) * 128U + pitch;
-    }
-
-    [[nodiscard]] TrackHandle inputTrack(const Graph& graph, std::uint32_t slot) const noexcept {
-        const auto& handles = monitorPerformanceTarget
-            ? graph.monitorInputTrackHandles : graph.inputTrackHandles;
-        return slot < handles.size() ? handles[slot] : TrackHandle{};
-    }
-
-    [[nodiscard]] bool appendPerformance(Graph& graph, std::uint32_t trackSlot,
-                                          PerformanceEventKind kind, std::uint64_t token,
-                                          std::uint64_t sequence, std::uint8_t channel,
-                                          std::uint8_t pitch, std::uint8_t velocity,
-                                          float controlValue, std::uint32_t sourceSlot,
-                                          std::uint8_t controller = 0,
-                                          std::uint16_t value = 0,
-                                          bool internalControlReset = false) noexcept {
-        const TrackHandle handle = inputTrack(graph, trackSlot);
-        if (!handle) {
-            midiInputRejectedEvents.fetch_add(1, std::memory_order_relaxed);
-            return false;
-        }
-        Engine& eventEngine = monitorPerformanceTarget
-            ? *graph.monitorEngine : *graph.engine;
-        if (!eventEngine.accepts_live_performance(handle)) {
-            midiInputRejectedEvents.fetch_add(1, std::memory_order_relaxed);
-            return false;
-        }
-        auto& events = monitorPerformanceTarget
-            ? graph.monitorPerformanceEvents : graph.performanceEvents;
-        if (events.size() >= events.capacity()) {
-            midiInputDroppedEvents.fetch_add(1, std::memory_order_relaxed);
-            if (sourceSlot < kMidiSourceCapacity)
-                midiPanicPending[sourceSlot].store(true, std::memory_order_release);
-            else
-                midiPanicAllPending.store(true, std::memory_order_release);
-            return false;
-        }
-        PerformanceEvent event{0, handle, token, sequence, kind, channel, pitch,
-            static_cast<float>(velocity) / 127.0F, controlValue, controller, value};
-        event.internalControlReset = internalControlReset;
-        events.push_back(event);
-        return true;
-    }
-    [[nodiscard]] static bool controlTouched(const MidiChannelControls& state,
-                                             std::uint8_t controller) noexcept {
-        return (state.touchedCC[controller / 64U] &
-                (std::uint64_t{1} << (controller % 64U))) != 0;
-    }
-
-    static void setControlTouched(MidiChannelControls& state, std::uint8_t controller,
-                                  bool touched) noexcept {
-        const std::uint64_t mask = std::uint64_t{1} << (controller % 64U);
-        if (touched) state.touchedCC[controller / 64U] |= mask;
-        else state.touchedCC[controller / 64U] &= ~mask;
-    }
-    [[nodiscard]] static bool sourceControlTouched(
-        const MidiSourceChannelControls& state, std::uint8_t controller) noexcept {
-        return (state.touchedCC[controller / 64U] &
-                (std::uint64_t{1} << (controller % 64U))) != 0;
-    }
-
-    static void setSourceControlTouched(MidiSourceChannelControls& state,
-                                        std::uint8_t controller, bool touched) noexcept {
-        const std::uint64_t mask = std::uint64_t{1} << (controller % 64U);
-        if (touched) state.touchedCC[controller / 64U] |= mask;
-        else state.touchedCC[controller / 64U] &= ~mask;
-    }
-
-
-    [[nodiscard]] bool appendControlPerformance(Graph& graph, std::uint32_t trackSlot,
-                                                std::uint8_t channel,
-                                                PerformanceEventKind kind,
-                                                std::uint8_t controller,
-                                                std::uint16_t value,
-                                                std::uint32_t sourceSlot,
-                                                std::uint64_t sequence,
-                                                bool internalControlReset = false) noexcept {
-        return appendPerformance(graph, trackSlot, kind, 0, sequence, channel,
-                                 0, 0, 0.0F, sourceSlot, controller, value,
-                                 internalControlReset);
-    }
-
-    [[nodiscard]] bool hasPerformanceSpace(const Graph& graph, std::size_t count) const noexcept {
-        const auto& events = monitorPerformanceTarget
-            ? graph.monitorPerformanceEvents : graph.performanceEvents;
-        return count <= events.capacity() - events.size();
-    }
-
-    void markControlTarget(MidiChannelControls& state, bool targetMonitor) noexcept {
-        state.mainDirty = targetMonitor;
-        state.monitorDirty = !targetMonitor;
-    }
-    void markControlStateDirtyForTarget(bool targetMonitor) noexcept {
-        const std::size_t trackCount = std::min<std::size_t>(
-            midiTrackCount.load(std::memory_order_acquire), kMidiTrackCapacity);
-        for (std::size_t trackSlot = 0; trackSlot < trackCount; ++trackSlot) {
-            for (MidiChannelControls& state : liveMidiControls[trackSlot]) {
-                if (!state.pitchBendTouched &&
-                    state.touchedCC[0] == 0 && state.touchedCC[1] == 0) continue;
-                if (targetMonitor) state.monitorDirty = true;
-                else state.mainDirty = true;
-            }
-        }
-    }
-    static void resetChannelCache(MidiChannelControls& state, bool targetMonitor,
-                                  bool otherTargetDirty) noexcept {
-        state = MidiChannelControls{};
-        state.mainDirty = targetMonitor ? otherTargetDirty : false;
-        state.monitorDirty = targetMonitor ? false : otherTargetDirty;
-    }
-
-    void resetSourceControlState(std::uint32_t sourceSlot, Graph* graph,
-                                 std::uint64_t triggeringSequence) noexcept {
-        if (sourceSlot >= sourceMidiControls.size()) return;
-        const std::size_t trackCount = std::min<std::size_t>(
-            midiTrackCount.load(std::memory_order_acquire), kMidiTrackCapacity);
-        std::size_t requiredPerformanceEvents = 0;
-        if (graph != nullptr) {
-            for (std::uint8_t channel = 0; channel < 16; ++channel) {
-                const MidiSourceChannelControls& removed =
-                    sourceMidiControls[sourceSlot][channel];
-                const std::uint32_t trackSlot = removed.trackSlot;
-                if (trackSlot >= trackCount) continue;
-                const MidiChannelControls& state = liveMidiControls[trackSlot][channel];
-                bool resetControllers = state.pitchBendTouched &&
-                    state.pitchBendSource == sourceSlot;
-                for (std::uint8_t cc = 0; cc < 128; ++cc)
-                    resetControllers = resetControllers ||
-                        (controlTouched(state, cc) && state.ccSources[cc] == sourceSlot);
-                if (!resetControllers) continue;
-
-                std::size_t eventCount = 1;
-                for (std::uint8_t cc = 0; cc < 128; ++cc) {
-                    std::uint64_t latestSequence = 0;
-                    for (std::uint32_t other = 0; other < kMidiSourceCapacity; ++other) {
-                        if (other == sourceSlot ||
-                            !midiSourceClocks[other].connected ||
-                            midiSourceClocks[other].terminalSeen) continue;
-                        const MidiSourceChannelControls& candidate =
-                            sourceMidiControls[other][channel];
-                        if (candidate.trackSlot == trackSlot &&
-                            sourceControlTouched(candidate, cc))
-                            latestSequence = std::max(latestSequence,
-                                                      candidate.ccSequences[cc]);
-                    }
-                    if (latestSequence != 0) ++eventCount;
-                }
-
-                if (state.pitchBendTouched) {
-                    std::uint64_t latestBendSequence = 0;
-                    for (std::uint32_t other = 0; other < kMidiSourceCapacity; ++other) {
-                        if (other == sourceSlot ||
-                            !midiSourceClocks[other].connected ||
-                            midiSourceClocks[other].terminalSeen) continue;
-                        const MidiSourceChannelControls& candidate =
-                            sourceMidiControls[other][channel];
-                        if (candidate.trackSlot == trackSlot && candidate.pitchBendTouched)
-                            latestBendSequence = std::max(latestBendSequence,
-                                                          candidate.pitchBendSequence);
-                    }
-                    if (latestBendSequence != 0) ++eventCount;
-                }
-                requiredPerformanceEvents += eventCount;
-            }
-            if (requiredPerformanceEvents != 0 &&
-                !hasPerformanceSpace(*graph, requiredPerformanceEvents)) {
-                midiInputDroppedEvents.fetch_add(requiredPerformanceEvents,
-                                                 std::memory_order_relaxed);
-                midiPanicPending[sourceSlot].store(true, std::memory_order_release);
-                return;
-            }
-        }
-        for (std::uint8_t channel = 0; channel < 16; ++channel) {
-            MidiSourceChannelControls& removed = sourceMidiControls[sourceSlot][channel];
-            const std::uint32_t trackSlot = removed.trackSlot;
-            if (trackSlot >= trackCount) {
-                removed = {};
-                continue;
-            }
-            MidiChannelControls& state = liveMidiControls[trackSlot][channel];
-            bool resetControllers = false;
-            for (std::uint8_t cc = 0; cc < 128; ++cc)
-                resetControllers = resetControllers ||
-                    (controlTouched(state, cc) && state.ccSources[cc] == sourceSlot);
-            const bool resetBend = state.pitchBendTouched &&
-                state.pitchBendSource == sourceSlot;
-            resetControllers = resetControllers || resetBend;
-            const bool restoreBend = resetControllers && state.pitchBendTouched;
-            if (!resetControllers) {
-                removed = {};
-                continue;
-            }
-
-            std::array<bool, 128> retainedTouched{};
-            std::array<std::uint8_t, 128> retainedValues{};
-            std::array<std::uint8_t, 128> retainedSources{};
-            std::size_t retainedCount = 0;
-            for (std::uint8_t cc = 0; cc < 128; ++cc) {
-                std::uint64_t latestSequence = 0;
-                for (std::uint32_t other = 0; other < kMidiSourceCapacity; ++other) {
-                    if (other == sourceSlot ||
-                        !midiSourceClocks[other].connected ||
-                        midiSourceClocks[other].terminalSeen) continue;
-                    const MidiSourceChannelControls& candidate =
-                        sourceMidiControls[other][channel];
-                    if (candidate.trackSlot != trackSlot ||
-                        !sourceControlTouched(candidate, cc) ||
-                        candidate.ccSequences[cc] <= latestSequence) continue;
-                    latestSequence = candidate.ccSequences[cc];
-                    retainedValues[cc] = candidate.ccValues[cc];
-                    retainedSources[cc] = static_cast<std::uint8_t>(other);
-                }
-                if (latestSequence == 0) continue;
-                retainedTouched[cc] = true;
-                ++retainedCount;
-            }
-
-            std::uint64_t retainedBendSequence = 0;
-            std::uint16_t retainedBend = 8192;
-            std::uint8_t retainedBendSource = 0;
-            if (restoreBend) {
-                for (std::uint32_t other = 0; other < kMidiSourceCapacity; ++other) {
-                    if (other == sourceSlot ||
-                        !midiSourceClocks[other].connected ||
-                        midiSourceClocks[other].terminalSeen) continue;
-                    const MidiSourceChannelControls& candidate =
-                        sourceMidiControls[other][channel];
-                    if (candidate.trackSlot != trackSlot || !candidate.pitchBendTouched ||
-                        candidate.pitchBendSequence <= retainedBendSequence) continue;
-                    retainedBendSequence = candidate.pitchBendSequence;
-                    retainedBend = candidate.pitchBend;
-                    retainedBendSource = static_cast<std::uint8_t>(other);
-                }
-            }
-
-            const std::size_t eventCount = 1U + retainedCount +
-                                           (retainedBendSequence != 0 ? 1U : 0U);
-
-            const bool anchoredToInputOrder = triggeringSequence != 0;
-            const std::uint64_t firstSequence = anchoredToInputOrder
-                ? triggeringSequence
-                : midiEventSequence.fetch_add(static_cast<std::uint64_t>(eventCount),
-                                               std::memory_order_relaxed) + 1U;
-            std::uint64_t nextSequence = firstSequence;
-            std::uint64_t lastSequence = firstSequence;
-            const auto eventSequence = [&]() noexcept {
-                if (anchoredToInputOrder) return firstSequence;
-                lastSequence = nextSequence++;
-                return lastSequence;
-            };
-            const std::uint64_t resetSequence = eventSequence();
-            if (graph != nullptr)
-                (void)appendControlPerformance(*graph, trackSlot, channel,
-                    PerformanceEventKind::controlChange, 121, 0, sourceSlot,
-                    resetSequence, true);
-            for (std::uint8_t cc = 0; cc < 128; ++cc) {
-                if (!retainedTouched[cc]) continue;
-                const std::uint64_t sequence = eventSequence();
-                if (graph != nullptr)
-                    (void)appendControlPerformance(*graph, trackSlot, channel,
-                        PerformanceEventKind::controlChange, cc, retainedValues[cc],
-                        retainedSources[cc], sequence);
-            }
-            std::uint64_t bendOutputSequence = 0;
-            if (retainedBendSequence != 0) {
-                bendOutputSequence = eventSequence();
-                if (graph != nullptr)
-                    (void)appendControlPerformance(*graph, trackSlot, channel,
-                        PerformanceEventKind::pitchBend, 0, retainedBend,
-                        retainedBendSource, bendOutputSequence);
-            }
-
-            state = MidiChannelControls{};
-            state.resetSequence = firstSequence;
-            state.replaySequence = lastSequence;
-            if (retainedBendSequence != 0) {
-                state.pitchBend = retainedBend;
-                state.pitchBendSource = retainedBendSource;
-                state.pitchBendSequence = bendOutputSequence;
-                state.pitchBendTouched = true;
-            }
-            for (std::uint8_t cc = 0; cc < 128; ++cc) {
-                if (!retainedTouched[cc]) continue;
-                state.ccValues[cc] = retainedValues[cc];
-                state.ccSources[cc] = retainedSources[cc];
-                setControlTouched(state, cc, true);
-            }
-            markControlTarget(state, monitorPerformanceTarget);
-            if (graph == nullptr) {
-                state.mainDirty = true;
-                state.monitorDirty = true;
-            }
-            removed = {};
-        }
-    }
-
-    void resetTrackControlState(std::uint32_t trackSlot, Graph* graph,
-                                std::uint32_t sourceSlot) noexcept {
-        if (trackSlot >= kMidiTrackCapacity) return;
-        if (graph != nullptr) {
-            std::size_t resetCount = 0;
-            for (std::uint8_t channel = 0; channel < 16; ++channel) {
-                const MidiChannelControls& state = liveMidiControls[trackSlot][channel];
-                if (state.pitchBendTouched || state.touchedCC[0] != 0 ||
-                    state.touchedCC[1] != 0)
-                    ++resetCount;
-            }
-            if (resetCount != 0 && !hasPerformanceSpace(*graph, resetCount)) {
-                midiInputDroppedEvents.fetch_add(resetCount, std::memory_order_relaxed);
-                midiPanicAllPending.store(true, std::memory_order_release);
-                return;
-            }
-        }
-        for (std::uint8_t channel = 0; channel < 16; ++channel) {
-            MidiChannelControls& state = liveMidiControls[trackSlot][channel];
-            const bool hasState = state.pitchBendTouched ||
-                state.touchedCC[0] != 0 || state.touchedCC[1] != 0;
-            if (!hasState) continue;
-            if (graph != nullptr)
-                (void)appendControlPerformance(*graph, trackSlot, channel,
-                    PerformanceEventKind::controlChange, 121, 0, sourceSlot, 0, true);
-            resetChannelCache(state, monitorPerformanceTarget, true);
-            if (graph == nullptr) {
-                state.mainDirty = true;
-                state.monitorDirty = true;
-            }
-            for (auto& source : sourceMidiControls)
-                if (source[channel].trackSlot == trackSlot)
-                    source[channel] = {};
-        }
-    }
-    void clearUntransferableMidiControlState(const Graph& candidate) noexcept {
-        const std::size_t trackCount = std::min<std::size_t>(
-            midiTrackCount.load(std::memory_order_acquire), kMidiTrackCapacity);
-        for (std::uint32_t trackSlot = 0; trackSlot < trackCount; ++trackSlot) {
-            if (candidate.liveMidiControlStateCompatible[trackSlot]) continue;
-            for (std::uint8_t channel = 0; channel < 16; ++channel) {
-                liveMidiControls[trackSlot][channel] = {};
-                for (auto& source : sourceMidiControls)
-                    if (source[channel].trackSlot == trackSlot)
-                        source[channel] = {};
-            }
-        }
-    }
-
-    void capturePausedLiveChannels(Graph& graph) noexcept {
-        std::fill(graph.pausedLiveChannels.begin(), graph.pausedLiveChannels.end(), 0);
-        for (const MidiActiveNote& note : activeMidiNotes) {
-            if (!note.active || note.trackSlot >= graph.pausedLiveChannels.size() ||
-                note.channel >= 16) continue;
-            graph.pausedLiveChannels[note.trackSlot] |=
-                static_cast<std::uint16_t>(std::uint16_t{1} << note.channel);
-        }
-        for (const MidiSourceClock& source : midiSourceClocks) {
-            for (std::uint8_t channel = 0; channel < 16; ++channel) {
-                if (!source.sustainDown[channel]) continue;
-                const std::uint32_t trackSlot = source.sustainTrackSlot[channel];
-                if (trackSlot < graph.pausedLiveChannels.size())
-                    graph.pausedLiveChannels[trackSlot] |=
-                        static_cast<std::uint16_t>(std::uint16_t{1} << channel);
-            }
-        }
-    }
-
-    [[nodiscard]] bool replayActiveMidiNotes(Graph& graph, bool targetMonitor,
-                                              bool includeExternal) noexcept {
-        const bool previousTarget = monitorPerformanceTarget;
-        monitorPerformanceTarget = targetMonitor;
-        std::size_t required = 0;
-        for (std::uint32_t trackSlot = 0;
-             trackSlot < midiTrackCount.load(std::memory_order_acquire); ++trackSlot) {
-            for (const MidiChannelControls& state : liveMidiControls[trackSlot]) {
-                const bool dirty = targetMonitor ? state.monitorDirty : state.mainDirty;
-                if (!dirty) continue;
-                required += 1U + (state.pitchBendTouched ? 1U : 0U);
-                for (std::uint8_t cc = 0; cc < 128; ++cc)
-                    if (controlTouched(state, cc)) ++required;
-            }
-        }
-        for (const MidiActiveNote& note : activeMidiNotes)
-            if (note.active &&
-                (note.sourceSlot == liveKeyboardSourceSlot || includeExternal)) ++required;
-        if (includeExternal) {
-            for (std::uint32_t sourceSlot = 0; sourceSlot < liveKeyboardSourceSlot; ++sourceSlot)
-                for (std::uint8_t channel = 0; channel < 16; ++channel)
-                    if (midiSourceClocks[sourceSlot].sustainDown[channel]) ++required;
-        }
-        if (!hasPerformanceSpace(graph, required)) {
-            midiInputDroppedEvents.fetch_add(1, std::memory_order_relaxed);
-            midiPanicAllPending.store(true, std::memory_order_release);
-            monitorPerformanceTarget = previousTarget;
-            return false;
-        }
-        bool complete = true;
-        const std::size_t trackCount = std::min<std::size_t>(
-            midiTrackCount.load(std::memory_order_acquire), kMidiTrackCapacity);
-        for (std::uint32_t trackSlot = 0; trackSlot < trackCount; ++trackSlot) {
-            for (std::uint8_t channel = 0; channel < 16; ++channel) {
-                MidiChannelControls& state = liveMidiControls[trackSlot][channel];
-                bool& dirty = targetMonitor ? state.monitorDirty : state.mainDirty;
-                if (!dirty) continue;
-                std::uint64_t resetSequence = state.resetSequence;
-                if (resetSequence == 0 && state.replaySequence != 0)
-                    resetSequence = state.replaySequence - 1U;
-                complete = appendControlPerformance(graph, trackSlot, channel,
-                    PerformanceEventKind::controlChange, 121, 0, liveKeyboardSourceSlot,
-                    resetSequence, true) && complete;
-                for (std::uint8_t cc = 0; cc < 128; ++cc) {
-                    if (!controlTouched(state, cc)) continue;
-                    complete = appendControlPerformance(graph, trackSlot, channel,
-                        PerformanceEventKind::controlChange, cc, state.ccValues[cc],
-                        state.ccSources[cc], state.replaySequence) && complete;
-                }
-                if (state.pitchBendTouched)
-                    complete = appendControlPerformance(graph, trackSlot, channel,
-                        PerformanceEventKind::pitchBend, 0, state.pitchBend,
-                        state.pitchBendSource, state.replaySequence) && complete;
-                if (complete) dirty = false;
-            }
-        }
-        for (const MidiActiveNote& note : activeMidiNotes) {
-            if (!note.active ||
-                (note.sourceSlot != liveKeyboardSourceSlot && !includeExternal)) continue;
-            const std::uint64_t sequence =
-                midiEventSequence.fetch_add(1, std::memory_order_relaxed) + 1U;
-            complete = appendPerformance(graph, note.trackSlot, PerformanceEventKind::noteOn,
-                note.token, sequence, note.channel, note.pitch, note.velocity, 0.0F,
-                note.sourceSlot) && complete;
-        }
-        if (includeExternal) {
-            for (std::uint32_t sourceSlot = 0; sourceSlot < liveKeyboardSourceSlot; ++sourceSlot) {
-                const MidiSourceClock& source = midiSourceClocks[sourceSlot];
-                for (std::uint8_t channel = 0; channel < 16; ++channel) {
-                    if (!source.sustainDown[channel]) continue;
-                    const std::uint64_t sequence =
-                        midiEventSequence.fetch_add(1, std::memory_order_relaxed) + 1U;
-                    complete = appendPerformance(graph, source.sustainTrackSlot[channel],
-                        PerformanceEventKind::sustain, 0, sequence, channel, 0, 0, 1.0F,
-                        sourceSlot) && complete;
-                }
-            }
-        }
-        monitorPerformanceTarget = previousTarget;
-        return complete;
-    }
-
-    [[nodiscard]] bool appendPausedArrangementAllNotesOff(Graph& graph) noexcept {
-        bool complete = true;
-        const bool previousTarget = monitorPerformanceTarget;
-        monitorPerformanceTarget = false;
-        for (std::uint32_t trackSlot = 0;
-             trackSlot < graph.pausedLiveChannels.size(); ++trackSlot) {
-            const std::uint16_t mask = graph.pausedLiveChannels[trackSlot];
-            for (std::uint8_t channel = 0; channel < 16; ++channel) {
-                if ((mask & (std::uint16_t{1} << channel)) == 0) continue;
-                const std::uint64_t sequence =
-                    midiEventSequence.fetch_add(1, std::memory_order_relaxed) + 1U;
-                complete = appendPerformance(graph, trackSlot,
-                    PerformanceEventKind::allNotesOff, 0, sequence, channel, 0, 0, 0.0F,
-                    liveKeyboardSourceSlot) && complete;
-            }
-        }
-        monitorPerformanceTarget = previousTarget;
-        return complete;
-    }
-
-
-    [[nodiscard]] std::int32_t allocateActiveMidiNote() noexcept {
-        for (std::size_t i = 0; i < activeMidiNotes.size(); ++i)
-            if (!activeMidiNotes[i].active) return static_cast<std::int32_t>(i);
-        return -1;
-    }
-
-    void removeActiveMidiNote(std::int32_t index) noexcept {
-        if (index < 0 || static_cast<std::size_t>(index) >= activeMidiNotes.size()) return;
-        MidiActiveNote& note = activeMidiNotes[static_cast<std::size_t>(index)];
-        if (!note.active) return;
-        MidiNotePairQueue& queue = midiNoteQueues[midiKeyIndex(note.sourceSlot, note.channel, note.pitch)];
-        std::int32_t previous = -1;
-        for (std::int32_t cursor = queue.head; cursor >= 0;
-             cursor = activeMidiNotes[static_cast<std::size_t>(cursor)].next) {
-            if (cursor != index) {
-                previous = cursor;
-                continue;
-            }
-            const std::int32_t next = note.next;
-            if (previous < 0) queue.head = next;
-            else activeMidiNotes[static_cast<std::size_t>(previous)].next = next;
-            if (queue.tail == index) queue.tail = previous;
-            break;
-        }
-        note.active = false;
-        note.next = -1;
-        midiActiveNotes.fetch_sub(1, std::memory_order_relaxed);
-    }
-
-    [[nodiscard]] std::int32_t popActiveMidiNote(std::uint32_t sourceSlot,
-                                                 std::uint8_t channel,
-                                                 std::uint8_t pitch) noexcept {
-        MidiNotePairQueue& queue = midiNoteQueues[midiKeyIndex(sourceSlot, channel, pitch)];
-        const std::int32_t index = queue.head;
-        if (index < 0) return -1;
-        MidiActiveNote& note = activeMidiNotes[static_cast<std::size_t>(index)];
-        queue.head = note.next;
-        if (queue.head < 0) queue.tail = -1;
-        note.next = -1;
-        note.active = false;
-        midiActiveNotes.fetch_sub(1, std::memory_order_relaxed);
-        return index;
-    }
-
-    [[nodiscard]] bool hasActiveKeyboardMidiNotes() const noexcept {
-        for (const MidiActiveNote& note : activeMidiNotes)
-            if (note.active && note.sourceSlot == liveKeyboardSourceSlot) return true;
-        return false;
-    }
-    [[nodiscard]] bool hasLiveInputStateForTrack(std::uint32_t trackSlot) const noexcept {
-        for (const MidiActiveNote& note : activeMidiNotes)
-            if (note.active && note.trackSlot == trackSlot) return true;
-        for (const MidiSourceClock& source : midiSourceClocks) {
-            for (std::uint8_t channel = 0; channel < 16; ++channel)
-                if (source.sustainDown[channel] &&
-                    source.sustainTrackSlot[channel] == trackSlot)
-                    return true;
-        }
-        if (activeGraph == nullptr || trackSlot >= activeGraph->inputTrackHandles.size())
-            return false;
-        const TrackHandle mainHandle = activeGraph->inputTrackHandles[trackSlot];
-        const TrackHandle monitorHandle = trackSlot <
-                activeGraph->monitorInputTrackHandles.size()
-            ? activeGraph->monitorInputTrackHandles[trackSlot] : TrackHandle{};
-        const bool playing =
-            transportState.load(std::memory_order_acquire) ==
-                LiveTransportSnapshot::State::playing;
-        return (playing && mainHandle &&
-                activeGraph->engine->has_live_performance_for_track(mainHandle)) ||
-            (!playing && monitorHandle &&
-                activeGraph->monitorEngine->has_live_performance_for_track(monitorHandle));
-    }
-
-    [[nodiscard]] bool hasActiveGraphPerformance(const Graph& graph) const noexcept {
-        if (midiActiveNotes.load(std::memory_order_relaxed) != 0) return true;
-        for (const MidiSourceClock& source : midiSourceClocks) {
-            if (std::any_of(source.sustainDown.begin(), source.sustainDown.end(),
-                            [](bool down) { return down; })) return true;
-        }
-        const bool playing =
-            transportState.load(std::memory_order_acquire) ==
-                LiveTransportSnapshot::State::playing;
-        const auto& handles = playing ? graph.inputTrackHandles
-                                      : graph.monitorInputTrackHandles;
-        const Engine& engine = playing ? *graph.engine : *graph.monitorEngine;
-        for (const TrackHandle track : handles)
-            if (track && engine.has_live_performance_for_track(track)) return true;
-        return false;
-    }
-
-    [[nodiscard]] bool hasPendingWetLiveState() const noexcept {
-        return std::any_of(wetLiveStateDirty.begin(), wetLiveStateDirty.end(),
-                           [](bool dirty) { return dirty; });
-    }
-
-    void updateWetLiveTailState(Graph& graph, Engine& engine, bool monitorEngine,
-                                std::uint32_t frames) noexcept {
-        constexpr float kWetTailAudibilityThreshold = 1.0e-7F;
-        constexpr double kTailLevelThreshold = 1.0e-7;
-        const std::uint64_t sampleRate = std::max<std::uint32_t>(engine.sample_rate(), 1U);
-        const auto saturatingAdd = [](std::uint64_t lhs, std::uint64_t rhs) noexcept {
-            return lhs > std::numeric_limits<std::uint64_t>::max() - rhs
-                ? std::numeric_limits<std::uint64_t>::max() : lhs + rhs;
-        };
-        for (std::size_t slot = 0; slot < wetLiveStateDirty.size(); ++slot) {
-            if (!wetLiveStateDirty[slot]) continue;
-            if (hasLiveInputStateForTrack(static_cast<std::uint32_t>(slot))) {
-                wetLiveQuietFrames[slot] = 0;
-                wetLiveElapsedFrames[slot] = 0;
-                wetLiveTailClockStarted[slot] = false;
-                continue;
-            }
-            const auto monitor = std::find_if(
-                graph.liveWetTailMonitors.begin(), graph.liveWetTailMonitors.end(),
-                [slot](const WetTailMonitor& item) { return item.trackSlot == slot; });
-            if (monitor == graph.liveWetTailMonitors.end()) {
-                wetLiveStateDirty[slot] = false;
-                wetLiveQuietFrames[slot] = 0;
-                wetLiveElapsedFrames[slot] = 0;
-                wetLiveTailClockStarted[slot] = false;
-                continue;
-            }
-            if (!wetLiveTailClockStarted[slot]) {
-                wetLiveTailClockStarted[slot] = true;
-                wetLiveQuietFrames[slot] = 0;
-                wetLiveElapsedFrames[slot] = 0;
-                continue;
-            }
-
-            bool audibleTail = !monitor->tapsComplete;
-            std::uint64_t requiredQuietFrames = monitor->quietFramesRequired;
-            std::uint64_t dynamicEffectIncrease = 0;
-            for (const WetTailTap& tap : monitor->taps) {
-                const TapHandle inputHandle =
-                    monitorEngine ? tap.monitorInputTap : tap.inputTap;
-                const TapHandle effectHandle =
-                    monitorEngine ? tap.monitorEffectTap : tap.effectTap;
-                const ParameterHandle wetHandle =
-                    monitorEngine ? tap.monitorWetParameter : tap.wetParameter;
-                const ParameterHandle timeHandle =
-                    monitorEngine ? tap.monitorTimeParameter : tap.timeParameter;
-                const ParameterHandle feedbackHandle =
-                    monitorEngine ? tap.monitorFeedbackParameter : tap.feedbackParameter;
-                const ParameterHandle syncHandle =
-                    monitorEngine ? tap.monitorSyncParameter : tap.syncParameter;
-                const ParameterHandle divisionHandle =
-                    monitorEngine ? tap.monitorDivisionParameter : tap.divisionParameter;
-                const ParameterHandle roomSizeHandle =
-                    monitorEngine ? tap.monitorRoomSizeParameter : tap.roomSizeParameter;
-                const std::span<const Stereo> input = engine.tap_buffer(inputHandle);
-                const std::span<const Stereo> output = engine.tap_buffer(effectHandle);
-                const double wetValue = engine.parameter_target(wetHandle);
-                if (input.size() < frames || output.size() < frames ||
-                    !std::isfinite(wetValue)) {
-                    audibleTail = true;
-                } else {
-                    const float dryGain = 1.0F - static_cast<float>(
-                        std::clamp(wetValue, 0.0, 1.0));
-                    for (std::uint32_t frame = 0; frame < frames; ++frame) {
-                        const Stereo residual{
-                            output[frame].l - input[frame].l * dryGain,
-                            output[frame].r - input[frame].r * dryGain};
-                        if (std::abs(residual.l) > kWetTailAudibilityThreshold ||
-                            std::abs(residual.r) > kWetTailAudibilityThreshold) {
-                            audibleTail = true;
-                            break;
-                        }
-                    }
-                }
-
-                const auto targetValue = [&engine](ParameterHandle handle,
-                                                   double fallback) noexcept {
-                    if (!handle) return fallback;
-                    const double value = engine.parameter_target(handle);
-                    return std::isfinite(value) ? value : fallback;
-                };
-                std::uint64_t periodFrames = tap.periodFrames;
-                double feedback = 0.70;
-                if (tap.delay) {
-                    const bool sync = targetValue(syncHandle, 0.0) >= 0.5;
-                    const double periodMs = sync
-                        ? 60'000.0 * targetValue(divisionHandle, 1.0) /
-                            tap.minimumTempoBpm
-                        : targetValue(timeHandle,
-                            static_cast<double>(tap.periodFrames) * 1000.0 /
-                                static_cast<double>(sampleRate));
-                    const double boundedMs = std::clamp(periodMs, 1.0, 8'000.0);
-                    periodFrames = std::max<std::uint64_t>(
-                        1U, static_cast<std::uint64_t>(std::ceil(
-                            static_cast<double>(sampleRate) * boundedMs / 1000.0)));
-                    feedback = std::clamp(targetValue(feedbackHandle, 0.35), 0.0, 0.95);
-                } else {
-                    const double roomSize =
-                        std::clamp(targetValue(roomSizeHandle, 0.72), 0.0, 1.0);
-                    feedback = std::clamp(0.70 + 0.27 * roomSize, 0.0, 0.97);
-                }
-                requiredQuietFrames = std::max(requiredQuietFrames, periodFrames);
-                const double repeats = feedback > 0.0
-                    ? std::ceil(std::log(kTailLevelThreshold) / std::log(feedback)) : 1.0;
-                const std::uint64_t repeatCount = std::max<std::uint64_t>(
-                    1U, static_cast<std::uint64_t>(repeats));
-                const std::uint64_t currentTailFrames = repeatCount >
-                        std::numeric_limits<std::uint64_t>::max() / periodFrames
-                    ? std::numeric_limits<std::uint64_t>::max()
-                    : periodFrames * repeatCount;
-                if (currentTailFrames > tap.tailFrames)
-                    dynamicEffectIncrease =
-                        std::max(dynamicEffectIncrease, currentTailFrames - tap.tailFrames);
-            }
-            if (audibleTail) {
-                wetLiveQuietFrames[slot] = 0;
-            } else {
-                wetLiveQuietFrames[slot] =
-                    saturatingAdd(wetLiveQuietFrames[slot], frames);
-            }
-            wetLiveElapsedFrames[slot] =
-                saturatingAdd(wetLiveElapsedFrames[slot], frames);
-            const std::uint64_t dynamicTailIncrease = dynamicEffectIncrease;
-            const std::uint64_t maximumTailFrames =
-                saturatingAdd(monitor->maximumTailFrames, dynamicTailIncrease);
-            if (wetLiveQuietFrames[slot] >= requiredQuietFrames ||
-                wetLiveElapsedFrames[slot] >= maximumTailFrames) {
-                wetLiveStateDirty[slot] = false;
-                wetLiveQuietFrames[slot] = 0;
-                wetLiveElapsedFrames[slot] = 0;
-                wetLiveTailClockStarted[slot] = false;
-            }
-        }
-    }
-
-
-    void armKeyboardAuditionTail() noexcept {
-        keyboardAuditionTailActive = true;
-        keyboardAuditionSilentFrames = 0;
-    }
-
-    void updateKeyboardAuditionTail(const float* left, const float* right,
-                                    std::uint32_t frames,
-                                    std::uint32_t sampleRate) noexcept {
-        if (!keyboardAuditionTailActive) return;
-        if (hasActiveKeyboardMidiNotes()) {
-            keyboardAuditionSilentFrames = 0;
-            return;
-        }
-        float peak = 0.0F;
-        for (std::uint32_t i = 0; i < frames; ++i) {
-            peak = std::max(peak, std::abs(left[i]));
-            peak = std::max(peak, std::abs(right[i]));
-        }
-        if (peak > 1.0e-7F) {
-            keyboardAuditionSilentFrames = 0;
-            return;
-        }
-        const std::uint64_t quietLimit = std::max<std::uint64_t>(1, sampleRate) * 2U;
-        keyboardAuditionSilentFrames += frames;
-        if (keyboardAuditionSilentFrames >= quietLimit) {
-            keyboardAuditionTailActive = false;
-            keyboardAuditionSilentFrames = 0;
-        }
-    }
-
-    void clearMidiTokens() noexcept {
-        livePdcDrainFrames = 0;
-        keyboardAuditionTailActive = false;
-        if (activeGraph != nullptr) {
-            std::fill(activeGraph->pausedLiveChannels.begin(),
-                      activeGraph->pausedLiveChannels.end(), std::uint16_t{});
-            activeGraph->monitorPerformanceEvents.clear();
-        }
-        keyboardAuditionSilentFrames = 0;
-        wetLiveStateDirty.fill(false);
-        wetLiveQuietFrames.fill(0);
-        wetLiveElapsedFrames.fill(0);
-        wetLiveTailClockStarted.fill(false);
-        keyboardGeneration.fetch_add(1, std::memory_order_acq_rel);
-        std::uint64_t released = 0;
-        for (std::size_t i = 0; i < activeMidiNotes.size(); ++i) {
-            if (!activeMidiNotes[i].active) continue;
-            removeActiveMidiNote(static_cast<std::int32_t>(i));
-            ++released;
-        }
-        for (MidiSourceClock& source : midiSourceClocks)
-            source.sustainDown.fill(false);
-        for (auto& source : sourceMidiControls)
-            for (auto& channel : source) channel = {};
-        midiActiveNotes.store(0, std::memory_order_relaxed);
-        if (released != 0) midiPanicReleases.fetch_add(released, std::memory_order_relaxed);
-        for (auto& trackControls : liveMidiControls)
-            trackControls = {};
-    }
-
-    void releaseSourceMidi(std::uint32_t sourceSlot, int channelFilter, Graph* graph,
-                           bool forceGraph, bool captureNoteOffs, bool disconnect,
-                           std::uint64_t frame, std::uint64_t timelineStart,
-                           std::uint64_t blockLoopPass, std::optional<LoopRegion> loop,
-                           bool playing, std::uint32_t sampleRate,
-                           std::uint64_t resetControlSequence) noexcept {
-        if (sourceSlot >= kMidiSourceCapacity) return;
-        const auto [timeline, pass] = transportAtFrame(
-            frame, timelineStart, blockLoopPass, loop, playing);
-        MidiSourceClock& source = midiSourceClocks[sourceSlot];
-        for (std::size_t i = 0; i < activeMidiNotes.size(); ++i) {
-            MidiActiveNote& note = activeMidiNotes[i];
-            if (!note.active || note.sourceSlot != sourceSlot ||
-                (channelFilter >= 0 && note.channel != static_cast<std::uint8_t>(channelFilter)))
-                continue;
-            const std::uint64_t sequence =
-                midiEventSequence.fetch_add(1, std::memory_order_relaxed) + 1U;
-            QueuedMidiEvent off{frame, sequence, note.token, sourceSlot, MidiInputKind::noteOff,
-                                note.channel, note.pitch, 0, note.trackSlot};
-            if (graph != nullptr && (forceGraph || midiMonitorEnabled.load(std::memory_order_acquire)))
-                (void)appendPerformance(*graph, note.trackSlot, PerformanceEventKind::noteOff,
-                                        note.token, sequence, note.channel, note.pitch, 0, 0.0F,
-                                        sourceSlot);
-            if (captureNoteOffs) recordMidiForTake(off, note.token, timeline, pass, sampleRate);
-            if (sourceSlot == liveKeyboardSourceSlot) armKeyboardAuditionTail();
-            removeActiveMidiNote(static_cast<std::int32_t>(i));
-            midiPanicReleases.fetch_add(1, std::memory_order_relaxed);
-        }
-        for (std::uint8_t channel = 0; channel < 16; ++channel) {
-            if (channelFilter >= 0 && channel != static_cast<std::uint8_t>(channelFilter)) continue;
-            if (!source.sustainDown[channel]) continue;
-            const std::uint32_t trackSlot = source.sustainTrackSlot[channel];
-            const std::uint64_t sequence =
-                midiEventSequence.fetch_add(1, std::memory_order_relaxed) + 1U;
-            QueuedMidiEvent pedalOff{frame, sequence, 0, sourceSlot, MidiInputKind::sustain,
-                                     channel, 64, 0, trackSlot};
-            if (graph != nullptr && (forceGraph || midiMonitorEnabled.load(std::memory_order_acquire)))
-                (void)appendPerformance(*graph, trackSlot, PerformanceEventKind::sustain, 0,
-                                        sequence, channel, 0, 0, 0.0F, sourceSlot);
-            if (captureNoteOffs) recordMidiForTake(pedalOff, 0, timeline, pass, sampleRate);
-            source.sustainDown[channel] = false;
-        }
-        if (disconnect) {
-            resetSourceControlState(sourceSlot, graph, resetControlSequence);
-            source.connected = false;
-            source.initialized = false;
-            source.lastSourceSequence = 0;
-            source.watermarkFrame = 0;
-            source.sustainDown.fill(false);
-            source.sustainTrackSlot.fill(std::numeric_limits<std::uint32_t>::max());
-        }
-    }
-
-    void stopDeletedTrackMidi(Graph& graph, const Graph& candidate,
-                              std::uint64_t frame, std::uint64_t timelineStart,
-                              std::uint64_t blockLoopPass,
-                              std::optional<LoopRegion> loop, bool playing,
-                              std::uint32_t sampleRate) noexcept {
-        std::array<bool, kMidiTrackCapacity> removedTracks{};
-        const auto isRemoved = [&](std::uint32_t slot) noexcept {
-            return slot >= candidate.inputTrackHandles.size() ||
-                !candidate.inputTrackHandles[slot];
-        };
-        for (const MidiActiveNote& note : activeMidiNotes)
-            if (note.active && note.trackSlot < removedTracks.size() &&
-                isRemoved(note.trackSlot))
-                removedTracks[note.trackSlot] = true;
-        for (const MidiSourceClock& source : midiSourceClocks) {
-            for (std::uint8_t channel = 0; channel < 16; ++channel) {
-                const std::uint32_t slot = source.sustainTrackSlot[channel];
-                if (source.sustainDown[channel] && slot < removedTracks.size() &&
-                    isRemoved(slot))
-                    removedTracks[slot] = true;
-            }
-        }
-        const std::size_t controlTrackCount = std::min<std::size_t>(
-            midiTrackCount.load(std::memory_order_acquire), kMidiTrackCapacity);
-        for (std::uint32_t slot = 0; slot < controlTrackCount; ++slot) {
-            if (!isRemoved(slot)) continue;
-            for (const MidiChannelControls& controls : liveMidiControls[slot]) {
-                if (controls.pitchBendTouched || controls.touchedCC[0] != 0 ||
-                    controls.touchedCC[1] != 0) {
-                    removedTracks[slot] = true;
-                    break;
-                }
-            }
-        }
-        const std::uint32_t activeRoute =
-            activeMidiTrackSlot.load(std::memory_order_acquire);
-        if (activeRoute < removedTracks.size() && isRemoved(activeRoute))
-            removedTracks[activeRoute] = true;
-        if (std::none_of(removedTracks.begin(), removedTracks.end(),
-                         [](bool removed) { return removed; }))
-            return;
-
-        const auto [timeline, pass] = transportAtFrame(
-            frame, timelineStart, blockLoopPass, loop, playing);
-        for (std::uint32_t slot = 0; slot < removedTracks.size(); ++slot) {
-            if (!removedTracks[slot]) continue;
-            const TrackHandle mainHandle = slot < graph.inputTrackHandles.size()
-                ? graph.inputTrackHandles[slot] : TrackHandle{};
-            const TrackHandle monitorHandle = slot < graph.monitorInputTrackHandles.size()
-                ? graph.monitorInputTrackHandles[slot] : TrackHandle{};
-            if (mainHandle)
-                (void)graph.engine->release_live_performance_for_track(mainHandle);
-            if (monitorHandle)
-                (void)graph.monitorEngine->release_live_performance_for_track(monitorHandle);
-            if (activeRoute == slot)
-                activeMidiTrackSlot.store(std::numeric_limits<std::uint32_t>::max(),
-                                          std::memory_order_release);
-            wetLiveStateDirty[slot] = false;
-            wetLiveQuietFrames[slot] = 0;
-            wetLiveElapsedFrames[slot] = 0;
-            wetLiveTailClockStarted[slot] = false;
-            for (auto& controls : liveMidiControls[slot]) controls = {};
-            for (std::uint8_t channel = 0; channel < 16; ++channel)
-                for (auto& source : sourceMidiControls)
-                    if (source[channel].trackSlot == slot) source[channel] = {};
-        }
-        for (std::size_t i = 0; i < activeMidiNotes.size(); ++i) {
-            const MidiActiveNote& note = activeMidiNotes[i];
-            if (!note.active || note.trackSlot >= removedTracks.size() ||
-                !removedTracks[note.trackSlot]) continue;
-            const std::uint64_t sequence =
-                midiEventSequence.fetch_add(1, std::memory_order_relaxed) + 1U;
-            QueuedMidiEvent off{frame, sequence, note.token, note.sourceSlot,
-                MidiInputKind::noteOff, note.channel, note.pitch, 0, note.trackSlot};
-            recordMidiForTake(off, note.token, timeline, pass, sampleRate);
-            if (note.sourceSlot == liveKeyboardSourceSlot) armKeyboardAuditionTail();
-            removeActiveMidiNote(static_cast<std::int32_t>(i));
-            midiPanicReleases.fetch_add(1, std::memory_order_relaxed);
-        }
-        for (std::uint32_t sourceSlot = 0; sourceSlot < midiSourceClocks.size(); ++sourceSlot) {
-            MidiSourceClock& source = midiSourceClocks[sourceSlot];
-            for (std::uint8_t channel = 0; channel < 16; ++channel) {
-                const std::uint32_t slot = source.sustainTrackSlot[channel];
-                if (!source.sustainDown[channel] || slot >= removedTracks.size() ||
-                    !removedTracks[slot]) continue;
-                const std::uint64_t sequence =
-                    midiEventSequence.fetch_add(1, std::memory_order_relaxed) + 1U;
-                QueuedMidiEvent pedalOff{frame, sequence, 0, sourceSlot, MidiInputKind::sustain,
-                    channel, 64, 0, slot};
-                recordMidiForTake(pedalOff, 0, timeline, pass, sampleRate);
-                source.sustainDown[channel] = false;
-                source.sustainTrackSlot[channel] = std::numeric_limits<std::uint32_t>::max();
-            }
-        }
-    }
-
-    void releaseRoutedInputMidi(Graph* graph, std::uint32_t route,
-                                std::uint64_t frame, std::uint64_t timelineStart,
-                                std::uint64_t blockLoopPass, std::optional<LoopRegion> loop,
-                                bool playing, std::uint32_t sampleRate) noexcept {
-        const auto [timeline, pass] = transportAtFrame(
-            frame, timelineStart, blockLoopPass, loop, playing);
-        const std::size_t trackCount = std::min<std::size_t>(
-            midiTrackCount.load(std::memory_order_acquire), kMidiTrackCapacity);
-        for (std::uint32_t trackSlot = 0; trackSlot < trackCount; ++trackSlot)
-            if (trackSlot != route)
-                resetTrackControlState(trackSlot, graph, liveKeyboardSourceSlot);
-        for (std::size_t i = 0; i < activeMidiNotes.size(); ++i) {
-            MidiActiveNote& note = activeMidiNotes[i];
-            if (!note.active || note.sourceSlot >= liveKeyboardSourceSlot ||
-                note.trackSlot == route) continue;
-            const std::uint64_t sequence =
-                midiEventSequence.fetch_add(1, std::memory_order_relaxed) + 1U;
-            if (graph != nullptr)
-                (void)appendPerformance(*graph, note.trackSlot, PerformanceEventKind::noteOff,
-                    note.token, sequence, note.channel, note.pitch, 0, 0.0F, note.sourceSlot);
-            QueuedMidiEvent off{frame, sequence, note.token, note.sourceSlot,
-                MidiInputKind::noteOff, note.channel, note.pitch, 0, note.trackSlot};
-            recordMidiForTake(off, note.token, timeline, pass, sampleRate);
-            removeActiveMidiNote(static_cast<std::int32_t>(i));
-            midiPanicReleases.fetch_add(1, std::memory_order_relaxed);
-        }
-        for (std::uint32_t sourceSlot = 0; sourceSlot < liveKeyboardSourceSlot; ++sourceSlot) {
-            MidiSourceClock& source = midiSourceClocks[sourceSlot];
-            for (std::uint8_t channel = 0; channel < 16; ++channel) {
-                if (!source.sustainDown[channel] || source.sustainTrackSlot[channel] == route)
-                    continue;
-                const std::uint32_t trackSlot = source.sustainTrackSlot[channel];
-                const std::uint64_t sequence =
-                    midiEventSequence.fetch_add(1, std::memory_order_relaxed) + 1U;
-                if (graph != nullptr)
-                    (void)appendPerformance(*graph, trackSlot, PerformanceEventKind::sustain,
-                        0, sequence, channel, 0, 0, 0.0F, sourceSlot);
-                QueuedMidiEvent pedalOff{frame, sequence, 0, sourceSlot, MidiInputKind::sustain,
-                    channel, 64, 0, trackSlot};
-                recordMidiForTake(pedalOff, 0, timeline, pass, sampleRate);
-                source.sustainDown[channel] = false;
-            }
-        }
-    }
-
-    void panicExternalMidi(Graph* graph, std::uint64_t frame, std::uint64_t timelineStart,
-                           std::uint64_t blockLoopPass, std::optional<LoopRegion> loop,
-                           bool playing, std::uint32_t sampleRate) noexcept {
-        for (std::uint32_t source = 0; source < liveKeyboardSourceSlot; ++source) {
-            releaseSourceMidi(source, -1, graph, true, true, false, frame, timelineStart,
-                              blockLoopPass, loop, playing, sampleRate, 0);
-            resetSourceControlState(source, graph, 0);
-        }
-    }
-
-    void dispatchMidiEvent(const QueuedMidiEvent& queued, Graph* graph, bool monitor,
-                           std::uint64_t blockStart, std::uint64_t timelineStart,
-                           std::uint64_t blockLoopPass, std::optional<LoopRegion> loop,
-                           bool playing, std::uint32_t sampleRate) noexcept {
-        if (queued.sourceSlot == liveKeyboardSourceSlot &&
-            queued.keyboardGeneration != keyboardGeneration.load(std::memory_order_acquire)) return;
-        const bool eventMonitor = monitor || queued.sourceSlot == liveKeyboardSourceSlot;
-        if (queued.frame < blockStart) midiLateEvents.fetch_add(1, std::memory_order_relaxed);
-        const auto [timeline, pass] = transportAtFrame(
-            queued.frame, timelineStart, blockLoopPass, loop, playing);
-        const std::uint32_t route = queued.routeSlot;
-        MidiInputKind kind = queued.kind;
-        if (kind == MidiInputKind::noteOn && queued.data2 == 0) kind = MidiInputKind::noteOff;
-        if (queued.sourceSlot < liveKeyboardSourceSlot &&
-            route != activeMidiTrackSlot.load(std::memory_order_acquire) &&
-            kind != MidiInputKind::captureLoss && kind != MidiInputKind::sourceTerminated)
-            return;
-        if (kind == MidiInputKind::captureLoss) {
-            recordTakeOverflow(queued, timeline, pass, sampleRate);
-            resetSourceControlState(queued.sourceSlot, graph, queued.sequence);
-            return;
-        }
-        if (kind == MidiInputKind::sourceTerminated) {
-            MidiSourceClock& source = midiSourceClocks[queued.sourceSlot];
-            source.terminalSeen = true;
-            source.terminationReason = queued.terminationReason;
-            source.connected = false;
-            releaseSourceMidi(queued.sourceSlot, -1, graph, true, false, true,
-                queued.frame, timelineStart, blockLoopPass, loop, playing, sampleRate,
-                queued.sequence);
-            recordSourceTerminal(queued.sourceSlot, queued.terminationReason,
-                                 queued.frame, timeline, pass, sampleRate);
-            return;
-        }
-        if (graph != nullptr && !inputTrack(*graph, route)) {
-            midiInputRejectedEvents.fetch_add(1, std::memory_order_relaxed);
-            return;
-        }
-        if (graph != nullptr) {
-            const TrackHandle mainTrack = route < graph->inputTrackHandles.size()
-                ? graph->inputTrackHandles[route] : TrackHandle{};
-            const TrackHandle monitorTrack = route < graph->monitorInputTrackHandles.size()
-                ? graph->monitorInputTrackHandles[route] : TrackHandle{};
-            if (!mainTrack || !monitorTrack ||
-                !graph->engine->accepts_live_performance(mainTrack) ||
-                !graph->monitorEngine->accepts_live_performance(monitorTrack)) {
-                midiInputRejectedEvents.fetch_add(1, std::memory_order_relaxed);
-                return;
-            }
-        }
-        if (kind == MidiInputKind::noteOn) {
-            const std::int32_t index = allocateActiveMidiNote();
-            if (index < 0) {
-                noteTakeCaptureDrop(activeTakeId);
-                midiInputDroppedEvents.fetch_add(1, std::memory_order_relaxed);
-                midiPanicPending[queued.sourceSlot].store(true, std::memory_order_release);
-                return;
-            }
-            const std::uint64_t token = allocateMidiToken();
-            MidiActiveNote& note = activeMidiNotes[static_cast<std::size_t>(index)];
-            note.next = -1;
-            note.token = token;
-            note.sequence = queued.sequence;
-            note.sourceSlot = queued.sourceSlot;
-            note.trackSlot = route;
-            note.channel = queued.channel;
-            note.pitch = queued.data1;
-            note.velocity = queued.data2;
-            note.active = true;
-            MidiNotePairQueue& queue = midiNoteQueues[
-                midiKeyIndex(queued.sourceSlot, queued.channel, queued.data1)];
-            if (queue.tail < 0) queue.head = index;
-            else activeMidiNotes[static_cast<std::size_t>(queue.tail)].next = index;
-            queue.tail = index;
-            midiActiveNotes.fetch_add(1, std::memory_order_relaxed);
-            if (queued.sourceSlot == liveKeyboardSourceSlot) armKeyboardAuditionTail();
-            if (graph != nullptr && eventMonitor) {
-                if (!appendPerformance(*graph, route, PerformanceEventKind::noteOn, token,
-                    queued.sequence, queued.channel, queued.data1, queued.data2, 0.0F,
-                    queued.sourceSlot)) {
-                    midiPanicPending[queued.sourceSlot].store(true, std::memory_order_release);
-                } else if (route < graph->liveWetTrackSlots.size() &&
-                           graph->liveWetTrackSlots[route]) {
-                    wetLiveStateDirty[route] = true;
-                    wetLiveQuietFrames[route] = 0;
-                    wetLiveElapsedFrames[route] = 0;
-                    wetLiveTailClockStarted[route] = false;
-                }
-            }
-            QueuedMidiEvent captured = queued;
-            captured.kind = kind;
-            captured.token = token;
-            recordMidiForTake(captured, token, timeline, pass, sampleRate);
-            return;
-        }
-        if (kind == MidiInputKind::noteOff) {
-            const std::int32_t index = popActiveMidiNote(
-                queued.sourceSlot, queued.channel, queued.data1);
-            const std::uint64_t token = index >= 0
-                ? activeMidiNotes[static_cast<std::size_t>(index)].token : 0;
-            const std::uint32_t trackSlot = index >= 0
-                ? activeMidiNotes[static_cast<std::size_t>(index)].trackSlot : route;
-            if (token != 0 && queued.sourceSlot == liveKeyboardSourceSlot)
-                armKeyboardAuditionTail();
-            if (token != 0 && graph != nullptr && eventMonitor)
-                (void)appendPerformance(*graph, trackSlot, PerformanceEventKind::noteOff, token,
-                    queued.sequence, queued.channel, queued.data1, queued.data2, 0.0F,
-                    queued.sourceSlot);
-            QueuedMidiEvent captured = queued;
-            captured.kind = kind;
-            captured.token = token;
-            recordMidiForTake(captured, token, timeline, pass, sampleRate);
-            return;
-        }
-        if (kind == MidiInputKind::sustain) {
-            MidiSourceClock& source = midiSourceClocks[queued.sourceSlot];
-            source.sustainDown[queued.channel] = queued.data2 >= 64;
-            if (source.sustainDown[queued.channel]) source.sustainTrackSlot[queued.channel] = route;
-            if (graph != nullptr && eventMonitor) {
-                if (!appendPerformance(*graph, route, PerformanceEventKind::sustain, 0,
-                    queued.sequence, queued.channel, 0, 0,
-                    static_cast<float>(queued.data2) / 127.0F, queued.sourceSlot)) {
-                    midiPanicPending[queued.sourceSlot].store(true, std::memory_order_release);
-                } else if (source.sustainDown[queued.channel] &&
-                           route < graph->liveWetTrackSlots.size() &&
-                           graph->liveWetTrackSlots[route]) {
-                    wetLiveStateDirty[route] = true;
-                    wetLiveQuietFrames[route] = 0;
-                    wetLiveElapsedFrames[route] = 0;
-                    wetLiveTailClockStarted[route] = false;
-                }
-            }
-            recordMidiForTake(queued, 0, timeline, pass, sampleRate);
-            return;
-        }
-        if (kind == MidiInputKind::allNotesOff) {
-            releaseSourceMidi(queued.sourceSlot, queued.channel, graph, eventMonitor, false, false,
-                              queued.frame, timelineStart, blockLoopPass, loop, playing, sampleRate, 0);
-            recordMidiForTake(queued, 0, timeline, pass, sampleRate);
-            return;
-        }
-        if (kind == MidiInputKind::controlChange && queued.data1 == 121) {
-            MidiChannelControls& state = liveMidiControls[route][queued.channel];
-            bool liftTrackSustain = false;
-            for (const MidiSourceClock& sourceClock : midiSourceClocks) {
-                liftTrackSustain = liftTrackSustain ||
-                    (sourceClock.sustainDown[queued.channel] &&
-                     sourceClock.sustainTrackSlot[queued.channel] == route);
-            }
-
-            bool complete = true;
-            if (graph != nullptr && eventMonitor) {
-                const std::size_t needed = liftTrackSustain ? 2U : 1U;
-                if (!hasPerformanceSpace(*graph, needed)) {
-                    midiInputDroppedEvents.fetch_add(needed, std::memory_order_relaxed);
-                    midiPanicAllPending.store(true, std::memory_order_release);
-                    complete = false;
-                } else {
-                    complete = appendControlPerformance(*graph, route, queued.channel,
-                        PerformanceEventKind::controlChange, 121, 0, queued.sourceSlot,
-                        queued.sequence);
-                    if (complete && liftTrackSustain)
-                        complete = appendPerformance(*graph, route,
-                            PerformanceEventKind::sustain, 0, queued.sequence,
-                            queued.channel, 0, 0, 0.0F, queued.sourceSlot);
-                    if (!complete)
-                        midiPanicAllPending.store(true, std::memory_order_release);
-                }
-            }
-            if (complete) {
-                state = MidiChannelControls{};
-                state.resetSequence = queued.sequence;
-                if (graph != nullptr && eventMonitor)
-                    markControlTarget(state, monitorPerformanceTarget);
-                else {
-                    state.mainDirty = true;
-                    state.monitorDirty = true;
-                }
-                for (auto& source : sourceMidiControls)
-                    if (source[queued.channel].trackSlot == route)
-                        source[queued.channel] = {};
-                for (MidiSourceClock& sourceClock : midiSourceClocks) {
-                    if (!sourceClock.sustainDown[queued.channel] ||
-                        sourceClock.sustainTrackSlot[queued.channel] != route) continue;
-                    sourceClock.sustainDown[queued.channel] = false;
-                    sourceClock.sustainTrackSlot[queued.channel] =
-                        std::numeric_limits<std::uint32_t>::max();
-                }
-            }
-            recordMidiForTake(queued, 0, timeline, pass, sampleRate);
-            return;
-        }
-        if (kind == MidiInputKind::controlChange || kind == MidiInputKind::pitchBend) {
-            if (graph != nullptr && eventMonitor) {
-                MidiChannelControls& state = liveMidiControls[route][queued.channel];
-                const bool isBend = kind == MidiInputKind::pitchBend;
-                const std::uint16_t value = isBend
-                    ? static_cast<std::uint16_t>(queued.data1 |
-                        (static_cast<std::uint16_t>(queued.data2) << 7U))
-                    : queued.data2;
-                if (!hasPerformanceSpace(*graph, 1U)) {
-                    midiInputDroppedEvents.fetch_add(1U, std::memory_order_relaxed);
-                    midiPanicPending[queued.sourceSlot].store(true, std::memory_order_release);
-                } else {
-                    bool complete = appendControlPerformance(*graph, route,
-                        queued.channel,
-                        isBend ? PerformanceEventKind::pitchBend
-                               : PerformanceEventKind::controlChange,
-                        isBend ? 0 : queued.data1, value, queued.sourceSlot,
-                        queued.sequence);
-                    if (complete) {
-                        MidiSourceChannelControls& source =
-                            sourceMidiControls[queued.sourceSlot][queued.channel];
-                        if (source.trackSlot != route) {
-                            source = {};
-                            source.trackSlot = route;
-                        }
-                        if (isBend) {
-                            state.pitchBend = value;
-                            state.pitchBendSource =
-                                static_cast<std::uint8_t>(queued.sourceSlot);
-                            state.pitchBendTouched = true;
-                            state.pitchBendSequence = queued.sequence;
-                            state.replaySequence = queued.sequence;
-                            source.pitchBend = value;
-                            source.pitchBendSequence = queued.sequence;
-                            source.pitchBendTouched = true;
-                        } else {
-                            state.ccValues[queued.data1] = queued.data2;
-                            state.ccSources[queued.data1] =
-                                static_cast<std::uint8_t>(queued.sourceSlot);
-                            state.replaySequence = queued.sequence;
-                            setControlTouched(state, queued.data1, true);
-                            source.ccValues[queued.data1] = queued.data2;
-                            source.ccSequences[queued.data1] = queued.sequence;
-                            setSourceControlTouched(source, queued.data1, true);
-                        }
-                        markControlTarget(state, monitorPerformanceTarget);
-                    } else {
-                        midiPanicPending[queued.sourceSlot].store(true, std::memory_order_release);
-                    }
-                }
-            }
-            recordMidiForTake(queued, 0, timeline, pass, sampleRate);
-        }
-    }
-
-    void applyPendingMidi(std::uint64_t currentFrame, std::size_t& cursor, Graph* graph,
-                          bool monitor, std::uint64_t blockStart,
-                          std::uint64_t timelineStart, std::uint64_t blockLoopPass,
-                          std::optional<LoopRegion> loop, bool playing,
-                          std::uint32_t sampleRate) noexcept {
-        while (cursor < pendingMidiEvents.size() &&
-               pendingMidiEvents[cursor].frame <= currentFrame) {
-            dispatchMidiEvent(pendingMidiEvents[cursor], graph, monitor, blockStart,
-                              timelineStart, blockLoopPass, loop, playing, sampleRate);
-            ++cursor;
-        }
+        return midi.pollTakeCapture(event);
     }
 
     [[nodiscard]] std::optional<LiveTapSnapshot> tapSnapshot(std::string_view nodeId) const {
@@ -6746,8 +4193,7 @@ bool LiveRuntime::disconnect_midi_source(std::uint32_t sourceSlot) noexcept {
     return impl_->disconnectMidiSource(sourceSlot);
 }
 bool LiveRuntime::set_midi_monitor_enabled(bool enabled) noexcept {
-    const bool previous = impl_->midiMonitorEnabled.exchange(enabled, std::memory_order_acq_rel);
-    if (previous && !enabled) impl_->midiPanicAllPending.store(true, std::memory_order_release);
+    impl_->midi.setMonitorEnabled(enabled);
     return true;
 }
 bool LiveRuntime::set_metronome_enabled(bool enabled) noexcept {
@@ -6851,7 +4297,7 @@ bool LiveRuntime::stop(bool preserveEffectTails) noexcept {
         {TransportCommandType::stop, preserveEffectTails, commandSequence, restartEpoch});
 }
 bool LiveRuntime::seek(std::uint64_t timelineFrame) noexcept {
-    if (impl_->requestedTakeId.load(std::memory_order_acquire) != 0) return false;
+    if (impl_->midi.takeRequested()) return false;
     const std::uint64_t commandSequence =
         impl_->transportCommandSequence.fetch_add(1, std::memory_order_acq_rel) + 1U;
     impl_->transportGeneration.fetch_add(1, std::memory_order_acq_rel);
@@ -6861,7 +4307,7 @@ bool LiveRuntime::seek(std::uint64_t timelineFrame) noexcept {
 }
 bool LiveRuntime::set_loop(LoopRegion loop) noexcept {
     if (loop.endFrame <= loop.startFrame || loop.mode > LoopMode::carryEffectTails ||
-        impl_->requestedTakeId.load(std::memory_order_acquire) != 0) return false;
+        impl_->midi.takeRequested()) return false;
     std::lock_guard lock(impl_->workerMutex);
     if (!impl_->latestSnapshot) return false;
     const auto oldLoop = impl_->desiredLoop;
@@ -6879,7 +4325,7 @@ bool LiveRuntime::set_loop(LoopRegion loop) noexcept {
 bool LiveRuntime::set_musical_loop(const MusicalTime& start, const MusicalTime& end,
                                    LoopMode mode) noexcept {
     if (mode > LoopMode::carryEffectTails ||
-        impl_->requestedTakeId.load(std::memory_order_acquire) != 0) return false;
+        impl_->midi.takeRequested()) return false;
     std::lock_guard lock(impl_->workerMutex);
     if (!impl_->latestSnapshot) return false;
     try {
@@ -6904,7 +4350,7 @@ bool LiveRuntime::set_musical_loop(const MusicalTime& start, const MusicalTime& 
     return false;
 }
 bool LiveRuntime::clear_loop() noexcept {
-    if (impl_->requestedTakeId.load(std::memory_order_acquire) != 0) return false;
+    if (impl_->midi.takeRequested()) return false;
     std::lock_guard lock(impl_->workerMutex);
     if (!impl_->latestSnapshot) return false;
     const auto oldLoop = impl_->desiredLoop;
@@ -6979,6 +4425,7 @@ std::optional<LiveTapSnapshot> LiveRuntime::tap_snapshot(std::string_view nodeId
 }
 LiveStats LiveRuntime::stats() const noexcept {
     LiveStats result;
+    const live_detail::MidiStatsSnapshot midiStats = impl_->midi.stats();
     result.renderedCallbacks = impl_->renderedCallbacks.load(std::memory_order_relaxed);
     result.renderedFrames = impl_->renderedFrames.load(std::memory_order_relaxed);
     result.rejectedAgentEvents = impl_->rejectedAgentEvents.load(std::memory_order_relaxed);
@@ -6988,20 +4435,19 @@ LiveStats LiveRuntime::stats() const noexcept {
     result.parameterEventsApplied = impl_->parameterEventsApplied.load(std::memory_order_relaxed);
     result.lastParameterAppliedMonotonicFrame =
         impl_->lastParameterAppliedMonotonicFrame.load(std::memory_order_relaxed);
-    result.midiInputAppliedEvents = impl_->midiInputAppliedEvents.load(std::memory_order_relaxed);
-    result.lastMidiAppliedMonotonicFrame =
-        impl_->lastMidiAppliedMonotonicFrame.load(std::memory_order_relaxed);
-    result.midiInputEvents = impl_->midiInputEvents.load(std::memory_order_relaxed);
-    result.midiInputRejectedEvents = impl_->midiInputRejectedEvents.load(std::memory_order_relaxed);
-    result.midiInputDroppedEvents = impl_->midiInputDroppedEvents.load(std::memory_order_relaxed);
-    result.midiLateEvents = impl_->midiLateEvents.load(std::memory_order_relaxed);
-    result.midiPanicReleases = impl_->midiPanicReleases.load(std::memory_order_relaxed);
-    result.midiActiveNotes = impl_->midiActiveNotes.load(std::memory_order_relaxed);
-    result.midiMonitorBlocks = impl_->midiMonitorBlocks.load(std::memory_order_relaxed);
+    result.midiInputAppliedEvents = midiStats.inputAppliedEvents;
+    result.lastMidiAppliedMonotonicFrame = midiStats.lastAppliedMonotonicFrame;
+    result.midiInputEvents = midiStats.inputEvents;
+    result.midiInputRejectedEvents = midiStats.rejectedEvents;
+    result.midiInputDroppedEvents = midiStats.droppedEvents;
+    result.midiLateEvents = midiStats.lateEvents;
+    result.midiPanicReleases = midiStats.panicReleases;
+    result.midiActiveNotes = midiStats.activeNotes;
+    result.midiMonitorBlocks = midiStats.monitorBlocks;
     result.metronomeClicks = impl_->metronomeClicks.load(std::memory_order_relaxed);
-    result.takeCapturedEvents = impl_->takeCapturedEvents.load(std::memory_order_relaxed);
-    result.takeDroppedEvents = impl_->takeDroppedEvents.load(std::memory_order_relaxed);
-    result.takeCaptureActive = impl_->takeCaptureActive.load(std::memory_order_acquire);
+    result.takeCapturedEvents = midiStats.takeCapturedEvents;
+    result.takeDroppedEvents = midiStats.takeDroppedEvents;
+    result.takeCaptureActive = midiStats.takeCaptureActive;
     result.pipewire = impl_->pipewire.stats();
     return result;
 }

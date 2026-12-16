@@ -2387,6 +2387,125 @@ TEST_CASE("held keyboard voice survives an unrelated graph edit without retrigge
     CHECK(live.stats().midiActiveNotes == 0);
 }
 
+TEST_CASE("take records a deleted MIDI target release at the graph adoption frame") {
+    const auto makeProject = [] {
+        Project project = makeLiveProject(1.0);
+        project.clips.clear();
+        project.patterns.clear();
+        project.modulations.clear();
+        return project;
+    };
+    LiveRuntime live;
+    REQUIRE(live.publish_committed_snapshot(snapshot(makeProject(), "take-release-r1")));
+    CHECK(waitForActive(live, live.graph_status().request, "take-release-r1"));
+    REQUIRE(live.set_active_input_track("live.voice"));
+    REQUIRE(live.play());
+    constexpr std::uint64_t takeId = 810;
+    REQUIRE(live.begin_take(takeId));
+
+    std::array<float, kBlock> left{};
+    std::array<float, kBlock> right{};
+    REQUIRE(processBlock(live, left, right));
+    const std::uint32_t noteFrame =
+        static_cast<std::uint32_t>(live.transport().monotonicFrame);
+    REQUIRE(live.submit_midi_input(
+        midiInput(0, noteFrame, 0, 1, MidiInputKind::noteOn, 2, 60, 100)));
+    REQUIRE(live.submit_midi_input(
+        midiInput(0, noteFrame, kBlock, 2, MidiInputKind::watermark)));
+    REQUIRE(processBlock(live, left, right));
+    REQUIRE(live.stats().midiActiveNotes == 1);
+    std::vector<LiveTakeCaptureEvent> captured;
+    LiveTakeCaptureEvent event;
+    while (live.poll_take_capture(event)) captured.push_back(event);
+
+    Project removed = makeProject();
+    removed.tracks.erase(std::remove_if(removed.tracks.begin(), removed.tracks.end(),
+        [](const Track& track) { return track.id == "live.voice"; }), removed.tracks.end());
+    removed.devices.clear();
+    REQUIRE(live.publish_committed_snapshot(snapshot(std::move(removed), "take-release-r2")));
+    const std::uint64_t request = live.graph_status().request;
+    REQUIRE(waitForCompile(live));
+
+    bool adopted = false;
+    bool releaseRecorded = false;
+    std::uint64_t releaseFrame = 0;
+    std::uint64_t releaseTimeline = 0;
+    for (int block = 0; block < 16; ++block) {
+        const LiveTransportSnapshot before = live.transport();
+        REQUIRE(processBlock(live, left, right));
+        while (live.poll_take_capture(event)) {
+            if (!releaseRecorded &&
+                event.captureKind == LiveTakeCaptureKind::midi &&
+                event.midiKind == MidiInputKind::noteOff) {
+                releaseFrame = before.monotonicFrame;
+                releaseTimeline = before.timelineFrame;
+                releaseRecorded = true;
+            }
+            captured.push_back(event);
+        }
+        const LiveGraphStatus status = live.graph_status();
+        if (status.activeRequest == request &&
+            status.activeRevision == "take-release-r2") {
+            adopted = true;
+            break;
+        }
+    }
+    REQUIRE(adopted);
+    REQUIRE(releaseRecorded);
+    CHECK(live.stats().midiActiveNotes == 0);
+
+    const std::uint32_t stopFrame =
+        static_cast<std::uint32_t>(live.transport().monotonicFrame);
+    REQUIRE(live.end_take(takeId));
+    REQUIRE(live.submit_midi_input(
+        midiInput(0, stopFrame, 0, 3, MidiInputKind::watermark)));
+    REQUIRE(processBlock(live, left, right));
+    while (live.poll_take_capture(event)) captured.push_back(event);
+    REQUIRE(captured.size() == 4);
+    CHECK(captured[0].captureKind == LiveTakeCaptureKind::startBoundary);
+    CHECK(captured[1].captureKind == LiveTakeCaptureKind::midi);
+    CHECK(captured[1].midiKind == MidiInputKind::noteOn);
+    CHECK(captured[2].captureKind == LiveTakeCaptureKind::midi);
+    CHECK(captured[2].midiKind == MidiInputKind::noteOff);
+    CHECK(captured[2].monotonicFrame == releaseFrame);
+    CHECK(captured[2].timelineFrame == releaseTimeline);
+    CHECK(captured[3].captureKind == LiveTakeCaptureKind::stopBoundary);
+}
+
+TEST_CASE("take start boundary maps loop end to loop start when playback resumes") {
+    LiveRuntime live;
+    REQUIRE(live.publish_committed_snapshot(snapshot(makeLiveProject(1.0), "take-loop-end-r1")));
+    CHECK(waitForActive(live, live.graph_status().request, "take-loop-end-r1"));
+    REQUIRE(live.set_active_input_track("live.voice"));
+    REQUIRE(live.set_loop({0, 256}));
+    CHECK(waitForActive(live, live.graph_status().request, "take-loop-end-r1"));
+    std::array<float, kBlock> left{};
+    std::array<float, kBlock> right{};
+    REQUIRE(live.play());
+    REQUIRE(processBlock(live, left, right));
+    REQUIRE(live.pause());
+    REQUIRE(processBlock(live, left, right));
+    REQUIRE(live.seek(256));
+    const std::uint64_t seekRequest = live.graph_status().request;
+    CHECK(waitForActive(live, seekRequest, "take-loop-end-r1"));
+    REQUIRE(live.transport().timelineFrame == 256);
+
+    constexpr std::uint64_t takeId = 811;
+    REQUIRE(live.play());
+    REQUIRE(live.begin_take(takeId));
+    REQUIRE(processBlock(live, left, right));
+    REQUIRE(live.end_take(takeId));
+    REQUIRE(processBlock(live, left, right));
+
+    std::vector<LiveTakeCaptureEvent> captured;
+    LiveTakeCaptureEvent event;
+    while (live.poll_take_capture(event)) captured.push_back(event);
+    REQUIRE(captured.size() == 2);
+    CHECK(captured[0].captureKind == LiveTakeCaptureKind::startBoundary);
+    CHECK(captured[0].timelineFrame == 0);
+    CHECK(captured[1].captureKind == LiveTakeCaptureKind::stopBoundary);
+}
+
 TEST_CASE("deleted MIDI target is safely released on source disconnect") {
     Project project = makeLiveProject(1.0);
     project.clips.clear();

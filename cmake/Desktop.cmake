@@ -4,13 +4,11 @@ if(DIVISI_DEV_BRIDGE)
 endif()
 find_package(Qt6 6.6 REQUIRED COMPONENTS ${divisi_qt_components})
 
+include("${CMAKE_CURRENT_LIST_DIR}/TimelineCanvas.cmake")
 add_library(divisi_desktop_timeline STATIC
-    app/desktop/timeline/timeline_canvas.cpp
-    app/desktop/timeline/timeline_canvas.hpp
+    ${divisi_timeline_canvas_sources}
     app/desktop/timeline/timeline_qml.cpp
     app/desktop/timeline/timeline_qml.hpp
-    app/desktop/timeline/project_clock.cpp
-    app/desktop/timeline/project_clock.hpp
 )
 set_target_properties(divisi_desktop_timeline PROPERTIES AUTOMOC ON)
 target_link_libraries(divisi_desktop_timeline PUBLIC Qt6::Core Qt6::Gui Qt6::Quick divisi::model PRIVATE Qt6::Qml)

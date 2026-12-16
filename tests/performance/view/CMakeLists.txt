@@ -10,20 +10,16 @@ find_package(Qt6 6.6 REQUIRED COMPONENTS Core Gui Quick)
 find_package(nlohmann_json 3.11 CONFIG REQUIRED)
 get_filename_component(DIVISI_ROOT "${CMAKE_CURRENT_LIST_DIR}/../../.." REALPATH)
 include("${DIVISI_ROOT}/cmake/Model.cmake")
+include("${DIVISI_ROOT}/cmake/TimelineCanvas.cmake")
 divisi_add_model_target()
 
 # Explicit P2b-only target: this directory is configured separately and the
 # benchmark is excluded from its default build; it never enters P2a/all builds.
 add_executable(divisi_view_bench EXCLUDE_FROM_ALL
     benchmark.cpp
-    "${DIVISI_ROOT}/app/desktop/timeline/timeline_canvas.cpp"
-    "${DIVISI_ROOT}/app/desktop/timeline/timeline_canvas.hpp"
-    "${DIVISI_ROOT}/app/desktop/timeline/project_clock.cpp"
-    "${DIVISI_ROOT}/app/desktop/timeline/project_clock.hpp"
+    ${divisi_timeline_canvas_sources}
 )
-target_include_directories(divisi_view_bench PRIVATE
-    "${DIVISI_ROOT}/app/desktop/timeline"
-)
+target_include_directories(divisi_view_bench PRIVATE "${divisi_timeline_canvas_directory}")
 target_link_libraries(divisi_view_bench PRIVATE
     Qt6::Core Qt6::Gui Qt6::Quick divisi::model)
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")

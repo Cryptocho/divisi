@@ -23,7 +23,10 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = ROOT / "tests/workflow"
 PIPEWIRE_RUNNER = ROOT / "tests/pipewire/run-private.sh"
-OUT_ROOT = ROOT / "build/Bench/edit-display"
+sys.path.insert(0, str(ROOT / "tests"))
+from workflow.paths import OUTPUT_DIR  # noqa: E402
+
+OUT_ROOT = OUTPUT_DIR / "performance/edit-display"
 SCREEN = (2560, 1440, 24)
 AF_UNIX_SUN_PATH_BYTES = 108  # Linux sun_path includes the trailing NUL byte.
 RATE, QUANTUM = 48_000, 128
@@ -678,7 +681,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--out", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if sys.prefix == sys.base_prefix:
-        parser.error("use the project's uv-managed .venv/bin/python")
+        parser.error("use a virtualenv Python interpreter")
     if not 1 <= args.iterations <= 1000 or not math.isfinite(args.rate_hz) or not 1 <= args.rate_hz <= 120:
         parser.error("iterations must be 1..1000 and rate-hz must be 1..120")
     if args._inner and (not args.run or args.out is None):
@@ -703,6 +706,7 @@ def outer_main(args: argparse.Namespace) -> int:
         print(f"unsafe --output path: {error}", file=sys.stderr)
         return 2
     env = workflow.minimal_env()
+    env["TMPDIR"] = "/tmp"
     command = ["bash", str(PIPEWIRE_RUNNER), sys.executable, str(Path(__file__).resolve()),
                "--_inner", "--run", "--out", str(run_dir), "--binary", str(binary),
                "--iterations", str(args.iterations), "--rate-hz", str(args.rate_hz)]

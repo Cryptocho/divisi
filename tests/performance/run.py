@@ -16,6 +16,9 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests"))
+from workflow.paths import BUILD_DIR, OUTPUT_DIR  # noqa: E402
+
 PIPEWIRE_RUNNER = ROOT / "tests/pipewire/run-private.sh"
 
 
@@ -217,7 +220,12 @@ def run_inner(args: argparse.Namespace) -> int:
             return 2
     argv = build_harness_argv(args.binary, args.mode, args.warmup_seconds,
                               args.duration_seconds, args.iterations)
-    completed = subprocess.run(argv, cwd=ROOT, text=True, capture_output=True, check=False)
+    # The C++ harness uses cwd/build/Bench for disposable repository data.
+    # Keep that tree out of the source checkout and keep its socket-related
+    # runtime paths independent of caller-selected output locations.
+    with tempfile.TemporaryDirectory(prefix="divisi-performance-", dir="/tmp") as working_dir:
+        completed = subprocess.run(argv, cwd=working_dir, text=True,
+                                   capture_output=True, check=False)
     measurement: Any = None
     parse_error = None
     try:
@@ -240,15 +248,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mode", required=True, choices=("realtime", "concurrent", "resources", "pressure"))
     parser.add_argument("--preset", required=True, choices=("smoke", "full"))
-    parser.add_argument("--binary", type=Path, required=True, help="explicitly built divisi-performance executable")
-    parser.add_argument("--output", type=Path, help="JSON report path (default under build/Bench/performance)")
+    parser.add_argument("--binary", type=Path, default=BUILD_DIR / "divisi-performance",
+                        help="performance executable (default: divisi-performance in the configured build directory)")
+    parser.add_argument("--output", type=Path, help="JSON report path (default under DIVISI_TEST_OUTPUT_DIR)")
     parser.add_argument("--warmup-seconds", type=int)
     parser.add_argument("--duration-seconds", type=int)
     parser.add_argument("--iterations", type=int)
     parser.add_argument("--_inner", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if sys.prefix == sys.base_prefix:
-        parser.error("use the project's uv-managed .venv/bin/python for this runner")
+        parser.error("use a virtualenv Python interpreter for this runner")
     args.binary = args.binary.resolve()
     if args._inner:
         return args
@@ -290,7 +299,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             parser.error("iterations must be positive")
     if args.output is None:
         stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-        args.output = ROOT / "build" / "Bench" / "performance" / f"{args.mode}-{args.preset}-{stamp}.json"
+        args.output = OUTPUT_DIR / "performance" / f"{args.mode}-{args.preset}-{stamp}.json"
     else:
         args.output = args.output.resolve()
     return args
@@ -311,7 +320,10 @@ def outer_run(args: argparse.Namespace) -> int:
         execution_argv = ["bash", str(PIPEWIRE_RUNNER), *inner_argv]
     else:
         execution_argv = inner_argv
-    completed = subprocess.run(execution_argv, cwd=ROOT, text=True, capture_output=True, check=False)
+    runner_env = os.environ.copy()
+    runner_env["TMPDIR"] = "/tmp"
+    completed = subprocess.run(execution_argv, cwd=ROOT, env=runner_env,
+                               text=True, capture_output=True, check=False)
     envelope: dict[str, Any] = {}
     parse_error = None
     try:
@@ -323,22 +335,19 @@ def outer_run(args: argparse.Namespace) -> int:
     version_match = re.search(r"project\(Divisi VERSION ([^) ]+)",
                               (ROOT / "CMakeLists.txt").read_text(encoding="utf-8"))
     try:
-        relative_binary = str(args.binary.relative_to(ROOT))
+        binary_path = str(args.binary.relative_to(ROOT))
     except ValueError:
-        relative_binary = "<binary-outside-repository>"
-    try:
-        relative_output = str(args.output.relative_to(ROOT))
-    except ValueError:
-        relative_output = "<output-outside-repository>"
+        binary_path = str(args.binary)
     command_args = ["--mode", args.mode, "--preset", args.preset,
-                    "--binary", relative_binary, "--output", relative_output]
+                    "--binary", str(args.binary), "--output", str(args.output)]
     if args.mode in {"realtime", "concurrent"}:
         command_args.extend(["--warmup-seconds", str(args.warmup_seconds),
                              "--duration-seconds", str(args.duration_seconds)])
     elif args.mode == "resources":
         command_args.extend(["--iterations", str(args.iterations)])
-    inner_command = [".venv/bin/python", "tests/performance/run.py", "--_inner", *command_args]
-    execution_command = (["bash", "tests/pipewire/run-private.sh", *inner_command]
+    script = str(Path(__file__).resolve())
+    inner_command = [sys.executable, script, "--_inner", *command_args]
+    execution_command = (["env", "TMPDIR=/tmp", "bash", str(PIPEWIRE_RUNNER), *inner_command]
                          if args.mode in {"realtime", "concurrent"} else inner_command)
     report = {
         "schema": "divisi.performance/v1",
@@ -353,7 +362,7 @@ def outer_run(args: argparse.Namespace) -> int:
         "build": {
             "project_version": version_match.group(1) if version_match else None,
             **git_metadata(),
-            "binary_path": relative_binary,
+            "binary_path": binary_path,
             "binary_sha256": sha256_file(args.binary),
             "compiler": description.get("compiler"),
             "cplusplus": description.get("cplusplus"),
@@ -365,11 +374,11 @@ def outer_run(args: argparse.Namespace) -> int:
         "private_pipewire": envelope.get("private_pipewire"),
         "measurement": envelope.get("measurement"),
         "execution": {
-            "working_directory": ".",
+            "working_directory": "fresh private directory under /tmp (created by the runner)",
             "required_environment": {"DIVISI_PERF_LONG_RUN": "1"} if args.preset == "full" else {},
-            "reproducible_command": [".venv/bin/python", "tests/performance/run.py", *command_args],
-            "project_description_command": [relative_binary, "--describe"],
-            "harness_command": [relative_binary, *harness_argv[1:]],
+            "reproducible_command": [sys.executable, script, *command_args],
+            "project_description_command": [str(args.binary), "--describe"],
+            "harness_command": [str(args.binary), *harness_argv[1:]],
             "execution_command": execution_command,
             "exit_code": envelope.get("measurement_exit_code", completed.returncode),
             "stderr": envelope.get("measurement_stderr", completed.stderr),

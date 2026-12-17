@@ -13,7 +13,6 @@
 #include <QOpenGLContext>
 #include <QOpenGLFunctions>
 #include <QProcess>
-#include <QProcessEnvironment>
 #include <QQuickWindow>
 #include <QScreen>
 #include <QSGGeometry>
@@ -48,6 +47,20 @@ constexpr int defaultNoteCount = 100'000;
 constexpr double patternDuration = 25'000.0;
 constexpr double noteStep = 0.25;
 constexpr double noteLength = 0.125;
+
+QString defaultOutputPath(const QString& filename) {
+    const auto outputDir = qEnvironmentVariable("DIVISI_TEST_OUTPUT_DIR");
+    if (!outputDir.isEmpty()) {
+        if (!QDir::isAbsolutePath(outputDir)) return {};
+        return QDir(outputDir).filePath(QStringLiteral("performance/view/") + filename);
+    }
+    const auto buildDir = qEnvironmentVariable("DIVISI_BUILD_DIR");
+    if (!buildDir.isEmpty()) {
+        if (!QDir::isAbsolutePath(buildDir)) return {};
+        return QDir(buildDir).filePath(QStringLiteral("Testing/divisi/performance/view/") + filename);
+    }
+    return QDir(QCoreApplication::applicationDirPath()).filePath(filename);
+}
 
 qint64 nowNs() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count();
@@ -563,9 +576,9 @@ int main(int argc, char** argv) {
     parser.addOption({QStringLiteral("note-count"), QStringLiteral("Deterministic note count"),
                       QStringLiteral("count"), QString::number(defaultNoteCount)});
     parser.addOption({QStringLiteral("result-json"), QStringLiteral("Output benchmark report"),
-                      QStringLiteral("path"), QStringLiteral("build/performance/view/result.json")});
+                      QStringLiteral("path"), defaultOutputPath(QStringLiteral("result.json"))});
     parser.addOption({QStringLiteral("project-json"), QStringLiteral("Saved deterministic project input"),
-                      QStringLiteral("path"), QStringLiteral("build/performance/view/project-100k.json")});
+                      QStringLiteral("path"), defaultOutputPath(QStringLiteral("project-100k.json"))});
     parser.process(app);
 
     bool durationOk = false;
@@ -574,6 +587,10 @@ int main(int argc, char** argv) {
     const int noteCount = parser.value(QStringLiteral("note-count")).toInt(&notesOk);
     const QString resultPath = parser.value(QStringLiteral("result-json"));
     const QString projectPath = parser.value(QStringLiteral("project-json"));
+    if (resultPath.isEmpty() || projectPath.isEmpty()) {
+        qCritical("Set absolute DIVISI_TEST_OUTPUT_DIR or DIVISI_BUILD_DIR, or provide both output paths explicitly");
+        return 2;
+    }
     if (!durationOk || durationSeconds < 1 || !notesOk || noteCount < 1) {
         qCritical("duration-seconds and note-count must be positive integers");
         return 2;

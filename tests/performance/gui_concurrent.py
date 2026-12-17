@@ -33,8 +33,11 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = ROOT / "tests/workflow"
 PIPEWIRE_RUNNER = ROOT / "tests/pipewire/run-private.sh"
-DEFAULT_BINARY = ROOT / "build/desktop-dev/divisi"
-OUT_ROOT = ROOT / "build/Bench/gui-concurrent"
+sys.path.insert(0, str(ROOT / "tests"))
+from workflow.paths import BINARY, OUTPUT_DIR  # noqa: E402
+
+DEFAULT_BINARY = BINARY
+OUT_ROOT = OUTPUT_DIR / "performance/gui-concurrent"
 SCREEN = (2560, 1440, 24)
 RATE, QUANTUM = 48_000, 128
 STANDBY_JOBS, ACTIVE_WORKERS = 2, 2
@@ -1688,7 +1691,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--out", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if sys.prefix == sys.base_prefix:
-        parser.error("use the project's uv-managed .venv/bin/python")
+        parser.error("use a virtualenv Python interpreter")
     if (args.binary_source_commit is not None and
             not re.fullmatch(r"[0-9a-fA-F]{40}", args.binary_source_commit)):
         parser.error("binary-source-commit must be exactly 40 hexadecimal characters")
@@ -1741,6 +1744,7 @@ def outer_main(args: argparse.Namespace) -> int:
         print("unsafe output path; choose a new file in an existing directory", file=sys.stderr)
         return 2
     env = workflow.minimal_env()
+    env["TMPDIR"] = "/tmp"
     command = ["bash", str(PIPEWIRE_RUNNER), sys.executable, str(Path(__file__).resolve()),
                "--_inner", "--run", "--out", str(run_dir), "--binary", str(binary),
                "--duration-seconds", str(args.duration_seconds), "--rate-hz", str(args.rate_hz)]

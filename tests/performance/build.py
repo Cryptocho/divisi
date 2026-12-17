@@ -1,4 +1,4 @@
-"""Measure an isolated Release build; run with .venv/bin/python and explicit --run."""
+"""Measure an isolated Release build with a selected virtualenv Python and explicit --run."""
 from __future__ import annotations
 
 import argparse
@@ -15,21 +15,46 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-SCOPE = Path("build/performance/build")
+sys.path.insert(0, str(ROOT / "tests"))
+from workflow.paths import OUTPUT_DIR  # noqa: E402
+
+SCOPE = Path("performance/build")
+RUN_ROOT = OUTPUT_DIR / SCOPE
 SOURCE = Path("app/cli/main.cpp")
 OBJECT = Path("CMakeFiles/divisi-cli.dir") / SOURCE.with_suffix(".cpp.o")
 PRODUCT = Path("divisi-cli")
 SAMPLE_SECONDS = 0.05
 
 
+def reject_symlink_components(path: Path) -> None:
+    current = Path(path.anchor)
+    for part in path.parts[1:]:
+        current /= part
+        if current.is_symlink():
+            raise RuntimeError(f"拒绝符号链接路径：{current}")
+
+
 def scratch(preset: str) -> Path:
-    parent = ROOT
+    parent = OUTPUT_DIR
+    reject_symlink_components(parent)
+    parent.mkdir(parents=True, exist_ok=True)
+    reject_symlink_components(parent)
+    if not parent.is_dir():
+        raise RuntimeError(f"拒绝非普通目录：{parent}")
     for part in SCOPE.parts:
         parent /= part
         parent.mkdir(exist_ok=True)
-        if parent.is_symlink() or not parent.is_dir():
-            raise RuntimeError(f"拒绝非普通目录：{parent.relative_to(ROOT)}")
+        reject_symlink_components(parent)
+        if not parent.is_dir():
+            raise RuntimeError(f"拒绝非普通目录：{parent}")
     return Path(tempfile.mkdtemp(prefix=f"{preset}-", dir=parent))
+
+
+def display_path(path: Path) -> str:
+    try:
+        return str(path.relative_to(ROOT))
+    except ValueError:
+        return str(path)
 
 
 def isolated_env(run: Path) -> dict[str, str]:
@@ -128,7 +153,7 @@ def ninja_outputs(tree: Path) -> dict[str, tuple[str, str, str, str]]:
 
 def rebuild_object(tree: Path) -> None:
     # No user-controlled path; refuse symlinks, including through parent components.
-    if tree.name != "tree" or tree.parent.parent != ROOT / SCOPE:
+    if tree.name != "tree" or tree.parent.parent != RUN_ROOT:
         raise RuntimeError("拒绝修改测量目录之外的对象文件")
     obj = tree / OBJECT
     if obj.resolve(strict=True) != obj or not stat.S_ISREG(obj.lstat().st_mode):
@@ -163,12 +188,12 @@ def run_build(preset: str, jobs: int) -> int:
     run = scratch(preset)
     tree = run / "tree"
     tree.mkdir()
-    relative = str(tree.relative_to(ROOT))
-    print(f"测量输出：{run.relative_to(ROOT)}", flush=True)
+    print(f"测量输出：{display_path(run)}", flush=True)
     env = isolated_env(run)
     phases: dict = {}
     report = {
-        "format_version": 1, "preset": preset, "jobs": jobs, "build_directory": relative,
+        "format_version": 1, "preset": preset, "jobs": jobs,
+        "build_directory": display_path(tree),
         "phases": phases,
         "method": {
             "cold": "Fresh Ninja tree, empty private caches, CCACHE_DISABLE=1, no compiler launcher; OS page caches not reset.",
@@ -186,8 +211,10 @@ def run_build(preset: str, jobs: int) -> int:
         if phases[name]["exit_code"] != 0:
             raise RuntimeError(f"{name} 退出 {phases[name]['exit_code']}；查看 {name}.log")
 
-    configure = ["cmake", "--preset", preset, "-B", relative, "-DCMAKE_CXX_COMPILER_LAUNCHER="]
-    build = ["cmake", "--build", relative, "--parallel", str(jobs)]
+    configure = ["cmake", "--preset", preset, "-B", str(tree), "-DCMAKE_CXX_COMPILER_LAUNCHER="]
+    if preset in {"full", "desktop-dev"}:
+        configure.append(f"-DDIVISI_PYTHON_EXECUTABLE={sys.executable}")
+    build = ["cmake", "--build", str(tree), "--parallel", str(jobs)]
     git_status = ["git", "status", "--porcelain=v1", "--untracked-files=normal"]
     try:
         report["machine"] = machine()
@@ -207,14 +234,14 @@ def run_build(preset: str, jobs: int) -> int:
         report["compiler"] = {"driver": compiler.name, "resolved_driver": compiler.resolve().name,
                               "version": capture([str(compiler), "--version"], env).splitlines()[0]}
         if preset in {"full", "desktop-dev"}:
-            if cache.get("DIVISI_PYTHON_EXECUTABLE") != str(ROOT / ".venv/bin/python"):
-                raise RuntimeError("构建未使用项目 .venv/bin/python")
-            report["build_python"] = ".venv/bin/python"
+            if cache.get("DIVISI_PYTHON_EXECUTABLE") != sys.executable:
+                raise RuntimeError("构建未使用当前虚拟环境的 Python 可执行文件")
+            report["build_python"] = sys.executable
         defaults = [line.split()[1:] for line in (tree / "build.ninja").read_text(
             encoding="utf-8").splitlines() if line.startswith("default ")]
         if defaults != [["all"]]:
             raise RuntimeError("预期 Ninja 默认目标为 all")
-        query = ["ninja", "-C", relative, "-t", "query", "all"]
+        query = ["ninja", "-C", str(tree), "-t", "query", "all"]
         graph = capture(query, env)
         report["ninja_default"] = {"target": "all", "query_argv": query,
                                    "direct_inputs": [line.strip() for line in graph.splitlines()
@@ -262,8 +289,8 @@ def main() -> int:
     if not args.run:
         parser.print_help()
         return 0
-    if sys.platform != "linux" or Path(sys.prefix).resolve() != ROOT / ".venv":
-        parser.error("请在 Linux 下使用项目的 .venv/bin/python")
+    if sys.platform != "linux" or sys.prefix == sys.base_prefix:
+        parser.error("请在 Linux 下使用 Python 虚拟环境的解释器")
     return run_build(args.preset, args.jobs)
 
 

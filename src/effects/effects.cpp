@@ -952,7 +952,8 @@ Stereo Compressor::process(Stereo input, const Stereo* sidechain) noexcept {
     gain_reduction_db_ = level_db > threshold_db_
         ? (level_db - threshold_db_) * (1.0F - 1.0F / ratio_)
         : 0.0F;
-    const float gain = makeup_ * db_to_gain(-gain_reduction_db_);
+    const float gain = gain_reduction_db_ == 0.0F
+        ? makeup_ : makeup_ * db_to_gain(-gain_reduction_db_);
     const Stereo out{input.l * gain, input.r * gain};
     if (!finite(out.l) || !finite(out.r)) {
         reset();

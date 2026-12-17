@@ -907,6 +907,64 @@ TEST_CASE("Engine sampler maps one PCM pad across keys and releases nonlooping n
     CHECK(output[72'300].l == 0.0F);
 }
 
+TEST_CASE("fader pan cache preserves static output and updates during a preview ramp") {
+    Project project;
+    project.id = "engine.test.fader-pan-cache";
+    project.name = "fader pan cache regression";
+    project.sampleRate = 48'000;
+    project.tempoMap = {{MusicalTime{0, 1}, 120.0, {}}};
+    Track master;
+    master.id = "fader.master";
+    master.kind = TrackKind::master;
+    master.order = 10;
+    Track audio;
+    audio.id = "fader.audio";
+    audio.kind = TrackKind::audio;
+    audio.order = 0;
+    audio.outputId = master.id;
+    audio.faderDb = -6.0;
+    audio.pan = 0.25;
+    project.tracks = {master, audio};
+
+    std::vector<Stereo> pcm(512, Stereo{0.25F, -0.5F});
+    project.assets.push_back({"fader.asset", "fader-hash", "audio/wav", "memory:fader",
+                              48'000, 2, pcm.size(), {}});
+    const AudioAssetView asset{"fader.asset", pcm.data(), pcm.size(), 48'000};
+    Clip clip;
+    clip.id = "fader.clip";
+    clip.trackId = audio.id;
+    clip.length = MusicalTime{4, 1};
+    clip.assetId = "fader.asset";
+    clip.sourceEndFrame = pcm.size();
+    clip.loop = true;
+    project.clips.push_back(clip);
+
+    EngineCompileOptions options;
+    options.assets = std::span<const AudioAssetView>(&asset, 1);
+    EngineConfig config;
+    config.maxFrames = 128;
+    std::string error;
+    auto engine = Engine::compile(project, config, options, &error);
+    REQUIRE_MESSAGE(engine != nullptr, error);
+
+    const auto initial = render(*engine, 64, config.maxFrames);
+    const float gain = static_cast<float>(std::pow(10.0, -6.0 / 20.0));
+    const float leftPan = static_cast<float>(std::sqrt(1.0 - 0.25));
+    const float rightPan = static_cast<float>(std::sqrt(1.0 + 0.25));
+    for (const Stereo sample : initial) {
+        CHECK(sample.l == 0.25F * gain * leftPan);
+        CHECK(sample.r == -0.5F * gain * rightPan);
+    }
+
+    const TrackHandle handle = engine->find_track(audio.id);
+    REQUIRE(handle);
+    REQUIRE(engine->enqueue_track_fader_preview(
+        handle, engine->monotonic_frame_position(), -3.0));
+    const auto ramp = render(*engine, 128, config.maxFrames);
+    CHECK(std::abs(ramp.back().l) > std::abs(ramp.front().l));
+    CHECK(std::abs(ramp.back().r) > std::abs(ramp.front().r));
+}
+
 TEST_CASE("sample-driven parameters smooth manual steps without smearing automation or modulation") {
     Project automated = makeSynthProject(120.0,
         {makeNote("smooth.automation.note", MusicalTime{0, 1}, MusicalTime{8, 1}, 60)});

@@ -1445,13 +1445,14 @@ Stereo Engine::Impl::readClip(const RuntimeClip& clip, std::uint64_t frame) noex
             (a.r + (b.r - a.r) * fraction) * static_cast<float>(clip.gain)};
 }
 
-Stereo Engine::Impl::faderPan(const RuntimeTrack& track, Stereo input) const noexcept {
+Stereo Engine::Impl::faderPan(RuntimeTrack& track, Stereo input) const noexcept {
     const double safeFaderDb = std::clamp(track.smoothedFaderDb, -120.0, 120.0);
-    const float gain = static_cast<float>(std::pow(10.0, safeFaderDb / 20.0));
-    const double pan = std::clamp(track.model.pan, -1.0, 1.0);
-    const float leftPan = static_cast<float>(std::sqrt(1.0 - pan));
-    const float rightPan = static_cast<float>(std::sqrt(1.0 + pan));
-    return {input.l * gain * leftPan, input.r * gain * rightPan};
+    if (track.faderGainCacheDb != safeFaderDb) {
+        track.faderGainCacheDb = safeFaderDb;
+        track.faderGainCache = static_cast<float>(std::pow(10.0, safeFaderDb / 20.0));
+    }
+    return {input.l * track.faderGainCache * track.leftPanGain,
+            input.r * track.faderGainCache * track.rightPanGain};
 }
 
 void Engine::Impl::dispatchEvents() noexcept {

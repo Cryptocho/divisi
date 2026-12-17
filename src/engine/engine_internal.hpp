@@ -230,6 +230,10 @@ struct RuntimeTrack {
     double faderTargetDb{};
     double smoothedFaderDb{};
     double faderSmoothingCoefficient{};
+    double faderGainCacheDb{};
+    float faderGainCache{1.0F};
+    float leftPanGain{1.0F};
+    float rightPanGain{1.0F};
     std::uint64_t faderLastReleaseOrder{};
     EngineTrackExecutionStats stats;
     bool freezeLocked{};
@@ -566,7 +570,7 @@ struct Engine::Impl {
                                        const Stereo* sidechain) noexcept;
     [[nodiscard]] Stereo sidechainFor(std::size_t deviceIndex) const noexcept;
     [[nodiscard]] Stereo readClip(const RuntimeClip& clip, std::uint64_t frame) noexcept;
-    [[nodiscard]] Stereo faderPan(const RuntimeTrack& track, Stereo input) const noexcept;
+    [[nodiscard]] Stereo faderPan(RuntimeTrack& track, Stereo input) const noexcept;
     [[nodiscard]] bool resetState(bool keepInput = false) noexcept;
     [[nodiscard]] bool replayTo(std::uint64_t target, bool keepInput = false,
                                 const std::stop_token& stopToken = {}) noexcept;

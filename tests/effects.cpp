@@ -423,12 +423,20 @@ TEST_CASE("Compressor has an exact low-level threshold, meters gain and honors s
     const Stereo below_threshold{std::pow(10.0F, -48.1F / 20.0F), 0.0F};
     for (int i = 0; i < 500; ++i) out = compressor.process({0.25F, 0.25F}, &below_threshold);
     CHECK(std::abs(compressor.gain_reduction_db()) < 1e-6F);
+    CHECK(out.l == 0.25F);
+    CHECK(out.r == 0.25F);
 
     const Stereo just_above_threshold{std::pow(10.0F, -47.9F / 20.0F), 0.0F};
     for (int i = 0; i < 1000; ++i) out = compressor.process({0.25F, 0.25F}, &just_above_threshold);
     CHECK(compressor.gain_reduction_db() == doctest::Approx(0.075F).epsilon(0.02));
 
     CHECK(compressor.set_parameter(ParameterId::compressor_makeup_db, 6.0F));
+    compressor.reset();
+    for (int i = 0; i < 500; ++i) out = compressor.process({0.25F, 0.25F}, &below_threshold);
+    CHECK(std::abs(compressor.gain_reduction_db()) < 1e-6F);
+    const float makeupGain = std::pow(10.0F, 6.0F * 0.05F);
+    CHECK(out.l == 0.25F * makeupGain);
+    CHECK(out.r == 0.25F * makeupGain);
     const Stereo strong_sidechain{std::pow(10.0F, -36.0F / 20.0F), 0.0F};
     for (int i = 0; i < 1000; ++i) out = compressor.process({0.25F, 0.25F}, &strong_sidechain);
     CHECK(compressor.gain_reduction_db() == doctest::Approx(9.0F).epsilon(0.01));

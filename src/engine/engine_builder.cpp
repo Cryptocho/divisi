@@ -269,6 +269,9 @@ bool Engine::Impl::GraphBuilder::buildDevices(std::string& error) {
         trackIndex.emplace(modelTrack.id, graph_.tracks.size());
         RuntimeTrack track;
         track.model = modelTrack;
+        const double pan = std::clamp(modelTrack.pan, -1.0, 1.0);
+        track.leftPanGain = static_cast<float>(std::sqrt(1.0 - pan));
+        track.rightPanGain = static_cast<float>(std::sqrt(1.0 + pan));
         track.baseFaderDb = modelTrack.faderDb;
         track.faderTargetDb = std::clamp(track.baseFaderDb, -120.0, 120.0);
         track.smoothedFaderDb = track.faderTargetDb;

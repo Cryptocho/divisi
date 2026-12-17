@@ -227,6 +227,53 @@ TEST_CASE("drum rack maps keys, chokes groups, and keeps independent output dry-
     CHECK_FALSE(hats.hasPad(42));
 }
 
+TEST_CASE("drum rack choke groups release same-key retriggers without changing other notes") {
+    std::array<Stereo, 512> samples{};
+    samples.fill({0.5F, 0.5F});
+    const SampleData data{samples.data(), samples.size(), 48'000};
+    SamplerSlice slice = fullSlice(samples.size());
+    slice.releaseMs = 6.0F;
+
+    DrumRack rack({48'000.0, 8});
+    REQUIRE(rack.setPad({42, 3, 0, 0, false}, data, slice));
+    rack.noteOn(0, 101, 42, 1.0F);
+    rack.noteOn(16, 102, 42, 1.0F); // invalid channel must not choke
+    rack.noteOn(0, 103, 200, 1.0F); // unmapped key must not choke
+    CHECK(rack.inspect().activeVoices == 1);
+    CHECK(rack.inspect().releasingVoices == 0);
+    CHECK(rack.inspectVoice(0).stage == SamplerEnvelopeStage::sustain);
+
+    rack.noteOn(0, 104, 42, 1.0F);
+    CHECK(rack.inspect().activeVoices == 2);
+    CHECK(rack.inspect().releasingVoices == 1);
+    CHECK(rack.inspectVoice(0).token == 101);
+    CHECK(rack.inspectVoice(0).midiNote == 42);
+    CHECK(rack.inspectVoice(0).stage == SamplerEnvelopeStage::release);
+    CHECK_FALSE(rack.inspectVoice(0).keyDown);
+    CHECK(rack.inspectVoice(1).token == 104);
+    CHECK(rack.inspectVoice(1).stage == SamplerEnvelopeStage::sustain);
+    CHECK(near(rack.renderSample().l, 1.0F)); // both voices sound on the first release frame
+
+    for (int frame = 1; frame < 143; ++frame) (void)rack.renderSample();
+    CHECK(rack.inspect().releasingVoices == 1);
+    CHECK(near(rack.inspectVoice(0).envelope, 1.0F / 144.0F));
+    CHECK(near(rack.renderSample().l, 0.5F + 0.5F / 144.0F));
+    CHECK(rack.inspect().activeVoices == 1);
+    CHECK(rack.inspect().releasingVoices == 0);
+
+    rack.noteOff(104, 0);
+    CHECK(rack.inspect().releasingVoices == 1);
+    for (int frame = 0; frame < 144; ++frame) (void)rack.renderSample();
+    CHECK(rack.inspect().activeVoices == 1); // normal note-off keeps the configured 6 ms release
+
+    DrumRack ungrouped({48'000.0, 4});
+    REQUIRE(ungrouped.setPad({42, 0, 0, 0, false}, data, slice));
+    ungrouped.noteOn(0, 201, 42, 1.0F);
+    ungrouped.noteOn(0, 202, 42, 1.0F);
+    CHECK(ungrouped.inspect().activeVoices == 2);
+    CHECK(ungrouped.inspect().releasingVoices == 0);
+}
+
 TEST_CASE("sampler validates extreme inputs and reports non-finite source samples") {
     std::array<Stereo, 4> values{{{std::numeric_limits<float>::infinity(), 0.0F},
                                   {1.0F, 1.0F}, {1.0F, 1.0F}, {1.0F, 1.0F}}};

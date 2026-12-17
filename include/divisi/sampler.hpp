@@ -186,7 +186,7 @@ private:
     void releaseChannel(std::uint8_t midiChannel, bool immediate) noexcept;
     void noteOffInternal(NoteToken token, std::uint8_t midiChannel,
                          bool channelSpecific) noexcept;
-    void choke(std::uint8_t group, std::uint8_t incomingKey) noexcept;
+    void choke(std::uint8_t group) noexcept;
     void renderLanes(Stereo* laneOutputs, std::size_t laneCount,
                      std::uint32_t frames, bool add) noexcept;
     void renderRouted(Stereo* chainOutput, std::span<Stereo*> independentOutputs,

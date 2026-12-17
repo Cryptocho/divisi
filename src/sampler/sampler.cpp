@@ -300,11 +300,11 @@ void Sampler::setSustainPedal(std::uint8_t midiChannel, bool down) noexcept {
     }
 }
 
-void Sampler::choke(std::uint8_t group, std::uint8_t incomingKey) noexcept {
+void Sampler::choke(std::uint8_t group) noexcept {
     if (group == 0) return;
     for (std::uint32_t i = 0; i < maxVoices_; ++i) {
         Voice& voice = voices_[i];
-        if (voice.active && voice.chokeGroup == group && voice.midiNote != incomingKey)
+        if (voice.active && voice.chokeGroup == group)
             releaseVoice(voice, true);
     }
 }
@@ -715,7 +715,7 @@ void DrumRack::noteOn(std::uint8_t midiChannel, NoteToken token,
         }
     }
     if (binding == nullptr) return;
-    if (!chromatic_) sampler_.choke(binding->pad.chokeGroup, midiKey);
+    if (!chromatic_) sampler_.choke(binding->pad.chokeGroup);
     sampler_.noteOnRouted(midiChannel, token, midiKey, velocity, binding->pad.sliceIndex,
                           binding->pad.chokeGroup, binding->pad.outputIndex,
                           binding->pad.oneShot && !chromatic_);

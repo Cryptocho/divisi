@@ -486,19 +486,26 @@ bool automationOverlapCoveredByExactKeyConflict(
            (b.key == boundaryKey && branchChangesKey(leftBranch));
 }
 
+std::optional<ChangeEntity> nestedParentEntity(ChangeEntity entity) {
+    switch (entity) {
+    case ChangeEntity::note: return ChangeEntity::pattern;
+    case ChangeEntity::send: return ChangeEntity::track;
+    case ChangeEntity::pad: return ChangeEntity::device;
+    default: return std::nullopt;
+    }
+}
+
 bool selectorOverlap(const ChangeSelector& a, const ChangeSelector& b) {
     if (a.entity != b.entity) {
         // Replacing/removing a container invalidates field changes to its
         // stable-ID children. A subsequent model validation catches external
         // references (clips, routes, automation targets) across collections.
-        if (a.entity == ChangeEntity::pattern && a.field == "$entity" &&
-            b.entity == ChangeEntity::note && b.parentId == a.id) return true;
-        if (b.entity == ChangeEntity::pattern && b.field == "$entity" &&
-            a.entity == ChangeEntity::note && a.parentId == b.id) return true;
-        if (a.entity == ChangeEntity::track && a.field == "$entity" &&
-            b.entity == ChangeEntity::send && b.parentId == a.id) return true;
-        if (b.entity == ChangeEntity::track && b.field == "$entity" &&
-            a.entity == ChangeEntity::send && a.parentId == b.id) return true;
+        const auto aParent = nestedParentEntity(b.entity);
+        if (aParent && a.entity == *aParent && a.field == "$entity" &&
+            b.parentId == a.id) return true;
+        const auto bParent = nestedParentEntity(a.entity);
+        if (bParent && b.entity == *bParent && b.field == "$entity" &&
+            a.parentId == b.id) return true;
         return false;
     }
     if (a.id != b.id || a.parentId != b.parentId) return false;
@@ -717,6 +724,48 @@ void applyChange(Json& root, const Change& change) {
         return;
     }
     setNested(*object, address.field, change.after);
+}
+
+void insertStableIdInOrder(Json& targetIds, const std::vector<std::string>& referenceIds,
+                           const std::string& id) {
+    if (!targetIds.is_array() ||
+        std::find(targetIds.begin(), targetIds.end(), id) != targetIds.end()) return;
+    const auto position = std::find(referenceIds.begin(), referenceIds.end(), id);
+    auto insertion = targetIds.end();
+    auto previous = position;
+    while (previous != referenceIds.begin()) {
+        --previous;
+        const auto found = std::find(targetIds.begin(), targetIds.end(), *previous);
+        if (found != targetIds.end()) {
+            insertion = found + 1;
+            break;
+        }
+    }
+    if (insertion == targetIds.end()) {
+        for (auto next = position; next != referenceIds.end(); ++next) {
+            const auto found = std::find(targetIds.begin(), targetIds.end(), *next);
+            if (found != targetIds.end()) {
+                insertion = found;
+                break;
+            }
+        }
+    }
+    targetIds.insert(insertion, id);
+}
+
+bool restoreDeviceForSelectedPad(Json& merged, const Change& deletion,
+                                 const ChangeSelector& address) {
+    if (address.entity != ChangeEntity::pad) return false;
+    auto& devices = merged["devices"];
+    const auto present = std::find_if(devices.begin(), devices.end(), [&](const Json& item) {
+        return item.value("id", std::string{}) == address.parentId;
+    });
+    if (present != devices.end()) return true;
+    if (!deletion.before || !deletion.before->is_object() ||
+        deletion.before->value("id", std::string{}) != address.parentId) return false;
+    devices.push_back(*deletion.before);
+    sortCollection(devices, ChangeEntity::device);
+    return true;
 }
 
 bool sameOutcome(const Change& a, const Change& b) {
@@ -1329,6 +1378,23 @@ MergeResult merge(const Project& base, const Project& current, const Project& ca
         }
         return result.candidateChanges.size();
     };
+    std::map<std::string, ChangeSelector, std::less<>> recoveringDevices;
+    for (const auto& padChange : result.candidateChanges) {
+        if (padChange.selector.entity != ChangeEntity::pad ||
+            (padChange.selector.field == "$entity" && !padChange.after)) continue;
+        SelectionDecision padDecision = SelectionDecision::takeCandidate;
+        bool padExplicit = false;
+        if (!selectionDecision(options, padChange.selector, padDecision, padExplicit) ||
+            !padExplicit || padDecision != SelectionDecision::takeCandidate) continue;
+        const auto deletedDevice = std::find_if(currentChanges.begin(), currentChanges.end(),
+                                                [&](const Change& change) {
+            return change.selector.entity == ChangeEntity::device &&
+                   change.selector.id == padChange.selector.parentId &&
+                   change.selector.field == "$entity" && !change.after;
+        });
+        if (deletedDevice == currentChanges.end()) continue;
+        recoveringDevices.try_emplace(padChange.selector.parentId, padChange.selector);
+    }
     for (std::size_t i = 0; i < result.candidateChanges.size(); ++i) {
         const auto& change = result.candidateChanges[i];
         SelectionDecision decision = SelectionDecision::takeCandidate;
@@ -1342,6 +1408,8 @@ MergeResult merge(const Project& base, const Project& current, const Project& ca
         } else if (change.selector.entity == ChangeEntity::device && change.selector.field == "pads/order" &&
                    change.after && change.after->is_array()) {
             const Device* currentDevice = findDevice(current, change.selector.id);
+            if (!currentDevice && recoveringDevices.contains(change.selector.id))
+                currentDevice = findDevice(base, change.selector.id);
             for (const auto& value : *change.after) {
                 const std::string padId = value.get<std::string>();
                 const bool exists = currentDevice &&
@@ -1372,6 +1440,8 @@ MergeResult merge(const Project& base, const Project& current, const Project& ca
         } else if (change.selector.entity == ChangeEntity::device &&
                    change.selector.field == "asset_ids/order" && change.after && change.after->is_array()) {
             const Device* currentDevice = findDevice(current, change.selector.id);
+            if (!currentDevice && recoveringDevices.contains(change.selector.id))
+                currentDevice = findDevice(base, change.selector.id);
             for (const auto& value : *change.after) {
                 const std::string assetId = value.get<std::string>();
                 const bool exists = currentDevice &&
@@ -1522,7 +1592,10 @@ MergeResult merge(const Project& base, const Project& current, const Project& ca
             }
         }
 
-        if (use.needsDeviceBinding && !deviceHasAsset(current, use.deviceId, use.assetId)) {
+        const bool bindingAlreadyPresent = deviceHasAsset(current, use.deviceId, use.assetId) ||
+            (recoveringDevices.contains(use.deviceId) &&
+             deviceHasAsset(base, use.deviceId, use.assetId));
+        if (use.needsDeviceBinding && !bindingAlreadyPresent) {
             const auto binding = candidateChangeIndex(ChangeEntity::device, use.deviceId,
                                                        "asset_ids", use.assetId);
             if (binding == result.candidateChanges.size() ||
@@ -1598,11 +1671,41 @@ MergeResult merge(const Project& base, const Project& current, const Project& ca
         if (conflictingCurrent && sameOutcome(change, *conflictingCurrent)) continue;
         if (change.selector.entity == ChangeEntity::device &&
             (change.selector.field == "pads/order" || change.selector.field == "asset_ids/order")) {
-            deferredOrders.push_back(&change);
+            deferredOrders.push_back(toApply[i]);
             continue;
         }
 
         try {
+            const bool deletingPadAlreadyRemovedWithItsDevice =
+                change.selector.entity == ChangeEntity::pad &&
+                change.selector.field == "$entity" && !change.after &&
+                conflictingCurrent &&
+                conflictingCurrent->selector.entity == ChangeEntity::device &&
+                conflictingCurrent->selector.field == "$entity" &&
+                !conflictingCurrent->after &&
+                !recoveringDevices.contains(change.selector.parentId) &&
+                std::none_of(merged.at("devices").begin(), merged.at("devices").end(),
+                             [&](const Json& device) {
+                    return device.value("id", std::string{}) == change.selector.parentId;
+                });
+            if (deletingPadAlreadyRemovedWithItsDevice) {
+                result.applied.push_back(change.selector);
+                continue;
+            }
+            const bool takingPadOverDeviceDelete =
+                change.selector.entity == ChangeEntity::pad && conflictingCurrent &&
+                explicitChoices[i] && decisions[i] == SelectionDecision::takeCandidate &&
+                conflictingCurrent->selector.entity == ChangeEntity::device &&
+                conflictingCurrent->selector.field == "$entity" && !conflictingCurrent->after &&
+                recoveringDevices.contains(change.selector.parentId);
+            if (takingPadOverDeviceDelete) {
+                if (!restoreDeviceForSelectedPad(merged, *conflictingCurrent, change.selector)) {
+                    result.conflicts.push_back({change.selector, change.before,
+                                                conflictingCurrent->after, change.after,
+                                                "missing_pad_recovery_base"});
+                    continue;
+                }
+            }
             applyChange(merged, change);
             result.applied.push_back(change.selector);
         } catch (const std::exception& error) {
@@ -1622,6 +1725,94 @@ MergeResult merge(const Project& base, const Project& current, const Project& ca
             result.applied.clear();
             return result;
         }
+    }
+
+    for (const auto& deletion : result.candidateChanges) {
+        if (deletion.selector.entity != ChangeEntity::device ||
+            deletion.selector.field != "$entity" || deletion.after) continue;
+        SelectionDecision decision = SelectionDecision::takeCandidate;
+        bool explicitChoice = false;
+        const bool selected = selectionDecision(options, deletion.selector, decision, explicitChoice);
+        bool keepCurrent = explicitChoice && decision == SelectionDecision::keepCurrent;
+        if (selected && !(explicitChoice && decision == SelectionDecision::takeCandidate)) {
+            keepCurrent = std::any_of(currentChanges.begin(), currentChanges.end(),
+                                      [&](const Change& ours) {
+                return selectorOverlap(deletion.selector, ours.selector) &&
+                       !sameOutcome(deletion, ours);
+            });
+        }
+        if (keepCurrent)
+            recoveringDevices.try_emplace(deletion.selector.id, deletion.selector);
+    }
+
+    for (const auto& [deviceId, recoverySelector] : recoveringDevices) {
+        const bool deviceExists = std::any_of(merged.at("devices").begin(),
+                                              merged.at("devices").end(),
+                                              [&](const Json& device) {
+            return device.value("id", std::string{}) == deviceId;
+        });
+        if (!deviceExists) continue;
+        auto& tracks = merged["tracks"];
+        std::size_t ownerCount = 0;
+        for (auto& track : tracks) {
+            const auto& ids = track.at("device_ids");
+            if (std::find(ids.begin(), ids.end(), deviceId) != ids.end())
+                ++ownerCount;
+        }
+        if (ownerCount > 1) {
+            result.conflicts.push_back({recoverySelector, std::nullopt, std::nullopt, std::nullopt,
+                                        "multiple_pad_parent_owners"});
+            result.project = current;
+            result.applied.clear();
+            return result;
+        }
+        if (ownerCount == 1) continue;
+
+        const auto ancestorOwner = std::find_if(base.tracks.begin(), base.tracks.end(),
+                                                [&](const Track& track) {
+            return std::find(track.deviceIds.begin(), track.deviceIds.end(), deviceId) !=
+                   track.deviceIds.end();
+        });
+        if (ancestorOwner == base.tracks.end()) {
+            result.conflicts.push_back({recoverySelector, std::nullopt, std::nullopt, std::nullopt,
+                                        "missing_pad_parent_owner"});
+            result.project = current;
+            result.applied.clear();
+            return result;
+        }
+        bool ownerWasRemoved = false;
+        for (std::size_t i = 0; i < toApply.size(); ++i) {
+            const auto& selected = *toApply[i];
+            if (selected.selector.entity != ChangeEntity::track ||
+                selected.selector.field != "device_ids" ||
+                selected.selector.id != ancestorOwner->id ||
+                !selected.after || !selected.after->is_array() ||
+                !explicitChoices[i] ||
+                decisions[i] != SelectionDecision::takeCandidate) continue;
+            if (std::find(selected.after->begin(), selected.after->end(), deviceId) ==
+                selected.after->end()) {
+                ownerWasRemoved = true;
+                break;
+            }
+        }
+        if (ownerWasRemoved) {
+            result.conflicts.push_back({recoverySelector, std::nullopt, std::nullopt, std::nullopt,
+                                        "missing_pad_parent_owner"});
+            result.project = current;
+            result.applied.clear();
+            return result;
+        }
+        const auto owner = std::find_if(tracks.begin(), tracks.end(), [&](const Json& track) {
+            return track.value("id", std::string{}) == ancestorOwner->id;
+        });
+        if (owner == tracks.end()) {
+            result.conflicts.push_back({recoverySelector, std::nullopt, std::nullopt, std::nullopt,
+                                        "missing_pad_parent_owner"});
+            result.project = current;
+            result.applied.clear();
+            return result;
+        }
+        insertStableIdInOrder((*owner)["device_ids"], ancestorOwner->deviceIds, deviceId);
     }
 
 
@@ -1730,8 +1921,7 @@ MergeResult mergeContributions(const Project& current,
             return true;
         }
         const bool globallyNested = left.entity == right.entity &&
-            (left.entity == ChangeEntity::note || left.entity == ChangeEntity::send ||
-             left.entity == ChangeEntity::pad);
+                                    nestedParentEntity(left.entity).has_value();
         if (globallyNested && left.id == right.id && left.parentId != right.parentId) return true;
         const bool identityReplacement = left.entity != right.entity && left.id == right.id &&
             (left.field == "$entity" || right.field == "$entity");
@@ -1759,6 +1949,37 @@ MergeResult mergeContributions(const Project& current,
                                                     : "multi_source_conflict"});
                 }
             }
+        }
+    }
+    std::optional<ChangeSelector> recoverySelector;
+    if (plans.size() == 2) {
+        for (const auto& plan : plans) {
+            const auto recovery = std::find_if(plan.intents.begin(), plan.intents.end(),
+                                               [&](const Change& change) {
+                return change.selector.entity == ChangeEntity::pad &&
+                       !findDevice(current, change.selector.parentId) &&
+                       findDevice(plan.staged.project, change.selector.parentId);
+            });
+            if (recovery != plan.intents.end()) {
+                recoverySelector = recovery->selector;
+                break;
+            }
+        }
+    }
+    if (recoverySelector) {
+        const auto firstThenSecond = selectiveMerge(
+            contributions[1].base, plans[0].staged.project,
+            contributions[1].candidate, contributions[1].selections);
+        const auto secondThenFirst = selectiveMerge(
+            contributions[0].base, plans[1].staged.project,
+            contributions[0].candidate, contributions[0].selections);
+        if (!firstThenSecond.ok() || !secondThenFirst.ok() ||
+            divisi::toJson(firstThenSecond.project) != divisi::toJson(secondThenFirst.project)) {
+            result.conflicts.push_back({*recoverySelector, std::nullopt, std::nullopt, std::nullopt,
+                                        "multi_source_conflict"});
+            result.project = current;
+            result.applied.clear();
+            return result;
         }
     }
 

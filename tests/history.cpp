@@ -154,6 +154,16 @@ const SamplePad* findPad(const Project& project, const std::string& deviceId, co
     return found == device->pads.end() ? nullptr : &*found;
 }
 
+void removeDevice(Project& project, const std::string& deviceId) {
+    project.devices.erase(std::remove_if(project.devices.begin(), project.devices.end(),
+                                         [&](const Device& device) { return device.id == deviceId; }),
+                          project.devices.end());
+    for (auto& track : project.tracks) {
+        track.deviceIds.erase(std::remove(track.deviceIds.begin(), track.deviceIds.end(), deviceId),
+                              track.deviceIds.end());
+    }
+}
+
 const Asset* assetById(const Project& project, const std::string& id) {
     const auto found = std::find_if(project.assets.begin(), project.assets.end(),
                                     [&](const Asset& asset) { return asset.id == id; });
@@ -677,6 +687,452 @@ TEST_CASE("P2 pad edits and exclusive outputs merge by pad ID, retaining order")
     REQUIRE(pads.size() == 2);
     CHECK(pads[0].id == "pad.snare");
     CHECK(pads[1].id == "pad.kick");
+}
+
+TEST_CASE("device deletion conflicts with edits to its pads and both choices resolve cleanly") {
+    const Project base = samplerFixture();
+    const ChangeSelector deviceDelete{ChangeEntity::device, "device.sampler", "$entity", {}, {},
+                                      std::nullopt, std::nullopt};
+    Project editedPad = base;
+    findPad(editedPad, "device.sampler", "pad.kick")->gain = 0.45;
+    const auto padChanges = diff(base, editedPad);
+    const Change* padGain = findChange(padChanges, ChangeEntity::pad, "pad.kick", "gain");
+    REQUIRE(padGain != nullptr);
+
+    Project deletedDevice = base;
+    removeDevice(deletedDevice, "device.sampler");
+    const auto deleteVsEdit = merge(base, editedPad, deletedDevice);
+    CHECK_FALSE(deleteVsEdit.ok());
+    REQUIRE(!deleteVsEdit.conflicts.empty());
+    CHECK(deleteVsEdit.conflicts.front().selector == deviceDelete);
+    CHECK(deleteVsEdit.conflicts.front().reason == "delete_modified_object");
+    CHECK(deleteVsEdit.errors.empty());
+    CHECK(findPad(deleteVsEdit.project, "device.sampler", "pad.kick")->gain == doctest::Approx(0.45));
+    CHECK(std::find(findTrack(deleteVsEdit.project, "track.kick")->deviceIds.begin(),
+                    findTrack(deleteVsEdit.project, "track.kick")->deviceIds.end(),
+                    "device.sampler") != findTrack(deleteVsEdit.project, "track.kick")->deviceIds.end());
+
+    MergeOptions keepCurrent;
+    keepCurrent.selections = {{deviceDelete, SelectionDecision::keepCurrent}};
+    const auto kept = merge(base, editedPad, deletedDevice, keepCurrent);
+    REQUIRE(kept.ok());
+    CHECK(findPad(kept.project, "device.sampler", "pad.kick")->gain == doctest::Approx(0.45));
+    CHECK(std::find(findTrack(kept.project, "track.kick")->deviceIds.begin(),
+                    findTrack(kept.project, "track.kick")->deviceIds.end(),
+                    "device.sampler") != findTrack(kept.project, "track.kick")->deviceIds.end());
+
+    MergeOptions takeCandidate;
+    takeCandidate.selections = {{deviceDelete, SelectionDecision::takeCandidate}};
+    const auto removed = merge(base, editedPad, deletedDevice, takeCandidate);
+    REQUIRE(removed.ok());
+    CHECK(findDevice(removed.project, "device.sampler") == nullptr);
+    CHECK(std::find(findTrack(removed.project, "track.kick")->deviceIds.begin(),
+                    findTrack(removed.project, "track.kick")->deviceIds.end(),
+                    "device.sampler") == findTrack(removed.project, "track.kick")->deviceIds.end());
+
+    const auto editVsDelete = merge(base, deletedDevice, editedPad);
+    CHECK_FALSE(editVsDelete.ok());
+    REQUIRE(!editVsDelete.conflicts.empty());
+    CHECK(editVsDelete.conflicts.front().selector == padGain->selector);
+    CHECK(editVsDelete.conflicts.front().reason == "overlapping_edit");
+    CHECK(editVsDelete.errors.empty());
+    CHECK(findDevice(editVsDelete.project, "device.sampler") == nullptr);
+
+    MergeOptions keepDeletedCurrent;
+    keepDeletedCurrent.selections = {{padGain->selector, SelectionDecision::keepCurrent}};
+    const auto keptDeleted = merge(base, deletedDevice, editedPad, keepDeletedCurrent);
+    REQUIRE(keptDeleted.ok());
+    CHECK(findDevice(keptDeleted.project, "device.sampler") == nullptr);
+
+    MergeOptions restoreCandidate;
+    restoreCandidate.selections = {{padGain->selector, SelectionDecision::takeCandidate}};
+    const auto restored = merge(base, deletedDevice, editedPad, restoreCandidate);
+    REQUIRE(restored.ok());
+    CHECK(findPad(restored.project, "device.sampler", "pad.kick")->gain == doctest::Approx(0.45));
+    CHECK(std::find(findTrack(restored.project, "track.kick")->deviceIds.begin(),
+                    findTrack(restored.project, "track.kick")->deviceIds.end(),
+                    "device.sampler") != findTrack(restored.project, "track.kick")->deviceIds.end());
+
+    Project missingOwner = deletedDevice;
+    removeDevice(missingOwner, "device.env");
+    missingOwner.tracks.erase(std::remove_if(missingOwner.tracks.begin(), missingOwner.tracks.end(),
+                                             [](const Track& track) {
+        return track.id == "track.kick";
+    }), missingOwner.tracks.end());
+    const auto noOwner = merge(base, missingOwner, editedPad, restoreCandidate);
+    CHECK_FALSE(noOwner.ok());
+    REQUIRE(!noOwner.conflicts.empty());
+    CHECK(noOwner.conflicts.front().reason == "missing_pad_parent_owner");
+    CHECK(noOwner.errors.empty());
+    CHECK(findDevice(noOwner.project, "device.sampler") == nullptr);
+}
+
+TEST_CASE("device deletion and pad edits under unrelated parents remain disjoint") {
+    Project base = samplerFixture();
+    Device other = *findDevice(base, "device.sampler");
+    other.id = "device.other";
+    other.pads.front().id = "pad.other";
+    other.pads.back().id = "pad.other.snare";
+    base.devices.push_back(other);
+    findTrack(base, "track.kick")->deviceIds.push_back("device.other");
+
+    Project deletedDevice = base;
+    removeDevice(deletedDevice, "device.sampler");
+    Project editedOtherPad = base;
+    findPad(editedOtherPad, "device.other", "pad.other")->gain = 0.3;
+
+    const auto merged = merge(base, editedOtherPad, deletedDevice);
+    REQUIRE(merged.ok());
+    CHECK(findDevice(merged.project, "device.sampler") == nullptr);
+    CHECK(findPad(merged.project, "device.other", "pad.other")->gain == doctest::Approx(0.3));
+}
+
+TEST_CASE("keeping a deleted device does not attach it to another track") {
+    const Project base = samplerFixture();
+    Project current = base;
+    findPad(current, "device.sampler", "pad.kick")->gain = 0.4;
+    Project candidate = base;
+    removeDevice(candidate, "device.sampler");
+    Device extra;
+    extra.id = "device.lead-extra";
+    extra.kind = "filter";
+    candidate.devices.push_back(extra);
+    findTrack(candidate, "track.lead")->deviceIds.push_back(extra.id);
+
+    const auto merged = merge(base, current, candidate);
+    CHECK_FALSE(merged.ok());
+    REQUIRE(!merged.conflicts.empty());
+    CHECK(merged.errors.empty());
+    CHECK(findDevice(merged.project, "device.sampler") != nullptr);
+    CHECK(findDevice(merged.project, "device.lead-extra") != nullptr);
+    CHECK(std::find(findTrack(merged.project, "track.kick")->deviceIds.begin(),
+                    findTrack(merged.project, "track.kick")->deviceIds.end(),
+                    "device.sampler") != findTrack(merged.project, "track.kick")->deviceIds.end());
+    const auto& leadIds = findTrack(merged.project, "track.lead")->deviceIds;
+    CHECK(std::find(leadIds.begin(), leadIds.end(), "device.lead-extra") != leadIds.end());
+    CHECK(std::find(leadIds.begin(), leadIds.end(), "device.sampler") == leadIds.end());
+}
+
+TEST_CASE("taking a pad edit restores a device to its explicitly selected owner") {
+    const Project base = samplerFixture();
+    Project deletedDevice = base;
+    removeDevice(deletedDevice, "device.sampler");
+    Project movedDevice = base;
+    auto* source = findTrack(movedDevice, "track.kick");
+    source->deviceIds.erase(std::remove(source->deviceIds.begin(), source->deviceIds.end(),
+                                        "device.sampler"), source->deviceIds.end());
+    findTrack(movedDevice, "track.lead")->deviceIds.push_back("device.sampler");
+    findPad(movedDevice, "device.sampler", "pad.kick")->gain = 0.4;
+    const auto candidateChanges = diff(base, movedDevice);
+    const Change* padGain = findChange(candidateChanges, ChangeEntity::pad, "pad.kick", "gain");
+    const Change* newOwner = findChange(candidateChanges, ChangeEntity::track,
+                                        "track.lead", "device_ids");
+    REQUIRE(padGain != nullptr);
+    REQUIRE(newOwner != nullptr);
+
+    MergeOptions selections;
+    selections.selectAll = false;
+    selections.selections = {{padGain->selector, SelectionDecision::takeCandidate},
+                             {newOwner->selector, SelectionDecision::takeCandidate}};
+    const auto merged = merge(base, deletedDevice, movedDevice, selections);
+    REQUIRE(merged.ok());
+    CHECK(findPad(merged.project, "device.sampler", "pad.kick")->gain == doctest::Approx(0.4));
+    const auto* lead = findTrack(merged.project, "track.lead");
+    const auto* kick = findTrack(merged.project, "track.kick");
+    CHECK(std::find(lead->deviceIds.begin(), lead->deviceIds.end(), "device.sampler") !=
+          lead->deviceIds.end());
+    CHECK(std::find(kick->deviceIds.begin(), kick->deviceIds.end(), "device.sampler") ==
+          kick->deviceIds.end());
+}
+
+TEST_CASE("selected pad recovery uses ancestor bindings and pad order") {
+    const Project base = samplerFixture();
+    Project deletedDevice = base;
+    removeDevice(deletedDevice, "device.sampler");
+    Project candidate = base;
+    findPad(candidate, "device.sampler", "pad.kick")->assetId = "asset.snare";
+    findPad(candidate, "device.sampler", "pad.kick")->gain = 0.4;
+    std::reverse(findDevice(candidate, "device.sampler")->pads.begin(),
+                 findDevice(candidate, "device.sampler")->pads.end());
+    const auto candidateChanges = diff(base, candidate);
+    const Change* padAsset = findChange(candidateChanges, ChangeEntity::pad,
+                                        "pad.kick", "asset_id");
+    const Change* padGain = findChange(candidateChanges, ChangeEntity::pad,
+                                        "pad.kick", "gain");
+    const Change* padOrder = findChange(candidateChanges, ChangeEntity::device,
+                                        "device.sampler", "pads/order");
+    REQUIRE(padAsset != nullptr);
+    REQUIRE(padGain != nullptr);
+    REQUIRE(padOrder != nullptr);
+
+    MergeOptions selections;
+    selections.selectAll = false;
+    selections.selections = {{padAsset->selector, SelectionDecision::takeCandidate},
+                             {padGain->selector, SelectionDecision::takeCandidate},
+                             {padOrder->selector, SelectionDecision::takeCandidate}};
+    const auto merged = merge(base, deletedDevice, candidate, selections);
+    REQUIRE(merged.ok());
+    CHECK(findPad(merged.project, "device.sampler", "pad.kick")->assetId == "asset.snare");
+    CHECK(findPad(merged.project, "device.sampler", "pad.kick")->gain == doctest::Approx(0.4));
+    REQUIRE(findDevice(merged.project, "device.sampler")->pads.size() == 2);
+    CHECK(findDevice(merged.project, "device.sampler")->pads.front().id == "pad.snare");
+}
+
+TEST_CASE("selecting deletion of a pad does not restore its deleted device") {
+    const Project base = samplerFixture();
+    Project deletedDevice = base;
+    removeDevice(deletedDevice, "device.sampler");
+    Project deletedPad = base;
+    auto* sampler = findDevice(deletedPad, "device.sampler");
+    sampler->pads.erase(std::remove_if(sampler->pads.begin(), sampler->pads.end(),
+                                       [](const SamplePad& pad) { return pad.id == "pad.kick"; }),
+                        sampler->pads.end());
+    const ChangeSelector padDelete{ChangeEntity::pad, "pad.kick", "$entity", {},
+                                   "device.sampler", std::nullopt, std::nullopt};
+    const auto merged = selectiveMerge(base, deletedDevice, deletedPad,
+                                       {{padDelete, SelectionDecision::takeCandidate}});
+    REQUIRE(merged.ok());
+    CHECK(findDevice(merged.project, "device.sampler") == nullptr);
+}
+
+TEST_CASE("selected sibling pad deletion survives recovering its deleted device") {
+    const Project base = samplerFixture();
+    Project deletedDevice = base;
+    removeDevice(deletedDevice, "device.sampler");
+    Project candidate = base;
+    findPad(candidate, "device.sampler", "pad.kick")->gain = 0.4;
+    auto* sampler = findDevice(candidate, "device.sampler");
+    sampler->pads.erase(std::remove_if(sampler->pads.begin(), sampler->pads.end(),
+                                       [](const SamplePad& pad) { return pad.id == "pad.snare"; }),
+                        sampler->pads.end());
+    const auto changes = diff(base, candidate);
+    const Change* gain = findChange(changes, ChangeEntity::pad, "pad.kick", "gain");
+    const Change* deletion = findChange(changes, ChangeEntity::pad, "pad.snare", "$entity");
+    REQUIRE(gain != nullptr);
+    REQUIRE(deletion != nullptr);
+
+    MergeOptions selections;
+    selections.selectAll = false;
+    selections.selections = {{gain->selector, SelectionDecision::takeCandidate},
+                             {deletion->selector, SelectionDecision::takeCandidate}};
+    const auto merged = merge(base, deletedDevice, candidate, selections);
+    REQUIRE(merged.ok());
+    const Device* recovered = findDevice(merged.project, "device.sampler");
+    REQUIRE(recovered != nullptr);
+    REQUIRE(recovered->pads.size() == 1);
+    CHECK(recovered->pads.front().id == "pad.kick");
+    CHECK(recovered->pads.front().gain == doctest::Approx(0.4));
+}
+
+TEST_CASE("recovery is attached to an explicitly selected new owner track") {
+    const Project base = samplerFixture();
+    Project deletedDevice = base;
+    removeDevice(deletedDevice, "device.sampler");
+    Project candidate = base;
+    auto* oldOwner = findTrack(candidate, "track.kick");
+    oldOwner->deviceIds.erase(std::remove(oldOwner->deviceIds.begin(), oldOwner->deviceIds.end(),
+                                          "device.sampler"), oldOwner->deviceIds.end());
+    Track newOwner;
+    newOwner.id = "track.new-owner";
+    newOwner.name = "New owner";
+    newOwner.kind = TrackKind::instrument;
+    newOwner.order = 4;
+    newOwner.outputId = "track.master";
+    newOwner.deviceIds = {"device.sampler"};
+    candidate.tracks.push_back(newOwner);
+    findPad(candidate, "device.sampler", "pad.kick")->gain = 0.4;
+    const auto changes = diff(base, candidate);
+    const Change* gain = findChange(changes, ChangeEntity::pad, "pad.kick", "gain");
+    const Change* ownerAddition = findChange(changes, ChangeEntity::track,
+                                             "track.new-owner", "$entity");
+    REQUIRE(gain != nullptr);
+    REQUIRE(ownerAddition != nullptr);
+
+    MergeOptions selections;
+    selections.selectAll = false;
+    selections.selections = {{gain->selector, SelectionDecision::takeCandidate},
+                             {ownerAddition->selector, SelectionDecision::takeCandidate}};
+    const auto merged = merge(base, deletedDevice, candidate, selections);
+    REQUIRE(merged.ok());
+    CHECK(findPad(merged.project, "device.sampler", "pad.kick")->gain ==
+          doctest::Approx(0.4));
+    const Track* owner = findTrack(merged.project, "track.new-owner");
+    REQUIRE(owner != nullptr);
+    CHECK(std::find(owner->deviceIds.begin(), owner->deviceIds.end(), "device.sampler") !=
+          owner->deviceIds.end());
+    CHECK(std::find(findTrack(merged.project, "track.kick")->deviceIds.begin(),
+                    findTrack(merged.project, "track.kick")->deviceIds.end(),
+                    "device.sampler") == findTrack(merged.project, "track.kick")->deviceIds.end());
+}
+
+TEST_CASE("multi-source device deletion and pad edits conflict independent of contribution order") {
+    const Project base = samplerFixture();
+    Project deletedDevice = base;
+    removeDevice(deletedDevice, "device.sampler");
+    Project editedPad = base;
+    findPad(editedPad, "device.sampler", "pad.kick")->gain = 0.35;
+
+    const auto deleteChanges = diff(base, deletedDevice);
+    const auto padChanges = diff(base, editedPad);
+    const Change* deviceDelete = findChange(deleteChanges, ChangeEntity::device,
+                                            "device.sampler", "$entity");
+    const Change* trackChain = findChange(deleteChanges, ChangeEntity::track,
+                                          "track.kick", "device_ids");
+    const Change* padGain = findChange(padChanges, ChangeEntity::pad, "pad.kick", "gain");
+    REQUIRE(deviceDelete != nullptr);
+    REQUIRE(trackChain != nullptr);
+    REQUIRE(padGain != nullptr);
+
+    const MergeContribution deletion{base, deletedDevice,
+        {{deviceDelete->selector, SelectionDecision::takeCandidate},
+         {trackChain->selector, SelectionDecision::takeCandidate}}};
+    const MergeContribution padEdit{base, editedPad,
+        {{padGain->selector, SelectionDecision::takeCandidate}}};
+    const auto deleteThenEdit = mergeContributions(base, {deletion, padEdit});
+    CHECK_FALSE(deleteThenEdit.ok());
+    REQUIRE(!deleteThenEdit.conflicts.empty());
+    CHECK(deleteThenEdit.conflicts.front().reason == "multi_source_conflict");
+    CHECK(deleteThenEdit.errors.empty());
+    CHECK(findDevice(deleteThenEdit.project, "device.sampler") != nullptr);
+    CHECK(findPad(deleteThenEdit.project, "device.sampler", "pad.kick")->gain ==
+          doctest::Approx(findPad(base, "device.sampler", "pad.kick")->gain));
+    const auto editThenDelete = mergeContributions(base, {padEdit, deletion});
+    CHECK_FALSE(editThenDelete.ok());
+    REQUIRE(!editThenDelete.conflicts.empty());
+    CHECK(editThenDelete.conflicts.front().reason == "multi_source_conflict");
+    CHECK(editThenDelete.errors.empty());
+    CHECK(findDevice(editThenDelete.project, "device.sampler") != nullptr);
+    CHECK(findPad(editThenDelete.project, "device.sampler", "pad.kick")->gain ==
+          doctest::Approx(findPad(base, "device.sampler", "pad.kick")->gain));
+
+    const MergeContribution keepDeletion{base, deletedDevice,
+        {{deviceDelete->selector, SelectionDecision::keepCurrent}}};
+    const MergeContribution keepPadEdit{base, editedPad,
+        {{padGain->selector, SelectionDecision::keepCurrent}}};
+    const auto keepDevice = mergeContributions(base, {keepDeletion, padEdit});
+    REQUIRE(keepDevice.ok());
+    CHECK(findPad(keepDevice.project, "device.sampler", "pad.kick")->gain ==
+          doctest::Approx(0.35));
+    const auto deleteDevice = mergeContributions(base, {deletion, keepPadEdit});
+    REQUIRE(deleteDevice.ok());
+    CHECK(findDevice(deleteDevice.project, "device.sampler") == nullptr);
+    CHECK(std::find(findTrack(deleteDevice.project, "track.kick")->deviceIds.begin(),
+                    findTrack(deleteDevice.project, "track.kick")->deviceIds.end(),
+                    "device.sampler") == findTrack(deleteDevice.project, "track.kick")->deviceIds.end());
+}
+
+TEST_CASE("multi-source pad recovery conflicts with a competing owner chain edit") {
+    const Project base = samplerFixture();
+    Project deletedDevice = base;
+    removeDevice(deletedDevice, "device.sampler");
+    Project padEdit = base;
+    findPad(padEdit, "device.sampler", "pad.kick")->gain = 0.4;
+    const auto padChanges = diff(base, padEdit);
+    const Change* padGain = findChange(padChanges, ChangeEntity::pad, "pad.kick", "gain");
+    REQUIRE(padGain != nullptr);
+
+    Project chainEdit = deletedDevice;
+    Device extra;
+    extra.id = "device.extra";
+    extra.kind = "filter";
+    chainEdit.devices.push_back(extra);
+    findTrack(chainEdit, "track.kick")->deviceIds.push_back(extra.id);
+    const auto chainChanges = diff(deletedDevice, chainEdit);
+    const Change* deviceAdd = findChange(chainChanges, ChangeEntity::device,
+                                         "device.extra", "$entity");
+    const Change* trackChain = findChange(chainChanges, ChangeEntity::track,
+                                          "track.kick", "device_ids");
+    REQUIRE(deviceAdd != nullptr);
+    REQUIRE(trackChain != nullptr);
+
+    const MergeContribution recover{base, padEdit,
+        {{padGain->selector, SelectionDecision::takeCandidate}}};
+    const MergeContribution attach{deletedDevice, chainEdit,
+        {{deviceAdd->selector, SelectionDecision::takeCandidate},
+         {trackChain->selector, SelectionDecision::takeCandidate}}};
+    for (const auto& contributions : {
+             std::vector<MergeContribution>{recover, attach},
+             std::vector<MergeContribution>{attach, recover}}) {
+        const auto merged = mergeContributions(deletedDevice, contributions);
+        CHECK_FALSE(merged.ok());
+        REQUIRE(!merged.conflicts.empty());
+        CHECK(merged.conflicts.front().reason == "multi_source_conflict");
+        CHECK(merged.errors.empty());
+        CHECK(findDevice(merged.project, "device.sampler") == nullptr);
+    }
+}
+
+TEST_CASE("multi-source pad recovery conflicts with a sibling pad deletion") {
+    const Project base = samplerFixture();
+    Project deletedDevice = base;
+    removeDevice(deletedDevice, "device.sampler");
+    Project editedKick = base;
+    findPad(editedKick, "device.sampler", "pad.kick")->gain = 0.4;
+    Project deletedSnare = base;
+    auto* sampler = findDevice(deletedSnare, "device.sampler");
+    sampler->pads.erase(std::remove_if(sampler->pads.begin(), sampler->pads.end(),
+                                       [](const SamplePad& pad) { return pad.id == "pad.snare"; }),
+                        sampler->pads.end());
+    const auto kickChanges = diff(base, editedKick);
+    const auto snareChanges = diff(base, deletedSnare);
+    const Change* kickGain = findChange(kickChanges, ChangeEntity::pad, "pad.kick", "gain");
+    const Change* snareDelete = findChange(snareChanges, ChangeEntity::pad,
+                                           "pad.snare", "$entity");
+    REQUIRE(kickGain != nullptr);
+    REQUIRE(snareDelete != nullptr);
+
+    const MergeContribution recover{base, editedKick,
+        {{kickGain->selector, SelectionDecision::takeCandidate}}};
+    const MergeContribution removeSibling{base, deletedSnare,
+        {{snareDelete->selector, SelectionDecision::takeCandidate}}};
+    for (const auto& contributions : {
+             std::vector<MergeContribution>{recover, removeSibling},
+             std::vector<MergeContribution>{removeSibling, recover}}) {
+        const auto merged = mergeContributions(deletedDevice, contributions);
+        CHECK_FALSE(merged.ok());
+        REQUIRE(!merged.conflicts.empty());
+        CHECK(merged.conflicts.front().reason == "multi_source_conflict");
+        CHECK(merged.errors.empty());
+        CHECK(findDevice(merged.project, "device.sampler") == nullptr);
+    }
+}
+
+TEST_CASE("multi-source recovery rejects divergent device origins and owners") {
+    const Project firstBase = samplerFixture();
+    Project secondBase = firstBase;
+    auto* oldOwner = findTrack(secondBase, "track.kick");
+    oldOwner->deviceIds.erase(std::remove(oldOwner->deviceIds.begin(), oldOwner->deviceIds.end(),
+                                          "device.sampler"), oldOwner->deviceIds.end());
+    findTrack(secondBase, "track.lead")->deviceIds.push_back("device.sampler");
+    findPad(secondBase, "device.sampler", "pad.kick")->gain = 0.6;
+
+    Project deletedDevice = secondBase;
+    removeDevice(deletedDevice, "device.sampler");
+    Project firstEdit = firstBase;
+    findPad(firstEdit, "device.sampler", "pad.kick")->gain = 0.4;
+    Project secondEdit = secondBase;
+    findPad(secondEdit, "device.sampler", "pad.snare")->gain = 0.7;
+    const auto firstChanges = diff(firstBase, firstEdit);
+    const auto secondChanges = diff(secondBase, secondEdit);
+    const Change* firstGain = findChange(firstChanges, ChangeEntity::pad, "pad.kick", "gain");
+    const Change* secondGain = findChange(secondChanges, ChangeEntity::pad, "pad.snare", "gain");
+    REQUIRE(firstGain != nullptr);
+    REQUIRE(secondGain != nullptr);
+
+    const MergeContribution first{firstBase, firstEdit,
+        {{firstGain->selector, SelectionDecision::takeCandidate}}};
+    const MergeContribution second{secondBase, secondEdit,
+        {{secondGain->selector, SelectionDecision::takeCandidate}}};
+    for (const auto& contributions : {
+             std::vector<MergeContribution>{first, second},
+             std::vector<MergeContribution>{second, first}}) {
+        const auto merged = mergeContributions(deletedDevice, contributions);
+        CHECK_FALSE(merged.ok());
+        REQUIRE(!merged.conflicts.empty());
+        CHECK(merged.conflicts.front().reason == "multi_source_conflict");
+        CHECK(merged.errors.empty());
+        CHECK(findDevice(merged.project, "device.sampler") == nullptr);
+    }
 }
 
 TEST_CASE("P2 selecting a pad asset reference imports its binding and protects resolved asset values") {

@@ -270,6 +270,8 @@ public:
     void noteMonitorBlock() noexcept;
     void noteAppliedEvents(std::size_t count, std::uint64_t frame) noexcept;
     void noteRejectedInput() noexcept;
+    void noteDroppedPerformanceEvents(std::size_t count) noexcept;
+    [[nodiscard]] bool consumePerformanceDropPending() noexcept;
     [[nodiscard]] bool enqueueMidiInput(const MidiInputEvent& event,
                                         std::uint32_t routeSlot,
                                         std::uint64_t keyGeneration,
@@ -468,6 +470,7 @@ private:
     std::atomic<std::uint64_t> appliedEvents_{};
     std::atomic<std::uint64_t> lastAppliedFrame_{};
     std::atomic<std::uint64_t> eventSequence_{};
+    bool performanceDropPending_{};
     std::atomic<std::uint64_t> inputEvents_{};
     std::atomic<std::uint64_t> rejectedEvents_{};
     std::atomic<std::uint64_t> droppedEvents_{};

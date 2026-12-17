@@ -3174,6 +3174,21 @@ struct LiveRuntime::Impl {
         midi.clearTokens(activeGraph);
     }
 
+    void recoverDroppedLivePerformance(Graph& graph) noexcept {
+        const std::size_t trackCount = std::min(
+            graph.inputTrackHandles.size(), graph.monitorInputTrackHandles.size());
+        for (std::size_t slot = 0; slot < trackCount; ++slot) {
+            const TrackHandle mainHandle = graph.inputTrackHandles[slot];
+            const TrackHandle monitorHandle = graph.monitorInputTrackHandles[slot];
+            if (mainHandle)
+                (void)graph.engine->release_live_performance_for_track(mainHandle);
+            if (monitorHandle)
+                (void)graph.monitorEngine->release_live_performance_for_track(monitorHandle);
+        }
+        midi.clearTokens(&graph);
+        midi.clearGraphPerformance(&graph);
+    }
+
     [[nodiscard]] bool processTransportCommands(std::uint64_t blockStart) noexcept {
         bool stopped = false;
         TransportCommand command;
@@ -3400,16 +3415,25 @@ struct LiveRuntime::Impl {
                 const std::uint32_t liveDelay = tapMonitorEngine
                     ? activeGraph->monitorDelayCompensationFrames
                     : activeGraph->delayCompensationFrames;
+                Engine& performanceEngine = playing
+                    ? *activeGraph->engine : *activeGraph->monitorEngine;
+                const bool performanceEventsAccepted = performanceEvents.empty() ||
+                    performanceEngine.has_performance_event_space(performanceEvents);
+                const std::span<const PerformanceEvent> eventSpan =
+                    performanceEventsAccepted
+                        ? std::span<const PerformanceEvent>(performanceEvents)
+                        : std::span<const PerformanceEvent>{};
                 const bool livePdcInput = liveDelay != 0 &&
-                    (!performanceEvents.empty() ||
+                    (!eventSpan.empty() ||
                      (livePdcDrainFrames != 0 &&
                       midi.hasActiveGraphPerformance(*activeGraph, playing)));
                 const std::uint64_t timelineSegmentStart = activeGraph->engine->frame_position();
-                const std::size_t appliedMidiCount = performanceEvents.size();
+                const std::size_t appliedMidiCount =
+                    performanceEventsAccepted ? performanceEvents.size() : 0;
                 if (shouldRender) {
                     if (playing) {
                         rendered = activeGraph->engine->render(
-                            left + offset, right + offset, amount, performanceEvents);
+                            left + offset, right + offset, amount, eventSpan);
                     } else if (tailActive) {
                         rendered = activeGraph->engine->render_monitor(
                             left + offset, right + offset, amount,
@@ -3417,7 +3441,7 @@ struct LiveRuntime::Impl {
                         if (rendered) {
                             rendered = activeGraph->monitorEngine->render_monitor(
                                 activeGraph->scratchLeft.data(), activeGraph->scratchRight.data(),
-                                amount, performanceEvents);
+                                amount, eventSpan);
                             if (rendered) {
                                 for (std::uint32_t i = 0; i < amount; ++i) {
                                     left[offset + i] += activeGraph->scratchLeft[i];
@@ -3427,10 +3451,17 @@ struct LiveRuntime::Impl {
                         }
                     } else {
                         rendered = activeGraph->monitorEngine->render_monitor(
-                            left + offset, right + offset, amount, performanceEvents);
+                            left + offset, right + offset, amount, eventSpan);
                     }
                     if (!playing && (monitor || appliedMidiCount != 0))
                         midi.noteMonitorBlock();
+                    const bool appendOverflow = midi.consumePerformanceDropPending();
+                    const bool rejectedPerformanceBatch =
+                        !performanceEventsAccepted && !performanceEvents.empty();
+                    if (rejectedPerformanceBatch)
+                        midi.noteDroppedPerformanceEvents(performanceEvents.size());
+                    if (appendOverflow || rejectedPerformanceBatch)
+                        recoverDroppedLivePerformance(*activeGraph);
                     if (!rendered) break;
                     blockHadAudioRender = true;
                     if (livePdcInput) {
@@ -3485,6 +3516,8 @@ struct LiveRuntime::Impl {
                 performanceEvents.clear();
                 offset += amount;
             }
+            if (midi.consumePerformanceDropPending())
+                recoverDroppedLivePerformance(*activeGraph);
             if (rendered) {
                 publishedTimeline.store(activeGraph->engine->frame_position(), std::memory_order_relaxed);
                 publishedLoopPass.store(loopPass, std::memory_order_relaxed);
@@ -3495,6 +3528,8 @@ struct LiveRuntime::Impl {
             collectQueuedEvents(blockStart);
             midi.applyPendingMidi(blockEnd - 1U, midiCursor, nullptr, false,
                 blockStart, timelineStart, blockLoopPass, loop, playing, sampleRate);
+            if (activeGraph != nullptr && midi.consumePerformanceDropPending())
+                recoverDroppedLivePerformance(*activeGraph);
         }
         if (!metronomeEnabled.load(std::memory_order_acquire) || !playing) {
             metronomeRemaining = 0;

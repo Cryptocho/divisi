@@ -92,6 +92,8 @@ std::size_t MidiRuntime::midiKeyIndex(std::uint32_t sourceSlot,
         ? graph.monitorPerformanceEvents : graph.performanceEvents;
     if (events.size() >= events.capacity()) {
         droppedEvents_.fetch_add(1, std::memory_order_relaxed);
+        take_.noteCaptureDrop(take_.activeId(), 1, true);
+        performanceDropPending_ = true;
         if (sourceSlot < kMidiSourceCapacity)
             panicPending_[sourceSlot].store(true, std::memory_order_release);
         else
@@ -2219,6 +2221,18 @@ void MidiRuntime::noteMonitorBlock() noexcept {
 
 void MidiRuntime::noteRejectedInput() noexcept {
     rejectedEvents_.fetch_add(1, std::memory_order_relaxed);
+}
+
+void MidiRuntime::noteDroppedPerformanceEvents(std::size_t count) noexcept {
+    if (count == 0) return;
+    droppedEvents_.fetch_add(static_cast<std::uint64_t>(count),
+                             std::memory_order_relaxed);
+    take_.noteCaptureDrop(take_.activeId(),
+                          static_cast<std::uint64_t>(count), true);
+}
+
+bool MidiRuntime::consumePerformanceDropPending() noexcept {
+    return std::exchange(performanceDropPending_, false);
 }
 
 void MidiRuntime::noteAppliedEvents(std::size_t count, std::uint64_t frame) noexcept {

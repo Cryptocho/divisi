@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <string>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -3430,4 +3431,73 @@ TEST_CASE("Live consumes main and monitor Engine faults and retains IDs across p
                    fault.code == 2 && fault.monitor;
         }));
     CHECK(monitorFaults.monitorQueueOverflows > 0);
+}
+
+TEST_CASE("Live recovers from a full delayed MIDI event ring without failing audio") {
+    Project project = makeLiveProject(1.0);
+    project.clips.clear();
+    project.patterns.clear();
+    project.modulations.clear();
+    Track* voice = findTrack(project, "live.voice");
+    REQUIRE(voice != nullptr);
+    std::vector<std::string> latencyDeviceIds;
+    latencyDeviceIds.reserve(4);
+    for (std::uint32_t index = 0; index < 4; ++index) {
+        Device limiter;
+        limiter.id = "live.pdc.limiter." + std::to_string(index);
+        limiter.kind = "limiter";
+        limiter.parameters = {{"ceiling_db", -6.0}, {"lookahead_frames", 2048.0}};
+        latencyDeviceIds.push_back(limiter.id);
+        project.devices.push_back(std::move(limiter));
+    }
+    voice->deviceIds.insert(voice->deviceIds.begin(), latencyDeviceIds.begin(),
+                            latencyDeviceIds.end());
+
+    LiveCommittedSnapshot committed = snapshot(std::move(project), "live-pdc-ring-overflow");
+    committed.compileOptions.engine.performanceEventCapacity = 512;
+    LiveRuntime live;
+    REQUIRE(live.publish_committed_snapshot(std::move(committed)));
+    REQUIRE(waitForActive(live, live.graph_status().request, "live-pdc-ring-overflow"));
+    REQUIRE(live.set_active_input_track("live.voice"));
+    REQUIRE(live.play());
+    std::array<float, 1> left{};
+    std::array<float, 1> right{};
+    REQUIRE(live.process(left.data(), right.data(), 1, 48'000));
+
+    const std::uint64_t initialFailures = live.stats().renderFailures;
+    std::uint64_t sequence = 1;
+    const auto firstCycle = static_cast<std::uint32_t>(
+        live.transport().monotonicFrame);
+    REQUIRE(live.submit_midi_input(midiInput(0, firstCycle, 0, sequence++,
+        MidiInputKind::noteOn, 0, 60, 100)));
+    for (std::uint32_t event = 0; event < 511; ++event)
+        REQUIRE(live.submit_midi_input(midiInput(0, firstCycle, 0, sequence++,
+            MidiInputKind::controlChange, 0, 74,
+            static_cast<std::uint8_t>(event % 128U))));
+    REQUIRE(live.process(left.data(), right.data(), 1, 48'000));
+    REQUIRE(live.stats().midiActiveNotes == 1);
+
+    for (std::uint32_t frameIndex = 1; frameIndex < 128; ++frameIndex) {
+        const auto cycleStart = static_cast<std::uint32_t>(
+            live.transport().monotonicFrame);
+        for (std::uint32_t event = 0; event < 512; ++event)
+            REQUIRE(live.submit_midi_input(midiInput(0, cycleStart, 0, sequence++,
+                MidiInputKind::controlChange, 0, 74,
+                static_cast<std::uint8_t>((event + frameIndex) % 128U))));
+        REQUIRE(live.process(left.data(), right.data(), 1, 48'000));
+    }
+    CHECK(live.stats().midiInputDroppedEvents == 0);
+
+    const auto overflowCycle = static_cast<std::uint32_t>(
+        live.transport().monotonicFrame);
+    for (std::uint32_t event = 0; event < 512; ++event)
+        REQUIRE(live.submit_midi_input(midiInput(0, overflowCycle, 0, sequence++,
+            MidiInputKind::controlChange, 0, 74,
+            static_cast<std::uint8_t>(event % 128U))));
+    REQUIRE(live.process(left.data(), right.data(), 1, 48'000));
+    CHECK(live.stats().midiInputDroppedEvents >= 512);
+    CHECK(live.stats().midiActiveNotes == 0);
+    CHECK(live.stats().renderFailures == initialFailures);
+    REQUIRE(live.process(left.data(), right.data(), 1, 48'000));
+    CHECK(live.stats().renderFailures == initialFailures);
 }

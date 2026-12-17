@@ -1567,6 +1567,8 @@ SessionResult Session::disconnectClient(std::string_view clientId) {
 
 SessionResult Session::discardClient(std::string_view clientId) {
     impl_->requireOwnerThread();
+    // Block reentrant observer callbacks from replaying mutations during discard.
+    impl_->retireIdempotencyForClient(clientId);
     for (auto it = impl_->transactions.begin(); it != impl_->transactions.end();) {
         if (it->second.clientId == clientId) it = impl_->transactions.erase(it);
         else ++it;

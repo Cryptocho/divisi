@@ -490,6 +490,8 @@ TEST_CASE("A02 shared Pattern edits and instance-only edits undo back to shared 
     REQUIRE(staged1.contains("result"));
     REQUIRE(staged2.contains("result"));
     CHECK(staged1.at("result").at("transaction_id") == staged2.at("result").at("transaction_id"));
+    CHECK_FALSE(staged1.at("result").contains("transaction_consumed"));
+    CHECK_FALSE(staged2.at("result").contains("transaction_consumed"));
     const auto tx = staged1.at("result").at("transaction_id").get<std::string>();
     const Json commitParams = {{"branch", "main"}, {"transaction_id", tx}, {"expected_head", base},
                               {"idempotency_key", "a02-shared-commit"}};
@@ -501,6 +503,14 @@ TEST_CASE("A02 shared Pattern edits and instance-only edits undo back to shared 
     const auto committedEditReplay = rpc(*session, "edit", editParams, user, "a02-edit-after-commit");
     REQUIRE(committedEditReplay.contains("result"));
     CHECK(committedEditReplay.at("result").at("transaction_id") == tx);
+    CHECK(committedEditReplay.at("result").at("transaction_consumed") == true);
+
+    auto otherUser = divisi::ClientContext::trustedStudio();
+    otherUser.clientId = "a02-other-user";
+    const auto foreignEditReplay = rpc(*session, "edit", editParams, otherUser,
+                                       "a02-edit-foreign-identity");
+    CHECK(errorCode(foreignEditReplay) == "STALE_REVISION");
+    CHECK_FALSE(foreignEditReplay.contains("result"));
 
     const auto shared = session->snapshot(user);
     CHECK(std::count_if(shared.clips.begin(), shared.clips.end(), [&](const auto& clip) {
@@ -1193,7 +1203,7 @@ TEST_CASE("Session trusted multi-source merge previews, commits once, and undoes
     const auto cutoffSelector = selectorFor(changesA, "cutoff");
     const auto resonanceSelector = selectorFor(changesB, "resonance");
 
-    const auto staged = rpc(*session, "merge", {
+    const Json stagedParams = {
         {"target_branch", "main"}, {"expected_head", base}, {"preview", true},
         {"idempotency_key", "multi-merge-preview"},
         {"sources", Json::array({
@@ -1204,11 +1214,17 @@ TEST_CASE("Session trusted multi-source merge previews, commits once, and undoes
              {"selections", Json::array({{{"selector", resonanceSelector},
                                             {"decision", "takeCandidate"}}})}},
         })},
-    }, trusted, "multi-merge-preview");
+    };
+    const auto staged = rpc(*session, "merge", stagedParams, trusted, "multi-merge-preview");
     REQUIRE(staged.contains("result"));
     const auto transaction = staged.at("result").at("transaction_id").get<std::string>();
     CHECK(staged.at("result").at("preview") == true);
     CHECK(staged.at("result").at("merge") == true);
+    const auto stagedReplay = rpc(*session, "merge", stagedParams, trusted,
+                                  "multi-merge-preview-before-commit");
+    REQUIRE(stagedReplay.contains("result"));
+    CHECK(stagedReplay.at("result").at("transaction_id") == transaction);
+    CHECK_FALSE(stagedReplay.at("result").contains("transaction_consumed"));
     CHECK(session->state(trusted).headRevision == base);
 
     const auto committed = rpc(*session, "commit", {
@@ -1217,6 +1233,11 @@ TEST_CASE("Session trusted multi-source merge previews, commits once, and undoes
     }, trusted, "multi-merge-commit");
     REQUIRE(committed.contains("result"));
     const auto mergeRevision = committed.at("result").at("revision").get<std::string>();
+    const auto committedPreviewReplay = rpc(*session, "merge", stagedParams, trusted,
+                                             "multi-merge-preview-after-commit");
+    REQUIRE(committedPreviewReplay.contains("result"));
+    CHECK(committedPreviewReplay.at("result").at("transaction_id") == transaction);
+    CHECK(committedPreviewReplay.at("result").at("transaction_consumed") == true);
     const auto history = rpc(*session, "history", {{"branch", "main"}, {"limit", 1}},
                              trusted, "multi-merge-history");
     REQUIRE(history.contains("result"));
@@ -2833,6 +2854,47 @@ TEST_CASE("Session ordinary disconnect preserves full idempotency replay for the
     CHECK_MESSAGE(committed.contains("result"), committed.dump());
 }
 
+TEST_CASE("Session discard retires staged edit replay before reentrant gesture-cancel observers") {
+    ScratchRepository scratch("session-discard-reentrant-replay");
+    auto session = divisi::Session::createDemo(scratch.root, testOptions());
+    auto client = divisi::ClientContext::trustedStudio();
+    client.clientId = "discard-reentrant-client";
+    const auto base = session->state(client).headRevision;
+    const Json editParams = {
+        {"branch", "main"}, {"base_revision", base},
+        {"idempotency_key", "discard-reentrant-edit"},
+        {"ops", Json::array({{{"op", "parameter.set"},
+            {"target", "demo.chord_bus.filter/cutoff"}, {"value", 9'000.0}, {"unit", "Hz"}}})},
+    };
+    const auto staged = rpc(*session, "edit", editParams, client, "discard-reentrant-stage");
+    REQUIRE(staged.contains("result"));
+    const auto originalTransaction = staged.at("result").at("transaction_id").get<std::string>();
+    auto [gesture, begun] = session->beginGesture(
+        client, "main", {"demo.upper_saw.high_pass", "cutoff"}, 800.0);
+    REQUIRE(begun.ok);
+    CHECK_FALSE(gesture.value.empty());
+
+    bool sawCancellation = false;
+    Json callbackReplay;
+    const auto subscription = session->subscribe([&](const divisi::SessionEvent& event) {
+        if (event.kind != divisi::SessionEventKind::gestureCancelled ||
+            event.clientId != client.clientId) return;
+        sawCancellation = true;
+        callbackReplay = rpc(*session, "edit", editParams, client,
+                             "discard-reentrant-edit-during-callback");
+    });
+    const auto discarded = session->discardClient(client.clientId);
+    REQUIRE(discarded.ok);
+    CHECK(sawCancellation);
+    CHECK(errorCode(callbackReplay) == "IDEMPOTENCY_KEY_EXPIRED");
+
+    const auto retried = rpc(*session, "edit", editParams, client, "discard-reentrant-edit-after");
+    REQUIRE_MESSAGE(retried.contains("result"), retried.dump());
+    CHECK(retried.at("result").at("transaction_id") != originalTransaction);
+    CHECK_FALSE(retried.at("result").contains("transaction_consumed"));
+    session->unsubscribe(subscription);
+}
+
 TEST_CASE("Session staged transactions enforce per-client and global count bounds without consuming denied replay keys") {
     ScratchRepository scratch("session-transaction-count-bounds");
     auto options = testOptions();
@@ -2871,6 +2933,12 @@ TEST_CASE("Session staged transactions enforce per-client and global count bound
         {"idempotency_key", "transaction-limit-discard-a1"},
     }, clientA, "transaction-limit-discard-a1");
     REQUIRE(discardA1.contains("result"));
+    const auto discardedEditReplay = rpc(*session, "edit", {
+        {"branch", "main"}, {"base_revision", base}, {"idempotency_key", "transaction-limit-a1"},
+        {"ops", Json::array({{{"op", "parameter.set"},
+            {"target", "demo.chord_bus.filter/cutoff"}, {"value", 8'000.0}, {"unit", "Hz"}}})},
+    }, clientA, "transaction-limit-discarded-edit-replay");
+    CHECK(errorCode(discardedEditReplay) == "IDEMPOTENCY_KEY_EXPIRED");
     const auto retriedA3 = rpc(*session, "edit", a3Params, clientA, "transaction-limit-a3-retry");
     REQUIRE_MESSAGE(retriedA3.contains("result"), retriedA3.dump());
 

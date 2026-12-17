@@ -1122,18 +1122,20 @@ nlohmann::json Session::Impl::dispatch(const nlohmann::json& request,
                      cached.response.contains("result") &&
                      cached.response.at("result").is_object() &&
                      cached.response.at("result").value("preview", false));
-                if (stagedResponse && cached.response.is_object() &&
-                    cached.response.contains("result") &&
-                    cached.response.at("result").is_object()) {
+                auto replay = cached.response;
+                if (stagedResponse && replay.is_object() &&
+                    replay.contains("result") && replay.at("result").is_object()) {
                     const auto transactionId =
-                        cached.response.at("result").value("transaction_id", std::string{});
+                        replay.at("result").value("transaction_id", std::string{});
                     const auto transaction = transactions.find(transactionId);
-                    if (transaction != transactions.end() &&
-                        transaction->second.clientId == client.clientId) {
+                    if (transaction == transactions.end()) {
+                        // Other staged-transaction removal paths retire this replay; an active
+                        // replay with no staged transaction therefore represents a commit.
+                        replay["result"]["transaction_consumed"] = true;
+                    } else if (transaction->second.clientId == client.clientId) {
                         transaction->second.lastActivity = now;
                     }
                 }
-                auto replay = existing->second.response;
                 replay["id"] = id;
                 return replay;
             }

@@ -229,6 +229,8 @@ struct LoopControlChannel {
 
 struct RuntimeTrack {
     Track model;
+    // Effective render gate; unlike model.enabled this also respects reference inclusion.
+    bool processingEnabled{true};
     double baseFaderDb{};
     double faderTargetDb{};
     double smoothedFaderDb{};

@@ -1484,6 +1484,23 @@ TEST_CASE("MIDI loss ownership counts direct, upstream, and full-critical reject
     CHECK(!fullCritical.overflowExact);
 }
 
+TEST_CASE("MIDI admission rejects an unset route but preserves route-independent bookkeeping") {
+    LiveRuntime live;
+    REQUIRE(live.publish_committed_snapshot(snapshot(makeProject(), "r2-no-midi-route")));
+    REQUIRE(waitForActive(live, "r2-no-midi-route"));
+
+    const std::uint64_t frame = live.transport().monotonicFrame;
+    const std::uint64_t rejectedBefore = live.stats().midiInputRejectedEvents;
+    CHECK_FALSE(live.submit_midi_input(input(frame, 0, 1,
+        MidiInputKind::noteOn, 0, 60, 100)));
+    CHECK(live.stats().midiInputRejectedEvents == rejectedBefore + 1);
+    CHECK(live.submit_midi_input(input(frame, kBlock, 2, MidiInputKind::watermark)));
+    std::array<float, kBlock> left{};
+    std::array<float, kBlock> right{};
+    REQUIRE(processBlock(live, left, right));
+    CHECK(live.stats().midiActiveNotes == 0);
+}
+
 TEST_CASE("MIDI source-sequence ordering stays valid when unsequenced events are mixed in") {
     LiveRuntime live;
     REQUIRE(live.publish_committed_snapshot(snapshot(makeProject(), "r2-mixed-sequence")));
@@ -1523,4 +1540,136 @@ TEST_CASE("MIDI source-sequence ordering stays valid when unsequenced events are
     CHECK(std::any_of(controls.begin(), controls.end(), [](const auto& event) {
         return event.controller == 74 && event.value == 80;
     }));
+}
+
+TEST_CASE("interrupted CC121 capture is safe with a null graph during drain") {
+    LiveRuntime live;
+    REQUIRE(live.publish_committed_snapshot(snapshot(makeProject(), "r2-null-graph-reset")));
+    REQUIRE(waitForActive(live, "r2-null-graph-reset"));
+    REQUIRE(live.set_active_input_track("r2.midiperform.voice"));
+    REQUIRE(live.play());
+
+    std::array<float, kBlock> left{};
+    std::array<float, kBlock> right{};
+    REQUIRE(processBlock(live, left, right));
+    const std::uint64_t sourceAnchor = live.transport().monotonicFrame;
+    REQUIRE(live.submit_midi_input(input(sourceAnchor, 0, 1,
+        MidiInputKind::controlChange, 0, 74, 90)));
+    REQUIRE(processBlock(live, left, right));
+
+    constexpr std::uint64_t takeId = 9202;
+    REQUIRE(live.begin_take(takeId));
+    REQUIRE(processBlock(live, left, right));
+    const std::uint64_t resetSourceFrame = sourceAnchor + kBlock + kBlock / 2U;
+    REQUIRE(live.submit_midi_input(input(resetSourceFrame, 0, 2,
+        MidiInputKind::controlChange, 0, 121, 0)));
+    REQUIRE(live.finalize_interrupted_take(takeId));
+
+    bool sawReset = false;
+    LiveTakeCaptureEvent captured;
+    while (live.poll_take_capture(captured)) {
+        sawReset = sawReset ||
+            (captured.captureKind == LiveTakeCaptureKind::midi &&
+             captured.midiKind == MidiInputKind::controlChange &&
+             captured.controller == 121 &&
+             captured.monotonicFrame == resetSourceFrame);
+    }
+    CHECK(sawReset);
+}
+
+TEST_CASE("MIDI consumption rejects a queued route invalidated before its timestamp") {
+    LiveRuntime live;
+    REQUIRE(live.publish_committed_snapshot(snapshot(makeProject(), "r2-route-before")));
+    REQUIRE(waitForActive(live, "r2-route-before"));
+    REQUIRE(live.set_active_input_track("r2.midiperform.voice"));
+    REQUIRE(live.play());
+
+    std::array<float, kBlock> left{};
+    std::array<float, kBlock> right{};
+    REQUIRE(processBlock(live, left, right));
+    constexpr std::uint64_t takeId = 9203;
+    REQUIRE(live.begin_take(takeId));
+    REQUIRE(processBlock(live, left, right));
+
+    Project disabled = makeProject();
+    Track* voice = findTrack(disabled, "r2.midiperform.voice");
+    REQUIRE(voice != nullptr);
+    voice->enabled = false;
+    REQUIRE(live.publish_committed_snapshot(snapshot(std::move(disabled), "r2-route-disabled")));
+    REQUIRE(waitForCompile(live));
+
+    const std::uint64_t frame = live.transport().monotonicFrame;
+    const std::uint64_t rejectedBefore = live.stats().midiInputRejectedEvents;
+    REQUIRE(live.submit_midi_input(input(frame, kBlock * 4U, 1,
+        MidiInputKind::controlChange, 0, 121, 0)));
+    for (std::uint32_t block = 0; block < 5; ++block)
+        REQUIRE(processBlock(live, left, right));
+
+    CHECK(live.graph_status().activeRevision == "r2-route-disabled");
+    CHECK(live.stats().midiInputRejectedEvents == rejectedBefore + 1);
+    LiveTakeCaptureEvent captured;
+    bool sawInvalidReset = false;
+    while (live.poll_take_capture(captured))
+        sawInvalidReset = sawInvalidReset ||
+            (captured.captureKind == LiveTakeCaptureKind::midi &&
+             captured.midiKind == MidiInputKind::controlChange &&
+             captured.controller == 121);
+    CHECK_FALSE(sawInvalidReset);
+}
+
+TEST_CASE("disabling a routed track releases held MIDI state and allows rearming") {
+    LiveRuntime live;
+    REQUIRE(live.publish_committed_snapshot(snapshot(makeProject(), "r2-disable-r1")));
+    REQUIRE(waitForActive(live, "r2-disable-r1"));
+    REQUIRE(live.set_active_input_track("r2.midiperform.voice"));
+    REQUIRE(live.play());
+
+    std::array<float, kBlock> left{};
+    std::array<float, kBlock> right{};
+    REQUIRE(processBlock(live, left, right));
+    std::uint64_t frame = live.transport().monotonicFrame;
+    REQUIRE(live.submit_midi_input(input(frame, 0, 1,
+        MidiInputKind::noteOn, 0, 60, 100)));
+    REQUIRE(live.submit_midi_input(input(frame, kBlock, 2,
+        MidiInputKind::watermark)));
+    REQUIRE(processBlock(live, left, right));
+    REQUIRE(live.stats().midiActiveNotes == 1);
+
+    Project disabled = makeProject();
+    Track* voice = findTrack(disabled, "r2.midiperform.voice");
+    REQUIRE(voice != nullptr);
+    voice->enabled = false;
+    REQUIRE(live.publish_committed_snapshot(snapshot(std::move(disabled), "r2-disable-r2")));
+    // While playing, give the worker a real callback cadence for graph pre-roll.
+    REQUIRE(waitForActiveAtAudioCadence(live, "r2-disable-r2"));
+    CHECK(live.stats().midiActiveNotes == 0);
+    CHECK_FALSE(live.set_active_input_track("r2.midiperform.voice"));
+    frame = live.transport().monotonicFrame;
+    const std::uint64_t rejectedBefore = live.stats().midiInputRejectedEvents;
+    CHECK_FALSE(live.submit_midi_input(input(frame, 0, 3,
+        MidiInputKind::noteOff, 0, 60, 0)));
+    CHECK(live.stats().midiInputRejectedEvents == rejectedBefore + 1);
+
+    REQUIRE(live.publish_committed_snapshot(snapshot(makeProject(), "r2-disable-r3")));
+    REQUIRE(waitForActiveAtAudioCadence(live, "r2-disable-r3"));
+    REQUIRE(processBlock(live, left, right));
+    const auto silent = [](float sample) { return std::abs(sample) < 1.0e-7F; };
+    CHECK(std::ranges::all_of(left, silent));
+    CHECK(std::ranges::all_of(right, silent));
+    REQUIRE(live.set_active_input_track("r2.midiperform.voice"));
+    frame = live.transport().monotonicFrame;
+    REQUIRE(live.submit_midi_input(input(frame, 0, 4,
+        MidiInputKind::noteOn, 0, 64, 100)));
+    REQUIRE(live.submit_midi_input(input(frame, kBlock, 5,
+        MidiInputKind::watermark)));
+    REQUIRE(processBlock(live, left, right));
+    REQUIRE(live.stats().midiActiveNotes == 1);
+    CHECK_FALSE(std::ranges::all_of(left, silent));
+    frame = live.transport().monotonicFrame;
+    REQUIRE(live.submit_midi_input(input(frame, 0, 6,
+        MidiInputKind::noteOff, 0, 64, 0)));
+    REQUIRE(live.submit_midi_input(input(frame, kBlock, 7,
+        MidiInputKind::watermark)));
+    REQUIRE(processBlock(live, left, right));
+    CHECK(live.stats().midiActiveNotes == 0);
 }

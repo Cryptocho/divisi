@@ -24,7 +24,7 @@ bool Engine::Impl::buildPdc(std::string& error) {
     auto connect = [&](std::size_t target, std::size_t port, double gain, bool detector) {
         // A frozen pre-fader stem already contains all of its routed inputs.
         // Its downstream arrival is zero, independent of their current latency.
-        if (tracks[target].stats.frozen) return;
+        if (!tracks[target].processingEnabled || tracks[target].stats.frozen) return;
         auto& bus = plan.tracks[target];
         auto& arrival = detector ? bus.detectorInput : bus.input;
         arrival = std::max(arrival, plan.ports[port].arrival);
@@ -34,6 +34,15 @@ bool Engine::Impl::buildPdc(std::string& error) {
     for (const auto index : topoOrder) {
         const auto& track = tracks[index];
         const auto& bus = plan.tracks[index];
+        if (!track.processingEnabled) {
+            for (const auto id : track.devices) {
+                const auto& device = devices[id];
+                auto& stage = plan.stages[id];
+                stage.firstLane = nextLane;
+                nextLane += device.laneOutput.size();
+            }
+            continue;
+        }
         const bool audible = track.soloPath && !track.mutedByOption &&
             (track.model.kind != TrackKind::reference || options.includeReferenceTracks);
         auto phase = bus.input;
@@ -53,14 +62,16 @@ bool Engine::Impl::buildPdc(std::string& error) {
                  device.kind == RuntimeKind::gain || device.kind == RuntimeKind::compressor);
             if (stage.detector) {
                 stage.input = std::max(stage.input, bus.detectorInput);
-                if (device.sidechainTrack != kInvalid)
+                if (device.sidechainTrack != kInvalid &&
+                    tracks[device.sidechainTrack].processingEnabled)
                     stage.input = std::max(stage.input,
                         plan.ports[tracks[device.sidechainTrack].tapIndex].arrival);
             }
             for (const auto param : device.sampleParameters) {
                 for (const auto edge : parameters[param].modulations)
-                    stage.input = std::max(stage.input,
-                        plan.stages[modulations[edge].sourceDevice].output);
+                    if (tracks[devices[modulations[edge].sourceDevice].track].processingEnabled)
+                        stage.input = std::max(stage.input,
+                            plan.stages[modulations[edge].sourceDevice].output);
             }
             if (stage.input > phase) stage.feed.prepare(budget, stage.input - phase);
             const auto* limiter = std::get_if<Limiter>(&device.state);
@@ -88,7 +99,7 @@ bool Engine::Impl::buildPdc(std::string& error) {
             for (std::size_t lane = 1; lane < device.laneOutput.size(); ++lane) {
                 const auto port = stage.firstLane + lane;
                 plan.ports[port].arrival = phase;
-                if (audible && track.model.enabled && !track.model.muted &&
+                if (audible && !track.model.muted &&
                     (!hasSolo || device.soloLaneOutputPath[lane]))
                     connect(device.laneTargetTracks[lane], port, 1.0, false);
             }
@@ -114,6 +125,7 @@ bool Engine::Impl::buildPdc(std::string& error) {
     for (auto& port : plan.ports) port.history.prepare(budget, plan.latency - port.arrival);
     for (std::size_t i = 0; i < devices.size(); ++i) {
         const auto& device = devices[i];
+        if (!tracks[device.track].processingEnabled) continue;
         const auto& stage = plan.stages[i];
         for (const auto param : device.parameters)
             plan.values[param].history.prepare(budget, plan.latency - stage.input);
@@ -123,6 +135,7 @@ bool Engine::Impl::buildPdc(std::string& error) {
     for (std::size_t i = 0; i < probes.size(); ++i) {
         const auto& probe = *probes[i];
         if (probe.sourceKind != ProbeSourceKind::tap &&
+            tracks[devices[probe.deviceIndex].track].processingEnabled &&
             plan.stages[probe.deviceIndex].output < plan.latency)
             plan.probes[i].prepare(budget, plan.latency - plan.stages[probe.deviceIndex].output);
     }
@@ -174,7 +187,8 @@ Stereo Engine::Impl::alignedDetector(std::size_t id) const noexcept {
     const auto& device = devices[id];
     const auto phase = pdc->stages[id].input;
     auto detector = mixInputs(pdc->tracks[device.track].detectors, phase);
-    if (device.sidechainTrack != kInvalid) {
+    if (device.sidechainTrack != kInvalid &&
+        tracks[device.sidechainTrack].processingEnabled) {
         const auto& track = tracks[device.sidechainTrack];
         const auto& port = pdc->ports[device.sidechainPreFader ? track.preTapIndex : track.tapIndex];
         const auto sample = port.history.read(pdc->tick, phase - port.arrival);
@@ -353,6 +367,12 @@ void Engine::Impl::finishTick(Stereo& sample, std::uint32_t offset) noexcept {
     for (std::size_t pos = 0; pos < plan.pendingValues.size();) {
         const auto i = plan.pendingValues[pos];
         auto& lane = plan.values[i];
+        if (lane.history.data.empty()) {
+            lane.pending = false;
+            plan.pendingValues[pos] = plan.pendingValues.back();
+            plan.pendingValues.pop_back();
+            continue;
+        }
         const auto& param = parameters[i];
         const auto value = lane.history.align(plan.tick,
             {static_cast<float>(param.baseNow), static_cast<float>(param.targetNow)});

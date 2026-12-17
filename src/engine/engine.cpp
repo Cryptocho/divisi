@@ -480,9 +480,10 @@ bool Engine::Impl::canApplyLivePerformanceTransferFrom(const Impl& source) const
     std::size_t activeTokenCount = 0;
     for (const LivePerformanceVoice& voice : source.livePerformanceVoices) {
         if (!voice.active) continue;
-        ++activeTokenCount;
         if (voice.track >= plan.tracks.size() ||
             plan.sourceTrackToTarget[voice.track] == kInvalid) return false;
+        if (!tracks[plan.sourceTrackToTarget[voice.track]].processingEnabled) continue;
+        ++activeTokenCount;
         const LiveTransferTrackPlan& trackPlan = plan.tracks[voice.track];
         if (trackPlan.hasUntransferableInstrument ||
             (trackPlan.sourceFlags & kTransferTrackHasUnsupportedState) != 0 ||
@@ -504,6 +505,8 @@ bool Engine::Impl::canApplyLivePerformanceTransferFrom(const Impl& source) const
     for (const LiveTransferTrackPlan& trackPlan : plan.tracks) {
         const std::size_t sourceTrackIndex = trackPlan.sourceTrack;
         if (sourceTrackIndex >= source.tracks.size()) return false;
+        if (trackPlan.targetTrack != kInvalid &&
+            !tracks[trackPlan.targetTrack].processingEnabled) continue;
         const RuntimeTrack& sourceTrack = source.tracks[sourceTrackIndex];
         for (const std::size_t deviceIndex : sourceTrack.devices) {
             if (deviceIndex >= source.devices.size()) return false;
@@ -528,7 +531,9 @@ bool Engine::Impl::canApplyLivePerformanceTransferFrom(const Impl& source) const
     }
 
     for (const LiveTransferTrackPlan& trackPlan : plan.tracks) {
-        if (trackPlan.targetTrack == kInvalid) continue; // Unmapped release-only tails may be discarded.
+        if (trackPlan.targetTrack == kInvalid ||
+            !tracks[trackPlan.targetTrack].processingEnabled)
+            continue; // Unmapped or disabled-route tails are discarded.
         const std::size_t sourceTrackIndex = trackPlan.sourceTrack;
         if (sourceTrackIndex >= source.tracks.size()) return false;
         const RuntimeTrack& sourceTrack = source.tracks[sourceTrackIndex];
@@ -614,7 +619,8 @@ bool Engine::Impl::applyLivePerformanceTransferFrom(const Impl& source) noexcept
             });
     };
     for (const LiveTransferTrackPlan& trackPlan : plan.tracks) {
-        if (trackPlan.targetTrack == kInvalid) continue;
+        if (trackPlan.targetTrack == kInvalid ||
+            !tracks[trackPlan.targetTrack].processingEnabled) continue;
         const std::size_t sourceTrackIndex = trackPlan.sourceTrack;
         const RuntimeTrack& sourceTrack = source.tracks[sourceTrackIndex];
         tracks[trackPlan.targetTrack].smoothedFaderDb = sourceTrack.smoothedFaderDb;
@@ -693,7 +699,7 @@ bool Engine::Impl::applyLivePerformanceTransferFrom(const Impl& source) noexcept
     for (std::size_t sourceTrackIndex = 0; sourceTrackIndex < plan.sourceTrackToTarget.size();
          ++sourceTrackIndex) {
         const std::size_t targetTrackIndex = plan.sourceTrackToTarget[sourceTrackIndex];
-        if (targetTrackIndex == kInvalid) continue;
+        if (targetTrackIndex == kInvalid || !tracks[targetTrackIndex].processingEnabled) continue;
         tracks[targetTrackIndex].performanceSustain =
             source.tracks[sourceTrackIndex].performanceSustain;
     }
@@ -701,6 +707,7 @@ bool Engine::Impl::applyLivePerformanceTransferFrom(const Impl& source) noexcept
     for (const LivePerformanceVoice& voice : source.livePerformanceVoices) {
         if (!voice.active) continue;
         const std::size_t targetTrack = plan.sourceTrackToTarget[voice.track];
+        if (targetTrack == kInvalid || !tracks[targetTrack].processingEnabled) continue;
         livePerformanceVoices.push_back({targetTrack, voice.token, voice.channel, voice.pitch,
                                          voice.velocity, voice.releasePending, true});
     }
@@ -856,7 +863,8 @@ bool Engine::Impl::resolveProbeSource(std::string_view sourceId,
 
 void Engine::Impl::publishParameter(std::size_t index, bool initial) noexcept {
     if (index >= parameters.size()) return;
-    if (pdc && !initial) {
+    const bool trackEnabled = tracks[devices[parameters[index].device].track].processingEnabled;
+    if (pdc && !initial && trackEnabled) {
         auto& lane = pdc->values[index];
         lane.last = pdc->tick + lane.history.data.size() - 1;
         if (!lane.pending) {
@@ -872,6 +880,7 @@ void Engine::Impl::publishParameter(std::size_t index, bool initial) noexcept {
 void Engine::Impl::publishModulationSources(std::size_t deviceIndex) noexcept {
     if (deviceIndex >= devices.size()) return;
     RuntimeDevice& device = devices[deviceIndex];
+    if (!tracks[device.track].processingEnabled) return;
     for (std::size_t port = 0; port < device.globalSourceIds.size(); ++port) {
         float value = 0.0F;
         switch (device.kind) {
@@ -1213,6 +1222,7 @@ void Engine::Impl::updateParameter(std::size_t parameterIndex, std::uint64_t atF
         for (const std::size_t modulationIndex : parameter.modulations) {
             const ModulationRuntime& modulation = modulations[modulationIndex];
             const RuntimeDevice& sourceDevice = devices[modulation.sourceDevice];
+            if (!tracks[sourceDevice.track].processingEnabled) continue;
             double source = modulation.sourcePortIndex < sourceDevice.globalSourceValues.size()
                 ? sourceDevice.globalSourceValues[modulation.sourcePortIndex] : 0.0;
             if (pdc) {
@@ -1299,7 +1309,8 @@ void Engine::Impl::updateParameter(std::size_t parameterIndex, std::uint64_t atF
 Stereo Engine::Impl::sidechainFor(std::size_t deviceIndex) const noexcept {
     const RuntimeDevice& device = devices[deviceIndex];
     Stereo result = sidechainAccum[device.track];
-    if (device.sidechainTrack != kInvalid) {
+    if (device.sidechainTrack != kInvalid &&
+        tracks[device.sidechainTrack].processingEnabled) {
         const Stereo source = device.sidechainPreFader ? preFader[device.sidechainTrack] : postFader[device.sidechainTrack];
         result.l += source.l;
         result.r += source.r;
@@ -1463,6 +1474,7 @@ void Engine::Impl::dispatchEvents() noexcept {
     }
 }
 void Engine::Impl::dispatchEvent(const ScheduledEvent& event) noexcept {
+    if (event.track >= tracks.size() || !tracks[event.track].model.enabled) return;
     ++tracks[event.track].stats.dispatchedEvents;
     if (event.kind == ScheduledKind::controlChange || event.kind == ScheduledKind::pitchBend) {
         applyChannelControl(event.track, event.channel,
@@ -1471,7 +1483,6 @@ void Engine::Impl::dispatchEvent(const ScheduledEvent& event) noexcept {
             event.controller, event.value, false);
         return;
     }
-    if (event.track >= tracks.size()) return;
     for (const std::size_t deviceIndex : midiTrack(event.track).devices) {
         if (deviceIndex >= devices.size()) continue;
         RuntimeDevice& device = devices[deviceIndex];
@@ -1740,7 +1751,9 @@ void Engine::Impl::applyPendingControls() noexcept {
             continue;
         }
         RuntimeParameter& parameter = parameters[event.parameter];
-        if (pdc) pdc->liveHistory = true;
+        const bool processingEnabled =
+            tracks[devices[parameter.device].track].processingEnabled;
+        if (pdc && processingEnabled) pdc->liveHistory = true;
         if (event.setBaseValue) {
             const bool smoothBaseTransition = parameter.sampleDriven &&
                 parameter.smoothingCoefficient > 0.0;
@@ -1770,7 +1783,9 @@ void Engine::Impl::applyPendingControls() noexcept {
                 parameter.manualReleaseSmoothing = false;
                 parameter.manualReleaseOffset = std::numeric_limits<double>::quiet_NaN();
             }
-            if (!parameter.sampleDriven) {
+            if (!processingEnabled) {
+                updateParameter(event.parameter, timelineFrame);
+            } else if (!parameter.sampleDriven) {
                 if (smoothBaseTransition) {
                     parameter.smoothedValue = std::isfinite(parameter.lastApplied)
                         ? parameter.lastApplied : parameter.initialValue;
@@ -1802,7 +1817,9 @@ void Engine::Impl::applyPendingControls() noexcept {
                 parameter.smoothedBaseValue = std::numeric_limits<double>::quiet_NaN();
             if (!parameter.manualReleaseSmoothing)
                 parameter.manualReleaseOffset = std::numeric_limits<double>::quiet_NaN();
-            if (!parameter.sampleDriven) {
+            if (!processingEnabled) {
+                updateParameter(event.parameter, timelineFrame);
+            } else if (!parameter.sampleDriven) {
                 if (parameter.smoothingCoefficient > 0.0) activateSmoothing(event.parameter);
                 else updateParameter(event.parameter, timelineFrame);
             }
@@ -1817,7 +1834,9 @@ void Engine::Impl::applyPendingControls() noexcept {
         parameter.manualReleaseSmoothing = false;
         parameter.liveOverride = true;
         parameter.liveValue = clampParameter(parameter, event.value);
-        if (!parameter.sampleDriven) {
+        if (!processingEnabled) {
+            updateParameter(event.parameter, timelineFrame);
+        } else if (!parameter.sampleDriven) {
             if (parameter.smoothingCoefficient > 0.0) activateSmoothing(event.parameter);
             else updateParameter(event.parameter, timelineFrame);
         }
@@ -1832,6 +1851,18 @@ bool Engine::Impl::preparePerformanceEvents(std::span<const PerformanceEvent> in
     performanceEventCount = 0;
     performanceEventCursor = 0;
     if (input.size() > performanceEvents.size()) return false;
+    const auto eventLess = [](const QueuedPerformanceEvent& a,
+                              const QueuedPerformanceEvent& b) noexcept {
+        if (a.event.frameOffset != b.event.frameOffset)
+            return a.event.frameOffset < b.event.frameOffset;
+        const std::uint8_t priorityA = performancePriority(a.event.kind);
+        const std::uint8_t priorityB = performancePriority(b.event.kind);
+        if (priorityA != priorityB) return priorityA < priorityB;
+        if (a.event.sequence != b.event.sequence) return a.event.sequence < b.event.sequence;
+        return a.inputOrder < b.inputOrder;
+    };
+    bool alreadyOrdered = true;
+    std::size_t accepted = 0;
     for (std::size_t index = 0; index < input.size(); ++index) {
         const PerformanceEvent& event = input[index];
         if (event.frameOffset >= frames || !event.track || event.track.value >= tracks.size() ||
@@ -1856,20 +1887,17 @@ bool Engine::Impl::preparePerformanceEvents(std::span<const PerformanceEvent> in
             return false;
         if (event.kind == PerformanceEventKind::pitchBend &&
             (event.controller != 0U || event.value > 16383U)) return false;
-        performanceEvents[index] = {event, static_cast<std::uint32_t>(index)};
+        if (!tracks[event.track.value].processingEnabled) continue;
+        performanceEvents[accepted] = {event, static_cast<std::uint32_t>(index)};
+        if (accepted != 0 && eventLess(performanceEvents[accepted], performanceEvents[accepted - 1]))
+            alreadyOrdered = false;
+        ++accepted;
     }
-    performanceEventCount = input.size();
+    performanceEventCount = accepted;
     performanceEventCursor = 0;
-    std::sort(performanceEvents.begin(), performanceEvents.begin() +
-              static_cast<std::ptrdiff_t>(performanceEventCount),
-        [](const QueuedPerformanceEvent& a, const QueuedPerformanceEvent& b) {
-            if (a.event.frameOffset != b.event.frameOffset) return a.event.frameOffset < b.event.frameOffset;
-            const std::uint8_t priorityA = performancePriority(a.event.kind);
-            const std::uint8_t priorityB = performancePriority(b.event.kind);
-            if (priorityA != priorityB) return priorityA < priorityB;
-            if (a.event.sequence != b.event.sequence) return a.event.sequence < b.event.sequence;
-            return a.inputOrder < b.inputOrder;
-        });
+    if (!alreadyOrdered)
+        std::sort(performanceEvents.begin(), performanceEvents.begin() +
+                  static_cast<std::ptrdiff_t>(performanceEventCount), eventLess);
     return true;
 }
 void Engine::Impl::compactPerformanceVoices() noexcept {
@@ -2019,6 +2047,7 @@ void Engine::Impl::releasePerformanceToken(std::size_t track, std::uint64_t toke
 void Engine::Impl::handlePerformanceEvent(const PerformanceEvent& event) noexcept {
     if (!event.track || event.track.value >= tracks.size()) return;
     const std::size_t trackIndex = event.track.value;
+    if (!tracks[trackIndex].processingEnabled) return;
     ++tracks[trackIndex].stats.dispatchedEvents;
     RuntimeTrack& track = midiTrack(trackIndex);
     switch (event.kind) {
@@ -2196,6 +2225,14 @@ void Engine::Impl::beginProbeBlock(std::uint32_t frames, bool capture) noexcept 
     activeProbeIndices.clear();
     for (std::size_t deviceIndex = 0; deviceIndex < devices.size(); ++deviceIndex) {
         RuntimeDevice& device = devices[deviceIndex];
+        if (!tracks[device.track].processingEnabled) {
+            if (device.probeTapsEnabled) {
+                if (auto* synth = std::get_if<Synthesizer>(&device.state))
+                    synth->enable_taps(false);
+                device.probeTapsEnabled = false;
+            }
+            continue;
+        }
         if (device.probeVoiceCache.empty()) continue;
         bool tapsNeeded = pdc && frames != 0 && pdc->stages[deviceIndex].output < pdc->latency;
         if (probeCaptureBlock && !tapsNeeded) {
@@ -2358,6 +2395,30 @@ void Engine::Impl::processSample(Stereo& output, std::uint32_t blockOffset, bool
     }
     for (const std::size_t trackIndex : topoOrder) {
         RuntimeTrack& track = tracks[trackIndex];
+        if (!track.processingEnabled) {
+            const Stereo silence{};
+            if (!track.stats.frozen) {
+                taps[track.dryTapIndex].samples[static_cast<std::size_t>(lastTapFrames)] = silence;
+                if constexpr (Aligned)
+                    pdc->ports[track.dryTapIndex].history.write(pdc->tick, silence);
+            }
+            taps[track.preTapIndex].samples[static_cast<std::size_t>(lastTapFrames)] = silence;
+            taps[track.tapIndex].samples[static_cast<std::size_t>(lastTapFrames)] = silence;
+            if constexpr (Aligned) {
+                pdc->ports[track.preTapIndex].history.write(pdc->tick, silence);
+                pdc->ports[track.tapIndex].history.write(pdc->tick, silence);
+            }
+            for (const std::size_t deviceIndex : track.devices) {
+                RuntimeDevice& device = devices[deviceIndex];
+                taps[device.dryTapIndex].samples[static_cast<std::size_t>(lastTapFrames)] = silence;
+                taps[device.tapIndex].samples[static_cast<std::size_t>(lastTapFrames)] = silence;
+                if constexpr (Aligned) {
+                    pdc->ports[device.dryTapIndex].history.write(pdc->tick, silence);
+                    pdc->ports[device.tapIndex].history.write(pdc->tick, silence);
+                }
+            }
+            continue;
+        }
         const bool referenceExcluded = track.model.kind == TrackKind::reference && !options.includeReferenceTracks;
         const bool allowedBySolo = track.soloPath && !referenceExcluded;
         Stereo signal{};
@@ -2373,7 +2434,6 @@ void Engine::Impl::processSample(Stereo& output, std::uint32_t blockOffset, bool
         } else {
             signal = accum[trackIndex];
         }
-        if (!track.model.enabled) signal = {};
         if (track.frozenPcm) {
             // Already aligned pre-fader PCM replaces the entire source sum.
             // A stop can continue the verified tail, never unread program audio.
@@ -2464,12 +2524,13 @@ void Engine::Impl::processSample(Stereo& output, std::uint32_t blockOffset, bool
                         const auto first = pdc->stages[deviceIndex].firstLane;
                         for (std::size_t lane = 1; lane < device.laneOutput.size(); ++lane)
                             pdc->ports[first + lane].history.write(pdc->tick, device.laneOutput[lane]);
-                    } else if (track.model.enabled && !track.model.muted && !track.mutedByOption &&
+                    } else if (track.processingEnabled && !track.model.muted && !track.mutedByOption &&
                         allowedBySolo) {
                         for (std::size_t lane = 1; lane < device.laneOutput.size(); ++lane) {
                             if (hasSolo && (lane >= device.soloLaneOutputPath.size() ||
                                             device.soloLaneOutputPath[lane] == 0U)) continue;
                             const std::size_t targetTrack = device.laneTargetTracks[lane];
+                            if (!tracks[targetTrack].processingEnabled) continue;
                             accum[targetTrack].l += device.laneOutput[lane].l;
                             accum[targetTrack].r += device.laneOutput[lane].r;
                         }
@@ -2527,7 +2588,8 @@ void Engine::Impl::processSample(Stereo& output, std::uint32_t blockOffset, bool
                 accum[route.target].r += scaled.r;
             }
         }
-        if (track.outputTrack != kInvalid && allowedBySolo &&
+        if (track.outputTrack != kInvalid && tracks[track.outputTrack].processingEnabled &&
+            allowedBySolo &&
             (!hasSolo || track.soloOutputPath) && !track.mutedByOption) {
             accum[track.outputTrack].l += post.l;
             accum[track.outputTrack].r += post.r;
@@ -3251,6 +3313,7 @@ EngineTrackExecutionStats Engine::track_execution_stats(TrackHandle track) const
 }
 bool Engine::accepts_live_performance(TrackHandle track) const noexcept {
     return impl_ && track && track.value < impl_->tracks.size() &&
+           impl_->tracks[track.value].processingEnabled &&
            !impl_->tracks[track.value].freezeLocked;
 }
 bool Engine::release_live_performance_for_track(TrackHandle track) noexcept {

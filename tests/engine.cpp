@@ -1800,6 +1800,39 @@ TEST_CASE("block PerformanceEvents are bounded, sample-accurate, channel-aware a
     CHECK(engine->frame_position() == 128);
     CHECK(engine->monotonic_frame_position() == 256);
 }
+
+TEST_CASE("disabled instrument tracks compile no arrangement schedule and ignore live performance") {
+    EngineConfig config;
+    config.maxFrames = 128;
+    Project project = makeSynthProject(120.0,
+        {makeNote("disabled.arrangement.note", MusicalTime{0, 1}, MusicalTime{1, 1})});
+    project.tracks[1].enabled = false;
+    auto engine = Engine::compile(project, config);
+    REQUIRE(engine);
+
+    const TrackHandle voice = engine->find_track("test.voice");
+    REQUIRE(voice);
+    CHECK_FALSE(engine->accepts_live_performance(voice));
+    CHECK(engine->schedule().notes.empty());
+    std::array<float, 128> left{}, right{};
+    REQUIRE(engine->render(left.data(), right.data(), 128));
+    CHECK(std::all_of(left.begin(), left.end(), [](float value) { return value == 0.0F; }));
+    CHECK(std::all_of(right.begin(), right.end(), [](float value) { return value == 0.0F; }));
+
+    const std::array<PerformanceEvent, 2> events{{
+        {0, voice, 42, 1, PerformanceEventKind::noteOn, 2, 60, 1.0F, 0.0F},
+        {64, voice, 42, 2, PerformanceEventKind::noteOff, 2, 60, 0.0F, 0.0F},
+    }};
+    REQUIRE(engine->render(left.data(), right.data(), 128, events));
+    CHECK(std::all_of(left.begin(), left.end(), [](float value) { return value == 0.0F; }));
+    CHECK(std::all_of(right.begin(), right.end(), [](float value) { return value == 0.0F; }));
+    CHECK_FALSE(engine->has_live_performance_for_track(voice));
+    const EngineTrackExecutionStats stats = engine->track_execution_stats(voice);
+    CHECK(stats.deviceCalls == 0);
+    CHECK(stats.clipReads == 0);
+    CHECK(stats.dispatchedEvents == 0);
+}
+
 TEST_CASE("live pedal and panic release only live tokens, never same-channel arrangement voices") {
     EngineConfig config;
     config.maxFrames = 128;
@@ -2531,6 +2564,40 @@ TEST_CASE("live performance voice transfer rejects a synth polarity algorithm mi
     CHECK_FALSE(candidate->can_apply_live_performance_state_transfer_from(*source));
     CHECK_FALSE(candidate->apply_live_performance_state_transfer_from(*source));
     CHECK_FALSE(candidate->has_live_performance_for_track(candidate->find_track("test.voice")));
+}
+
+TEST_CASE("live performance transfer drops voices for tracks disabled in the candidate") {
+    Project sourceProject = makeSynthProject(120.0, {});
+    Project candidateProject = sourceProject;
+    candidateProject.tracks[1].enabled = false;
+    EngineConfig config;
+    config.maxFrames = 64;
+    auto source = Engine::compile(sourceProject, config);
+    auto candidate = Engine::compile(candidateProject, config);
+    REQUIRE(source);
+    REQUIRE(candidate);
+    const TrackHandle sourceTrack = source->find_track("test.voice");
+    const TrackHandle candidateTrack = candidate->find_track("test.voice");
+    REQUIRE(sourceTrack);
+    REQUIRE(candidateTrack);
+    CHECK_FALSE(candidate->accepts_live_performance(candidateTrack));
+
+    const PerformanceEvent noteOn{
+        0, sourceTrack, 901, 1, PerformanceEventKind::noteOn, 0, 60, 1.0F, 0.0F};
+    std::array<float, 64> left{}, right{};
+    REQUIRE(source->render(left.data(), right.data(), 1,
+                           std::span<const PerformanceEvent>(&noteOn, 1)));
+    REQUIRE(source->has_live_performance_for_track(sourceTrack));
+    REQUIRE(candidate->prepare_live_performance_state_transfer_from(
+        source->performance_state_metadata()));
+    CHECK(candidate->can_apply_live_performance_state_transfer_from(*source));
+    CHECK(candidate->apply_live_performance_state_transfer_from(*source));
+    CHECK_FALSE(candidate->has_live_performance_for_track(candidateTrack));
+    REQUIRE(source->release_live_performance_for_track(sourceTrack));
+
+    REQUIRE(candidate->render(left.data(), right.data(), 64));
+    CHECK(std::all_of(left.begin(), left.end(), [](float value) { return value == 0.0F; }));
+    CHECK(std::all_of(right.begin(), right.end(), [](float value) { return value == 0.0F; }));
 }
 
 TEST_CASE("live performance transfer preserves polyphonic voice sustain and retries across unrelated mono topology") {

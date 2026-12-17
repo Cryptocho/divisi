@@ -875,8 +875,17 @@ void MidiRuntime::stopDeletedTrackMidi(Graph& graph, const Graph& candidate,
     std::array<bool, kMidiTrackCapacity> removedTracks{};
     const auto isRemoved = [&](std::uint32_t slot) noexcept {
         return slot >= candidate.inputTrackHandles.size() ||
-            !candidate.inputTrackHandles[slot];
+            !candidate.inputTrackHandles[slot] ||
+            slot >= candidate.liveMidiInputAllowed.size() ||
+            !candidate.liveMidiInputAllowed[slot];
     };
+    const std::size_t trackCount = std::min<std::size_t>(
+        trackCount_.load(std::memory_order_acquire), kMidiTrackCapacity);
+    for (std::uint32_t slot = 0; slot < trackCount; ++slot) {
+        const bool wasAllowed = slot < graph.liveMidiInputAllowed.size() &&
+            graph.liveMidiInputAllowed[slot];
+        if (wasAllowed && isRemoved(slot)) removedTracks[slot] = true;
+    }
     for (const MidiActiveNote& note : activeNotes_)
         if (note.active && note.trackSlot < removedTracks.size() &&
             isRemoved(note.trackSlot))
@@ -889,8 +898,7 @@ void MidiRuntime::stopDeletedTrackMidi(Graph& graph, const Graph& candidate,
                 removedTracks[slot] = true;
         }
     }
-    const std::size_t controlTrackCount = std::min<std::size_t>(
-        trackCount_.load(std::memory_order_acquire), kMidiTrackCapacity);
+    const std::size_t controlTrackCount = trackCount;
     for (std::uint32_t slot = 0; slot < controlTrackCount; ++slot) {
         if (!isRemoved(slot)) continue;
         for (const MidiChannelControls& controls : trackControls_[slot]) {
@@ -1023,6 +1031,10 @@ void MidiRuntime::dispatchMidiEvent(const QueuedMidiEvent& queued, Graph* graph,
                        std::uint64_t blockStart, std::uint64_t timelineStart,
                        std::uint64_t blockLoopPass, std::optional<LoopRegion> loop,
                        bool playing, std::uint32_t sampleRate) noexcept {
+    if (queued.sourceSlot >= kMidiSourceCapacity) {
+        rejectedEvents_.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
     if (queued.sourceSlot == liveKeyboardSourceSlot &&
         queued.keyboardGeneration != keyboardGeneration_.load(std::memory_order_acquire)) return;
     const bool eventMonitor = monitor || queued.sourceSlot == liveKeyboardSourceSlot;
@@ -1032,10 +1044,6 @@ void MidiRuntime::dispatchMidiEvent(const QueuedMidiEvent& queued, Graph* graph,
     const std::uint32_t route = queued.routeSlot;
     MidiInputKind kind = queued.kind;
     if (kind == MidiInputKind::noteOn && queued.data2 == 0) kind = MidiInputKind::noteOff;
-    if (queued.sourceSlot < liveKeyboardSourceSlot &&
-        route != activeTrackSlot_.load(std::memory_order_acquire) &&
-        kind != MidiInputKind::captureLoss && kind != MidiInputKind::sourceTerminated)
-        return;
     if (kind == MidiInputKind::captureLoss) {
         take_.recordOverflow(queued, timeline, pass, sampleRate);
         resetSourceControlState(queued.sourceSlot, graph, queued.sequence);
@@ -1053,6 +1061,13 @@ void MidiRuntime::dispatchMidiEvent(const QueuedMidiEvent& queued, Graph* graph,
                              queued.frame, timeline, pass, sampleRate);
         return;
     }
+    if (!routeAllowed(route)) {
+        rejectedEvents_.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    if (queued.sourceSlot < liveKeyboardSourceSlot &&
+        route != activeTrackSlot_.load(std::memory_order_acquire))
+        return;
     if (graph != nullptr && !inputTrack(*graph, route)) {
         rejectedEvents_.fetch_add(1, std::memory_order_relaxed);
         return;
@@ -1319,9 +1334,7 @@ void MidiRuntime::applyPendingMidi(std::uint64_t currentFrame, std::size_t& curs
     const bool bookkeepingOnly = event.kind == MidiInputKind::watermark ||
         event.kind == MidiInputKind::captureLoss ||
         event.kind == MidiInputKind::sourceTerminated;
-    if (!bookkeepingOnly && routeSlot < routeAllowed_.size() &&
-        !routeAllowed_[routeSlot].load(std::memory_order_acquire))
-        return reject();
+    if (!bookkeepingOnly && !routeAllowed(routeSlot)) return reject();
     if (keyboard && take_.requestedForOtherTrack(routeSlot))
         return false;
     const std::uint64_t order =
@@ -2121,7 +2134,8 @@ bool MidiRuntime::monitorTarget() const noexcept {
 }
 
 bool MidiRuntime::routeAllowed(std::uint32_t trackSlot) const noexcept {
-    return trackSlot < routeAllowed_.size() &&
+    return trackSlot < trackCount_.load(std::memory_order_acquire) &&
+        trackSlot < routeAllowed_.size() &&
         routeAllowed_[trackSlot].load(std::memory_order_acquire);
 }
 

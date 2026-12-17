@@ -49,7 +49,8 @@ struct EngineCompileOptions {
     std::span<const std::string_view> soloTrackIds{};
     /// Mute audio output from these tracks, but continue processing sidechain sends.
     std::span<const std::string_view> mutedTrackIds{};
-    /// Reference tracks are excluded from the master render unless explicitly enabled.
+    /// Reference tracks are not processed unless explicitly enabled. Excluded reference
+    /// taps/probes are silent and add no PDC latency; observations opt in via include_reference.
     bool includeReferenceTracks{false};
     /// Non-owning immutable decoded assets, indexed by Asset::id.
     std::span<const AudioAssetView> assets{};

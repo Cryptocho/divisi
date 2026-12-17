@@ -645,6 +645,221 @@ TEST_CASE("P3 PDC aligns cross-track modulation and detector sends without addin
     CHECK(envelope.samples.back().value > 0.0F);
 }
 
+TEST_CASE("P3 PDC excludes disabled clips, devices, routes, detectors and modulators") {
+    Fixture fixture;
+    fixture.project = emptyProject("p3.pdc.disabled");
+    Track master = makeTrack("disabled.master", TrackKind::master, 100);
+    Track source = makeTrack("disabled.source", TrackKind::audio, 0, master.id,
+                             {"disabled.envelope", "disabled.limiter"});
+    source.enabled = false;
+    source.solo = true;
+    Track target = makeTrack("disabled.target", TrackKind::audio, 1, master.id,
+                             {"disabled.target.envelope", "disabled.target.gain",
+                              "disabled.target.gain2", "disabled.target.gain3",
+                              "disabled.target.limiter"});
+    Send audioSend;
+    audioSend.id = "disabled.source.audio";
+    audioSend.targetTrackId = master.id;
+    audioSend.preFader = true;
+    source.sends.push_back(audioSend);
+    Send detectorSend;
+    detectorSend.id = "disabled.source.detector";
+    detectorSend.targetTrackId = target.id;
+    detectorSend.preFader = true;
+    detectorSend.sidechain = true;
+    source.sends.push_back(detectorSend);
+    // Keep the disabled device after more devices than there are tracks. PDC
+    // probe alignment indexes devices, not tracks.
+    fixture.project.tracks = {master, target, source};
+
+    Device sourceEnvelope;
+    sourceEnvelope.id = "disabled.envelope";
+    sourceEnvelope.kind = "envelope";
+    sourceEnvelope.parameters = {{"attack_ms", 0.1}, {"release_ms", 1.0}};
+    Device targetEnvelope;
+    targetEnvelope.id = "disabled.target.envelope";
+    targetEnvelope.kind = "envelope";
+    targetEnvelope.sidechainTrackId = source.id;
+    targetEnvelope.sidechainPreFader = true;
+    targetEnvelope.parameters = {{"attack_ms", 0.1}, {"release_ms", 1.0}};
+    Device targetGain;
+    targetGain.id = "disabled.target.gain";
+    targetGain.kind = "gain";
+    targetGain.parameters = {{"gain_db", 0.0}};
+    Device targetGain2 = targetGain;
+    targetGain2.id = "disabled.target.gain2";
+    Device targetGain3 = targetGain;
+    targetGain3.id = "disabled.target.gain3";
+    Device targetLimiter = makeLimiter("disabled.target.limiter", 17);
+    fixture.project.devices = {sourceEnvelope, makeLimiter("disabled.limiter", 37),
+                               targetEnvelope, targetGain, targetGain2, targetGain3,
+                               targetLimiter};
+    fixture.project.modulations.push_back(
+        {"disabled.source.modulation", sourceEnvelope.id,
+         {targetGain.id, "gain_db"}, -12.0, false, "linear", {}, "out"});
+    fixture.project.modulations.push_back(
+        {"disabled.target.modulation", targetEnvelope.id,
+         {targetGain.id, "gain_db"}, -6.0, false, "linear", {}, "out"});
+
+    addAudioClip(fixture, "disabled.source.asset", source.id,
+                 std::vector<Stereo>(512, Stereo{0.8F, 0.8F}), 512);
+    addAudioClip(fixture, "disabled.target.asset", target.id,
+                 std::vector<Stereo>(512, Stereo{0.1F, 0.1F}), 512);
+    Fixture silentSource = fixture;
+    std::fill(silentSource.pcm.front().begin(), silentSource.pcm.front().end(), Stereo{});
+    const std::array<std::string_view, 1> probeIds{"disabled.envelope/out"};
+
+    for (const std::uint32_t blockFrames : {64U, 128U, 256U}) {
+        std::string error;
+        auto expected = compileFixture(silentSource, blockFrames, probeIds, false, &error);
+        REQUIRE_MESSAGE(expected != nullptr, error);
+        auto actual = compileFixture(fixture, blockFrames, probeIds, false, &error);
+        REQUIRE_MESSAGE(actual != nullptr, error);
+        CHECK(expected->latency_frames() == 17);
+        CHECK(actual->latency_frames() == 17);
+        const ProbeHandle disabledProbe = actual->find_probe("disabled.envelope/out");
+        REQUIRE(disabledProbe);
+        REQUIRE(actual->subscribe_probe(disabledProbe));
+        const ParameterHandle disabledAttack =
+            actual->find_parameter("disabled.envelope", "attack_ms");
+        REQUIRE(disabledAttack);
+
+        const TapHandle sourceDry = actual->find_tap("disabled.source/dry");
+        const TapHandle sourcePost = actual->find_tap("disabled.source");
+        const TapHandle deviceDry = actual->find_tap("disabled.envelope/dry");
+        const TapHandle deviceOut = actual->find_tap("disabled.envelope");
+        const TrackHandle sourceHandle = actual->find_track(source.id);
+        REQUIRE(sourceDry);
+        REQUIRE(sourcePost);
+        REQUIRE(deviceDry);
+        REQUIRE(deviceOut);
+        REQUIRE(sourceHandle);
+        CHECK(actual->tap_latency(sourceDry) == 0);
+        CHECK(actual->tap_latency(deviceOut) == 0);
+        REQUIRE(actual->prepare_playback(0, 256));
+        REQUIRE(expected->prepare_playback(0, 256));
+        REQUIRE(actual->enqueue_parameter(disabledAttack, 0, 1.0));
+        const std::array<TapHandle, 4> tapHandles{sourceDry, sourcePost, deviceDry, deviceOut};
+        const Capture captured = renderWithTaps(*actual, 256, blockFrames, tapHandles);
+        const auto expectedMaster = renderFrames(*expected, 256, blockFrames);
+        CHECK(maxAbs(captured.master) > 0.05F);
+        CHECK(residualRms(captured.master, expectedMaster) == 0.0);
+        CHECK(maxAbs(captured.taps[0]) == 0.0F);
+        CHECK(maxAbs(captured.taps[1]) == 0.0F);
+        CHECK(maxAbs(captured.taps[2]) == 0.0F);
+        CHECK(maxAbs(captured.taps[3]) == 0.0F);
+        CHECK(actual->track_execution_stats(sourceHandle).deviceCalls == 0);
+        CHECK(actual->track_execution_stats(sourceHandle).clipReads == 0);
+        const ProbeBlockView probe = actual->probe_buffer(disabledProbe);
+        REQUIRE(probe.subscribed);
+        REQUIRE(probe.samples.size() == blockFrames);
+        CHECK(std::all_of(probe.samples.begin(), probe.samples.end(),
+                          [](const ProbeSample& sample) { return sample.value == 0.0F; }));
+        CHECK(actual->parameter_target(disabledAttack) == doctest::Approx(1.0));
+    }
+
+    Fixture inactiveLimiter;
+    inactiveLimiter.project = emptyProject("p3.pdc.disabled-only-limiter");
+    Track inactiveMaster = makeTrack("disabled.only.master", TrackKind::master, 100);
+    Track disabled = makeTrack("disabled.only.track", TrackKind::audio, 0, inactiveMaster.id,
+                               {"disabled.only.limiter"});
+    disabled.enabled = false;
+    inactiveLimiter.project.tracks = {inactiveMaster, disabled};
+    inactiveLimiter.project.devices = {makeLimiter("disabled.only.limiter", 37)};
+    auto first = compileFixture(inactiveLimiter);
+    auto second = compileFixture(inactiveLimiter);
+    REQUIRE(first);
+    REQUIRE(second);
+    CHECK(first->latency_frames() == 0);
+    CHECK(first->prepare_live_performance_state_transfer_from(
+        second->performance_state_metadata()));
+}
+
+TEST_CASE("P3 PDC skips excluded reference DSP and solo but keeps explicitly included taps aligned") {
+    Fixture fixture;
+    fixture.project = emptyProject("p3.pdc.reference");
+    Track master = makeTrack("reference.master", TrackKind::master, 100);
+    Track reference = makeTrack("reference.track", TrackKind::reference, 0, {},
+                                {"reference.limiter"});
+    reference.solo = true;
+    Track audio = makeTrack("reference.audio", TrackKind::audio, 1, master.id);
+    fixture.project.tracks = {master, reference, audio};
+    fixture.project.devices = {makeLimiter("reference.limiter", 37)};
+    std::vector<Stereo> referenceSamples(256), audioSamples(256);
+    referenceSamples[64] = {0.2F, -0.2F};
+    audioSamples[32] = {0.1F, -0.1F};
+    addAudioClip(fixture, "reference.asset", reference.id, std::move(referenceSamples), 256);
+    addAudioClip(fixture, "reference.audio.asset", audio.id, std::move(audioSamples), 256);
+
+    const auto compile = [&](bool includeReference, std::string& error) {
+        EngineConfig config;
+        config.sampleRate = kRate;
+        config.maxFrames = 128;
+        EngineCompileOptions options;
+        const auto views = makeAssetViews(fixture.project, fixture);
+        options.assets = views;
+        options.includeReferenceTracks = includeReference;
+        return Engine::compile(fixture.project, config, options, &error);
+    };
+    for (const std::uint32_t blockFrames : {64U, 128U}) {
+        std::string error;
+        auto excluded = compile(false, error);
+        REQUIRE_MESSAGE(excluded != nullptr, error);
+        auto excludedClone = compile(false, error);
+        REQUIRE_MESSAGE(excludedClone != nullptr, error);
+        auto included = compile(true, error);
+        REQUIRE_MESSAGE(included != nullptr, error);
+        CHECK(excluded->latency_frames() == 0);
+        CHECK(included->latency_frames() == 37);
+        CHECK(excluded->prepare_live_performance_state_transfer_from(
+            excludedClone->performance_state_metadata()));
+
+        const TapHandle excludedRef = excluded->find_tap("reference.track");
+        const TapHandle excludedRefDry = excluded->find_tap("reference.track/dry");
+        const TapHandle excludedDevice = excluded->find_tap("reference.limiter");
+        const TapHandle excludedDeviceDry = excluded->find_tap("reference.limiter/dry");
+        const TapHandle includedRef = included->find_tap("reference.track");
+        const TapHandle includedRefDry = included->find_tap("reference.track/dry");
+        const TapHandle includedDevice = included->find_tap("reference.limiter");
+        const TapHandle includedDeviceDry = included->find_tap("reference.limiter/dry");
+        REQUIRE(excludedRef);
+        REQUIRE(excludedRefDry);
+        REQUIRE(excludedDevice);
+        REQUIRE(excludedDeviceDry);
+        REQUIRE(includedRef);
+        REQUIRE(includedRefDry);
+        REQUIRE(includedDevice);
+        REQUIRE(includedDeviceDry);
+        CHECK(excluded->tap_latency(excludedRef) == 0);
+        CHECK(excluded->tap_latency(excludedDevice) == 0);
+        CHECK(included->tap_latency(includedRefDry) == 0);
+        CHECK(included->tap_latency(includedDeviceDry) == 0);
+        CHECK(included->tap_latency(includedRef) == 37);
+        CHECK(included->tap_latency(includedDevice) == 37);
+
+        REQUIRE(excluded->prepare_playback(0, 128));
+        REQUIRE(included->prepare_playback(0, 128));
+        const std::array<TapHandle, 4> excludedTaps{
+            excludedRef, excludedRefDry, excludedDevice, excludedDeviceDry};
+        const std::array<TapHandle, 4> includedTaps{
+            includedRef, includedRefDry, includedDevice, includedDeviceDry};
+        const Capture excludedCapture = renderWithTaps(*excluded, 128, blockFrames, excludedTaps);
+        const Capture includedCapture = renderWithTaps(*included, 128, blockFrames, includedTaps);
+        CHECK(excludedCapture.master[32].l == doctest::Approx(0.1F).epsilon(1.0e-6));
+        CHECK(excludedCapture.master[32].r == doctest::Approx(-0.1F).epsilon(1.0e-6));
+        CHECK(maxAbs(excludedCapture.taps[0]) == 0.0F);
+        CHECK(maxAbs(excludedCapture.taps[1]) == 0.0F);
+        CHECK(maxAbs(excludedCapture.taps[2]) == 0.0F);
+        CHECK(maxAbs(excludedCapture.taps[3]) == 0.0F);
+        CHECK(includedCapture.master[64].l == doctest::Approx(0.2F).epsilon(1.0e-6));
+        CHECK(includedCapture.master[64].r == doctest::Approx(-0.2F).epsilon(1.0e-6));
+        CHECK(includedCapture.taps[0][64].l == doctest::Approx(0.2F).epsilon(1.0e-6));
+        CHECK(includedCapture.taps[1][64].l == doctest::Approx(0.2F).epsilon(1.0e-6));
+        CHECK(includedCapture.taps[2][64].l == doctest::Approx(0.2F).epsilon(1.0e-6));
+        CHECK(includedCapture.taps[3][64].l == doctest::Approx(0.2F).epsilon(1.0e-6));
+    }
+}
+
 TEST_CASE("P3 PDC independently aligns scheduled drum lanes into the master") {
     const Fixture zeroFixture = makeDrumLaneFixture(0);
     const Fixture pdcFixture = makeDrumLaneFixture(37);

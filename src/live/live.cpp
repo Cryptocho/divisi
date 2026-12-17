@@ -2973,12 +2973,12 @@ struct LiveRuntime::Impl {
                 activeGraph->monitorEngine->stop(false);
                 clearMidiTokens();
             } else {
+                midi.stopDeletedTrackMidi(*activeGraph, *stagedGraph, currentFrame,
+                    activeGraph->engine->frame_position(), loopPass, activeGraph->loop,
+                    playing, activeGraph->engine->sample_rate());
                 const bool canTransferState = activeGraph->supportsLiveStateTransfer &&
                     stagedGraph->supportsLiveStateTransfer;
                 if (canTransferState) {
-                    midi.stopDeletedTrackMidi(*activeGraph, *stagedGraph, currentFrame,
-                        activeGraph->engine->frame_position(), loopPass, activeGraph->loop,
-                        playing, activeGraph->engine->sample_rate());
                     if (!stagedGraph->transferPrepared ||
                         stagedGraph->transferSourceRequest != activeGraph->request) {
                         requestDeferredGraphRefresh(stagedGraph->request);

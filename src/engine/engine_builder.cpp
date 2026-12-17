@@ -343,6 +343,8 @@ bool Engine::Impl::GraphBuilder::buildDevices(std::string& error) {
         trackIndex.emplace(modelTrack.id, graph_.tracks.size());
         RuntimeTrack track;
         track.model = modelTrack;
+        track.processingEnabled = modelTrack.enabled &&
+            (modelTrack.kind != TrackKind::reference || graph_.options.includeReferenceTracks);
         const double pan = std::clamp(modelTrack.pan, -1.0, 1.0);
         track.leftPanGain = static_cast<float>(std::sqrt(1.0 - pan));
         track.rightPanGain = static_cast<float>(std::sqrt(1.0 + pan));
@@ -630,7 +632,7 @@ bool Engine::Impl::GraphBuilder::buildDevices(std::string& error) {
                                 return false;
                             }
                             const auto delay = static_cast<std::uint32_t>(frames);
-                            if (delay) {
+                            if (delay && track.processingEnabled) {
                                 if (!graph_.pdc) graph_.pdc = std::make_unique<PdcPlan>();
                                 // BufferedFrame + a power-of-two peak tree (<4 floats per slot).
                                 graph_.pdc->budget.charge(delay + 1, 32);
@@ -980,7 +982,8 @@ bool Engine::Impl::GraphBuilder::buildRoutes(std::string& error) {
                 error = "excluded reference track cannot feed a sidechain: " + source.model.id;
                 return false;
             }
-            source.sends.push_back({sourceIndex, target->second, send.gain, send.preFader, send.sidechain, send.id});
+            if (source.processingEnabled && graph_.tracks[target->second].processingEnabled)
+                source.sends.push_back({sourceIndex, target->second, send.gain, send.preFader, send.sidechain, send.id});
         }
         std::sort(source.sends.begin(), source.sends.end(),
             [](const Route& a, const Route& b) { return a.id < b.id; });
@@ -1039,8 +1042,15 @@ bool Engine::Impl::GraphBuilder::buildRoutes(std::string& error) {
     // sends or sibling sampler lanes into the solo mix.
     if (graph_.soloIds.empty()) {
         for (const RuntimeTrack& track : graph_.tracks)
-            if (track.model.solo) graph_.soloIds.push_back(track.model.id);
+            if (track.model.solo && track.processingEnabled)
+                graph_.soloIds.push_back(track.model.id);
     }
+    graph_.soloIds.erase(std::remove_if(graph_.soloIds.begin(), graph_.soloIds.end(),
+        [&](const std::string& id) {
+            const auto found = trackById.find(id);
+            return found != trackById.end() &&
+                   !graph_.tracks[found->second].processingEnabled;
+        }), graph_.soloIds.end());
     graph_.hasSolo = !graph_.soloIds.empty();
     for (RuntimeTrack& track : graph_.tracks) {
         track.soloPath = !graph_.hasSolo;
@@ -1064,6 +1074,7 @@ bool Engine::Impl::GraphBuilder::buildRoutes(std::string& error) {
             }
         };
         auto markDependency = [&](std::size_t trackIndex) {
+            if (!graph_.tracks[trackIndex].processingEnabled) return;
             markRelevant(trackIndex);
             if (!backwardProcessed[trackIndex]) backwardPending.push_back(trackIndex);
         };
@@ -1079,12 +1090,15 @@ bool Engine::Impl::GraphBuilder::buildRoutes(std::string& error) {
         }
 
         auto markIncoming = [&](std::size_t target) {
+            if (!graph_.tracks[target].processingEnabled) return;
             auto incoming = [&](std::size_t source) {
+                if (!graph_.tracks[source].processingEnabled) return;
                 markRelevant(source);
                 if (!backwardProcessed[source]) backwardPending.push_back(source);
             };
             for (std::size_t source = 0; source < graph_.tracks.size(); ++source) {
                 RuntimeTrack& track = graph_.tracks[source];
+                if (!track.processingEnabled) continue;
                 if (track.outputTrack == target) {
                     track.soloOutputPath = true;
                     incoming(source);
@@ -1115,7 +1129,9 @@ bool Engine::Impl::GraphBuilder::buildRoutes(std::string& error) {
 
         auto markOutgoing = [&](std::size_t source) {
             RuntimeTrack& track = graph_.tracks[source];
+            if (!track.processingEnabled) return;
             auto outgoing = [&](std::size_t target) {
+                if (!graph_.tracks[target].processingEnabled) return;
                 markRelevant(target);
                 if (!forwardProcessed[target]) forwardPending.push_back(target);
             };
@@ -1204,6 +1220,7 @@ bool Engine::Impl::GraphBuilder::buildEventsAndClips(std::string& error) {
             return false;
         }
         const std::size_t trackIndex = trackIt->second;
+        if (!graph_.tracks[trackIndex].processingEnabled) continue;
         const bool frozen = graph_.tracks[trackIndex].stats.frozen;
         if (frozen && !clip.assetId.empty()) continue;
         const AudioAssetView* audioAsset = nullptr;
@@ -1714,6 +1731,10 @@ bool Engine::Impl::GraphBuilder::buildAutomationAndModulation(std::string& error
             error = "unsupported modulation mapping: " + modulation.mapping;
             return false;
         }
+        const std::size_t targetTrack =
+            graph_.devices[graph_.parameters[target].device].track;
+        if (!graph_.tracks[sourceDevice.track].processingEnabled ||
+            !graph_.tracks[targetTrack].processingEnabled) continue;
         const std::size_t modIndex = graph_.modulations.size();
         graph_.modulations.push_back({source->second, sourcePortIndex, target, modulation.amount,
                               modulation.bipolar, mapping, modulation.id});
@@ -1740,7 +1761,9 @@ bool Engine::Impl::GraphBuilder::sortGraph(std::string& error) {
     };
     for (std::size_t source = 0; source < graph_.tracks.size(); ++source) {
         const RuntimeTrack& track = graph_.tracks[source];
-        if (track.outputTrack != kInvalid) addEdge(source, track.outputTrack);
+        if (!track.processingEnabled) continue;
+        if (track.outputTrack != kInvalid &&
+            graph_.tracks[track.outputTrack].processingEnabled) addEdge(source, track.outputTrack);
         for (const Route& route : track.sends) addEdge(route.source, route.target);
         for (const std::size_t deviceIndex : track.devices) {
             const RuntimeDevice& device = graph_.devices[deviceIndex];
@@ -1750,19 +1773,22 @@ bool Engine::Impl::GraphBuilder::sortGraph(std::string& error) {
                     error = "sampler output lane routes to an invalid/self bus: " + device.id;
                     return false;
                 }
-                addEdge(source, target);
+                if (graph_.tracks[target].processingEnabled) addEdge(source, target);
             }
             if (!device.sidechainTrackId.empty()) {
                 const auto sourceTrack = std::find_if(graph_.tracks.begin(), graph_.tracks.end(), [&](const RuntimeTrack& candidate) {
                     return candidate.model.id == device.sidechainTrackId;
                 });
-                if (sourceTrack != graph_.tracks.end()) addEdge(static_cast<std::size_t>(sourceTrack - graph_.tracks.begin()), source);
+                if (sourceTrack != graph_.tracks.end() && sourceTrack->processingEnabled)
+                    addEdge(static_cast<std::size_t>(sourceTrack - graph_.tracks.begin()), source);
             }
         }
     }
     for (const ModulationRuntime& modulation : graph_.modulations) {
         const std::size_t sourceTrack = graph_.devices[modulation.sourceDevice].track;
         const std::size_t targetTrack = graph_.devices[graph_.parameters[modulation.targetParameter].device].track;
+        if (!graph_.tracks[sourceTrack].processingEnabled ||
+            !graph_.tracks[targetTrack].processingEnabled) continue;
         if (sourceTrack == targetTrack) {
             const RuntimeDevice& source = graph_.devices[modulation.sourceDevice];
             const RuntimeDevice& target = graph_.devices[graph_.parameters[modulation.targetParameter].device];

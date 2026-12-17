@@ -390,6 +390,35 @@ TEST_CASE("device kind changes use the new kind default and preserve only compat
     CHECK(findDevice(*selfChange.candidate, "device.legacy")->algorithmVersion == 1);
 }
 
+TEST_CASE("removing a pad output bus returns routed pads to their owning track") {
+    const auto created = applyOperations(importedProject(), json::array({
+        {{"op", "track.create"}, {"track", {{"id", "track.kit"}, {"kind", "instrument"}}}},
+        {{"op", "track.create"}, {"track", {{"id", "track.pad_bus"}, {"kind", "bus"}}}},
+        {{"op", "device.create"}, {"device", {{"id", "device.kit"}, {"kind", "drums"}, {"track_id", "track.kit"}}}},
+        {{"op", "device.asset.bind"}, {"device_id", "device.kit"}, {"asset_id", "asset.kick"}},
+        {{"op", "pad.create"}, {"device_id", "device.kit"},
+         {"pad", {{"id", "pad.kick"}, {"key", 36}, {"asset_id", "asset.kick"},
+                  {"start_frame", 0}, {"end_frame", 512}, {"output_track_id", "track.pad_bus"}}}},
+    }));
+    REQUIRE(created.ok());
+    Project before = *created.candidate;
+    auto* sourcePad = findDevice(before, "device.kit");
+    REQUIRE(sourcePad != nullptr);
+    sourcePad->pads.front().extensions.rawValues["outputTrackId"] = R"("track.pad_bus")";
+    sourcePad->pads.front().extensions.rawValues["output_track_id"] = R"("track.pad_bus")";
+    const auto removed = applyOperations(before, json::array({
+        {{"op", "track.remove"}, {"track_id", "track.pad_bus"}},
+    }));
+    REQUIRE(removed.ok());
+    const auto* kit = findDevice(*removed.candidate, "device.kit");
+    REQUIRE(kit != nullptr);
+    REQUIRE(kit->pads.size() == 1);
+    CHECK(kit->pads.front().outputTrackId.empty());
+    CHECK_FALSE(kit->pads.front().extensions.rawValues.contains("outputTrackId"));
+    CHECK_FALSE(kit->pads.front().extensions.rawValues.contains("output_track_id"));
+    CHECK(validate(*removed.candidate).ok());
+}
+
 TEST_CASE("global modulation source ports are preserved; per-note sources are not graph ports") {
     const auto start = applyOperations(importedProject(), json::array({
         {{"op", "track.create"}, {"track", {{"id", "track.synth"}, {"kind", "instrument"}}}},

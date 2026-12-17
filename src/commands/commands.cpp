@@ -1223,7 +1223,15 @@ void applyOne(Project& p, const Json& op) {
             if (t.outputId == id) t.outputId.clear();
             t.sends.erase(std::remove_if(t.sends.begin(), t.sends.end(), [&](const Send& s) { return s.targetTrackId == id; }), t.sends.end());
         }
-        for (auto& d : p.devices) if (d.sidechainTrackId == id) d.sidechainTrackId.clear();
+        for (auto& d : p.devices) {
+            if (d.sidechainTrackId == id) d.sidechainTrackId.clear();
+            for (auto& pad : d.pads) {
+                if (pad.outputTrackId != id) continue;
+                pad.outputTrackId.clear();
+                pad.extensions.rawValues.erase("output_track_id");
+                pad.extensions.rawValues.erase("outputTrackId");
+            }
+        }
         p.devices.erase(std::remove_if(p.devices.begin(), p.devices.end(), [&](const Device& d) { return deviceIds.contains(d.id); }), p.devices.end());
         p.automation.erase(std::remove_if(p.automation.begin(), p.automation.end(), [&](const Automation& a) { return deviceIds.contains(a.target.deviceId); }), p.automation.end());
         p.modulations.erase(std::remove_if(p.modulations.begin(), p.modulations.end(), [&](const Modulation& m) { return deviceIds.contains(m.sourceDeviceId) || deviceIds.contains(m.target.deviceId); }), p.modulations.end());

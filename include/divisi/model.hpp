@@ -373,8 +373,13 @@ public:
 /// unknown object properties in JsonExtensions; entity arrays are ID ordered
 /// except user-reorderable Device::pads and timeline-ordered curves.
 [[nodiscard]] nlohmann::json toJson(const Project& project);
+/// Import project JSON, deriving absolute clips' musical display coordinates
+/// from their authoritative frame intervals and tempo map.
 [[nodiscard]] Project fromJson(const nlohmann::json& json);
 [[nodiscard]] std::string encodeProject(const Project& project, int indent = -1);
+/// Decode an immutable persisted snapshot without applying import-time
+/// normalization to derived absolute-clip coordinates.
+[[nodiscard]] Project decodeProjectSnapshot(std::string_view jsonText);
 [[nodiscard]] Project decodeProject(std::string_view jsonText);
 
 [[nodiscard]] Track* findTrack(Project& project, std::string_view id) noexcept;

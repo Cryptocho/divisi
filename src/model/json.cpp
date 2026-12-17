@@ -1,4 +1,5 @@
 #include <divisi/model.hpp>
+#include <divisi/timeline_clock.hpp>
 
 #include <nlohmann/json.hpp>
 
@@ -769,6 +770,27 @@ std::vector<T> readArray(const Json& object, const char* key, std::string_view p
     return result;
 }
 
+void normalizeAbsoluteClipCoordinates(Project& project) {
+    const TimelineClock clock(project);
+    for (Clip& clip : project.clips) {
+        if (clip.timebase != ClipTimebase::absolute) continue;
+        if (clip.absoluteDurationFrames == 0) continue; // structural validation reports this
+        if (clip.absoluteDurationFrames >
+            std::numeric_limits<std::uint64_t>::max() - clip.absoluteFrameAnchor) {
+            throw ModelError("absolute clip frame interval overflows uint64: " + clip.id);
+        }
+        const auto start = clock.time_at_frame(clip.absoluteFrameAnchor);
+        const auto end = clock.time_at_frame(
+            clip.absoluteFrameAnchor + clip.absoluteDurationFrames);
+        if (!start || !end || !(*start < *end)) {
+            throw ModelError("absolute clip frame interval cannot be represented on the project timeline: " +
+                             clip.id);
+        }
+        clip.start = *start;
+        clip.length = *end - *start;
+    }
+}
+
 } // namespace
 
 nlohmann::json toJson(const Project& project) {
@@ -798,7 +820,9 @@ nlohmann::json toJson(const Project& project) {
     return out;
 }
 
-Project fromJson(const nlohmann::json& json) {
+namespace {
+
+Project readProjectJson(const Json& json, bool normalizeAbsoluteCoordinates) {
     try {
         requireObject(json, "$");
         Project result;
@@ -829,10 +853,29 @@ Project fromJson(const nlohmann::json& json) {
         if (onWireSchemaVersion != snapshotSchemaVersion(result)) {
             throw ModelError("snapshot schema_version does not match playback-mask, freeze, or external binding fields");
         }
-        const auto valid = validate(result);
-        if (!valid.ok()) {
-            const auto& first = valid.issues.front();
+        const auto validInput = validate(result);
+        if (!validInput.ok()) {
+            const auto& first = validInput.issues.front();
             throw ModelError("invalid project at " + first.path + " (" + first.code + "): " + first.message);
+        }
+        const bool hasAbsoluteClips = normalizeAbsoluteCoordinates &&
+            std::any_of(result.clips.begin(), result.clips.end(),
+                [](const Clip& clip) { return clip.timebase == ClipTimebase::absolute; });
+        if (hasAbsoluteClips) {
+            try {
+                normalizeAbsoluteClipCoordinates(result);
+            } catch (const ModelError&) {
+                throw;
+            } catch (const std::exception& error) {
+                throw ModelError("cannot derive absolute clip coordinates: " +
+                                 std::string(error.what()));
+            }
+            const auto normalized = validate(result);
+            if (!normalized.ok()) {
+                const auto& first = normalized.issues.front();
+                throw ModelError("invalid normalized project at " + first.path + " (" +
+                                 first.code + "): " + first.message);
+            }
         }
         return result;
     } catch (const ModelError&) {
@@ -842,6 +885,12 @@ Project fromJson(const nlohmann::json& json) {
     }
 }
 
+} // namespace
+
+Project fromJson(const nlohmann::json& json) {
+    return readProjectJson(json, true);
+}
+
 std::string encodeProject(const Project& project, int indent) {
     return toJson(project).dump(indent, ' ', false, Json::error_handler_t::strict);
 }
@@ -849,6 +898,16 @@ std::string encodeProject(const Project& project, int indent) {
 Project decodeProject(std::string_view jsonText) {
     try {
         return fromJson(Json::parse(jsonText.begin(), jsonText.end()));
+    } catch (const ModelError&) {
+        throw;
+    } catch (const std::exception& error) {
+        throw ModelError("invalid project JSON: " + std::string(error.what()));
+    }
+}
+
+Project decodeProjectSnapshot(std::string_view jsonText) {
+    try {
+        return readProjectJson(Json::parse(jsonText.begin(), jsonText.end()), false);
     } catch (const ModelError&) {
         throw;
     } catch (const std::exception& error) {

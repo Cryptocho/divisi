@@ -1,4 +1,5 @@
 #include <divisi/model.hpp>
+#include <divisi/timeline_clock.hpp>
 
 #include <doctest/doctest.h>
 #include <nlohmann/json.hpp>
@@ -337,7 +338,8 @@ TEST_CASE("Project validation rejects pads on non-sampler devices and invalid pa
 
 TEST_CASE("Project JSON codec is deterministic and preserves unknown fields") {
     using namespace divisi;
-    const Project project = sampleProject();
+    Project project = sampleProject();
+    project.revisionId = "revision.codec-fixture";
     CHECK(validate(project).ok());
 
     const auto encoded = encodeProject(project);
@@ -371,7 +373,7 @@ TEST_CASE("Project JSON codec is deterministic and preserves unknown fields") {
     REQUIRE(reorderedKickJson != reorderedPadsJson.at("devices").end());
     CHECK(reorderedKickJson->at("pads")[0].at("id") == "pad.snare");
     CHECK(encoded == encodeProject(project));
-    const auto decoded = decodeProject(encoded);
+    const auto decoded = decodeProjectSnapshot(encoded);
     CHECK(decoded.id == project.id);
     const auto* decodedLead = findTrack(decoded, "track.lead");
     REQUIRE(decodedLead != nullptr);
@@ -393,6 +395,75 @@ TEST_CASE("Project JSON codec is deterministic and preserves unknown fields") {
     CHECK(decodedAudio->absoluteFrameAnchor == 512);
     CHECK(decoded.extensions.rawValues.at("future_project") == R"({"features":["a","b"],"version":9})");
     CHECK(toJson(decoded) == toJson(project));
+}
+
+TEST_CASE("absolute clip import normalizes coordinates while snapshots stay exact") {
+    using namespace divisi;
+    auto project = sampleProject();
+    project.tempoMap = {{MusicalTime{0}, 120.0, {}},
+                        {MusicalTime{1}, 60.0, {}}};
+    auto* audio = findClip(project, "clip.audio");
+    REQUIRE(audio != nullptr);
+    audio->absoluteFrameAnchor = 24'000;
+    audio->absoluteDurationFrames = 24'000;
+    audio->start = MusicalTime{99};
+    audio->length = MusicalTime{1, 4};
+    CHECK(validate(project).ok());
+
+    const auto encoded = toJson(project);
+    const auto decoded = fromJson(encoded);
+    const auto* decodedAudio = findClip(decoded, "clip.audio");
+    REQUIRE(decodedAudio != nullptr);
+    CHECK(decodedAudio->absoluteFrameAnchor == audio->absoluteFrameAnchor);
+    CHECK(decodedAudio->absoluteDurationFrames == audio->absoluteDurationFrames);
+    const TimelineClock clock(project);
+    const auto frameEnd = audio->absoluteFrameAnchor + audio->absoluteDurationFrames;
+    const auto expectedStart = clock.time_at_frame(audio->absoluteFrameAnchor);
+    const auto expectedEnd = clock.time_at_frame(frameEnd);
+    REQUIRE(expectedStart.has_value());
+    REQUIRE(expectedEnd.has_value());
+    CHECK(decodedAudio->start == *expectedStart);
+    CHECK(decodedAudio->length == *expectedEnd - *expectedStart);
+
+    auto revisioned = project;
+    revisioned.revisionId = "revision.legacy-absolute";
+    revisioned.parentRevisionId = "revision.parent";
+    auto* revisionedAudio = findClip(revisioned, "clip.audio");
+    REQUIRE(revisionedAudio != nullptr);
+    revisionedAudio->start = MusicalTime{99};
+    revisionedAudio->length = MusicalTime{1, 4};
+    const auto revisionedJson = toJson(revisioned);
+    const auto revisionedDecoded = decodeProjectSnapshot(revisionedJson.dump());
+    const auto* preservedAudio = findClip(revisionedDecoded, "clip.audio");
+    REQUIRE(preservedAudio != nullptr);
+    CHECK(revisionedDecoded.revisionId == revisioned.revisionId);
+    CHECK(revisionedDecoded.parentRevisionId == revisioned.parentRevisionId);
+    CHECK(preservedAudio->start == revisionedAudio->start);
+    CHECK(preservedAudio->length == revisionedAudio->length);
+    CHECK(toJson(revisionedDecoded) == revisionedJson);
+    const auto importedRevisionedJson = fromJson(revisionedJson);
+    const auto* importedRevisionedAudio = findClip(importedRevisionedJson, "clip.audio");
+    REQUIRE(importedRevisionedAudio != nullptr);
+    CHECK(importedRevisionedAudio->start == *expectedStart);
+    CHECK(importedRevisionedAudio->length == *expectedEnd - *expectedStart);
+
+    auto invalidDuration = encoded;
+    auto& invalidClip = *std::find_if(invalidDuration["clips"].begin(), invalidDuration["clips"].end(),
+        [](const nlohmann::json& item) { return item.at("id") == "clip.audio"; });
+    invalidClip["absolute_duration_frames"] = 0;
+    CHECK_THROWS_AS((static_cast<void>(fromJson(invalidDuration))), ModelError);
+
+    auto invalidStart = encoded;
+    auto& negativeStart = *std::find_if(invalidStart["clips"].begin(), invalidStart["clips"].end(),
+        [](const nlohmann::json& item) { return item.at("id") == "clip.audio"; });
+    negativeStart["start"]["numerator"] = -1;
+    CHECK_THROWS_AS((static_cast<void>(fromJson(invalidStart))), ModelError);
+
+    auto invalidLength = encoded;
+    auto& zeroLength = *std::find_if(invalidLength["clips"].begin(), invalidLength["clips"].end(),
+        [](const nlohmann::json& item) { return item.at("id") == "clip.audio"; });
+    zeroLength["length"]["numerator"] = 0;
+    CHECK_THROWS_AS((static_cast<void>(fromJson(invalidLength))), ModelError);
 }
 
 TEST_CASE("P1 JSON omits empty pads, default MIDI channels, and default output ports") {

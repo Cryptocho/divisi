@@ -733,7 +733,7 @@ struct Repository::Impl {
         const std::string snapshot = readAndVerifyBlob(objectFd.get(), headRevision.snapshotHash, ".json");
         Project project;
         try {
-            project = decodeProject(snapshot);
+            project = decodeProjectSnapshot(snapshot);
         } catch (const std::exception& error) {
             throw JournalError("main-branch snapshot cannot be decoded: " + std::string(error.what()));
         }
@@ -1040,7 +1040,7 @@ struct SnapshotReader::Impl {
         const std::string bytes = readAndVerifyBlob(objectFd.get(), info.snapshotHash, ".json");
         Project project;
         try {
-            project = decodeProject(bytes);
+            project = decodeProjectSnapshot(bytes);
         } catch (const std::exception& error) {
             throw JournalError("snapshot JSON is invalid: " + std::string(error.what()));
         }
@@ -1202,7 +1202,7 @@ Project Repository::loadRevision(std::string_view revisionId) const {
     const std::string bytes = readAndVerifyBlob(impl_->objectFd.get(), info.snapshotHash, ".json");
     Project project;
     try {
-        project = decodeProject(bytes);
+        project = decodeProjectSnapshot(bytes);
     } catch (const std::exception& error) {
         throw JournalError("snapshot JSON is invalid: " + std::string(error.what()));
     }

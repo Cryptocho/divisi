@@ -364,6 +364,29 @@ TEST_CASE("P3 time ops: absolute resize updates frames and preserves fixed-durat
           resizedClip->absoluteDurationFrames);
 }
 
+TEST_CASE("P3 time ops: imported absolute display times derive from frames and tempo") {
+    Project project = fixture(44'100);
+    project.tempoMap = {{MusicalTime{0}, 120.0, {}}, {MusicalTime{4}, 90.0, {}}};
+    auto& source = project.clips.front();
+    source.timebase = ClipTimebase::absolute;
+    source.absoluteFrameAnchor = TimelineClock(project).frame_at(MusicalTime{3}) + 13;
+    source.absoluteDurationFrames = 19'337;
+    source.start = MusicalTime{80};
+    source.length = MusicalTime{1, 8};
+
+    const auto imported = fromJson(toJson(project));
+    const auto* clip = findClip(imported, source.id);
+    REQUIRE(clip != nullptr);
+    const TimelineClock clock(imported);
+    const auto start = clock.time_at_frame(source.absoluteFrameAnchor);
+    const auto end = clock.time_at_frame(source.absoluteFrameAnchor +
+                                         source.absoluteDurationFrames);
+    REQUIRE(start.has_value());
+    REQUIRE(end.has_value());
+    CHECK(clip->start == *start);
+    CHECK(clip->length == *end - *start);
+}
+
 TEST_CASE("P3 time ops: clip update and creation share frame-first, exact musical conversion") {
     Project project = fixture(44'100);
     project.tempoMap = {{MusicalTime{0}, 120.0, {}}, {MusicalTime{4}, 90.0, {}}};

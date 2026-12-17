@@ -7,6 +7,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <string>
 
 namespace {
 using nlohmann::json;
@@ -303,6 +304,92 @@ TEST_CASE("device kind edits, presets and asset unbinding use catalog validation
     CHECK(unsupportedPreset.issues.front().code == "unsupported_preset");
 }
 
+TEST_CASE("device kind changes use the new kind default and preserve only compatible automation") {
+    const auto created = applyOperations(importedProject(), json::array({
+        {{"op", "track.create"}, {"track", {{"id", "track.fx"}, {"kind", "instrument"}}}},
+        {{"op", "device.create"}, {"device", {{"id", "device.fx"}, {"kind", "filter"}, {"track_id", "track.fx"}}}},
+    }));
+    REQUIRE(created.ok());
+
+    const auto withCompatibleAutomation = applyOperations(*created.candidate, json::array({
+        {{"op", "automation.create"}, {"automation", {{"id", "automation.attack"},
+         {"target", "device.fx/attack_ms"}, {"unit", "ms"},
+         {"points", json::array({{{"at", musicalTime(0)}, {"value", 2.0}},
+                                 {{"at", musicalTime(4)}, {"value", 100.0}}})}}}},
+    }));
+    REQUIRE(withCompatibleAutomation.ok());
+    const auto compatible = applyOperations(*withCompatibleAutomation.candidate, json::array({
+        {{"op", "device.kind.set"}, {"device_id", "device.fx"},
+         {"kind", "gain"}, {"reset_parameters", true}},
+    }));
+    REQUIRE(compatible.ok());
+    const auto* changed = findDevice(*compatible.candidate, "device.fx");
+    REQUIRE(changed != nullptr);
+    CHECK(changed->algorithmVersion == 1);
+    REQUIRE(compatible.candidate->automation.size() == 1);
+    CHECK(compatible.candidate->automation.front().id == "automation.attack");
+    CHECK(compatible.candidate->automation.front().target.key == "attack_ms");
+    REQUIRE(compatible.candidate->automation.front().points.size() == 2);
+    CHECK(compatible.candidate->automation.front().points[1].value == doctest::Approx(100.0));
+
+    const auto withInvalidatedAutomation = applyOperations(*created.candidate, json::array({
+        {{"op", "automation.create"}, {"automation", {{"id", "automation.cutoff"},
+         {"target", "device.fx/cutoff"}, {"unit", "Hz"},
+         {"points", json::array({{{"at", musicalTime(0)}, {"value", 12000.0}}})}}}},
+    }));
+    REQUIRE(withInvalidatedAutomation.ok());
+    const auto rejected = applyOperations(*withInvalidatedAutomation.candidate, json::array({
+        {{"op", "device.kind.set"}, {"device_id", "device.fx"},
+         {"kind", "gain"}, {"reset_parameters", true}},
+    }));
+    CHECK_FALSE(rejected.ok());
+    REQUIRE(rejected.issues.size() == 1);
+    CHECK(rejected.issues.front().code == "dependency_exists");
+    CHECK(rejected.issues.front().message.find("automation.cutoff") != std::string::npos);
+    CHECK(rejected.issues.front().message.find("cutoff") != std::string::npos);
+
+    const auto withOutOfRangeAutomation = applyOperations(*created.candidate, json::array({
+        {{"op", "automation.create"}, {"automation", {{"id", "automation.attack.range"},
+         {"target", "device.fx/attack_ms"}, {"unit", "ms"},
+         {"points", json::array({{{"at", musicalTime(0)}, {"value", 300.0}}})}}}},
+    }));
+    REQUIRE(withOutOfRangeAutomation.ok());
+    const auto rejectedRange = applyOperations(*withOutOfRangeAutomation.candidate, json::array({
+        {{"op", "device.kind.set"}, {"device_id", "device.fx"},
+         {"kind", "compressor"}, {"reset_parameters", true}},
+    }));
+    CHECK_FALSE(rejectedRange.ok());
+    REQUIRE(rejectedRange.issues.size() == 1);
+    CHECK(rejectedRange.issues.front().code == "dependency_exists");
+    CHECK(rejectedRange.issues.front().message.find("point 0") != std::string::npos);
+
+    const auto changedToSynth = applyOperations(*created.candidate, json::array({
+        {{"op", "device.kind.set"}, {"device_id", "device.fx"},
+         {"kind", "synth"}, {"reset_parameters", true}},
+    }));
+    REQUIRE(changedToSynth.ok());
+    CHECK(findDevice(*changedToSynth.candidate, "device.fx")->algorithmVersion == 2);
+    const auto changedBack = applyOperations(*changedToSynth.candidate, json::array({
+        {{"op", "device.kind.set"}, {"device_id", "device.fx"},
+         {"kind", "filter"}, {"reset_parameters", true}},
+    }));
+    REQUIRE(changedBack.ok());
+    CHECK(findDevice(*changedBack.candidate, "device.fx")->algorithmVersion == 1);
+
+    const auto legacySynth = applyOperations(importedProject(), json::array({
+        {{"op", "track.create"}, {"track", {{"id", "track.synth"}, {"kind", "instrument"}}}},
+        {{"op", "device.create"}, {"device", {{"id", "device.legacy"}, {"kind", "synth"},
+         {"track_id", "track.synth"}, {"algorithm_version", 1}}}},
+    }));
+    REQUIRE(legacySynth.ok());
+    const auto selfChange = applyOperations(*legacySynth.candidate, json::array({
+        {{"op", "device.kind.set"}, {"device_id", "device.legacy"},
+         {"kind", "synth"}, {"reset_parameters", true}},
+    }));
+    REQUIRE(selfChange.ok());
+    CHECK(findDevice(*selfChange.candidate, "device.legacy")->algorithmVersion == 1);
+}
+
 TEST_CASE("global modulation source ports are preserved; per-note sources are not graph ports") {
     const auto start = applyOperations(importedProject(), json::array({
         {{"op", "track.create"}, {"track", {{"id", "track.synth"}, {"kind", "instrument"}}}},
@@ -313,6 +400,22 @@ TEST_CASE("global modulation source ports are preserved; per-note sources are no
     }));
     REQUIRE(start.ok());
     CHECK(start.candidate->modulations.front().sourcePort == "lfo1");
+    const auto invalidatedSource = applyOperations(*start.candidate, json::array({
+        {{"op", "device.kind.set"}, {"device_id", "device.synth"},
+         {"kind", "gain"}, {"reset_parameters", true}},
+    }));
+    CHECK_FALSE(invalidatedSource.ok());
+    CHECK(invalidatedSource.issues.front().code == "dependency_exists");
+    CHECK(invalidatedSource.issues.front().message.find("source port") != std::string::npos);
+
+    const auto invalidatedTarget = applyOperations(*start.candidate, json::array({
+        {{"op", "device.kind.set"}, {"device_id", "device.filter"},
+         {"kind", "gain"}, {"reset_parameters", true}},
+    }));
+    CHECK_FALSE(invalidatedTarget.ok());
+    CHECK(invalidatedTarget.issues.front().code == "dependency_exists");
+    CHECK(invalidatedTarget.issues.front().message.find("modulation target") != std::string::npos);
+
     const auto invalid = applyOperations(*start.candidate, json::array({
         {{"op", "modulation.connect"}, {"id", "mod.synth.env"}, {"source", "device.synth/env1"},
          {"target", "device.filter/cutoff"}, {"depth", -1.0}, {"unit", "octave"}},

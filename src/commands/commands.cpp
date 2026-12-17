@@ -978,9 +978,7 @@ void applyP2DeviceOperation(Project& p, const Json& op, std::string_view kind) {
         if (!catalog_device(newKind)) fail("fields.kind", "capability_missing", "unknown device kind");
         const bool reset = optionalBool(fields, {"reset_parameters"}, false, "fields.reset_parameters");
         const bool changesModularKind = d.kind != newKind && (d.kind == "modular" || newKind == "modular");
-        const bool changesVersionedKind = d.kind != newKind &&
-            (d.kind == "modular" || newKind == "modular" ||
-             d.kind == "mastering" || newKind == "mastering");
+        const bool changesKind = d.kind != newKind;
         if (changesModularKind && !reset)
             fail("fields.kind", "incompatible_device_state", "transferring to or from modular requires reset_parameters=true");
         const bool hasModularPatch = d.extensions.rawValues.contains("modular_patch");
@@ -1007,9 +1005,37 @@ void applyP2DeviceOperation(Project& p, const Json& op, std::string_view kind) {
             if (modulation.target.deviceId == d.id && !catalog_parameter(newKind, modulation.target.key))
                 fail("fields.kind", "dependency_exists", "device kind change would invalidate modulation target: " + modulation.target.key);
         }
+        if (changesKind) {
+            for (const auto& lane : p.automation) {
+                if (lane.target.deviceId != d.id) continue;
+                const auto* spec = catalog_parameter(newKind, lane.target.key);
+                if (!spec)
+                    fail("fields.kind", "dependency_exists",
+                         "device kind change would invalidate automation lane " + lane.id +
+                             " target parameter: " + lane.target.key);
+                const auto* oldSpec = catalog_parameter(d.kind, lane.target.key);
+                if (!oldSpec || oldSpec->unit != spec->unit)
+                    fail("fields.kind", "dependency_exists",
+                         "device kind change would change the unit of automation lane " + lane.id +
+                             " target parameter: " + lane.target.key);
+                if (!spec->automatable || spec->readOnly)
+                    fail("fields.kind", "dependency_exists",
+                         "device kind change would make automation lane " + lane.id +
+                             " target non-automatable: " + lane.target.key);
+                for (std::size_t i = 0; i < lane.points.size(); ++i) {
+                    const double value = lane.points[i].value;
+                    if (!std::isfinite(value) || value < spec->min || value > spec->max ||
+                        (spec->valueType != ParamValueType::continuous && std::floor(value) != value)) {
+                        fail("fields.kind", "dependency_exists",
+                             "device kind change would invalidate automation lane " + lane.id +
+                                 " point " + std::to_string(i) + " for parameter: " + lane.target.key);
+                    }
+                }
+            }
+        }
         d.kind = newKind;
         d.parameters = std::move(parameters);
-        if (changesVersionedKind)
+        if (changesKind)
             d.algorithmVersion = newKind == "synth" ? 2U : 1U;
         if (changesModularKind) {
             if (newKind == "modular")

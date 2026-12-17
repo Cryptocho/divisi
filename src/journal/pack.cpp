@@ -1,4 +1,5 @@
 #include <divisi/pack.hpp>
+#include <divisi/catalog.hpp>
 
 #include "journal_schema.hpp"
 
@@ -246,15 +247,22 @@ private:
 
 bool verifyBlobAt(int directory, const std::string& hash, std::string_view suffix,
                   std::uint64_t* sizeOut = nullptr,
-                  std::uint64_t maxBytes = kMaxProjectFileBytes) {
+                  std::uint64_t maxBytes = kMaxProjectFileBytes,
+                  std::string* contentsOut = nullptr) {
     try {
+        const std::uint64_t byteLimit = contentsOut
+            ? std::min(maxBytes, kMaxSnapshotBytes) : maxBytes;
         const std::string safeHash = canonicalHash(hash);
         const std::string filename = safeHash + std::string(suffix);
         Fd file(::openat(directory, filename.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
         if (file.get() < 0) return false;
         struct stat status{};
         if (::fstat(file.get(), &status) != 0 || !S_ISREG(status.st_mode) || status.st_size < 0 ||
-            static_cast<std::uint64_t>(status.st_size) > maxBytes) return false;
+            static_cast<std::uint64_t>(status.st_size) > byteLimit) return false;
+        if (contentsOut) {
+            contentsOut->clear();
+            contentsOut->reserve(static_cast<std::size_t>(status.st_size));
+        }
         Digest digest;
         std::array<unsigned char, 128 * 1024> buffer{};
         std::uint64_t total = 0;
@@ -264,8 +272,10 @@ bool verifyBlobAt(int directory, const std::string& hash, std::string_view suffi
             if (count < 0) return false;
             if (count == 0) break;
             const auto amount = static_cast<std::size_t>(count);
-            if (amount > maxBytes - total) return false;
+            if (amount > byteLimit - total) return false;
             digest.add(buffer.data(), amount);
+            if (contentsOut)
+                contentsOut->append(reinterpret_cast<const char*>(buffer.data()), amount);
             total += static_cast<std::uint64_t>(amount);
         }
         if (sizeOut) *sizeOut = total;
@@ -2425,8 +2435,22 @@ PackReport unpackPack(const std::filesystem::path& packFile,
     }
     if (manifest.includeHistory) {
         for (const auto& hash : manifest.objectHashes) {
-            if (!verifyBlobAt(parsed.objects.get(), hash, ".json", nullptr, options.limits.maxEntryBytes)) {
+            std::string snapshotBytes;
+            if (!verifyBlobAt(parsed.objects.get(), hash, ".json", nullptr,
+                              options.limits.maxEntryBytes, &snapshotBytes)) {
                 fail("pack snapshot failed SHA-256 verification");
+            }
+            try {
+                const Project snapshot = decodeProjectSnapshot(snapshotBytes);
+                const auto automationValidation = validate_catalog_automation(snapshot);
+                if (!automationValidation.empty())
+                    fail("pack snapshot contains invalid automation: " +
+                         automationValidation.front().message);
+            } catch (const JournalError&) {
+                throw;
+            } catch (const std::exception& error) {
+                throw JournalError("invalid snapshot in pack history: " +
+                                   std::string(error.what()));
             }
         }
     } else {
@@ -2437,7 +2461,9 @@ PackReport unpackPack(const std::filesystem::path& packFile,
         try {
             Project snapshot = decodeProject(parsed.snapshotBytes);
             const auto validation = validate(snapshot);
-            if (!validation.ok() || snapshot.id != manifest.project.projectId ||
+            const auto automationValidation = validate_catalog_automation(snapshot);
+            if (!validation.ok() || !automationValidation.empty() ||
+                snapshot.id != manifest.project.projectId ||
                 snapshot.schemaVersion != manifest.project.schemaVersion) {
                 fail("snapshot-only project does not match pack metadata");
             }

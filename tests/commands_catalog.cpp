@@ -128,6 +128,29 @@ TEST_CASE("engine validates imported automation against catalog automatable meta
     error.clear();
     CHECK_FALSE(Engine::compile(unknownTarget, {}, {}, &error));
     CHECK(error.find("automation targets unknown parameter device.lfo/invented_parameter") != std::string::npos);
+
+    Project fractionalDiscrete = project;
+    fractionalDiscrete.automation.front().target = {"device.synth", "unison"};
+    fractionalDiscrete.automation.front().points.front().value = 3.5;
+    CHECK(validate(fractionalDiscrete).ok());
+    const auto discreteIssues = validate_catalog_automation(fractionalDiscrete);
+    REQUIRE(discreteIssues.size() == 1);
+    CHECK(discreteIssues.front().code == "out_of_range");
+    CHECK(discreteIssues.front().message.find("integer") != std::string::npos);
+    const auto unchangedEdit = applyOperations(fractionalDiscrete, json::array());
+    CHECK_FALSE(unchangedEdit.ok());
+    REQUIRE(unchangedEdit.issues.size() == 1);
+    CHECK(unchangedEdit.issues.front().code == "out_of_range");
+
+    Project outOfRange = fractionalDiscrete;
+    outOfRange.automation.front().target = {"device.synth", "unison"};
+    outOfRange.automation.front().points.front().value = 17.0;
+    CHECK_FALSE(validate_catalog_automation(outOfRange).empty());
+    CHECK_FALSE(applyOperations(outOfRange, json::array()).ok());
+
+    Project externalPlaceholder = fractionalDiscrete;
+    externalPlaceholder.devices.front().kind = "external";
+    CHECK(validate_catalog_automation(externalPlaceholder).empty());
 }
 
 TEST_CASE("JSON deviceCatalog is generated from typed catalog metadata") {

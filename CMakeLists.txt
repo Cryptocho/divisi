@@ -88,7 +88,7 @@ target_link_libraries(divisi_commands PUBLIC divisi::model PRIVATE divisi::catal
 
 divisi_library(journal src/journal/journal.cpp src/journal/pack.cpp)
 target_link_libraries(divisi_journal PUBLIC divisi::model PRIVATE
-    ${divisi_sqlite_target} OpenSSL::Crypto LibArchive::LibArchive PkgConfig::Zstd Threads::Threads)
+    divisi::catalog ${divisi_sqlite_target} OpenSSL::Crypto LibArchive::LibArchive PkgConfig::Zstd Threads::Threads)
 
 divisi_library(history src/history/history.cpp)
 target_link_libraries(divisi_history PUBLIC divisi::model)

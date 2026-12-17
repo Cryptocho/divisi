@@ -2,6 +2,7 @@
 
 #include <divisi/effects.hpp>
 #include <divisi/modular.hpp>
+#include <divisi/model.hpp>
 
 #include <divisi/sampler.hpp>
 #include <divisi/synth.hpp>
@@ -9,6 +10,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <limits>
 #include <string>
 #include <string_view>
@@ -115,6 +117,55 @@ std::span<const ParamSpec> catalog_parameters(std::string_view kind) noexcept {
 const ParamSpec* catalog_parameter(std::string_view kind, std::string_view key) noexcept {
     for (const auto& spec : catalog_parameters(kind)) if (spec.key == key) return &spec;
     return nullptr;
+}
+
+bool catalog_parameter_value_valid(const ParamSpec& spec, double value) noexcept {
+    return std::isfinite(value) && value >= spec.min && value <= spec.max &&
+           (spec.valueType == ParamValueType::continuous || std::floor(value) == value);
+}
+
+std::vector<CatalogAutomationIssue> validate_catalog_automation(const Project& project) {
+    std::vector<CatalogAutomationIssue> issues;
+    for (std::size_t laneIndex = 0; laneIndex < project.automation.size(); ++laneIndex) {
+        const Automation& lane = project.automation[laneIndex];
+        const auto device = std::find_if(project.devices.begin(), project.devices.end(),
+            [&](const Device& item) { return item.id == lane.target.deviceId; });
+        if (device == project.devices.end() || !catalog_device(device->kind)) continue;
+
+        const std::string address = lane.target.deviceId + "/" + lane.target.key;
+        const std::string targetPath = "automation[" + std::to_string(laneIndex) + "].target";
+        const ParamSpec* spec = catalog_parameter(device->kind, lane.target.key);
+        if (!spec) {
+            issues.push_back({targetPath, "capability_missing",
+                              "automation targets unknown parameter " + address});
+            continue;
+        }
+        if (spec->readOnly) {
+            issues.push_back({targetPath, "not_automatable",
+                              "automation targets read-only parameter " + address});
+            continue;
+        }
+        if (!spec->automatable) {
+            issues.push_back({targetPath, "not_automatable",
+                              "automation targets non-automatable parameter " + address});
+            continue;
+        }
+        for (std::size_t pointIndex = 0; pointIndex < lane.points.size(); ++pointIndex) {
+            const double value = lane.points[pointIndex].value;
+            if (!std::isfinite(value)) continue; // structural validation reports this
+            if (catalog_parameter_value_valid(*spec, value)) continue;
+            const bool nonIntegerDiscrete =
+                spec->valueType != ParamValueType::continuous && std::floor(value) != value;
+            issues.push_back({
+                "automation[" + std::to_string(laneIndex) + "].points[" +
+                    std::to_string(pointIndex) + "].value",
+                "out_of_range",
+                nonIntegerDiscrete
+                    ? "automation discrete value must be an integer for " + address
+                    : "automation value out of range for " + address});
+        }
+    }
+    return issues;
 }
 
 bool catalog_parameter_id(std::string_view kind, std::string_view key,

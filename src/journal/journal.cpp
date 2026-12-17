@@ -1,4 +1,5 @@
 #include <divisi/journal.hpp>
+#include <divisi/catalog.hpp>
 #include "journal_schema.hpp"
 
 #include <nlohmann/json.hpp>
@@ -738,7 +739,9 @@ struct Repository::Impl {
             throw JournalError("main-branch snapshot cannot be decoded: " + std::string(error.what()));
         }
         const auto validation = validate(project);
-        if (!validation.ok() || project.id != metadata.projectId || project.revisionId != headRevision.id ||
+        const auto automationValidation = validate_catalog_automation(project);
+        if (!validation.ok() || !automationValidation.empty() ||
+            project.id != metadata.projectId || project.revisionId != headRevision.id ||
             project.parentRevisionId != (headRevision.parents.empty() ? std::string{} : headRevision.parents.front()) ||
             !revisionIdMatches(project, headRevision.parents, headRevision.author, headRevision.label,
                                headRevision.historyAction, headRevision.historyTarget, headRevision.id)) {
@@ -1045,7 +1048,9 @@ struct SnapshotReader::Impl {
             throw JournalError("snapshot JSON is invalid: " + std::string(error.what()));
         }
         const auto validation = validate(project);
-        if (!validation.ok() || project.id != metadata.projectId || project.schemaVersion != metadata.schemaVersion ||
+        const auto automationValidation = validate_catalog_automation(project);
+        if (!validation.ok() || !automationValidation.empty() ||
+            project.id != metadata.projectId || project.schemaVersion != metadata.schemaVersion ||
             project.revisionId != id ||
             project.parentRevisionId != (info.parents.empty() ? std::string{} : info.parents.front()) ||
             !revisionIdMatches(project, info.parents, info.author, info.label,
@@ -1142,6 +1147,10 @@ Repository Repository::create(const std::filesystem::path& root, Project initial
     }
     const auto validation = validate(initialProject);
     if (!validation.ok()) throw JournalError("cannot create repository from invalid project: " + validation.issues.front().message);
+    const auto automationValidation = validate_catalog_automation(initialProject);
+    if (!automationValidation.empty())
+        throw JournalError("cannot create repository from invalid project: " +
+                           automationValidation.front().message);
     if (initialProject.id.empty()) throw JournalError("project ID cannot be empty");
     if (author.empty()) throw JournalError("commit author cannot be empty");
     const auto canonicalRoot = checkedRootPath(root, false);
@@ -1206,6 +1215,9 @@ Project Repository::loadRevision(std::string_view revisionId) const {
     } catch (const std::exception& error) {
         throw JournalError("snapshot JSON is invalid: " + std::string(error.what()));
     }
+    const auto automationValidation = validate_catalog_automation(project);
+    if (!automationValidation.empty())
+        throw JournalError("snapshot automation is invalid: " + automationValidation.front().message);
     if (project.id != impl_->metadata.projectId || project.revisionId != info.id ||
         project.parentRevisionId != (info.parents.empty() ? std::string{} : info.parents.front())) {
         throw JournalError("snapshot metadata does not match its immutable revision record");
@@ -1306,6 +1318,9 @@ RevisionInfo Repository::commit(std::string_view branchName, std::string_view ex
     if (project.schemaVersion != impl_->metadata.schemaVersion) throw JournalError("unsupported project schema in commit");
     const auto validation = validate(project);
     if (!validation.ok()) throw JournalError("cannot commit invalid project: " + validation.issues.front().message);
+    const auto automationValidation = validate_catalog_automation(project);
+    if (!automationValidation.empty())
+        throw JournalError("cannot commit invalid project: " + automationValidation.front().message);
 
     const std::string id = makeRevisionId(project, parents, info.author, info.label,
                                           info.historyAction, historyTarget);

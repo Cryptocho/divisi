@@ -1532,6 +1532,11 @@ bool Engine::Impl::GraphBuilder::prepareModularEventBuffers(std::string& error) 
 }
 
 bool Engine::Impl::GraphBuilder::buildAutomationAndModulation(std::string& error) {
+    const auto catalogIssues = validate_catalog_automation(graph_.project);
+    if (!catalogIssues.empty()) {
+        error = catalogIssues.front().message;
+        return false;
+    }
     auto findParameterIndex = [&](const ParameterAddress& address) -> std::uint32_t {
         const auto device = graph_.parameterLookup.find(address.deviceId);
         if (device == graph_.parameterLookup.end()) return kInvalid;

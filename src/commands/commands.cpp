@@ -219,9 +219,8 @@ void checkParameterValue(const Device& device, std::string_view key, double valu
     if (spec == nullptr) fail(std::string(path), "capability_missing", "parameter is not in the stable device catalog: " + std::string(key));
     if (unit != spec->unit) fail(std::string(path), "invalid_unit", "expected unit '" + spec->unit + "' for " + device.kind + "/" + std::string(key));
     if (spec->readOnly) fail(std::string(path), "read_only_parameter", "parameter is read-only");
-    if (value < spec->min || value > spec->max) fail(std::string(path), "out_of_range", "parameter value must be in [" + std::to_string(spec->min) + ", " + std::to_string(spec->max) + "] " + spec->unit);
-    if (spec->valueType != ParamValueType::continuous && std::floor(value) != value)
-        fail(std::string(path), "out_of_range", "discrete parameter requires an integer catalog value");
+    if (!catalog_parameter_value_valid(*spec, value))
+        fail(std::string(path), "out_of_range", "parameter value must be in [" + std::to_string(spec->min) + ", " + std::to_string(spec->max) + "] " + spec->unit + " and integer-valued when discrete");
 }
 
 void checkAutomationValue(const Device& device, std::string_view key, double value,
@@ -2022,6 +2021,9 @@ OperationResult applyOperations(const Project& original, const nlohmann::json& o
     const auto validation = validate(candidate);
     for (const auto& issue : validation.issues)
         result.issues.push_back({issue.path, issue.code, issue.message, ops.empty() ? std::nullopt : std::optional<std::size_t>(ops.size() - 1)});
+    for (const auto& issue : validate_catalog_automation(candidate))
+        result.issues.push_back({issue.path, issue.code, issue.message,
+                                 ops.empty() ? std::nullopt : std::optional<std::size_t>(ops.size() - 1)});
     if (!result.issues.empty()) return result;
     result.candidate = std::move(candidate);
     return result;

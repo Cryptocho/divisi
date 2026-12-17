@@ -4,6 +4,7 @@
 #include <doctest/doctest.h>
 #include <sqlite3.h>
 
+#include <algorithm>
 #include <atomic>
 #include <filesystem>
 #include <fstream>
@@ -98,6 +99,24 @@ void changeName(divisi::Project& project, std::string name) {
 }
 
 } // namespace
+
+TEST_CASE("Journal rejects catalog-invalid automation before creating a repository") {
+    TemporaryProject temporary;
+    auto project = divisi::make_demo_project();
+    const auto synth = std::find_if(project.devices.begin(), project.devices.end(),
+        [](const divisi::Device& device) { return device.kind == "synth"; });
+    REQUIRE(synth != project.devices.end());
+    divisi::Automation lane;
+    lane.id = "automation.invalid.discrete";
+    lane.target = {synth->id, "unison"};
+    lane.points = {{divisi::MusicalTime{0}, 3.5, {}}};
+    project.automation.push_back(lane);
+    CHECK(divisi::validate(project).ok());
+
+    CHECK_THROWS_AS((void)divisi::Repository::create(temporary.root, std::move(project)),
+                    divisi::JournalError);
+    CHECK_FALSE(std::filesystem::exists(temporary.root));
+}
 
 TEST_CASE("Journal creates immutable revisions and atomically moves branch heads") {
     TemporaryProject temporary;

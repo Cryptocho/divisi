@@ -6,12 +6,21 @@
 
 #include <cstdint>
 #include <span>
+#include <string>
 #include <string_view>
+#include <vector>
 
 namespace divisi {
 
+struct Project;
 
 enum class DeviceRole : std::uint8_t { instrument, effect, modulator };
+
+struct CatalogAutomationIssue {
+    std::string path;
+    std::string code;
+    std::string message;
+};
 
 /// Stable public device kind and display metadata. IDs are schema values, not UI labels.
 struct DeviceSpec {
@@ -39,6 +48,14 @@ struct CatalogModulationSource {
 /// Returns nullptr for unsupported device kinds or unknown parameter keys.
 [[nodiscard]] const ParamSpec* catalog_parameter(std::string_view kind,
                                                   std::string_view key) noexcept;
+/// Enforces the stable catalog's numeric domain, including integer-valued
+/// discrete and toggle controls.
+[[nodiscard]] bool catalog_parameter_value_valid(const ParamSpec& spec,
+                                                  double value) noexcept;
+/// Validate built-in automation targets and values. Non-catalog devices (such
+/// as external placeholders) remain the responsibility of their own layer.
+[[nodiscard]] std::vector<CatalogAutomationIssue>
+validate_catalog_automation(const Project& project);
 /// Resolve a kind-local numeric handle for realtime consumers; never hashes strings.
 [[nodiscard]] bool catalog_parameter_id(std::string_view kind, std::string_view key,
                                          std::uint32_t& runtimeId) noexcept;

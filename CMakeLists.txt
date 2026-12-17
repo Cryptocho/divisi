@@ -46,6 +46,7 @@ divisi_library(sampler src/sampler/sampler.cpp src/sampler/kit.cpp)
 divisi_library(audition src/audition/audition.cpp)
 
 divisi_library(script src/script/script.cpp)
+target_include_directories(divisi_script PRIVATE "${PROJECT_SOURCE_DIR}/src")
 target_link_libraries(divisi_script PUBLIC nlohmann_json::nlohmann_json)
 
 divisi_library(faust_lab src/faust_lab/faust_lab.cpp)
@@ -156,6 +157,7 @@ add_executable(divisi-cli
 )
 target_link_libraries(divisi-cli PRIVATE
     divisi_cli_options divisi::demo divisi::delivery divisi::freeze divisi::journal divisi::media divisi::pipewire Threads::Threads)
+target_include_directories(divisi-cli PRIVATE "${PROJECT_SOURCE_DIR}/src")
 divisi_target_options(divisi-cli)
 
 # Opt-in benchmark; it is neither a default build product nor a default test.
@@ -172,6 +174,10 @@ target_link_libraries(divisi-observation-acceptance PRIVATE
     divisi::media divisi::observation divisi::session PkgConfig::Cairo Threads::Threads)
 divisi_target_options(divisi-observation-acceptance)
 
+if(DIVISI_BUILD_AGENT OR
+   (BUILD_TESTING AND (DIVISI_BUILD_PRODUCTION_TESTS OR DIVISI_DEV_BRIDGE)))
+    include(cmake/PythonRuntime.cmake)
+endif()
 if(DIVISI_BUILD_DESKTOP)
     include(cmake/Desktop.cmake)
 endif()
@@ -179,6 +185,10 @@ if(DIVISI_BUILD_AGENT)
     include(cmake/AgentTools.cmake)
 endif()
 
+install(TARGETS divisi-cli divisi-faust-supervisor RUNTIME DESTINATION "bin")
+if(DIVISI_BUILD_DESKTOP)
+    install(TARGETS divisi RUNTIME DESTINATION "bin")
+endif()
 set(divisi_production_targets
     divisi_model divisi_synth divisi_modular divisi_effects divisi_engine divisi_freeze divisi_external_dependencies
     divisi_modular_codec divisi_demo divisi_media
@@ -377,7 +387,7 @@ if(BUILD_TESTING)
         add_test(NAME production.p4_duo COMMAND "${CMAKE_COMMAND}" -E env
             --unset=GIT_PAT "PYTHONNOUSERSITE=1" "PYTHONDONTWRITEBYTECODE=1"
             "$<TARGET_FILE:divisi-p4-duo-acceptance>"
-            --python "${PROJECT_SOURCE_DIR}/.venv/bin/python"
+            --python "${divisi_python_candidate}"
             --driver "${PROJECT_SOURCE_DIR}/tests/production/p4_duo.py"
             --python-root "${PROJECT_SOURCE_DIR}/python")
         set_tests_properties(production.p4_duo PROPERTIES
@@ -386,6 +396,15 @@ if(BUILD_TESTING)
             WORKING_DIRECTORY "${PROJECT_BINARY_DIR}")
     endif()
     add_test(NAME cli.help COMMAND divisi-cli --help)
+    add_test(NAME install.layout COMMAND "${CMAKE_COMMAND}"
+        "-DDIVISI_CMAKE_COMMAND=${CMAKE_COMMAND}"
+        "-DDIVISI_BUILD_DIR=${PROJECT_BINARY_DIR}"
+        "-DDIVISI_SOURCE_DIR=${PROJECT_SOURCE_DIR}"
+        "-DDIVISI_HAS_DESKTOP=${DIVISI_BUILD_DESKTOP}"
+        "-DDIVISI_HAS_AGENT=${DIVISI_BUILD_AGENT}"
+        "-DDIVISI_AGENT_INSTALLABLE=${divisi_python_installable}"
+        -P "${PROJECT_SOURCE_DIR}/cmake/RunInstallSmoke.cmake")
+    set_tests_properties(install.layout PROPERTIES LABELS "install;headless" TIMEOUT 60)
     add_test(NAME cli.offline COMMAND "${CMAKE_COMMAND}"
         "-DDIVISI_CLI=$<TARGET_FILE:divisi-cli>"
         "-DDIVISI_TEST_PARENT=${CMAKE_CURRENT_BINARY_DIR}/Testing"

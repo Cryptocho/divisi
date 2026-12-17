@@ -14,7 +14,7 @@ from .sdk import DivisiClient, DivisiError, read_grant_file
 
 EXAMPLES = """Examples (keep one persistent session; candidates stay private, audition is offline):
   export DIVISI_SOCKET=/absolute/runtimeDirectory/gateway.sock
-  PYTHONPATH=python .venv/bin/python -m divisi --accept-audio shell
+  PYTHONPATH=python python -m divisi --accept-audio shell
   divisi> branch create take-b --from-revision r42
   divisi> edit --branch take-b --base-revision r42 --label '滤波器微调' --ops '[{"op":"parameter.set","target":"lead-filter/cutoff","value":12000,"unit":"Hz"}]'
   divisi> commit --branch take-b --transaction-id <transaction-id-from-edit> --expected-head <current-head>
@@ -35,7 +35,7 @@ credentials are never persisted by the SDK or CLI. UTF-8 JSON is printed; media 
 the modality and local-reference or inline transport were explicitly negotiated.
 
 Start the MCP stdio bridge with:
-  PYTHONPATH=python .venv/bin/python -m divisi.mcp
+  PYTHONPATH=python python -m divisi.mcp
 """
 
 def _utf8_stdio() -> None:

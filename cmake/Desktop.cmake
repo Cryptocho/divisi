@@ -168,8 +168,9 @@ if(BUILD_TESTING)
             --unset=PIPEWIRE_REMOTE --unset=PIPEWIRE_RUNTIME_DIR
             "PYTHONNOUSERSITE=1" "PYTHONDONTWRITEBYTECODE=1"
             "DIVISI_WORKFLOW_BINARY=$<TARGET_FILE:divisi>"
+            "DIVISI_TEST_OUTPUT_DIR=${CMAKE_CURRENT_BINARY_DIR}/Testing/p5-missing"
             "DIVISI_WORKFLOW_RUNTIME_DIR=${CMAKE_CURRENT_BINARY_DIR}/Testing/p5-missing/runtime"
-            "${PROJECT_SOURCE_DIR}/.venv/bin/python"
+            "${divisi_python_candidate}"
             "${PROJECT_SOURCE_DIR}/tests/workflow/p5_missing.py"
             --binary "$<TARGET_FILE:divisi>"
             --fixture-cli "$<TARGET_FILE:divisi-p5-fixture-cli>")

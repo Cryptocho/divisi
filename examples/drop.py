@@ -7,7 +7,7 @@ The user first opens GUI New (Master), adds the built-in Drop drum kit in truste
 Studio, and leaves the project with no clips or notes. This example never reads
 or writes project files, never imports audio, never writes main, and never listens.
 
-Run from the repository root with `.venv/bin/python examples/drop.py`; add
+Run from the repository root with `python examples/drop.py`; add
 `--with-ab` to create private A (upper-saw bite) and B (Kick-filter contour)
 children from the common private base. Review the printed branch/revision names
 in Studio before choosing anything to merge.

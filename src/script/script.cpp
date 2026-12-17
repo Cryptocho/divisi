@@ -1,4 +1,5 @@
 #include <divisi/script.hpp>
+#include "runtime_paths.hpp"
 
 #include <algorithm>
 #include <array>
@@ -328,7 +329,9 @@ void addDirectoryAndParents(std::vector<std::filesystem::path>& directories,
     if (error || !rootOwnedAndReadOnly(runtime.bubblewrap, false) ||
         !trustedPathChain(runtime.bubblewrap)) return std::nullopt;
 
-    const std::filesystem::path configuredPython(DIVISI_SCRIPT_PYTHON);
+    const auto locations = divisi::runtime::locate();
+    if (!locations) return std::nullopt;
+    const std::filesystem::path configuredPython = locations->python;
     if (!configuredPython.is_absolute() || configuredPython.parent_path().filename() != "bin")
         return std::nullopt;
     const auto venvRoot = configuredPython.parent_path().parent_path();

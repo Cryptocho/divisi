@@ -76,7 +76,7 @@ class MCPStdio:
         environment["PYTHONUNBUFFERED"] = "1"
         environment.pop("GIT_PAT", None)
         command = [
-            self.args.python, "-m", "divisi.mcp",
+            self.args.python or sys.executable, "-m", "divisi.mcp",
             "--socket", self.args.socket,
             "--client-identity", self.identity,
             "--grant-file", self.grant_file,
@@ -722,8 +722,8 @@ async def run(args: argparse.Namespace) -> dict[str, Any]:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--python", required=True, help="root .venv interpreter used for MCP subprocesses")
-    parser.add_argument("--python-root", required=True, help="project python/ package root")
+    parser.add_argument("--python", help="Python interpreter for MCP subprocesses (defaults to this driver's interpreter)")
+    parser.add_argument("--python-root", required=True, help="Divisi SDK package root for MCP subprocesses")
     parser.add_argument("--socket", required=True)
     parser.add_argument("--grant-a", required=True)
     parser.add_argument("--grant-b", required=True)

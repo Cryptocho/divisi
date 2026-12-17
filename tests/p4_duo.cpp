@@ -662,9 +662,9 @@ int main(int argc, char** argv) {
         const std::string python = optionValue(argc, argv, "--python");
         const std::string driver = optionValue(argc, argv, "--driver");
         const std::string pythonRoot = optionValue(argc, argv, "--python-root");
-        require(std::filesystem::is_regular_file(python), "requested root .venv Python interpreter is unavailable");
+        require(std::filesystem::is_regular_file(python), "selected Python venv interpreter is unavailable");
         require(std::filesystem::is_regular_file(driver), "P4 production driver is unavailable");
-        require(std::filesystem::is_directory(pythonRoot), "Python package root is unavailable");
+        require(std::filesystem::is_directory(pythonRoot), "Python SDK root is unavailable");
 
         ScratchDirectory scratch;
         const auto projectRoot = scratch.path() / "sandbox.divisi";

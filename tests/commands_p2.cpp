@@ -204,6 +204,13 @@ TEST_CASE("pad asset dependencies, key collisions, ranges and pad bus cycles are
     CHECK(readOnly.issues.front().code == "not_automatable");
     CHECK(before.automation.size() == 1);
 
+    const auto dynamicControl = applyOperations(before, json::array({
+        {{"op", "automation.create"}, {"automation", {{"id", "automation.lfo_curve"},
+         {"target", "device.lfo/curve_00"}, {"unit", "normalized"}}}},
+    }));
+    CHECK_FALSE(dynamicControl.ok());
+    CHECK(dynamicControl.issues.front().code == "not_automatable");
+
     const auto correctEmptyLane = applyOperations(before, json::array({
         {{"op", "automation.create"}, {"automation", {{"id", "automation.empty"},
          {"target", "device.filter/cutoff"}, {"unit", "Hz"}}}},

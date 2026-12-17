@@ -453,6 +453,8 @@ ValidationResult validate(const Project& project) {
         checkId(result, ids, track.id, path + ".id");
         trackIds.insert(track.id);
         if (!finite(track.faderDb)) issue(result, path + ".faderDb", "non_finite", "fader value must be finite");
+        if (!finite(track.pan)) issue(result, path + ".pan", "non_finite", "pan value must be finite");
+        else if (track.pan < -1.0 || track.pan > 1.0) issue(result, path + ".pan", "out_of_range", "pan must be in [-1,1]");
         if (!validTrackKind(track.kind)) issue(result, path + ".kind", "invalid_track_kind", "track kind is not a supported enum value");
         if (track.kind == TrackKind::reference && !track.outputId.empty()) {
             issue(result, path + ".outputId", "reference_routing", "reference tracks are excluded from project routing");
@@ -565,6 +567,9 @@ ValidationResult validate(const Project& project) {
             if (!assetIds.contains(assetId)) issue(result, path + ".assetIds[" + std::to_string(j) + "]", "missing_asset", "device references an unknown asset: " + assetId);
         }
         std::unordered_set<std::uint8_t> padKeys;
+        if (!device.pads.empty() && device.kind != "sampler" && device.kind != "drums") {
+            issue(result, path + ".pads", "invalid_device_kind", "sample pads require a sampler or drums device");
+        }
         for (std::size_t j = 0; j < device.pads.size(); ++j) {
             const auto& pad = device.pads[j];
             const std::string padPath = path + ".pads[" + std::to_string(j) + "]";

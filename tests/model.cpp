@@ -306,6 +306,35 @@ TEST_CASE("SamplePad validation and asset dependency normalization use stable ID
     CHECK((device.assetIds == std::vector<Id>{"wave.z", "wave.a", "pad.a", "pad.z"}));
 }
 
+TEST_CASE("Project validation rejects pads on non-sampler devices and invalid pan") {
+    using namespace divisi;
+    auto nonSamplerPads = sampleProject();
+    auto pad = findDevice(nonSamplerPads, "device.kick")->pads.front();
+    pad.id = "pad.on_synth";
+    auto* synth = findDevice(nonSamplerPads, "device.lead");
+    REQUIRE(synth != nullptr);
+    synth->pads.push_back(pad);
+    synth->assetIds = {"asset.kick"};
+    const auto padResult = validate(nonSamplerPads);
+    CHECK(std::any_of(padResult.issues.begin(), padResult.issues.end(), [](const ValidationIssue& issue) {
+        return issue.path == "devices[1].pads" && issue.code == "invalid_device_kind";
+    }));
+
+    auto nonFinitePan = sampleProject();
+    findTrack(nonFinitePan, "track.lead")->pan = std::numeric_limits<double>::infinity();
+    const auto nonFiniteResult = validate(nonFinitePan);
+    CHECK(std::any_of(nonFiniteResult.issues.begin(), nonFiniteResult.issues.end(), [](const ValidationIssue& issue) {
+        return issue.path == "tracks[1].pan" && issue.code == "non_finite";
+    }));
+
+    auto outOfRangePan = sampleProject();
+    findTrack(outOfRangePan, "track.lead")->pan = -1.01;
+    const auto outOfRangeResult = validate(outOfRangePan);
+    CHECK(std::any_of(outOfRangeResult.issues.begin(), outOfRangeResult.issues.end(), [](const ValidationIssue& issue) {
+        return issue.path == "tracks[1].pan" && issue.code == "out_of_range";
+    }));
+}
+
 TEST_CASE("Project JSON codec is deterministic and preserves unknown fields") {
     using namespace divisi;
     const Project project = sampleProject();

@@ -1,5 +1,7 @@
 #include "engine_internal.hpp"
 
+#include <divisi/catalog.hpp>
+
 #include <algorithm>
 #include <charconv>
 #include <cmath>
@@ -1544,6 +1546,20 @@ bool Engine::Impl::GraphBuilder::buildAutomationAndModulation(std::string& error
         if (target.readOnly) {
             error = "automation targets read-only parameter " + automation.target.deviceId + "/" + automation.target.key;
             return false;
+        }
+        const auto modelDevice = modelDevices_.find(automation.target.deviceId);
+        if (modelDevice != modelDevices_.end()) {
+            const ParamSpec* spec = catalog_parameter(modelDevice->second->kind, automation.target.key);
+            if (!spec && modelDevice->second->kind != "external") {
+                error = "automation targets unknown catalog parameter " +
+                        automation.target.deviceId + "/" + automation.target.key;
+                return false;
+            }
+            if (spec && (!spec->automatable || spec->readOnly)) {
+                error = "automation targets non-automatable parameter " +
+                        automation.target.deviceId + "/" + automation.target.key;
+                return false;
+            }
         }
         target.legacyParentIndex = kInvalid;
         if (automation.interpolation != "linear" && automation.interpolation != "cubic" &&

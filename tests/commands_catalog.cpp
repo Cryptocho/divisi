@@ -1,6 +1,8 @@
 #include <divisi/catalog.hpp>
 #include <divisi/commands.hpp>
+#include <divisi/engine.hpp>
 #include <divisi/effects.hpp>
+#include <divisi/model.hpp>
 #include <divisi/sampler.hpp>
 #include <divisi/synth.hpp>
 
@@ -9,6 +11,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <string>
 
 namespace {
 using nlohmann::json;
@@ -84,6 +87,47 @@ TEST_CASE("global modulation source catalog excludes per-note synthesis state") 
     const auto sourceList = catalog_modulation_sources("synth");
     CHECK(std::any_of(sourceList.begin(), sourceList.end(), [](const CatalogModulationSource& source) { return source.key == "lfo2"; }));
     CHECK(std::none_of(sourceList.begin(), sourceList.end(), [](const CatalogModulationSource& source) { return source.key == "env2"; }));
+}
+
+TEST_CASE("engine validates imported automation against catalog automatable metadata") {
+    Project project;
+    project.id = "project.non_automatable_catalog_parameter";
+
+    Track instrument;
+    instrument.id = "track.instrument";
+    instrument.kind = TrackKind::instrument;
+    instrument.deviceIds = {"device.synth", "device.lfo"};
+    Track master;
+    master.id = "track.master";
+    master.kind = TrackKind::master;
+    project.tracks = {instrument, master};
+
+    Device synth;
+    synth.id = "device.synth";
+    synth.kind = "synth";
+    synth.algorithmVersion = 2;
+    Device lfo;
+    lfo.id = "device.lfo";
+    lfo.kind = "lfo";
+    project.devices = {synth, lfo};
+
+    Automation lane;
+    lane.id = "automation.lfo_curve";
+    lane.target = {"device.lfo", "curve_00"};
+    lane.points = {{MusicalTime{0, 1}, 0.5, {}}};
+    project.automation.push_back(lane);
+    CHECK(validate(project).ok());
+
+    std::string error;
+    CHECK_FALSE(Engine::compile(project, {}, {}, &error));
+    CHECK(error.find("non-automatable parameter device.lfo/curve_00") != std::string::npos);
+
+    Project unknownTarget = project;
+    unknownTarget.automation.front().target.key = "invented_parameter";
+    CHECK(validate(unknownTarget).ok());
+    error.clear();
+    CHECK_FALSE(Engine::compile(unknownTarget, {}, {}, &error));
+    CHECK(error.find("automation targets unknown parameter device.lfo/invented_parameter") != std::string::npos);
 }
 
 TEST_CASE("JSON deviceCatalog is generated from typed catalog metadata") {

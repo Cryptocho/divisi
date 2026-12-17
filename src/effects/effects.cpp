@@ -12,6 +12,7 @@ namespace {
 
 constexpr float pi = std::numbers::pi_v<float>;
 constexpr float min_cutoff_hz = 10.0F;
+constexpr float compressor_threshold_shortcut_margin_db = 0.01F;
 
 [[nodiscard]] bool finite(float x) noexcept { return std::isfinite(x); }
 [[nodiscard]] float clamp_finite(float x, float lo, float hi, float fallback) noexcept {
@@ -922,12 +923,22 @@ void Compressor::prepare(double sample_rate) noexcept {
     attack_coefficient_ = coeff_for_ms(attack_ms_, sample_rate_);
     release_coefficient_ = coeff_for_ms(release_ms_, sample_rate_);
     makeup_ = db_to_gain(makeup_db_);
+    update_threshold_shortcut();
     reset();
+}
+void Compressor::update_threshold_shortcut() noexcept {
+    // Leave a wide margin for float/log rounding; values above this cached
+    // conservative bound still use the original exact dB comparison.
+    threshold_shortcut_amplitude_ =
+        db_to_gain(threshold_db_ - compressor_threshold_shortcut_margin_db);
 }
 bool Compressor::set_parameter(ParameterId id, float value) noexcept {
     if (!finite(value)) return false;
     switch (id) {
-    case ParameterId::compressor_threshold_db: threshold_db_ = std::clamp(value, -60.0F, 0.0F); break;
+    case ParameterId::compressor_threshold_db:
+        threshold_db_ = std::clamp(value, -60.0F, 0.0F);
+        update_threshold_shortcut();
+        break;
     case ParameterId::compressor_ratio: ratio_ = std::clamp(value, 1.0F, 20.0F); break;
     case ParameterId::compressor_attack_ms: attack_ms_ = std::clamp(value, 0.1F, 200.0F); attack_coefficient_ = coeff_for_ms(attack_ms_, sample_rate_); break;
     case ParameterId::compressor_release_ms: release_ms_ = std::clamp(value, 1.0F, 2000.0F); release_coefficient_ = coeff_for_ms(release_ms_, sample_rate_); break;
@@ -948,10 +959,12 @@ Stereo Compressor::process(Stereo input, const Stereo* sidechain) noexcept {
     const float c = detector > envelope_ ? attack_coefficient_ : release_coefficient_;
     envelope_ = detector + c * (envelope_ - detector);
 
-    const float level_db = envelope_ > 0.0F ? 20.0F * std::log10(envelope_) : -160.0F;
-    gain_reduction_db_ = level_db > threshold_db_
-        ? (level_db - threshold_db_) * (1.0F - 1.0F / ratio_)
-        : 0.0F;
+    gain_reduction_db_ = 0.0F;
+    if (envelope_ > threshold_shortcut_amplitude_) {
+        const float level_db = 20.0F * std::log10(envelope_);
+        if (level_db > threshold_db_)
+            gain_reduction_db_ = (level_db - threshold_db_) * (1.0F - 1.0F / ratio_);
+    }
     const float gain = gain_reduction_db_ == 0.0F
         ? makeup_ : makeup_ * db_to_gain(-gain_reduction_db_);
     const Stereo out{input.l * gain, input.r * gain};

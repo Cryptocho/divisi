@@ -452,6 +452,43 @@ TEST_CASE("Compressor has an exact low-level threshold, meters gain and honors s
           doctest::Approx(6.0F - compressor.gain_reduction_db()).epsilon(0.01));
 }
 
+TEST_CASE("Compressor keeps its cached threshold shortcut conservative at and near threshold") {
+    using namespace divisi;
+    Compressor compressor;
+    compressor.prepare(48000.0);
+    CHECK(compressor.set_parameter(ParameterId::compressor_threshold_db, -48.0F));
+    CHECK(compressor.set_parameter(ParameterId::compressor_ratio, 4.0F));
+    CHECK(compressor.set_parameter(ParameterId::compressor_attack_ms, 0.1F));
+
+    const float exact_threshold = std::pow(10.0F, -48.0F / 20.0F);
+    const Stereo exact_sidechain{exact_threshold, 0.0F};
+    Stereo out{};
+    for (int i = 0; i < 20'000; ++i)
+        out = compressor.process({0.25F, 0.25F}, &exact_sidechain);
+    const float exact_level_db = 20.0F * std::log10(exact_threshold);
+    const float exact_reduction = exact_level_db > -48.0F
+        ? (exact_level_db + 48.0F) * 0.75F : 0.0F;
+    CHECK(std::abs(compressor.gain_reduction_db() - exact_reduction) < 0.0001F);
+
+    const float below_threshold = std::pow(10.0F, -48.02F / 20.0F);
+    const Stereo below_sidechain{below_threshold, 0.0F};
+    compressor.reset();
+    for (int i = 0; i < 20'000; ++i)
+        out = compressor.process({0.25F, 0.25F}, &below_sidechain);
+    CHECK(compressor.gain_reduction_db() == 0.0F);
+    CHECK(out.l == 0.25F);
+
+    // Updating the threshold must refresh the cache: this level is now just above it.
+    CHECK(compressor.set_parameter(ParameterId::compressor_threshold_db, -48.025F));
+    for (int i = 0; i < 20'000; ++i)
+        out = compressor.process({0.25F, 0.25F}, &below_sidechain);
+    const float adjusted_level_db = 20.0F * std::log10(below_threshold);
+    const float expected_reduction = (adjusted_level_db + 48.025F) * 0.75F;
+    CHECK(compressor.gain_reduction_db() > 0.0F);
+    CHECK(std::abs(compressor.gain_reduction_db() - expected_reduction) < 0.0001F);
+    CHECK(std::abs(out.l - 0.25F * std::pow(10.0F, -expected_reduction * 0.05F)) < 0.00001F);
+}
+
 TEST_CASE("Limiter is stereo-linked, peak-safe, latency-free and recovers its gain envelope") {
     using namespace divisi;
     constexpr double rate = 48000.0;

@@ -402,10 +402,12 @@ public:
     [[nodiscard]] Stereo process(Stereo input, const Stereo* sidechain = nullptr) noexcept;
     [[nodiscard]] float gain_reduction_db() const noexcept { return gain_reduction_db_; }
 private:
+    void update_threshold_shortcut() noexcept;
     double sample_rate_{48000.0};
     float threshold_db_{-18.0F}, ratio_{4.0F}, makeup_db_{}, makeup_{1.0F};
     float attack_ms_{10.0F}, release_ms_{100.0F};
     float attack_coefficient_{}, release_coefficient_{}, envelope_{};
+    float threshold_shortcut_amplitude_{};
     float gain_reduction_db_{};
 };
 

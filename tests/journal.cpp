@@ -38,6 +38,14 @@ divisi::RepositoryOptions failAt(divisi::FailurePoint target) {
     }};
 }
 void changeName(divisi::Project& project, std::string name);
+std::size_t snapshotObjectCount(const std::filesystem::path& root) {
+    std::size_t count = 0;
+    for (const auto& entry : std::filesystem::directory_iterator(root / "objects")) {
+        if (entry.path().extension() == ".json") ++count;
+    }
+    return count;
+}
+
 int abruptCommitExit(const std::filesystem::path& root, divisi::FailurePoint point,
                      std::string projectName) {
     const pid_t child = ::fork();
@@ -341,6 +349,8 @@ TEST_CASE("Journal A13 recovery preserves the last committed head at each failur
         auto recovered = divisi::Repository::open(temporary.root);
         CHECK(recovered.head().headRevision == originalHead);
         CHECK(recovered.history().size() == 1);
+        CHECK(snapshotObjectCount(temporary.root) == 1);
+        CHECK(recovered.loadRevision(originalHead).revisionId == originalHead);
     }
 
     {
@@ -356,8 +366,131 @@ TEST_CASE("Journal A13 recovery preserves the last committed head at each failur
         CHECK(committed.headRevision != originalHead);
         CHECK(recovered.revision(committed.headRevision).parents == std::vector<std::string>{originalHead});
         CHECK(recovered.loadRevision(committed.headRevision).name == "Committed before interruption");
+        CHECK(snapshotObjectCount(temporary.root) == 2);
     }
 }
+
+TEST_CASE("Journal commit cleanup preserves reused snapshots and permits successful replay") {
+    TemporaryProject temporary;
+    std::string originalHead;
+    std::string committedId;
+    {
+        auto repository = divisi::Repository::create(
+            temporary.root, divisi::make_demo_project(), "User", "Initial");
+        originalHead = repository.head().headRevision;
+        auto project = repository.loadRevision(originalHead);
+        changeName(project, "Shared snapshot");
+        const auto committed = repository.commit(
+            "main", originalHead, project, divisi::CommitInfo{"Agent", "Shared", {}});
+        committedId = committed.id;
+        REQUIRE(snapshotObjectCount(temporary.root) == 2);
+        (void)repository.createBranch("replay", originalHead, "User");
+    }
+
+    {
+        auto interrupted = divisi::Repository::open(
+            temporary.root, failAt(divisi::FailurePoint::beforeSqliteCommit));
+        auto replay = interrupted.loadRevision(originalHead);
+        changeName(replay, "Shared snapshot");
+        CHECK_THROWS((void)interrupted.commit(
+            "replay", originalHead, replay, divisi::CommitInfo{"Agent", "Shared", {}}));
+        CHECK(snapshotObjectCount(temporary.root) == 2);
+        CHECK(interrupted.head("main").headRevision == committedId);
+        CHECK(interrupted.loadRevision(committedId).name == "Shared snapshot");
+    }
+
+    {
+        auto repository = divisi::Repository::open(temporary.root);
+        auto replay = repository.loadRevision(originalHead);
+        changeName(replay, "Shared snapshot");
+        const auto replayed = repository.commit(
+            "replay", originalHead, replay, divisi::CommitInfo{"Agent", "Shared", {}});
+        CHECK(replayed.id == committedId);
+        CHECK(repository.head("replay").headRevision == committedId);
+        CHECK(repository.loadRevision(repository.head("replay").headRevision).name == "Shared snapshot");
+        CHECK(snapshotObjectCount(temporary.root) == 2);
+    }
+}
+
+TEST_CASE("Journal failed repair preserves an indexed non-head snapshot") {
+    TemporaryProject temporary;
+    std::string originalHead;
+    divisi::RevisionInfo nonHead;
+    divisi::RevisionInfo currentHead;
+    {
+        auto repository = divisi::Repository::create(
+            temporary.root, divisi::make_demo_project(), "User", "Initial");
+        originalHead = repository.head().headRevision;
+        auto project = repository.loadRevision(originalHead);
+        changeName(project, "Previously missing revision");
+        nonHead = repository.commit(
+            "main", originalHead, project, divisi::CommitInfo{"Agent", "Repair target", {}});
+        auto headProject = repository.loadRevision(nonHead.id);
+        changeName(headProject, "Current head");
+        currentHead = repository.commit(
+            "main", nonHead.id, headProject, divisi::CommitInfo{"Agent", "Current head", {}});
+        (void)repository.createBranch("replay", originalHead, "User");
+    }
+
+    const auto missingObject = temporary.root / "objects" / (nonHead.snapshotHash + ".json");
+    REQUIRE(std::filesystem::remove(missingObject));
+    CHECK(snapshotObjectCount(temporary.root) == 2);
+
+    auto interrupted = divisi::Repository::open(
+        temporary.root, failAt(divisi::FailurePoint::afterSnapshotPublished));
+    auto replay = interrupted.loadRevision(originalHead);
+    changeName(replay, "Previously missing revision");
+    CHECK_THROWS((void)interrupted.commit(
+        "replay", originalHead, replay, divisi::CommitInfo{"Agent", "Repair target", {}}));
+
+    CHECK(std::filesystem::exists(missingObject));
+    CHECK(interrupted.head().headRevision == currentHead.id);
+    CHECK(interrupted.loadRevision(nonHead.id).revisionId == nonHead.id);
+    CHECK(interrupted.loadRevision(nonHead.id).name == "Previously missing revision");
+    CHECK(snapshotObjectCount(temporary.root) == 3);
+}
+
+TEST_CASE("Journal compare-and-swap failure removes only its newly published snapshot") {
+    TemporaryProject temporary;
+    auto repository = divisi::Repository::create(
+        temporary.root, divisi::make_demo_project(), "User", "Initial");
+    const std::string originalHead = repository.head().headRevision;
+    auto firstEdit = repository.loadRevision(originalHead);
+    changeName(firstEdit, "Committed edit");
+    const auto committed = repository.commit(
+        "main", originalHead, firstEdit, divisi::CommitInfo{"Agent", "Committed", {}});
+    REQUIRE(snapshotObjectCount(temporary.root) == 2);
+
+    divisi::RepositoryOptions options{[&](divisi::FailurePoint point) {
+        if (point != divisi::FailurePoint::afterSnapshotPublished) return;
+        sqlite3* db = nullptr;
+        if (sqlite3_open((temporary.root / "history.sqlite").c_str(), &db) != SQLITE_OK) {
+            if (db) sqlite3_close(db);
+            throw std::runtime_error("could not open journal database for CAS test");
+        }
+        sqlite3_stmt* update = nullptr;
+        const int prepared = sqlite3_prepare_v2(
+            db, "UPDATE branches SET head_revision=?1 WHERE name='main'", -1, &update, nullptr);
+        const int bound = prepared == SQLITE_OK
+            ? sqlite3_bind_text(update, 1, originalHead.c_str(), -1, SQLITE_TRANSIENT) : prepared;
+        const int stepped = bound == SQLITE_OK ? sqlite3_step(update) : bound;
+        if (update) sqlite3_finalize(update);
+        const int closed = sqlite3_close(db);
+        if (stepped != SQLITE_DONE || closed != SQLITE_OK) {
+            throw std::runtime_error("could not move journal head for CAS test");
+        }
+    }};
+    repository.close();
+    auto interrupted = divisi::Repository::open(temporary.root, std::move(options));
+    auto lostEdit = interrupted.loadRevision(committed.id);
+    changeName(lostEdit, "CAS loser");
+    CHECK_THROWS((void)interrupted.commit(
+        "main", committed.id, lostEdit, divisi::CommitInfo{"Agent", "CAS loser", {}}));
+    CHECK(interrupted.head().headRevision == originalHead);
+    CHECK(interrupted.loadRevision(committed.id).name == "Committed edit");
+    CHECK(snapshotObjectCount(temporary.root) == 2);
+}
+
 TEST_CASE("Journal A13 recovery survives abrupt process exit at asset, precommit, and postcommit boundaries") {
     TemporaryProject temporary;
     std::string originalHead;
@@ -378,6 +511,17 @@ TEST_CASE("Journal A13 recovery survives abrupt process exit at asset, precommit
         CHECK(recovered.head().headRevision == originalHead);
         const auto asset = recovered.importAsset(source);
         CHECK(recovered.verifyAsset(asset.sha256));
+    }
+
+    CHECK(abruptCommitExit(temporary.root, divisi::FailurePoint::afterSnapshotPublished,
+                           "crashed after snapshot publication") == 73);
+    CHECK(snapshotObjectCount(temporary.root) == 2);
+    {
+        auto recovered = divisi::Repository::open(temporary.root);
+        CHECK(recovered.head().headRevision == originalHead);
+        CHECK(recovered.history().size() == 1);
+        CHECK(recovered.loadRevision(originalHead).revisionId == originalHead);
+        CHECK(snapshotObjectCount(temporary.root) == 2);
     }
 
     CHECK(abruptCommitExit(temporary.root, divisi::FailurePoint::beforeSqliteCommit,

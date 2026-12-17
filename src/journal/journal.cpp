@@ -193,8 +193,8 @@ void syncDirectory(int fd) {
 }
 
 void publishBytes(int dirFd, std::string_view targetName, std::string_view bytes,
-                  const std::function<void(FailurePoint)>* hook = nullptr,
-                  FailurePoint point = FailurePoint::afterSnapshotPublished) {
+                  bool* published = nullptr) {
+    if (published) *published = false;
     const std::string tempName = temporaryName();
     FileDescriptor temp(::openat(dirFd, tempName.c_str(),
                                  O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600));
@@ -205,10 +205,11 @@ void publishBytes(int dirFd, std::string_view targetName, std::string_view bytes
         temp.closeChecked("close temporary journal object");
         if (::linkat(dirFd, tempName.c_str(), dirFd, std::string(targetName).c_str(), 0) != 0) {
             if (errno != EEXIST) systemFailure("publish immutable journal object");
+        } else if (published) {
+            *published = true;
         }
         if (::unlinkat(dirFd, tempName.c_str(), 0) != 0) systemFailure("remove temporary journal object");
         syncDirectory(dirFd);
-        if (hook && *hook) (*hook)(point);
     } catch (...) {
         (void)::unlinkat(dirFd, tempName.c_str(), 0);
         throw;
@@ -772,7 +773,8 @@ struct Repository::Impl {
         }
     }
 
-    void publishObject(const std::string& bytes, const std::string& hash) {
+    void publishObject(const std::string& bytes, const std::string& hash, bool& published) {
+        published = false;
         if (sha256(bytes) != hash) throw JournalError("internal snapshot hash mismatch");
         const std::string name = hash + ".json";
         if (verifyBlobAt(objectFd.get(), hash, ".json")) return;
@@ -781,9 +783,24 @@ struct Repository::Impl {
         if (::fstatat(objectFd.get(), name.c_str(), &status, AT_SYMLINK_NOFOLLOW) == 0) {
             throw JournalError("existing immutable snapshot object is corrupt: " + hash);
         }
-        publishBytes(objectFd.get(), name, bytes, &options.failureHook, FailurePoint::afterSnapshotPublished);
+        publishBytes(objectFd.get(), name, bytes, &published);
+        maybeFail(options, FailurePoint::afterSnapshotPublished);
         if (!verifyBlobAt(objectFd.get(), hash, ".json")) {
             throw JournalError("published snapshot object failed SHA-256 verification");
+        }
+    }
+
+    void removeUnreferencedObject(const std::string& hash) noexcept {
+        try {
+            Statement reference(db, "SELECT 1 FROM objects WHERE hash=?1");
+            reference.text(1, hash);
+            if (reference.step() == SQLITE_ROW || !verifyBlobAt(objectFd.get(), hash, ".json")) return;
+            const std::string name = hash + ".json";
+            if (::unlinkat(objectFd.get(), name.c_str(), 0) == 0) {
+                (void)::fsync(objectFd.get());
+            }
+        } catch (...) {
+            // A failed or ambiguous SQLite operation must never remove its snapshot.
         }
     }
 
@@ -1299,7 +1316,19 @@ RevisionInfo Repository::commit(std::string_view branchName, std::string_view ex
         throw JournalError("encoded snapshot exceeds the 64 MiB repository read limit");
     }
     const std::string objectHash = sha256(snapshot);
-    impl_->publishObject(snapshot, objectHash);
+    struct SnapshotCleanup {
+        std::unique_ptr<Impl>* owner{};
+        Impl* repository{};
+        const std::string& hash;
+        bool shouldCleanup{};
+        ~SnapshotCleanup() {
+            if (shouldCleanup && owner->get() == repository &&
+                repository->db && repository->objectFd.get() >= 0) {
+                repository->removeUnreferencedObject(hash);
+            }
+        }
+    } snapshotCleanup{&impl_, impl_.get(), objectHash};
+    impl_->publishObject(snapshot, objectHash, snapshotCleanup.shouldCleanup);
 
     Transaction transaction(impl_->db);
     const auto currentHead = impl_->branchHead(branchName);
@@ -1389,6 +1418,7 @@ RevisionInfo Repository::commit(std::string_view branchName, std::string_view ex
     if (sqlite3_changes(impl_->db) != 1) throw JournalError("branch head compare-and-swap failed");
     maybeFail(impl_->options, FailurePoint::beforeSqliteCommit);
     transaction.commit();
+    snapshotCleanup.shouldCleanup = false;
     maybeFail(impl_->options, FailurePoint::afterSqliteCommit);
     return impl_->revisionInfo(id);
 }

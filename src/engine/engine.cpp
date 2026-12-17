@@ -1866,6 +1866,7 @@ bool Engine::Impl::preparePerformanceEvents(std::span<const PerformanceEvent> in
     for (std::size_t index = 0; index < input.size(); ++index) {
         const PerformanceEvent& event = input[index];
         if (event.frameOffset >= frames || !event.track || event.track.value >= tracks.size() ||
+            (pdc && event.track.value >= pdc->tracks.size()) ||
             tracks[event.track.value].freezeLocked ||
             static_cast<std::uint8_t>(event.kind) > static_cast<std::uint8_t>(PerformanceEventKind::pitchBend) ||
             event.channel > 15U) {
@@ -1893,6 +1894,7 @@ bool Engine::Impl::preparePerformanceEvents(std::span<const PerformanceEvent> in
             alreadyOrdered = false;
         ++accepted;
     }
+    if (pdc && !pdc->hasPerformanceSpace(input)) return false;
     performanceEventCount = accepted;
     performanceEventCursor = 0;
     if (!alreadyOrdered)
@@ -3117,6 +3119,13 @@ EngineGraphLifecycleSnapshot Engine::process_graph_lifecycle_snapshot() noexcept
     auto result = counters.snapshot;
     result.reservedPdcHistoryBytes = reservedHistoryBytes.load(std::memory_order_relaxed);
     return result;
+}
+
+bool Engine::has_performance_event_space(
+    std::span<const PerformanceEvent> events) const noexcept {
+    if (!impl_ || events.size() > impl_->config.performanceEventCapacity)
+        return false;
+    return !impl_->pdc || impl_->pdc->hasPerformanceSpace(events);
 }
 
 bool Engine::render(float* left, float* right, std::uint32_t frames) noexcept {

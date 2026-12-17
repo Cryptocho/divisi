@@ -1,6 +1,28 @@
 // Physical tick n admits one input tag. A stage with arrival a consumes tag
 // n-a; an intrinsic delay D emits n-a-D. Each producer runs exactly once.
 // The final reader sees tag n-L at every public port, including probes.
+namespace engine_detail {
+bool PdcPlan::hasPerformanceSpace(
+    std::span<const PerformanceEvent> events) const noexcept {
+    if (events.empty()) return true;
+    std::uint64_t oldest = performanceWrite;
+    for (const auto& stage : stages) {
+        if (stage.midi && stage.midi->head != kNoPerformance)
+            oldest = std::min(oldest, stage.midi->head);
+    }
+    if (oldest > performanceWrite) return false;
+    const std::uint64_t outstanding = performanceWrite - oldest;
+    if (outstanding > performance.size()) return false;
+
+    std::size_t incoming = 0;
+    for (const auto& event : events) {
+        if (!event.track || event.track.value >= tracks.size()) return false;
+        if (tracks[event.track.value].hasPerformanceConsumer) ++incoming;
+    }
+    return incoming <= performance.size() - static_cast<std::size_t>(outstanding);
+}
+} // namespace engine_detail
+
 bool Engine::Impl::buildPdc(std::string& error) {
     auto& plan = *pdc;
     auto& budget = plan.budget;
@@ -118,6 +140,20 @@ bool Engine::Impl::buildPdc(std::string& error) {
         if (track.outputTrack != kInvalid && audible && (!hasSolo || track.soloOutputPath))
             connect(track.outputTrack, track.tapIndex, 1.0, false);
     }
+    for (std::size_t track = 0; track < tracks.size(); ++track) {
+        for (const auto id : tracks[track].devices) {
+            if (id < plan.stages.size() && plan.stages[id].midi) {
+                plan.tracks[track].hasPerformanceConsumer = true;
+                break;
+            }
+        }
+    }
+    for (std::size_t i = 0; i < events.size(); ++i) {
+        if (events[i].track >= plan.tracks.size()) {
+            error = "PDC scheduled event references an unknown track";
+            return false;
+        }
+    }
     budget.charge(events.size(), 2 * sizeof(std::size_t));
     for (std::size_t i = 0; i < events.size(); ++i)
         plan.tracks[events[i].track].events.push_back(i);
@@ -139,9 +175,13 @@ bool Engine::Impl::buildPdc(std::string& error) {
             plan.stages[probe.deviceIndex].output < plan.latency)
             plan.probes[i].prepare(budget, plan.latency - plan.stages[probe.deviceIndex].output);
     }
-    // Even a succession of one-frame blocks at full capacity cannot overwrite
-    // an event before the most delayed instrument has consumed it.
-    const auto count = static_cast<std::size_t>(midiDelay + 1) * config.performanceEventCapacity;
+    // Bound memory independently of the host's block size. The ring holds up
+    // to 128 full-capacity event batches (or the complete delayed-window
+    // worst case when smaller); denser input is rejected before render.
+    const auto worstCase =
+        (static_cast<std::size_t>(midiDelay) + 1) * config.performanceEventCapacity;
+    const auto bounded = kMaxPerformanceHistoryBatches * config.performanceEventCapacity;
+    const auto count = std::min(worstCase, bounded);
     budget.charge(count, sizeof(PdcPerformance));
     plan.performance.resize(count);
     plan.fresh = true;
@@ -155,6 +195,7 @@ void Engine::Impl::resetPdc() noexcept {
     plan.tick = plan.inputFrame = plan.performanceWrite = 0;
     plan.wrap = plan.tail = plan.release = false;
     plan.liveHistory = false;
+    for (auto& track : plan.tracks) track.performanceTail = 0;
     for (const auto i : plan.pendingValues) plan.values[i].pending = false;
     plan.pendingValues.clear();
     plan.fresh = true;
@@ -238,13 +279,18 @@ void Engine::Impl::beginTick(std::uint32_t offset, bool monitor) noexcept {
     while (performanceEventCursor < performanceEventCount &&
            performanceEvents[performanceEventCursor].event.frameOffset <= offset) {
         const auto& event = performanceEvents[performanceEventCursor++].event;
+        if (event.track.value >= tracks.size() || event.track.value >= plan.tracks.size()) continue;
+        const auto& trackDevices = tracks[event.track.value].devices;
+        if (!plan.tracks[event.track.value].hasPerformanceConsumer) continue;
         const auto serial = plan.performanceWrite++;
         plan.performance[serial % plan.performance.size()] = {event};
         // Append once to this track's ordered list. Each instrument owns a
         // read cursor. Never follow a stale tail after all readers caught up.
         bool pending = false;
-        for (const auto id : tracks[event.track.value].devices) {
-            if (auto* midi = plan.stages[id].midi.get()) {
+        for (const auto id : trackDevices) {
+            if (id < plan.stages.size()) {
+                auto* midi = plan.stages[id].midi.get();
+                if (!midi) continue;
                 if (midi->head == kNoPerformance) midi->head = serial;
                 else pending = true;
             }

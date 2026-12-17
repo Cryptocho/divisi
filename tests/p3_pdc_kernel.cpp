@@ -2,9 +2,12 @@
 
 #include <doctest/doctest.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
+#include <limits>
 #include <string>
+#include <vector>
 
 namespace {
 using namespace divisi;
@@ -59,6 +62,35 @@ Project layered(bool delayed) {
     project.clips.push_back(clip);
     return project;
 }
+
+Project maxLatencyPerformance() {
+    Project project;
+    project.id = "kernel.max-latency";
+    project.tempoMap = {{{0, 1}, 120.0, {}}};
+    Track voice, master;
+    voice.id = "max.voice";
+    voice.outputId = "max.master";
+    master.id = "max.master";
+    master.kind = TrackKind::master;
+    for (unsigned i = 0; i < 4; ++i) {
+        Device limiter;
+        limiter.id = "max.delay" + std::to_string(i);
+        limiter.kind = "limiter";
+        limiter.parameters = {{"lookahead_frames", 2048.0}, {"ceiling_db", 0.0}};
+        voice.deviceIds.push_back(limiter.id);
+        project.devices.push_back(std::move(limiter));
+    }
+    Device synth;
+    synth.id = "max.synth";
+    synth.kind = "synth";
+    synth.seed = 1234;
+    synth.parameters = {{"level", 0.04}, {"attack_ms", 0.0}, {"release_ms", 0.0}};
+    voice.deviceIds.push_back(synth.id);
+    project.devices.push_back(std::move(synth));
+    project.tracks = {voice, master};
+    return project;
+}
+
 constexpr std::array<std::string_view, 2> sources{"early/voice/0/out", "late/voice/0/out"};
 } // namespace
 
@@ -157,7 +189,8 @@ TEST_CASE("P3 PDC kernel: structural latency and bounded reservation failures ne
     std::string error;
     EngineConfig excessive;
     excessive.performanceEventCapacity = 65536;
-    // At 37-frame MIDI skew the required history alone exceeds 64 MiB.
+    // Full-capacity history at 37-frame skew still exceeds the 64 MiB graph
+    // budget even though the runtime ring is bounded.
     CHECK_FALSE(Engine::compile(project, excessive, {}, &error));
     CHECK(error.find("history budget") != std::string::npos);
     for (unsigned i = 0; i < 4; ++i) {
@@ -175,6 +208,146 @@ TEST_CASE("P3 PDC kernel: structural latency and bounded reservation failures ne
     std::array<float, 96> left{}, right{};
     REQUIRE(running->render(left.data(), right.data(), 96));
     CHECK(running->frame_position() == 96);
+}
+
+TEST_CASE("P3 PDC kernel: 8192-frame performance skew fits default and Live-sized histories exactly") {
+    const auto project = maxLatencyPerformance();
+    EngineCompileOptions monitor;
+    monitor.monitorOnly = true;
+    auto delayedDefault = Engine::compile(project, {}, monitor);
+    REQUIRE(delayedDefault);
+    CHECK(delayedDefault->latency_frames() == 8192);
+
+    EngineConfig liveConfig;
+    liveConfig.performanceEventCapacity = 512;
+    liveConfig.maxFrames = 64;
+    auto delayed = Engine::compile(project, liveConfig, monitor);
+    REQUIRE(delayed);
+    CHECK(delayed->latency_frames() == 8192);
+
+    EngineConfig oneFrameConfig = liveConfig;
+    oneFrameConfig.maxFrames = 1;
+    auto delayedOneFrame = Engine::compile(project, oneFrameConfig, monitor);
+    REQUIRE(delayedOneFrame);
+    CHECK(delayedOneFrame->latency_frames() == 8192);
+
+    auto noDelayProject = project;
+    for (auto& device : noDelayProject.devices)
+        if (device.parameters.contains("lookahead_frames"))
+            device.parameters["lookahead_frames"] = 0.0;
+    auto reference = Engine::compile(noDelayProject, {}, monitor);
+    REQUIRE(reference);
+
+    PerformanceEvent referenceOn;
+    referenceOn.track = reference->find_track("max.voice");
+    referenceOn.token = 101;
+    referenceOn.pitch = 60;
+    referenceOn.velocity = 0.5F;
+    referenceOn.frameOffset = 7;
+    PerformanceEvent delayedOn = referenceOn;
+    delayedOn.track = delayed->find_track("max.voice");
+
+    std::array<float, 64> referenceLeft{}, referenceRight{};
+    REQUIRE(reference->render_monitor(referenceLeft.data(), referenceRight.data(),
+                                      static_cast<std::uint32_t>(referenceLeft.size()),
+                                      {&referenceOn, 1}));
+    std::vector<float> delayedLeft(8192 + referenceLeft.size());
+    std::vector<float> delayedRight(delayedLeft.size());
+    std::uint32_t offset = 0;
+    while (offset < delayedLeft.size()) {
+        const auto count = std::min<std::uint32_t>(liveConfig.maxFrames,
+            static_cast<std::uint32_t>(delayedLeft.size() - offset));
+        const bool rendered = offset == 0
+            ? delayed->render_monitor(delayedLeft.data() + offset, delayedRight.data() + offset,
+                                      count, {&delayedOn, 1})
+            : delayed->render_monitor(delayedLeft.data() + offset, delayedRight.data() + offset,
+                                      count);
+        REQUIRE(rendered);
+        offset += count;
+    }
+    for (std::size_t i = 0; i < referenceLeft.size(); ++i) {
+        CHECK(delayedLeft[8192 + i] == referenceLeft[i]);
+        CHECK(delayedRight[8192 + i] == referenceRight[i]);
+    }
+}
+
+TEST_CASE("P3 PDC kernel: saturated delayed performance history rejects intact and drains") {
+    EngineConfig config;
+    config.maxFrames = 64;
+    config.performanceEventCapacity = 2;
+    auto engine = Engine::compile(maxLatencyPerformance(), config);
+    REQUIRE(engine);
+    PerformanceEvent events[2];
+    for (std::size_t i = 0; i < 2; ++i) {
+        events[i].track = engine->find_track("max.voice");
+        events[i].kind = PerformanceEventKind::noteOn;
+        events[i].pitch = static_cast<std::uint8_t>(60 + i);
+        events[i].velocity = 0.5F;
+    }
+    CHECK(engine->has_performance_event_space(events));
+    std::array<float, 64> left{}, right{};
+    PerformanceEvent invalid;
+    invalid.track.value = std::numeric_limits<std::uint32_t>::max() - 1;
+    invalid.token = 1;
+    invalid.pitch = 60;
+    invalid.velocity = 0.5F;
+    CHECK_FALSE(engine->has_performance_event_space({&invalid, 1}));
+    left[0] = 123.0F;
+    right[0] = -456.0F;
+    CHECK_FALSE(engine->render(left.data(), right.data(), 1, {&invalid, 1}));
+    CHECK(left[0] == 123.0F);
+    CHECK(right[0] == -456.0F);
+    CHECK(engine->frame_position() == 0);
+
+    constexpr std::uint32_t admittedTicks = 128; // bounded history permits 128 full batches
+    for (std::uint32_t tick = 0; tick < admittedTicks; ++tick) {
+        events[0].token = 2ULL * tick + 1;
+        events[1].token = 2ULL * tick + 2;
+        REQUIRE(engine->render(left.data(), right.data(), 1, events));
+    }
+    CHECK_FALSE(engine->has_performance_event_space(events));
+
+    const auto frame = engine->frame_position();
+    const auto monotonic = engine->monotonic_frame_position();
+    left[0] = 123.0F;
+    right[0] = -456.0F;
+    CHECK_FALSE(engine->render(left.data(), right.data(), 1, events));
+    CHECK(left[0] == 123.0F);
+    CHECK(right[0] == -456.0F);
+    CHECK(engine->frame_position() == frame);
+    CHECK(engine->monotonic_frame_position() == monotonic);
+
+    // Empty calls are not blocked by a full event ring and advance far enough
+    // for delayed readers to consume the queued events.
+    REQUIRE(engine->render(left.data(), right.data(), 1));
+    CHECK_FALSE(engine->has_performance_event_space(events));
+    std::uint32_t drained = 1;
+    while (drained < 8193) {
+        const auto count = std::min<std::uint32_t>(64, 8193 - drained);
+        REQUIRE(engine->render(left.data(), right.data(), count));
+        drained += count;
+    }
+    CHECK(engine->has_performance_event_space(events));
+    CHECK(engine->has_live_performance_for_track(events[0].track));
+    REQUIRE(engine->render(left.data(), right.data(), 1, events));
+    std::uint32_t retryDrain = 0;
+    while (retryDrain < 8192) {
+        const auto count = std::min<std::uint32_t>(64, 8192 - retryDrain);
+        REQUIRE(engine->render(left.data(), right.data(), count));
+        retryDrain += count;
+    }
+    CHECK(engine->has_live_performance_for_track(events[0].track));
+    PerformanceEvent allOff;
+    allOff.track = events[0].track;
+    allOff.kind = PerformanceEventKind::allNotesOff;
+    REQUIRE(engine->render(left.data(), right.data(), 1, {&allOff, 1}));
+    retryDrain = 0;
+    while (retryDrain < 8192) {
+        const auto count = std::min<std::uint32_t>(64, 8192 - retryDrain);
+        REQUIRE(engine->render(left.data(), right.data(), count));
+        retryDrain += count;
+    }
+    CHECK_FALSE(engine->has_live_performance_for_track(events[0].track));
 }
 
 TEST_CASE("P3 PDC kernel: public master alias never steals a real track's routing history") {

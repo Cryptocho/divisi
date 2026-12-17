@@ -288,6 +288,12 @@ public:
     [[nodiscard]] static EngineGraphLifecycleSnapshot
     process_graph_lifecycle_snapshot() noexcept;
 
+    /// RT-safe preflight: false if the per-call event capacity or bounded
+    /// delayed-performance history has no room. Payload/frame validation still
+    /// occurs in render().
+    [[nodiscard]] bool has_performance_event_space(
+        std::span<const PerformanceEvent> events) const noexcept;
+
     ~Engine();
     Engine(Engine&&) noexcept;
     Engine& operator=(Engine&&) noexcept;
@@ -297,13 +303,17 @@ public:
     /// Writes the next `frames` planar float samples. Invalid calls do not advance time.
     [[nodiscard]] bool render(float* left, float* right, std::uint32_t frames) noexcept;
     /// Same as render(), with at most performanceEventCapacity block-relative events.
-    /// Events must have frameOffset < frames; invalid/oversized blocks are rejected intact.
+    /// Events must have frameOffset < frames. Invalid calls or a full delayed-event
+    /// history reject the whole call without advancing time or writing output; empty
+    /// event calls can still render and drain pending history.
     [[nodiscard]] bool render(float* left, float* right, std::uint32_t frames,
                               std::span<const PerformanceEvent> events) noexcept;
     /// Render voices/effects without admitting new arrangement events. For
     /// live-only paused monitoring use a separate monitorOnly instance; it
     /// never advances arrangement time. On the arrangement instance after
-    /// stop(true), this also drains previously admitted frames (see stop).
+    /// stop(true), this also drains previously admitted frames (see stop). A full
+    /// delayed-event history rejects an eventful call intact; empty-event calls
+    /// remain available to drain it.
     [[nodiscard]] bool render_monitor(float* left, float* right, std::uint32_t frames,
                                       std::span<const PerformanceEvent> events = {}) noexcept;
     /// Worker only: resets to frame zero and primes arrangement playback.

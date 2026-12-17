@@ -1,6 +1,7 @@
 // Private to the engine implementation. All storage is owned by the compiled graph. In
 // particular, checkpoints and candidates do not share mutable history.
 constexpr std::uint32_t kMaxGraphLatency = 8192;
+constexpr std::size_t kMaxPerformanceHistoryBatches = 128;
 constexpr std::size_t kGraphHistoryBytes = 64U << 20U;
 constexpr std::size_t kProcessHistoryBytes = 512U << 20U;
 inline std::atomic<std::size_t> reservedHistoryBytes{};
@@ -66,6 +67,7 @@ struct PdcTrack {
     std::vector<std::size_t> events; // stable subsequence of the global schedule
     std::uint64_t performanceTail{};
     std::uint32_t input{}, detectorInput{};
+    bool hasPerformanceConsumer{};
 };
 constexpr auto kNoPerformance = std::numeric_limits<std::uint64_t>::max();
 struct PdcPerformance {
@@ -116,4 +118,7 @@ struct PdcPlan {
     // Input-side state and limiter output envelopes reach the checkpoint
     // separately. The worker transfers only this snapshot and its reservation.
     std::unique_ptr<PdcCheckpoint> checkpoint;
+
+    [[nodiscard]] bool hasPerformanceSpace(
+        std::span<const PerformanceEvent> events) const noexcept;
 };

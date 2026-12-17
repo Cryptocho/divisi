@@ -177,6 +177,29 @@ std::uint64_t frameAt(const TimelineClock& clock, const MusicalTime& at,
         fail(std::string(path), "out_of_range", error.what());
     }
 }
+MusicalTime endTime(const MusicalTime& start, const MusicalTime& length,
+                    std::string_view path) {
+    try { return start + length; }
+    catch (const std::exception& error) {
+        fail(std::string(path), "out_of_range", error.what());
+    }
+}
+void setAbsoluteClipLength(Clip& clip, const std::optional<MusicalTime>& musicalStart,
+                           const MusicalTime& length, const TimelineClock& clock,
+                           std::string_view path) {
+    const auto anchor = musicalStart
+        ? frameAt(clock, *musicalStart, path) : clip.absoluteFrameAnchor;
+    const auto start = musicalStart ? musicalStart : clock.time_at_frame(anchor);
+    if (!start)
+        fail(std::string(path), "out_of_range",
+             "absolute clip frame anchor cannot be represented on the project timeline");
+    const auto end = frameAt(clock, endTime(*start, length, path), path);
+    if (end <= anchor)
+        fail(std::string(path), "invalid_duration",
+             "clip length must span at least one project frame");
+    clip.absoluteDurationFrames = end - anchor;
+    setAbsoluteClipPosition(clip, anchor, clock, path);
+}
 MusicalTime requiredTime(const Json& object, std::initializer_list<std::string_view> keys,
                          std::string_view path) {
     return timeValue(required(object, keys, path), path);
@@ -407,13 +430,18 @@ void updateTrack(Track& t, const Json& raw) {
         else t.color = typed<std::string>(f.at("color"), "fields.color", "string or null");
     }
 }
-void updateClip(Clip& c, const Json& raw) {
+void updateClip(Clip& c, const Json& raw, const Project& p) {
     const Json f = canonicalFields(raw, {{"trackId", "track_id"}, {"patternId", "pattern_id"}, {"assetId", "asset_id"}, {"sourceOffset", "source_offset"}, {"sourceStartFrame", "source_start_frame"}, {"sourceEndFrame", "source_end_frame"}, {"absoluteFrameAnchor", "absolute_frame_anchor"}, {"absoluteDurationFrames", "absolute_duration_frames"}});
+    const auto previousTimebase = c.timebase;
+    const auto previousStart = c.start;
+    const auto previousLength = c.length;
     if (f.contains("track_id")) c.trackId = typed<std::string>(f.at("track_id"), "fields.track_id", "string");
-    if (f.contains("start")) c.start = timeValue(f.at("start"), "fields.start");
+    std::optional<MusicalTime> requestedStart;
+    if (f.contains("start")) requestedStart = timeValue(f.at("start"), "fields.start");
+    std::optional<MusicalTime> requestedLength;
     if (f.contains("length")) {
-        c.length = timeValue(f.at("length"), "fields.length");
-        if (c.length.numerator <= 0) fail("fields.length", "invalid_duration", "clip length must be positive");
+        requestedLength = timeValue(f.at("length"), "fields.length");
+        if (requestedLength->numerator <= 0) fail("fields.length", "invalid_duration", "clip length must be positive");
     }
     if (f.contains("timebase")) c.timebase = clipTimebase(typed<std::string>(f.at("timebase"), "fields.timebase", "string"), "fields.timebase");
     if (f.contains("pattern_id")) c.patternId = typed<std::string>(f.at("pattern_id"), "fields.pattern_id", "string");
@@ -421,8 +449,64 @@ void updateClip(Clip& c, const Json& raw) {
     if (f.contains("source_offset")) c.sourceOffset = timeValue(f.at("source_offset"), "fields.source_offset");
     if (f.contains("source_start_frame")) c.sourceStartFrame = typed<std::uint64_t>(f.at("source_start_frame"), "fields.source_start_frame", "unsigned integer");
     if (f.contains("source_end_frame")) c.sourceEndFrame = typed<std::uint64_t>(f.at("source_end_frame"), "fields.source_end_frame", "unsigned integer");
-    if (f.contains("absolute_frame_anchor")) c.absoluteFrameAnchor = typed<std::uint64_t>(f.at("absolute_frame_anchor"), "fields.absolute_frame_anchor", "unsigned integer");
-    if (f.contains("absolute_duration_frames")) c.absoluteDurationFrames = typed<std::uint64_t>(f.at("absolute_duration_frames"), "fields.absolute_duration_frames", "unsigned integer");
+    const bool hasFrameAnchor = f.contains("absolute_frame_anchor");
+    const bool hasFrameDuration = f.contains("absolute_duration_frames");
+    const auto requestedFrameAnchor = hasFrameAnchor
+        ? std::optional<std::uint64_t>(typed<std::uint64_t>(f.at("absolute_frame_anchor"),
+              "fields.absolute_frame_anchor", "unsigned integer"))
+        : std::nullopt;
+    const auto requestedFrameDuration = hasFrameDuration
+        ? std::optional<std::uint64_t>(typed<std::uint64_t>(f.at("absolute_duration_frames"),
+              "fields.absolute_duration_frames", "unsigned integer"))
+        : std::nullopt;
+    if (c.timebase == ClipTimebase::absolute) {
+        const bool timingChanged = hasFrameAnchor || hasFrameDuration ||
+            requestedStart.has_value() || requestedLength.has_value() ||
+            c.timebase != previousTimebase;
+        if (timingChanged) {
+            const TimelineClock clock(p, 0);
+            std::uint64_t anchor = c.absoluteFrameAnchor;
+            if (requestedFrameAnchor)
+                anchor = *requestedFrameAnchor;
+            else if (requestedStart)
+                anchor = frameAt(clock, *requestedStart, "fields.start");
+            else if (previousTimebase != ClipTimebase::absolute)
+                anchor = frameAt(clock, previousStart, "fields.start");
+            c.absoluteFrameAnchor = anchor;
+            if (requestedFrameDuration)
+                c.absoluteDurationFrames = *requestedFrameDuration;
+            std::optional<MusicalTime> musicalStart;
+            if (!requestedFrameAnchor) {
+                if (requestedStart) musicalStart = requestedStart;
+                else if (previousTimebase != ClipTimebase::absolute) musicalStart = previousStart;
+            }
+            if (requestedFrameDuration) {
+                setAbsoluteClipPosition(c, anchor, clock, "fields");
+            } else if (requestedLength) {
+                setAbsoluteClipLength(c, musicalStart, *requestedLength, clock, "fields.length");
+            } else if (previousTimebase != ClipTimebase::absolute) {
+                setAbsoluteClipLength(c, musicalStart, previousLength, clock, "fields.length");
+            } else {
+                setAbsoluteClipPosition(c, anchor, clock, "fields");
+            }
+        }
+    } else {
+        if ((requestedFrameAnchor && *requestedFrameAnchor != 0) ||
+            (requestedFrameDuration && *requestedFrameDuration != 0))
+            fail("fields.timebase", "invalid_timebase",
+                 "musical-time clips require zero absolute frame fields");
+        const bool returningToMusical = previousTimebase == ClipTimebase::absolute;
+        if (returningToMusical && (!requestedStart || !requestedLength)) {
+            const TimelineClock clock(p, 0);
+            setAbsoluteClipPosition(c, c.absoluteFrameAnchor, clock, "fields");
+        }
+        if (returningToMusical || hasFrameAnchor || hasFrameDuration) {
+            c.absoluteFrameAnchor = 0;
+            c.absoluteDurationFrames = 0;
+        }
+        if (requestedStart) c.start = *requestedStart;
+        if (requestedLength) c.length = *requestedLength;
+    }
     if (f.contains("loop")) c.loop = typed<bool>(f.at("loop"), "fields.loop", "boolean");
     if (f.contains("transpose")) c.transpose = typed<std::int32_t>(f.at("transpose"), "fields.transpose", "integer");
     if (f.contains("gain")) c.gain = typed<double>(f.at("gain"), "fields.gain", "number");
@@ -1139,11 +1223,25 @@ void applyOne(Project& p, const Json& op) {
         c.loop = optionalBool(body, {"loop"}, false, "clip.loop");
         c.transpose = static_cast<std::int32_t>(optionalInteger(body, {"transpose"}, 0, "clip.transpose"));
         c.gain = optionalNumber(body, {"gain"}, 1.0, "clip.gain");
+        if (c.timebase == ClipTimebase::absolute) {
+            const TimelineClock clock(p, 0);
+            const bool hasFrameAnchor = body.contains("absolute_frame_anchor");
+            const bool hasFrameDuration = body.contains("absolute_duration_frames");
+            if (!hasFrameAnchor && !hasFrameDuration) {
+                setAbsoluteClipLength(c, c.start, c.length, clock, "clip");
+            } else {
+                if (!hasFrameAnchor) c.absoluteFrameAnchor = frameAt(clock, c.start, "clip.start");
+                if (hasFrameDuration)
+                    setAbsoluteClipPosition(c, c.absoluteFrameAnchor, clock, "clip");
+                else
+                    setAbsoluteClipLength(c, std::nullopt, c.length, clock, "clip.length");
+            }
+        }
         p.clips.push_back(std::move(c));
     } else if (kind == "clip.update" || kind == "clip.set") {
         const auto id = text(op, {"clip_id", "clipId", "id"}, "clip_id");
         auto& c = clip(p, id);
-        updateClip(c, fieldsFor(op));
+        updateClip(c, fieldsFor(op), p);
         if (!findTrack(p, c.trackId)) fail("fields.track_id", "invalid_reference", "unknown track ID: " + c.trackId);
         if (c.patternId.empty() == c.assetId.empty()) fail("fields", "invalid_clip_source", "clip must reference exactly one pattern or asset");
         if (!c.patternId.empty() && !findPattern(p, c.patternId)) fail("fields.pattern_id", "invalid_reference", "unknown pattern ID: " + c.patternId);
@@ -1163,8 +1261,14 @@ void applyOne(Project& p, const Json& op) {
         }
     } else if (kind == "clip.resize") {
         auto& c = clip(p, text(op, {"clip_id", "clipId"}, "clip_id"));
-        c.length = requiredTime(op, {"length"}, "length");
-        if (c.length.numerator <= 0) fail("length", "invalid_duration", "clip length must be positive");
+        const auto length = requiredTime(op, {"length"}, "length");
+        if (length.numerator <= 0) fail("length", "invalid_duration", "clip length must be positive");
+        if (c.timebase == ClipTimebase::absolute) {
+            const TimelineClock clock(p, 0);
+            setAbsoluteClipLength(c, std::nullopt, length, clock, "length");
+        } else {
+            c.length = length;
+        }
     } else if (kind == "clip.remove" || kind == "clip.delete") {
         const auto id = text(op, {"clip_id", "clipId", "id"}, "clip_id");
         const auto old = p.clips.size();

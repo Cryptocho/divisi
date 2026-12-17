@@ -1,4 +1,5 @@
 #include <divisi/commands.hpp>
+#include <divisi/engine.hpp>
 #include <divisi/history.hpp>
 #include <divisi/session.hpp>
 #include <divisi/timeline_clock.hpp>
@@ -6,12 +7,18 @@
 #include <doctest/doctest.h>
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
+#include <array>
 #include <chrono>
+#include <cstdint>
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace {
 using Json = nlohmann::json;
@@ -304,6 +311,241 @@ TEST_CASE("P3 time ops: shortened meter bars and 44.1 kHz frame mapping use abso
     const MusicalTime expectedDuration{3, 2};
     CHECK(movedClip->length == expectedDuration);
     CHECK(movedClip->absoluteDurationFrames == source.absoluteDurationFrames);
+}
+
+TEST_CASE("P3 time ops: absolute resize updates frames and preserves fixed-duration moves") {
+    Project project = fixture(44'100);
+    project.tempoMap = {{MusicalTime{0}, 120.0, {}}, {MusicalTime{4}, 90.0, {}}};
+    const TimelineClock clock(project);
+    Clip& source = project.clips.front();
+    source.timebase = ClipTimebase::absolute;
+    source.absoluteFrameAnchor = clock.frame_at(MusicalTime{3}) + 17;
+    source.absoluteDurationFrames = 80'000;
+    source.start = MusicalTime{99};
+    source.length = MusicalTime{1, 4};
+
+    const auto touched = applyOperations(project, Json::array({
+        {{"op", "clip.update"}, {"clip_id", source.id}, {"fields", {{"gain", 0.5}}}},
+    }));
+    REQUIRE(touched.ok());
+    const auto* synced = findClip(*touched.candidate, source.id);
+    REQUIRE(synced != nullptr);
+    CHECK(synced->absoluteFrameAnchor == source.absoluteFrameAnchor);
+    CHECK(synced->absoluteDurationFrames == source.absoluteDurationFrames);
+    CHECK(synced->start == source.start);
+    CHECK(synced->length == source.length);
+
+    const auto resized = applyOperations(*touched.candidate, Json::array({
+        {{"op", "clip.resize"}, {"clip_id", source.id}, {"length", qnTime(2)}},
+    }));
+    REQUIRE(resized.ok());
+    const auto* resizedClip = findClip(*resized.candidate, source.id);
+    REQUIRE(resizedClip != nullptr);
+    const auto exactStart = *clock.time_at_frame(source.absoluteFrameAnchor);
+    const auto expectedEnd = clock.frame_at(exactStart + MusicalTime{2});
+    CHECK(resizedClip->absoluteFrameAnchor == source.absoluteFrameAnchor);
+    CHECK(resizedClip->absoluteDurationFrames == expectedEnd - source.absoluteFrameAnchor);
+    const auto changes = history::diff(*touched.candidate, *resized.candidate);
+    CHECK(std::any_of(changes.begin(), changes.end(), [](const history::Change& change) {
+        return change.selector.entity == history::ChangeEntity::clip &&
+               change.selector.field == "absolute_duration_frames";
+    }));
+    CHECK(std::none_of(changes.begin(), changes.end(), [](const history::Change& change) {
+        return change.selector.entity == history::ChangeEntity::clip &&
+               (change.selector.field == "start" || change.selector.field == "length");
+    }));
+
+    const auto moved = applyOperations(*resized.candidate, Json::array({
+        {{"op", "clip.move"}, {"clip_id", source.id}, {"start", qnTime(6)}},
+    }));
+    REQUIRE(moved.ok());
+    CHECK(findClip(*moved.candidate, source.id)->absoluteFrameAnchor == clock.frame_at(MusicalTime{6}));
+    CHECK(findClip(*moved.candidate, source.id)->absoluteDurationFrames ==
+          resizedClip->absoluteDurationFrames);
+}
+
+TEST_CASE("P3 time ops: clip update and creation share frame-first, exact musical conversion") {
+    Project project = fixture(44'100);
+    project.tempoMap = {{MusicalTime{0}, 120.0, {}}, {MusicalTime{4}, 90.0, {}}};
+    const TimelineClock clock(project);
+    Clip& source = project.clips.front();
+    source.timebase = ClipTimebase::absolute;
+    source.absoluteFrameAnchor = clock.frame_at(MusicalTime{3}) + 13;
+    source.absoluteDurationFrames = 19'337;
+    source.start = MusicalTime{80};
+    source.length = MusicalTime{1, 8};
+
+    const auto frameAnchor = clock.frame_at(MusicalTime{5}) + 7;
+    const std::uint64_t frameDuration = 55'555;
+    const auto frameUpdate = applyOperations(project, Json::array({
+        {{"op", "clip.update"}, {"clip_id", source.id},
+         {"fields", {{"absolute_frame_anchor", frameAnchor},
+                     {"absolute_duration_frames", frameDuration},
+                     {"start", qnTime(99)}, {"length", qnTime(1, 4)}}}},
+    }));
+    REQUIRE(frameUpdate.ok());
+    const auto* frameDriven = findClip(*frameUpdate.candidate, source.id);
+    REQUIRE(frameDriven != nullptr);
+    CHECK(frameDriven->absoluteFrameAnchor == frameAnchor);
+    CHECK(frameDriven->absoluteDurationFrames == frameDuration);
+    CHECK(frameDriven->start == *clock.time_at_frame(frameAnchor));
+
+    const MusicalTime musicalStart{385'877, 110'250}; // 0.4 frame above QN 3.5 at 44.1 kHz.
+    const MusicalTime musicalLength{1};
+    const auto musicalAnchor = clock.frame_at(musicalStart);
+    const auto musicalEnd = clock.frame_at(musicalStart + musicalLength);
+    REQUIRE(musicalEnd > clock.frame_at(*clock.time_at_frame(musicalAnchor) + musicalLength));
+    const auto musicalUpdate = applyOperations(*frameUpdate.candidate, Json::array({
+        {{"op", "clip.update"}, {"clip_id", source.id},
+         {"fields", {{"start", qnTime(musicalStart.numerator, musicalStart.denominator)},
+                     {"length", qnTime(1)}}}},
+    }));
+    REQUIRE(musicalUpdate.ok());
+    const auto* updated = findClip(*musicalUpdate.candidate, source.id);
+    REQUIRE(updated != nullptr);
+    CHECK(updated->absoluteFrameAnchor == musicalAnchor);
+    CHECK(updated->absoluteDurationFrames == musicalEnd - musicalAnchor);
+    CHECK(updated->length == *clock.time_at_frame(musicalEnd) -
+                             *clock.time_at_frame(musicalAnchor));
+
+    const auto created = applyOperations(project, Json::array({
+        {{"op", "clip.create"}, {"clip", {
+            {"id", "clip.absolute.frames"}, {"track_id", "track.p3"},
+            {"pattern_id", "pattern.p3"}, {"timebase", "absolute"},
+            {"start", qnTime(99)}, {"length", qnTime(1, 4)},
+            {"absolute_frame_anchor", frameAnchor},
+            {"absolute_duration_frames", frameDuration}}}},
+        {{"op", "clip.create"}, {"clip", {
+            {"id", "clip.absolute.musical"}, {"track_id", "track.p3"},
+            {"pattern_id", "pattern.p3"}, {"timebase", "absolute"},
+            {"start", qnTime(musicalStart.numerator, musicalStart.denominator)},
+            {"length", qnTime(1)}}}},
+    }));
+    REQUIRE(created.ok());
+    const auto* frameCreated = findClip(*created.candidate, "clip.absolute.frames");
+    const auto* musicalCreated = findClip(*created.candidate, "clip.absolute.musical");
+    REQUIRE(frameCreated != nullptr);
+    REQUIRE(musicalCreated != nullptr);
+    CHECK(frameCreated->absoluteFrameAnchor == frameAnchor);
+    CHECK(frameCreated->absoluteDurationFrames == frameDuration);
+    CHECK(musicalCreated->absoluteFrameAnchor == musicalAnchor);
+    CHECK(musicalCreated->absoluteDurationFrames == musicalEnd - musicalAnchor);
+}
+
+TEST_CASE("P3 time ops: timebase conversion and invalid absolute intervals remain atomic") {
+    Project project = fixture(44'100);
+    project.tempoMap = {{MusicalTime{0}, 120.0, {}}, {MusicalTime{4}, 90.0, {}}};
+    const auto absolute = applyOperations(project, Json::array({
+        {{"op", "clip.update"}, {"clip_id", "clip.p3"},
+         {"fields", {{"timebase", "absolute"}}}},
+    }));
+    REQUIRE(absolute.ok());
+    const auto* clip = findClip(*absolute.candidate, "clip.p3");
+    REQUIRE(clip != nullptr);
+    const TimelineClock clock(*absolute.candidate);
+    CHECK(clip->absoluteFrameAnchor == clock.frame_at(MusicalTime{0}));
+    CHECK(clip->absoluteDurationFrames == clock.frame_at(MusicalTime{4}));
+
+    const MusicalTime requestedMusicalStart{385'877, 110'250};
+    const auto musical = applyOperations(*absolute.candidate, Json::array({
+        {{"op", "clip.update"}, {"clip_id", "clip.p3"},
+         {"fields", {{"timebase", "musical"},
+                     {"start", qnTime(requestedMusicalStart.numerator,
+                                      requestedMusicalStart.denominator)},
+                     {"length", qnTime(1)}, {"absolute_frame_anchor", 0},
+                     {"absolute_duration_frames", 0}}}},
+    }));
+    REQUIRE(musical.ok());
+    const auto* converted = findClip(*musical.candidate, "clip.p3");
+    REQUIRE(converted != nullptr);
+    CHECK(converted->start == requestedMusicalStart);
+    CHECK(converted->length == MusicalTime{1});
+    CHECK(converted->absoluteFrameAnchor == 0);
+    CHECK(converted->absoluteDurationFrames == 0);
+
+    const auto invalid = applyOperations(*absolute.candidate, Json::array({
+        {{"op", "clip.resize"}, {"clip_id", "clip.p3"}, {"length", qnTime(2)}},
+        {{"op", "clip.update"}, {"clip_id", "clip.p3"},
+         {"fields", {{"absolute_frame_anchor", std::numeric_limits<std::uint64_t>::max() - 2},
+                     {"absolute_duration_frames", 3}}}},
+    }));
+    CHECK_FALSE(invalid.ok());
+    CHECK_FALSE(invalid.candidate.has_value());
+    REQUIRE(!invalid.issues.empty());
+    CHECK(invalid.issues.front().code == "absolute_frame_overflow");
+    const auto zero = applyOperations(*absolute.candidate, Json::array({
+        {{"op", "clip.update"}, {"clip_id", "clip.p3"},
+         {"fields", {{"absolute_duration_frames", 0}}}},
+    }));
+    CHECK_FALSE(zero.ok());
+    REQUIRE(!zero.issues.empty());
+    CHECK(zero.issues.front().code == "invalid_absolute_duration");
+    const auto subframe = applyOperations(*absolute.candidate, Json::array({
+        {{"op", "clip.resize"}, {"clip_id", "clip.p3"},
+         {"length", qnTime(1, 1'000'000)}},
+    }));
+    CHECK_FALSE(subframe.ok());
+    REQUIRE(!subframe.issues.empty());
+    CHECK(subframe.issues.front().code == "invalid_duration");
+}
+
+TEST_CASE("P3 time ops: absolute audio resize changes the rendered half-open endpoint") {
+    Project project = fixture(44'100);
+    project.tempoMap = {{MusicalTime{0}, 120.0, {}}, {MusicalTime{4}, 90.0, {}}};
+    findTrack(project, "track.p3")->kind = TrackKind::audio;
+    Asset asset;
+    asset.id = "asset.absolute.resize";
+    asset.contentHash = "unit-test";
+    asset.mediaType = "audio/wav";
+    asset.uri = "memory:absolute-resize";
+    asset.sampleRate = 44'100;
+    asset.channels = 2;
+    asset.frames = 32'000;
+    project.assets.push_back(asset);
+    Clip& clip = project.clips.front();
+    clip.timebase = ClipTimebase::absolute;
+    clip.patternId.clear();
+    clip.assetId = asset.id;
+    clip.sourceEndFrame = asset.frames;
+    clip.absoluteFrameAnchor = TimelineClock(project).frame_at(MusicalTime{7, 2});
+    clip.absoluteDurationFrames = 10'000;
+
+    const auto resized = applyOperations(project, Json::array({
+        {{"op", "clip.resize"}, {"clip_id", clip.id}, {"length", qnTime(1)}},
+    }));
+    REQUIRE(resized.ok());
+    const auto* updated = findClip(*resized.candidate, clip.id);
+    REQUIRE(updated != nullptr);
+    const TimelineClock clock(*resized.candidate);
+    const auto startFrame = updated->absoluteFrameAnchor;
+    const auto endFrame = startFrame + updated->absoluteDurationFrames;
+    CHECK(endFrame == clock.frame_at(MusicalTime{9, 2}));
+
+    std::array<Stereo, 32'000> samples{};
+    samples.fill({0.25F, 0.25F});
+    const AudioAssetView view{asset.id, samples.data(), samples.size(), asset.sampleRate};
+    EngineCompileOptions options;
+    options.assets = std::span<const AudioAssetView>(&view, 1);
+    EngineConfig config;
+    config.sampleRate = 44'100.0;
+    config.maxFrames = 512;
+    auto engine = Engine::compile(*resized.candidate, config, options);
+    REQUIRE(engine != nullptr);
+    std::vector<Stereo> output(static_cast<std::size_t>(endFrame + 1));
+    std::array<float, 512> left{}, right{};
+    std::uint64_t written = 0;
+    while (written < output.size()) {
+        const auto count = static_cast<std::uint32_t>(
+            std::min<std::uint64_t>(left.size(), output.size() - written));
+        REQUIRE(engine->render(left.data(), right.data(), count));
+        for (std::uint32_t i = 0; i < count; ++i)
+            output[static_cast<std::size_t>(written + i)] = {left[i], right[i]};
+        written += count;
+    }
+    CHECK(output[static_cast<std::size_t>(startFrame - 1)].l == 0.0F);
+    CHECK(output[static_cast<std::size_t>(startFrame)].l == doctest::Approx(0.25F));
+    CHECK(output[static_cast<std::size_t>(endFrame - 1)].l == doctest::Approx(0.25F));
+    CHECK(output[static_cast<std::size_t>(endFrame)].l == 0.0F);
 }
 
 TEST_CASE("P3 time ops: absolute clip display follows tempo edits and survives undo, redo, and reopen") {

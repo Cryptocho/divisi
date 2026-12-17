@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import json
 import os
 import socket
@@ -14,7 +15,31 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_SOCKET = ROOT / "build/workflow/manual/debug.sock"
+if str(ROOT / "tests/workflow") not in sys.path:
+    sys.path.insert(0, str(ROOT / "tests/workflow"))
+
+from paths import OUTPUT_DIR  # noqa: E402
+
+
+def default_manual_directory() -> Path:
+    runtime_override = os.environ.get("DIVISI_WORKFLOW_RUNTIME_DIR")
+    if runtime_override:
+        manual = Path(runtime_override).expanduser()
+        if not manual.is_absolute():
+            manual = ROOT / manual
+        manual = Path(os.path.abspath(manual))
+        return manual
+    manual = Path(os.path.abspath(OUTPUT_DIR / "manual"))
+    socket_paths = (manual / "debug.sock", manual / "gateway-runtime" / "gateway.sock")
+    if any(len(os.fsencode(path)) >= 108 for path in socket_paths):
+        identity = f"{os.getuid()}\0{manual}".encode("utf-8")
+        digest = hashlib.sha256(identity).hexdigest()[:24]
+        return Path("/tmp") / f"divisi-workflow-manual-{os.getuid()}-{digest}"
+    return manual
+
+
+DEFAULT_MANUAL_DIRECTORY = default_manual_directory()
+DEFAULT_SOCKET = DEFAULT_MANUAL_DIRECTORY / "debug.sock"
 
 
 class DebugBridgeClient:
@@ -66,7 +91,7 @@ def main() -> int:
             "  tests/workflow/workflowctl.py debug stats\n"
             "  tests/workflow/workflowctl.py debug bounds --params '{\"objectName\":\"transport.play\"}'\n"
             "  tests/workflow/workflowctl.py debug click --params '{\"objectName\":\"transport.play\"}'\n"
-            "  tests/workflow/workflowctl.py debug screenshot --output build/workflow/manual/window.png\n"
+            f"  tests/workflow/workflowctl.py debug screenshot --output {DEFAULT_MANUAL_DIRECTORY}/window.png\n"
             "Debug operations are limited to the running product's read/screenshot and real Qt input protocol."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -104,7 +129,7 @@ def main() -> int:
         if args.operation == "screenshot":
             image = result.pop("image", None)
             if image is not None:
-                destination = Path(args.output) if args.output else ROOT / "build/workflow/manual/window.png"
+                destination = Path(args.output) if args.output else DEFAULT_MANUAL_DIRECTORY / "window.png"
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 destination.write_bytes(base64.b64decode(image, validate=True))
                 result["saved_png"] = str(destination)

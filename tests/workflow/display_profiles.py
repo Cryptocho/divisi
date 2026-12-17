@@ -15,13 +15,17 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT / "tests" / "workflow") not in sys.path:
+    sys.path.insert(0, str(ROOT / "tests" / "workflow"))
+from paths import OUTPUT_DIR  # noqa: E402
+
 sys.path.insert(0, str(ROOT / "tests" / "screen"))
 import acceptance as screen  # noqa: E402
 
 Desktop = screen.Desktop
 require = screen.require
 nearly_equal = screen.nearly_equal
-OUT_ROOT = ROOT / "build" / "r2dp"
+OUT_ROOT = OUTPUT_DIR / "r2dp"
 
 
 def menu_state(desktop: Desktop) -> dict:
@@ -51,6 +55,7 @@ def require_values(desktop: Desktop, percent: float, density: float, label: str)
 
 
 def run() -> dict:
+    screen.prepare_output_root(OUT_ROOT)
     stamp = f"d{os.getpid():x}"
     out = OUT_ROOT / stamp
     out.mkdir(mode=0o700, parents=True, exist_ok=False)

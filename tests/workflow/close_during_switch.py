@@ -16,13 +16,13 @@ import re
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[2]
-OUT_ROOT = ROOT / "build/OfflineDesk"
 PIPEWIRE_RUNNER = ROOT / "tests/pipewire/run-private.sh"
 SCREEN = "2560x1440x24"
 CLOSE_TIMEOUT_S = 8.0
@@ -34,6 +34,7 @@ sys.path.insert(0, str(ROOT / "tests/workflow"))
 import no_agent as shared  # noqa: E402
 from workflowctl import DebugBridgeClient  # noqa: E402
 
+OUT_ROOT = shared.OUT_ROOT
 DESKTOP = shared.DESKTOP
 
 
@@ -175,17 +176,21 @@ def wait_for(predicate, timeout: float, label: str, proc: subprocess.Popen[bytes
     raise TimeoutError(f"timed out waiting for {label}; last={last!r}")
 
 
-def launch_app(out: Path, name: str) -> dict[str, Any]:
+def launch_app(out: Path, name: str, socket_runtime: Path) -> dict[str, Any]:
     private = out / "private"
-    sockets = out / "p"
     shared.mkdir_private(private)
-    shared.mkdir_private(sockets)
     for directory in (private / "home", private / "xdg", private / "xdg/config",
                       private / "xdg/data", private / "xdg/cache", private / "xdg/state"):
         shared.mkdir_private(directory)
-    socket_path = sockets / f"{name}.sock"
-    gateway_socket = sockets / "gateway.sock"
-    require(not socket_path.exists() and not gateway_socket.exists(), "stale private socket before launch")
+    require(socket_runtime.is_dir() and not socket_runtime.is_symlink(),
+            f"private DebugBridge runtime is not a real directory: {socket_runtime}")
+    socket_path = socket_runtime / "debug.sock"
+    gateway_socket = socket_runtime / "gateway.sock"
+    require(len(os.fsencode(socket_path)) < 108,
+            "private DebugBridge socket path exceeds Linux sockaddr_un limits")
+    require(not socket_path.exists() and not socket_path.is_symlink()
+            and not gateway_socket.exists() and not gateway_socket.is_symlink(),
+            "stale private socket before launch")
     args = [str(DESKTOP), "--demo", "--debug-socket", str(socket_path)]
     require("--socket" not in args and "--agent" not in args and "--mcp" not in args,
             f"Gateway/Agent unexpectedly enabled: {args!r}")
@@ -193,11 +198,15 @@ def launch_app(out: Path, name: str) -> dict[str, Any]:
     env = shared.phase_env(name, out)
     log_path = out / f"{name}.desktop.log"
     log_file = log_path.open("wb")
-    proc = subprocess.Popen(command, cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
-                            stdout=log_file, stderr=subprocess.STDOUT, start_new_session=True)
-    group_path = out / f"{name}.group.json"
-    write_json(group_path, {"pgid": proc.pid, "debug_socket": str(socket_path), "argv": command})
     try:
+        proc = subprocess.Popen(command, cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
+                                stdout=log_file, stderr=subprocess.STDOUT, start_new_session=True)
+    except BaseException:
+        log_file.close()
+        raise
+    group_path = out / f"{name}.group.json"
+    try:
+        write_json(group_path, {"pgid": proc.pid, "debug_socket": str(socket_path), "argv": command})
         def connect() -> DebugBridgeClient:
             if proc.poll() is not None:
                 raise RuntimeError(f"xvfb-run exited early ({proc.returncode})")
@@ -388,8 +397,9 @@ def wait_for_clean_shutdown(launch: dict[str, Any], close_request: dict[str, Any
     return outcome
 
 
-def project_switch_scenario(out: Path, name: str, action: str) -> dict[str, Any]:
-    launch = launch_app(out, name)
+def project_switch_scenario(out: Path, name: str, action: str,
+                            socket_runtime: Path) -> dict[str, Any]:
+    launch = launch_app(out, name, socket_runtime)
     result: dict[str, Any] = {"name": name, "launch": {"argv": launch["argv"],
                 "project": launch["ready_project"], "qhd_screen": SCREEN,
                 "gateway_socket": str(launch["gateway_socket"]),
@@ -441,9 +451,9 @@ def project_switch_scenario(out: Path, name: str, action: str) -> dict[str, Any]
     return result
 
 
-def analysis_scenario(out: Path) -> dict[str, Any]:
+def analysis_scenario(out: Path, socket_runtime: Path) -> dict[str, Any]:
     name = "analysis-image-close"
-    launch = launch_app(out, name)
+    launch = launch_app(out, name, socket_runtime)
     result: dict[str, Any] = {"name": name, "launch": {"argv": launch["argv"],
                 "project": launch["ready_project"], "qhd_screen": SCREEN,
                 "gateway_socket": str(launch["gateway_socket"]),
@@ -507,14 +517,14 @@ def analysis_scenario(out: Path) -> dict[str, Any]:
     return result
 
 
-def private_child(out: Path, name: str) -> int:
+def private_child(out: Path, name: str, socket_runtime: Path) -> int:
     try:
         if name == "new-immediate":
-            result = project_switch_scenario(out, name, "new")
+            result = project_switch_scenario(out, name, "new", socket_runtime)
         elif name == "new-demo-confirm":
-            result = project_switch_scenario(out, name, "demo")
+            result = project_switch_scenario(out, name, "demo", socket_runtime)
         elif name == "analysis-image-close":
-            result = analysis_scenario(out)
+            result = analysis_scenario(out, socket_runtime)
         else:
             raise CheckFailure(f"unknown private scenario {name!r}")
         write_json(out / f"{name}.result.json", result)
@@ -534,8 +544,15 @@ def private_child(out: Path, name: str) -> int:
 
 
 def run_private_wrapper(out: Path, name: str, runner_env: dict[str, str]) -> dict[str, Any]:
+    with tempfile.TemporaryDirectory(prefix="divisi-close-", dir="/tmp") as runtime:
+        return _run_private_wrapper(out, name, runner_env, Path(runtime))
+
+
+def _run_private_wrapper(out: Path, name: str, runner_env: dict[str, str],
+                        socket_runtime: Path) -> dict[str, Any]:
     child = [str(PIPEWIRE_RUNNER), sys.executable, "-B", str(Path(__file__).resolve()),
-             "--private-scenario", name, "--out", str(out)]
+             "--private-scenario", name, "--out", str(out),
+             "--socket-runtime", str(socket_runtime)]
     log_path = out / f"{name}.private-graph.log"
     proc = subprocess.Popen(child, cwd=ROOT, env=runner_env, stdin=subprocess.DEVNULL,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
@@ -593,17 +610,18 @@ def main() -> int:
     parser.add_argument("--private-scenario", choices=("new-immediate", "new-demo-confirm", "analysis-image-close"),
                         help=argparse.SUPPRESS)
     parser.add_argument("--out", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--socket-runtime", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.private_scenario:
-        if args.out is None:
-            parser.error("--out is required for a private scenario")
-        return private_child(args.out, args.private_scenario)
+        if args.out is None or args.socket_runtime is None:
+            parser.error("--out and --socket-runtime are required for a private scenario")
+        return private_child(args.out, args.private_scenario, args.socket_runtime)
 
     require(DESKTOP.is_file() and os.access(DESKTOP, os.X_OK),
-            f"desktop binary unavailable: {DESKTOP}; build with `cmake --build --preset desktop-dev` "
-            "or set DIVISI_WORKFLOW_BINARY to an executable override")
+            f"desktop binary unavailable: {DESKTOP}; set DIVISI_BUILD_DIR or DIVISI_WORKFLOW_BINARY")
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + f"-{os.getpid()}"
     out = OUT_ROOT / f"cr-{stamp}"
+    require(not out.exists() and not out.is_symlink(), f"refusing existing close-test run directory: {out}")
     shared.mkdir_private(out)
     version_env = shared.minimal_env()
     version_env["QT_QPA_PLATFORM"] = "offscreen"

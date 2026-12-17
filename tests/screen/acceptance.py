@@ -1,22 +1,25 @@
 #!/usr/bin/env python3
 """Black-box display-density/text-size acceptance for the integrated desktop.
 
-Build the desktop target first, then run:
-    .venv/bin/python tests/screen/acceptance.py
+Run with the project-selected Python interpreter; optional --binary and --output-dir
+arguments override the shared build and evidence paths.
 
 All UI actions use DebugBridge QtTest mouse/key events. App state is private to
-this run; captures and a JSON evidence report are written below build/screen/.
+this run; captures and a JSON evidence report are written below the configured test output directory.
 """
 from __future__ import annotations
 
+import argparse
 import base64
 import json
 import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
+import tempfile
 import time
 import zlib
 from datetime import datetime, timezone
@@ -27,10 +30,10 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT / "tests" / "workflow") not in sys.path:
     sys.path.insert(0, str(ROOT / "tests" / "workflow"))
 
+from paths import BINARY, OUTPUT_DIR  # noqa: E402
 from workflowctl import DebugBridgeClient  # noqa: E402
 
-BINARY = ROOT / "build/desktop-dev/divisi"
-OUTPUT_ROOT = ROOT / "build/screen"
+OUTPUT_ROOT = OUTPUT_DIR / "screen"
 CONTROLS = (
     "display.compact", "display.normal", "display.comfortable",
     "display.minus", "display.plus", "display.scale", "display.scale.input", "display.reset",
@@ -305,18 +308,52 @@ def changed_pixels(first_png: bytes, second_png: bytes) -> int:
     return changed
 
 
+def restricted_environment(source: dict[str, str] | None = None) -> dict[str, str]:
+    source = os.environ if source is None else source
+    keep = {"PATH", "LANG", "LC_ALL", "LC_CTYPE", "LC_MESSAGES", "TMPDIR", "USER", "LOGNAME"}
+    env = {key: value for key, value in source.items()
+           if key in keep or key.startswith("LC_")}
+    env.setdefault("PATH", "/usr/bin:/bin")
+    return env
+
+
+def artifact_path(path: Path) -> str:
+    resolved = path.resolve()
+    try:
+        return resolved.relative_to(ROOT).as_posix()
+    except ValueError:
+        return str(resolved)
+
+
+def prepare_output_root(path: Path) -> Path:
+    root = Path(os.path.abspath(path.expanduser()))
+    require(root.resolve() == root, f"refusing redirected screen artifact path: {root}")
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = root.lstat()
+    require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid(),
+            f"screen output directory must be an owned real directory: {root}")
+    return root
+
+
 class Desktop:
     def __init__(self, out: Path, label: str, width: int, height: int, qt_scale: float,
-                 private: Path | None = None):
+                 private: Path | None = None, binary: Path | None = None):
         self.out = out
         self.label = label
         self.width = width
         self.height = height
         self.qt_scale = qt_scale
+        self.binary = binary or BINARY
         self.private = private or (out / "private" / label)
         self.home = self.private / "home"
         self.xdg = self.private / "xdg"
-        self.debug_socket = self.private / "debug.sock"
+        runtime_root = Path("/tmp")
+        info = runtime_root.lstat()
+        require(stat.S_ISDIR(info.st_mode) and not stat.S_ISLNK(info.st_mode)
+                and bool(info.st_mode & stat.S_ISVTX),
+                "short private DebugBridge path requires a real sticky /tmp directory")
+        self.socket_runtime = Path(tempfile.mkdtemp(prefix="divisi-screen-", dir=runtime_root))
+        self.debug_socket = self.socket_runtime / "debug.sock"
         self.display_path = self.private / "display"
         self.log_path = out / f"{label}.log"
         self.proc: subprocess.Popen[bytes] | None = None
@@ -324,13 +361,13 @@ class Desktop:
         self.log_file: Any = None
 
     def start(self) -> None:
-        require(BINARY.is_file() and os.access(BINARY, os.X_OK),
-                f"desktop binary is not ready: {BINARY}")
+        require(self.binary.is_file() and os.access(self.binary, os.X_OK),
+                f"desktop binary is not ready: {self.binary}")
         for path in (self.private, self.home, self.xdg, self.xdg / "config",
                      self.xdg / "data", self.xdg / "cache", self.xdg / "state"):
             path.mkdir(mode=0o700, parents=True, exist_ok=True)
             path.chmod(0o700)
-        env = os.environ.copy()
+        env = restricted_environment()
         env.update({
             "HOME": str(self.home),
             "XDG_CONFIG_HOME": str(self.xdg / "config"),
@@ -349,7 +386,7 @@ class Desktop:
         command = [
             "xvfb-run", "-a", "-s", f"-screen 0 {self.width}x{self.height}x24",
             "sh", "-c", launcher, "divisi-screen", str(self.display_path),
-            sys.executable, SCREEN_PROBE, str(BINARY), "--no-audio", "--demo",
+            sys.executable, SCREEN_PROBE, str(self.binary), "--no-audio", "--demo",
             "--debug-socket", str(self.debug_socket),
         ]
         self.log_file = self.log_path.open("wb")
@@ -434,7 +471,7 @@ class Desktop:
             self.bridge = None
         if self.proc and self.proc.poll() is None and orderly:
             try:
-                env = os.environ.copy()
+                env = restricted_environment()
                 display_info = self.display_path.read_text(encoding="utf-8").splitlines()
                 env["DISPLAY"] = display_info[0]
                 if len(display_info) > 1 and display_info[1]:
@@ -474,6 +511,10 @@ class Desktop:
         if self.log_file:
             self.log_file.close()
             self.log_file = None
+        if self.socket_runtime.exists() and not self.socket_runtime.is_symlink():
+            info = self.socket_runtime.lstat()
+            if info.st_uid == os.getuid() and stat.S_ISDIR(info.st_mode):
+                shutil.rmtree(self.socket_runtime)
         return closed_cleanly
     def request(self, operation: str, **params: Any) -> dict[str, Any]:
         require(self.bridge is not None, "DebugBridge is not connected")
@@ -536,7 +577,7 @@ class Desktop:
         width, height, _, _ = decode_png(image)
         require(width == result.get("width") and height == result.get("height"),
                 "DebugBridge screenshot dimensions do not match PNG data")
-        return image, {"path": str(path.relative_to(ROOT)), "width": width, "height": height,
+        return image, {"path": artifact_path(path), "width": width, "height": height,
                        "frame": result.get("frame")}
 
 
@@ -624,8 +665,8 @@ def capture_named(desktop: Desktop, out: Path, name: str,
     return image
 
 
-def run_primary_acceptance(out: Path, evidence: dict[str, Any]) -> None:
-    desktop = Desktop(out, "qhd-interaction", 2560, 1440, 1.0)
+def run_primary_acceptance(out: Path, evidence: dict[str, Any], binary: Path) -> None:
+    desktop = Desktop(out, "qhd-interaction", 2560, 1440, 1.0, binary=binary)
     restarted: Desktop | None = None
     screenshots: dict[str, Any] = {}
     try:
@@ -826,7 +867,8 @@ def run_primary_acceptance(out: Path, evidence: dict[str, Any]) -> None:
         }
         orderly_close = desktop.stop(orderly=True)
         evidence["persistence_probe"]["wm_delete_clean_exit"] = orderly_close
-        restarted = Desktop(out, "qhd-restart", 2560, 1440, 1.0, private=desktop.private)
+        restarted = Desktop(out, "qhd-restart", 2560, 1440, 1.0,
+                            private=desktop.private, binary=binary)
         restarted.start()
         restarted.open_display_menu()
         restored = restarted.display_state()
@@ -879,10 +921,10 @@ def run_primary_acceptance(out: Path, evidence: dict[str, Any]) -> None:
 
 
 def run_capture_profile(out: Path, width: int, height: int, qt_scale: float,
-                        ui_scale: int, evidence: dict[str, Any]) -> None:
+                        ui_scale: int, evidence: dict[str, Any], binary: Path) -> None:
     label = f"screen-{width}x{height}-qt{int(qt_scale * 100)}"
     private = out / "private" / f"{width}-{int(qt_scale * 100)}"
-    desktop = Desktop(out, label, width, height, qt_scale, private=private)
+    desktop = Desktop(out, label, width, height, qt_scale, private=private, binary=binary)
     try:
         desktop.start()
         desktop.open_display_menu()
@@ -914,15 +956,26 @@ def run_capture_profile(out: Path, width: int, height: int, qt_scale: float,
         desktop.stop()
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Test display density and text-size behavior on private Xvfb screens.")
+    parser.add_argument("--binary", type=Path, default=BINARY, help="integrated desktop executable")
+    parser.add_argument("--output-dir", type=Path, default=OUTPUT_ROOT, help="base directory for generated evidence")
+    args = parser.parse_args(argv)
+    try:
+        binary = args.binary.expanduser().resolve(strict=True)
+    except OSError as error:
+        parser.error(f"desktop binary is unavailable: {args.binary}: {error}")
+    require(binary.is_file() and os.access(binary, os.X_OK),
+            f"desktop binary is not executable: {binary}")
+    output_root = prepare_output_root(args.output_dir)
     require(shutil.which("xvfb-run") is not None, "required executable not found: xvfb-run")
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + f"-{os.getpid()}"
-    out = OUTPUT_ROOT / stamp
-    out.mkdir(parents=True, exist_ok=False)
+    out = output_root / stamp
+    out.mkdir(mode=0o700, exist_ok=False)
     evidence: dict[str, Any] = {
         "test": "tests/screen/acceptance.py",
         "started_utc": datetime.now(timezone.utc).isoformat(),
-        "binary": str(BINARY),
+        "binary": str(binary),
         "isolation": {
             "display": "xvfb-run screen 0 queried via Xlib XDefaultScreen/XDisplayWidth/XDisplayHeight",
             "renderer": "QT_QPA_PLATFORM=xcb, QSG_RHI_BACKEND=opengl, LIBGL_ALWAYS_SOFTWARE=1",
@@ -935,12 +988,12 @@ def main() -> int:
     }
     evidence_path = out / "evidence.json"
     try:
-        run_primary_acceptance(out, evidence)
-        run_capture_profile(out, 1920, 1080, 1.0, 100, evidence)
-        run_capture_profile(out, 2560, 1440, 1.25, 125, evidence)
+        run_primary_acceptance(out, evidence, binary)
+        run_capture_profile(out, 1920, 1080, 1.0, 100, evidence, binary)
+        run_capture_profile(out, 2560, 1440, 1.25, 125, evidence, binary)
         # Qt's 150% high-DPI profile is captured separately from the app's
         # supported 140% maximum text-size setting.
-        run_capture_profile(out, 2560, 1440, 1.5, 140, evidence)
+        run_capture_profile(out, 2560, 1440, 1.5, 140, evidence, binary)
         evidence["status"] = "passed"
     except BaseException as error:
         evidence["status"] = "failed"

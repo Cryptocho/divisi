@@ -21,6 +21,7 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT / "tests/workflow") not in sys.path:
     sys.path.insert(0, str(ROOT / "tests/workflow"))
 
+from paths import OUTPUT_DIR  # noqa: E402
 from workflowctl import DebugBridgeClient  # noqa: E402
 
 
@@ -68,16 +69,22 @@ def test_qml_log_scanner() -> None:
 
 
 def create_artifact_directory() -> Path:
-    root = ROOT / "build" / "workflow"
-    for directory in (ROOT / "build", root):
-        if directory.exists() or directory.is_symlink():
-            require(not directory.is_symlink(), f"refusing symlink in workflow artifact path: {directory}")
-            info = directory.lstat()
-            require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid(),
-                    f"workflow artifact directory must be an owned real directory: {directory}")
-        else:
-            directory.mkdir(mode=0o700)
+    root = OUTPUT_DIR
+    require(root.resolve() == root, f"refusing redirected workflow artifact path: {root}")
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = root.lstat()
+    require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid(),
+            f"workflow artifact directory must be an owned real directory: {root}")
     return Path(tempfile.mkdtemp(prefix="p5-missing-", dir=root))
+
+
+def restricted_environment(source: dict[str, str] | None = None) -> dict[str, str]:
+    source = os.environ if source is None else source
+    keep = {"PATH", "LANG", "LC_ALL", "LC_CTYPE", "LC_MESSAGES", "TMPDIR", "USER", "LOGNAME"}
+    env = {key: value for key, value in source.items()
+           if key in keep or key.startswith("LC_")}
+    env.setdefault("PATH", "/usr/bin:/bin")
+    return env
 
 
 def write_workflow_evidence(directory: Path, evidence: dict[str, Any]) -> Path:
@@ -129,7 +136,7 @@ def save_review_screenshot(bridge: DebugBridgeClient, label: str) -> dict[str, A
         if descriptor >= 0:
             os.close(descriptor)
     print(f"QHD screenshot: {path}")
-    _screenshot_paths.append(path.relative_to(ROOT).as_posix())
+    _screenshot_paths.append(str(path.resolve()))
     return screenshot
 
 
@@ -275,8 +282,7 @@ def run(binary: Path, fixture_cli: Path) -> None:
         require(len(os.fsencode(debug_socket)) < 108 and len(os.fsencode(gateway_socket)) < 108,
                 "private Unix socket paths exceed Linux sockaddr_un limits")
         fixtures = temp_root / "fixtures"
-        fixture_env = os.environ.copy()
-        fixture_env.pop("GIT_PAT", None)
+        fixture_env = restricted_environment()
         fixture_result = subprocess.run([str(fixture_cli), "--output-dir", str(fixtures)],
                                         check=False, env=fixture_env,
                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -288,10 +294,7 @@ def run(binary: Path, fixture_cli: Path) -> None:
         require(valid_project.is_dir() and unavailable_project.is_dir() and clean_project.is_dir(),
                 "synthetic fixture generator did not create all expected project roots")
 
-        env = os.environ.copy()
-        for key in ("GIT_PAT", "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "QT_QPA_PLATFORM",
-                    "QT_QUICK_BACKEND", "PIPEWIRE_REMOTE", "JACK_DEFAULT_SERVER"):
-            env.pop(key, None)
+        env = restricted_environment()
         env.update({
             "DIVISI_WORKFLOW_BINARY": str(binary),
             "DIVISI_WORKFLOW_RUNTIME_DIR": str(runtime),
@@ -566,7 +569,7 @@ def run(binary: Path, fixture_cli: Path) -> None:
             "display": "private Xvfb 2560x1440x24; Qt scale 1.25",
             "fixture": "synthetic missing-device project and frozen PCM; --no-audio",
             "desktop_returncode": _process.returncode,
-            "desktop_log": _log_path.relative_to(ROOT).as_posix(),
+            "desktop_log": str(_log_path.resolve()),
             "desktop_log_bytes": len(log_text.encode("utf-8")),
             "desktop_log_nonempty": log_nonempty,
             "screenshots": list(_screenshot_paths),

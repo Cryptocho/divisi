@@ -17,6 +17,7 @@ import platform
 import shutil
 import socket
 import re
+import stat
 import struct
 import subprocess
 import sys
@@ -25,6 +26,12 @@ from collections import defaultdict
 from fractions import Fraction
 from pathlib import Path
 from typing import Any, Iterable
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT / "tests" / "workflow") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "tests" / "workflow"))
+
+from paths import CLI as DEFAULT_CLI, OUTPUT_DIR  # noqa: E402
 
 
 SCRIPT_VERSION = 1
@@ -1144,23 +1151,44 @@ def self_test() -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("cli", nargs="?", help="path to the real built divisi-cli executable")
+    parser.add_argument("cli", nargs="?", default=str(DEFAULT_CLI),
+                        help="path to divisi-cli (default: sibling of the configured desktop binary)")
     parser.add_argument("--artifacts-dir", type=Path, default=None,
-                        help="evidence/artifact root (default: build/OfflineProof in this repository)")
+                        help="evidence/artifact root (default: the configured test output directory)")
     parser.add_argument("--self-test", action="store_true", help="run only parser self-tests; do not launch divisi-cli")
     args = parser.parse_args()
     if args.self_test:
         self_test()
         return 0
-    if not args.cli:
-        parser.error("a built divisi-cli path is required unless --self-test is used")
-    cli = Path(args.cli).expanduser().resolve(strict=True)
+    try:
+        cli = Path(args.cli).expanduser().resolve(strict=True)
+    except OSError as error:
+        parser.error(f"divisi-cli is unavailable: {args.cli}: {error}")
     need(cli.is_file() and os.access(cli, os.X_OK), f"CLI is not an executable file: {cli}")
-    repo_root = Path(__file__).resolve().parents[2]
-    artifacts_root = (args.artifacts_dir or (repo_root / "build" / "OfflineProof")).resolve()
-    artifacts_root.mkdir(parents=True, exist_ok=True)
-    evidence = run_suite(cli, artifacts_root)
+    artifacts_root = args.artifacts_dir.expanduser() if args.artifacts_dir else OUTPUT_DIR / "OfflineProof"
+    if not artifacts_root.is_absolute():
+        artifacts_root = Path.cwd() / artifacts_root
+    artifacts_root = Path(os.path.abspath(artifacts_root))
+    need(artifacts_root.resolve() == artifacts_root,
+         f"refusing redirected offline artifacts path: {artifacts_root}")
+    artifacts_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    root_info = artifacts_root.lstat()
+    need(stat.S_ISDIR(root_info.st_mode) and root_info.st_uid == os.getuid(),
+         f"offline artifacts directory must be an owned real directory: {artifacts_root}")
+    runs_root = artifacts_root / "runs"
+    need(not runs_root.is_symlink(), f"refusing symlink in offline run path: {runs_root}")
+    if not runs_root.exists():
+        runs_root.mkdir(mode=0o700)
+    else:
+        need(runs_root.is_dir() and runs_root.lstat().st_uid == os.getuid(),
+             f"offline run directory must be an owned real directory: {runs_root}")
     evidence_path = artifacts_root / "offline-evidence.json"
+    if evidence_path.exists() or evidence_path.is_symlink():
+        info = evidence_path.lstat()
+        need(not stat.S_ISLNK(info.st_mode) and stat.S_ISREG(info.st_mode)
+             and info.st_uid == os.getuid(),
+             f"refusing unsafe existing offline evidence file: {evidence_path}")
+    evidence = run_suite(cli, artifacts_root)
     evidence_path.write_text(json.dumps(jsonable(evidence), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(json.dumps({"status": evidence["status"], "evidence": str(evidence_path),
                       "run_root": evidence.get("run_root"),

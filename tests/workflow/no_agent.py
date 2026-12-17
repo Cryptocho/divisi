@@ -13,26 +13,23 @@ import os
 import re
 import signal
 import socket
+import stat
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[2]
-OUT_ROOT = ROOT / "build/OfflineDesk"
-DEFAULT_DESKTOP = ROOT / "build/desktop-dev/divisi"
-_binary_override = os.environ.get("DIVISI_WORKFLOW_BINARY")
-if _binary_override:
-    _candidate_binary = Path(_binary_override).expanduser()
-    if _candidate_binary.is_dir() or (not _candidate_binary.is_file() and _candidate_binary.name != "divisi"):
-        _candidate_binary = _candidate_binary / "divisi"
-    DESKTOP = _candidate_binary.resolve()
-else:
-    DESKTOP = DEFAULT_DESKTOP.resolve()
-CLI = ROOT / "build/headless/divisi-cli"
+if str(ROOT / "tests/workflow") not in sys.path:
+    sys.path.insert(0, str(ROOT / "tests/workflow"))
+
+from paths import BINARY as DESKTOP, CLI, OUTPUT_DIR  # noqa: E402
+
+OUT_ROOT = OUTPUT_DIR / "OfflineDesk"
 PIPEWIRE_RUNNER = ROOT / "tests/pipewire/run-private.sh"
 SCREEN = "2560x1440x24"
 RATE = 48_000
@@ -41,7 +38,6 @@ FILTER_ID = "demo.chord_bus.filter"
 PARAMETER = "cutoff"
 ADDRESS = f"{FILTER_ID}/{PARAMETER}"
 
-sys.path.insert(0, str(ROOT / "tests/workflow"))
 from workflowctl import DebugBridgeClient  # noqa: E402
 
 
@@ -51,7 +47,12 @@ def require(condition: bool, message: str) -> None:
 
 
 def mkdir_private(path: Path) -> None:
+    path = Path(os.path.abspath(path))
+    require(path.resolve() == path, f"refusing redirected private output path: {path}")
     path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = path.lstat()
+    require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid(),
+            f"private output directory must be an owned real directory: {path}")
     path.chmod(0o700)
 
 
@@ -89,6 +90,7 @@ def phase_env(phase: str, out: Path) -> dict[str, str]:
     xdg = private / "xdg"
     env.update({
         "HOME": str(private / "home"),
+        "DIVISI_WORKFLOW_BINARY": str(DESKTOP),
         "XDG_CONFIG_HOME": str(xdg / "config"),
         "XDG_DATA_HOME": str(xdg / "data"),
         "XDG_CACHE_HOME": str(xdg / "cache"),
@@ -255,14 +257,19 @@ def request_native_window_close(pid: int) -> dict[str, Any]:
             "advertised_protocols": protocol.stdout.strip(), "event_sent": True}
 
 
-def launch_phase(out: Path, phase: str) -> dict[str, Any]:
+def launch_phase(out: Path, phase: str, socket_runtime: Path) -> dict[str, Any]:
     private = out / "private"
     mkdir_private(private)
     for directory in [private / "home", private / "xdg", private / "xdg/config",
                       private / "xdg/data", private / "xdg/cache", private / "xdg/state"]:
         mkdir_private(directory)
-    debug_socket = private / f"{phase}.debug.sock"
-    require(not debug_socket.exists(), f"stale DebugBridge socket at {debug_socket}")
+    require(socket_runtime.is_dir() and not socket_runtime.is_symlink(),
+            f"private DebugBridge runtime is not a real directory: {socket_runtime}")
+    debug_socket = socket_runtime / "debug.sock"
+    require(not debug_socket.exists() and not debug_socket.is_symlink(),
+            f"stale DebugBridge socket at {debug_socket}")
+    require(len(os.fsencode(debug_socket)) < 108,
+            "private DebugBridge socket path exceeds Linux sockaddr_un limits")
     project_dir = out / "Divisi A01 desk project.divisi"
     if phase == "demo":
         app_args = [str(DESKTOP), "--demo", "--debug-socket", str(debug_socket)]
@@ -324,7 +331,7 @@ def launch_phase(out: Path, phase: str) -> dict[str, Any]:
         require("--socket" not in app_argv, f"app process unexpectedly has --socket: {app_argv!r}")
         require(not any(arg in {"--agent", "--mcp"} for arg in app_argv),
                 f"app process unexpectedly enabled Agent/SDK: {app_argv!r}")
-        gateway_path = private / "gateway-runtime" / "gateway.sock"
+        gateway_path = socket_runtime / "gateway.sock"
         require(not gateway_path.exists(), f"unexpected gateway socket: {gateway_path}")
         phase_result["launch_observed"] = {
             "app_pid": actual_app[0]["pid"],
@@ -888,14 +895,15 @@ def offline_cli(out: Path, expected_revision: str, expected_cutoff: float) -> di
                        "frame_range": bar_range, "wav_path": str(wav_path), "pcm": wav}}
 
 
-def run_private_phase(out: Path, phase: str, expected_revision: str | None = None,
+def run_private_phase(out: Path, phase: str, socket_runtime: Path,
+                      expected_revision: str | None = None,
                       expected_cutoff: float | None = None) -> dict[str, Any]:
     if phase == "reopen":
         expected_path = out / "saved-expected.json"
         if expected_revision is not None and expected_cutoff is not None:
             write_json(expected_path, {"revision": expected_revision, "cutoff": expected_cutoff})
         require(expected_path.is_file(), "saved revision/cutoff handoff is missing")
-    phase_result = launch_phase(out, phase)
+    phase_result = launch_phase(out, phase, socket_runtime)
     if phase == "reopen":
         expected = json.loads((out / "saved-expected.json").read_text(encoding="utf-8"))
         observed_revision = str(phase_result.get("reopened_project", {}).get("revisionId", ""))
@@ -916,9 +924,9 @@ def run_private_phase(out: Path, phase: str, expected_revision: str | None = Non
     return phase_result
 
 
-def pipewire_child(out: Path, phase: str) -> int:
+def pipewire_child(out: Path, phase: str, socket_runtime: Path) -> int:
     try:
-        result = run_private_phase(out, phase)
+        result = run_private_phase(out, phase, socket_runtime=socket_runtime)
         write_json(out / f"{phase}.result.json", result)
         return 0
     except BaseException as error:
@@ -938,19 +946,30 @@ def pipewire_child(out: Path, phase: str) -> int:
         return 1
 
 
+def run_pipewire_phase_child(out: Path, phase: str, env: dict[str, str],
+                             timeout: int) -> subprocess.CompletedProcess[str]:
+    with tempfile.TemporaryDirectory(prefix="divisi-noagent-", dir="/tmp") as socket_runtime:
+        helper = [str(PIPEWIRE_RUNNER), sys.executable, "-B", str(Path(__file__).resolve()),
+                  "--pipewire-phase", phase, "--out", str(out),
+                  "--socket-runtime", socket_runtime]
+        return command(helper, env=env, timeout=timeout)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pipewire-phase", choices=("demo", "reopen"), help=argparse.SUPPRESS)
     parser.add_argument("--out", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--socket-runtime", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.pipewire_phase:
-        if args.out is None:
-            parser.error("--out required for private phase")
-        return pipewire_child(args.out, args.pipewire_phase)
+        if args.out is None or args.socket_runtime is None:
+            parser.error("--out and --socket-runtime are required for private phase")
+        return pipewire_child(args.out, args.pipewire_phase, args.socket_runtime)
 
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + f"-{os.getpid()}"
     out = OUT_ROOT / stamp
     mkdir_private(OUT_ROOT)
+    require(not out.exists() and not out.is_symlink(), f"refusing existing no-Agent run directory: {out}")
     mkdir_private(out)
     private = out / "private"
     mkdir_private(private)
@@ -960,8 +979,19 @@ def main() -> int:
     evidence_path = out / "evidence.json"
     version_env = minimal_env()
     version_env["QT_QPA_PLATFORM"] = "offscreen"
-    desktop_version = call([str(DESKTOP), "--version"], timeout=15, env=version_env).strip()
-    cli_help = call([str(CLI), "--help"], timeout=15)
+    try:
+        desktop_binary = DESKTOP.resolve(strict=True)
+        cli_binary = CLI.resolve(strict=True)
+    except OSError as error:
+        raise RuntimeError(f"configured desktop/CLI binary is unavailable: {error}") from error
+    require(desktop_binary.is_file() and os.access(desktop_binary, os.X_OK),
+            f"desktop binary is not executable: {desktop_binary}")
+    require(cli_binary.is_file() and os.access(cli_binary, os.X_OK),
+            f"standalone divisi-cli is not executable: {cli_binary}")
+    DESKTOP_PATH = desktop_binary
+    CLI_PATH = cli_binary
+    desktop_version = call([str(DESKTOP_PATH), "--version"], timeout=15, env=version_env).strip()
+    cli_help = call([str(CLI_PATH), "--help"], timeout=15, env=version_env)
     evidence: dict[str, Any] = {
         "test": "A01 no-Agent QHD Qt desk -> GUI save/reopen -> headless export",
         "harness": "tests/workflow/no_agent.py",
@@ -991,16 +1021,16 @@ def main() -> int:
     }
     write_json(evidence_path, evidence)
     try:
-        require(DESKTOP.is_file() and os.access(DESKTOP, os.X_OK), f"desktop binary unavailable: {DESKTOP}")
-        require(CLI.is_file() and os.access(CLI, os.X_OK), f"headless CLI unavailable: {CLI}")
+        require(DESKTOP_PATH.is_file() and os.access(DESKTOP_PATH, os.X_OK),
+                f"desktop binary unavailable: {DESKTOP_PATH}")
+        require(CLI_PATH.is_file() and os.access(CLI_PATH, os.X_OK),
+                f"standalone divisi-cli unavailable: {CLI_PATH}")
         require("export" in cli_help, "headless CLI does not expose export")
         phase_env_outer = minimal_env()
         phase_env_outer["DIVISI_WORKFLOW_BINARY"] = str(DESKTOP)
         # The helper is given only non-secret OS settings; run-private supplies its private graph env.
-        helper = [str(PIPEWIRE_RUNNER), sys.executable, str(Path(__file__).resolve()),
-                  "--pipewire-phase", "demo", "--out", str(out)]
         first_log = out / "demo.private-graph.log"
-        first = command(helper, env=phase_env_outer, timeout=240)
+        first = run_pipewire_phase_child(out, "demo", phase_env_outer, timeout=240)
         first_log.write_text(first.stdout, encoding="utf-8")
         evidence["child_command_status"]["demo"] = {"returncode": first.returncode, "log": str(first_log)}
         write_json(evidence_path, evidence)
@@ -1037,10 +1067,8 @@ def main() -> int:
         write_json(evidence_path, evidence)
 
         write_json(out / "saved-expected.json", {"revision": expected_revision, "cutoff": expected_cutoff})
-        helper_reopen = [str(PIPEWIRE_RUNNER), sys.executable, str(Path(__file__).resolve()),
-                         "--pipewire-phase", "reopen", "--out", str(out)]
         reopen_log = out / "reopen.private-graph.log"
-        reopened = command(helper_reopen, env=phase_env_outer, timeout=240)
+        reopened = run_pipewire_phase_child(out, "reopen", phase_env_outer, timeout=240)
         reopen_log.write_text(reopened.stdout, encoding="utf-8")
         evidence["child_command_status"]["reopen"] = {"returncode": reopened.returncode, "log": str(reopen_log)}
         write_json(evidence_path, evidence)

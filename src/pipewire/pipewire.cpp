@@ -272,6 +272,7 @@ struct PipeWireOutput::Impl {
 
         const bool callback_active = rate != 0 &&
             (self.callback != nullptr || self.timed_callback != nullptr) &&
+            (self.timed_callback == nullptr || negotiated_rate != 0) &&
             !self.callback_failed.load(std::memory_order_acquire);
         const auto begin = callback_active ? std::chrono::steady_clock::now()
                                            : std::chrono::steady_clock::time_point{};
@@ -280,23 +281,16 @@ struct PipeWireOutput::Impl {
             std::fill_n(left_data, frames, 0.0F);
             std::fill_n(right_data, frames, 0.0F);
             result = pipewire_detail::ClientBlockResult::already_failed;
-        } else if (rate == 0 ||
-                   (self.callback == nullptr && self.timed_callback == nullptr)) {
+        } else if (self.timed_callback != nullptr) {
+            const AudioCycle cycle = negotiated_rate != 0
+                ? self.cycle_stamp(frames, negotiated_rate) : AudioCycle{};
+            result = pipewire_detail::render_timed_client_block(
+                self.timed_callback, self.callback_context, left_data, right_data,
+                frames, negotiated_rate, cycle, self.callback_failed);
+        } else if (rate == 0 || self.callback == nullptr) {
             std::fill_n(left_data, frames, 0.0F);
             std::fill_n(right_data, frames, 0.0F);
             result = pipewire_detail::ClientBlockResult::missing_callback;
-        } else if (self.timed_callback != nullptr) {
-            const AudioCycle cycle = self.cycle_stamp(frames, negotiated_rate);
-            if (self.timed_callback(self.callback_context, left_data, right_data,
-                                    frames, negotiated_rate, cycle)) {
-
-                result = pipewire_detail::ClientBlockResult::rendered;
-            } else {
-                std::fill_n(left_data, frames, 0.0F);
-                std::fill_n(right_data, frames, 0.0F);
-                self.callback_failed.store(true, std::memory_order_release);
-                result = pipewire_detail::ClientBlockResult::callback_failed;
-            }
         } else {
             result = pipewire_detail::render_client_block(
                 self.callback, self.callback_context, left_data, right_data,
@@ -326,7 +320,7 @@ struct PipeWireOutput::Impl {
                     self.xruns.fetch_add(1, std::memory_order_relaxed);
                 }
             }
-        } else {
+        } else if (result != pipewire_detail::ClientBlockResult::transient_silence) {
             self.current_state.store(PipeWireState::error, std::memory_order_release);
         }
 

@@ -205,6 +205,14 @@ struct SingleFailure {
     std::uint32_t calls{};
 };
 
+struct TimedFailure {
+    std::uint32_t calls{};
+};
+
+struct TimedSignal {
+    std::uint32_t calls{};
+};
+
 bool fill_then_fail(void* userdata, float* left, float* right,
                     std::uint32_t frames, std::uint32_t) noexcept {
     auto& failure = *static_cast<SingleFailure*>(userdata);
@@ -214,6 +222,30 @@ bool fill_then_fail(void* userdata, float* left, float* right,
         right[frame] = -0.75F;
     }
     return false;
+}
+
+bool timed_fill_then_fail(void* userdata, float* left, float* right,
+                          std::uint32_t frames, std::uint32_t,
+                          const divisi::AudioCycle&) noexcept {
+    auto& failure = *static_cast<TimedFailure*>(userdata);
+    ++failure.calls;
+    for (std::uint32_t frame = 0; frame < frames; ++frame) {
+        left[frame] = 0.75F;
+        right[frame] = -0.75F;
+    }
+    return false;
+}
+
+bool render_timed_synthetic(void* userdata, float* left, float* right,
+                            std::uint32_t frames, std::uint32_t,
+                            const divisi::AudioCycle&) noexcept {
+    auto& signal = *static_cast<TimedSignal*>(userdata);
+    ++signal.calls;
+    for (std::uint32_t frame = 0; frame < frames; ++frame) {
+        left[frame] = 0.125F;
+        right[frame] = -0.125F;
+    }
+    return true;
 }
 
 bool wait_for_callbacks(const divisi::PipeWireOutput& output,
@@ -276,6 +308,55 @@ TEST_CASE("PipeWire block helper: nonzero warmup then zero on failure and later 
     CHECK(failure.calls == 1);
     CHECK(std::all_of(left.begin(), left.end(), [](float sample) { return sample == 0.0F; }));
     CHECK(std::all_of(right.begin(), right.end(), [](float sample) { return sample == 0.0F; }));
+}
+
+TEST_CASE("PipeWire timed block helper: missing negotiated rate is transient silence") {
+    constexpr std::uint32_t frames = 8;
+    std::array<float, frames> left{};
+    std::array<float, frames> right{};
+    std::atomic<bool> callback_failed{};
+    TimedFailure failure;
+    const divisi::AudioCycle cycle{};
+
+    left.fill(0.5F);
+    right.fill(0.5F);
+    auto result = divisi::pipewire_detail::render_timed_client_block(
+        timed_fill_then_fail, &failure, left.data(), right.data(), frames, 0,
+        cycle, callback_failed);
+    CHECK(result == divisi::pipewire_detail::ClientBlockResult::transient_silence);
+    CHECK(failure.calls == 0);
+    CHECK_FALSE(callback_failed.load(std::memory_order_relaxed));
+    CHECK(std::all_of(left.begin(), left.end(), [](float sample) { return sample == 0.0F; }));
+    CHECK(std::all_of(right.begin(), right.end(), [](float sample) { return sample == 0.0F; }));
+
+    TimedSignal warmup;
+    left.fill(0.5F);
+    right.fill(0.5F);
+    result = divisi::pipewire_detail::render_timed_client_block(
+        render_timed_synthetic, &warmup, left.data(), right.data(), frames, 48'000,
+        cycle, callback_failed);
+    CHECK(result == divisi::pipewire_detail::ClientBlockResult::rendered);
+    CHECK(warmup.calls == 1);
+    CHECK_FALSE(callback_failed.load(std::memory_order_relaxed));
+    CHECK(std::all_of(left.begin(), left.end(), [](float sample) { return sample == 0.125F; }));
+    CHECK(std::all_of(right.begin(), right.end(), [](float sample) { return sample == -0.125F; }));
+
+    left.fill(0.5F);
+    right.fill(0.5F);
+    result = divisi::pipewire_detail::render_timed_client_block(
+        timed_fill_then_fail, &failure, left.data(), right.data(), frames, 48'000,
+        cycle, callback_failed);
+    CHECK(result == divisi::pipewire_detail::ClientBlockResult::callback_failed);
+    CHECK(failure.calls == 1);
+    CHECK(callback_failed.load(std::memory_order_relaxed));
+    CHECK(std::all_of(left.begin(), left.end(), [](float sample) { return sample == 0.0F; }));
+    CHECK(std::all_of(right.begin(), right.end(), [](float sample) { return sample == 0.0F; }));
+
+    result = divisi::pipewire_detail::render_timed_client_block(
+        timed_fill_then_fail, &failure, left.data(), right.data(), frames, 48'000,
+        cycle, callback_failed);
+    CHECK(result == divisi::pipewire_detail::ClientBlockResult::already_failed);
+    CHECK(failure.calls == 1);
 }
 
 TEST_CASE("PipeWire: private null sink runs a synthetic planar callback and reports live stats") {

@@ -44,7 +44,8 @@ using PipeWireProcessCallback = bool (*)(void* context,
 /// Timed counterpart to PipeWireProcessCallback. `sample_rate` is the negotiated
 /// playback format rate in Hz and remains available if graph timing is invalid.
 /// The cycle is copied from SPA_IO_Position; position_valid is clear whenever the
-/// graph origin is unavailable or cannot be validated for this output block.
+/// graph origin is unavailable or cannot be validated for this output block. Before
+/// the format rate is negotiated, the adapter emits silence without invoking it.
 using PipeWireTimedProcessCallback = bool (*)(void* context,
                                               float* left,
                                               float* right,

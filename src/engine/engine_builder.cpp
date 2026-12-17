@@ -2,9 +2,12 @@
 
 #include <divisi/catalog.hpp>
 
+#include <pocketfft_hdronly.h>
+
 #include <algorithm>
 #include <charconv>
 #include <cmath>
+#include <complex>
 #include <limits>
 #include <queue>
 #include <set>
@@ -39,6 +42,76 @@ private:
 };
 
 namespace {
+constexpr std::size_t kMinimumWavetableCycleFrames = 8;
+constexpr std::size_t kMaximumWavetableCycleFrames = 262'144;
+
+[[nodiscard]] bool buildWavetableLevels(std::span<const float> cycle,
+                                        RuntimeDevice::Wavetable& wavetable) {
+    const std::size_t frameCount = cycle.size();
+    const std::uint32_t maxHarmonic = static_cast<std::uint32_t>(frameCount / 2U);
+    std::vector<std::uint32_t> cutoffs;
+    cutoffs.reserve(kSynthMaxWavetableLevels);
+    cutoffs.push_back(maxHarmonic);
+    for (std::size_t level = 1; level < kSynthMaxWavetableLevels; ++level) {
+        const double fraction = static_cast<double>(level) /
+                                static_cast<double>(kSynthMaxWavetableLevels - 1U);
+        const double harmonic = std::exp(std::log(static_cast<double>(maxHarmonic)) *
+                                         (1.0 - fraction));
+        const auto cutoff = std::max<std::uint32_t>(
+            1U, static_cast<std::uint32_t>(std::floor(harmonic)));
+        if (cutoff < cutoffs.back()) cutoffs.push_back(cutoff);
+    }
+
+    wavetable.samples.clear();
+    wavetable.levels.clear();
+    wavetable.samples.reserve(cutoffs.size());
+    wavetable.levels.reserve(cutoffs.size());
+    wavetable.samples.emplace_back(cycle.begin(), cycle.end());
+    wavetable.levels.push_back({
+        std::span<const float>(wavetable.samples.back().data(), wavetable.samples.back().size()),
+        maxHarmonic});
+
+    const pocketfft::shape_t shape{frameCount};
+    const pocketfft::shape_t axes{0};
+    const pocketfft::stride_t inputStride{static_cast<std::ptrdiff_t>(sizeof(double))};
+    const pocketfft::stride_t spectrumStride{
+        static_cast<std::ptrdiff_t>(sizeof(std::complex<double>))};
+    std::vector<double> input(frameCount);
+    std::vector<std::complex<double>> spectrum(frameCount / 2U + 1U);
+    for (std::size_t frame = 0; frame < frameCount; ++frame) input[frame] = cycle[frame];
+    pocketfft::r2c(shape, inputStride, spectrumStride, axes, true,
+                   input.data(), spectrum.data(), 1.0);
+
+    for (std::size_t level = 1; level < cutoffs.size(); ++level) {
+        const std::uint32_t cutoff = cutoffs[level];
+        const std::size_t tableFrames = std::min(
+            frameCount, std::max<std::size_t>(
+                256U, static_cast<std::size_t>(cutoff) * 8U));
+        const pocketfft::shape_t tableShape{tableFrames};
+        const pocketfft::stride_t tableStride{static_cast<std::ptrdiff_t>(sizeof(double))};
+        std::vector<std::complex<double>> retained(tableFrames / 2U + 1U);
+        const std::size_t lastBin = std::min<std::size_t>(
+            cutoff, std::min(tableFrames / 2U, spectrum.size() - 1U));
+        std::copy_n(spectrum.begin(), lastBin + 1U, retained.begin());
+        std::vector<double> reconstructed(tableFrames);
+        pocketfft::c2r(tableShape, spectrumStride, tableStride, axes, false,
+                       retained.data(), reconstructed.data(),
+                       1.0 / static_cast<double>(frameCount));
+
+        std::vector<float>& table = wavetable.samples.emplace_back(tableFrames);
+        for (std::size_t frame = 0; frame < tableFrames; ++frame) {
+            const double value = reconstructed[frame];
+            if (!std::isfinite(value) ||
+                std::abs(value) > static_cast<double>(std::numeric_limits<float>::max()))
+                return false;
+            table[frame] = static_cast<float>(value);
+        }
+        wavetable.levels.push_back({
+            std::span<const float>(table.data(), table.size()), cutoff});
+    }
+    return true;
+}
+
 [[nodiscard]] std::uint64_t hashString(std::string_view value, std::uint64_t seed = 14695981039346656037ULL) noexcept {
     for (const unsigned char byte : value) { seed ^= byte; seed *= 1099511628211ULL; }
     return seed;
@@ -125,10 +198,7 @@ bool Engine::Impl::GraphBuilder::buildWavetables(RuntimeDevice& runtime, const D
         error = "wavetable bindings require a synth device: " + model.id;
         return false;
     }
-    constexpr std::uint64_t kMinimumCycleFrames = 8;
-    constexpr std::uint64_t kMaximumCycleFrames = 262'144;
-    runtime.wavetableSamples.resize(model.assetIds.size());
-    runtime.wavetableLevels.resize(model.assetIds.size());
+    runtime.wavetables.resize(model.assetIds.size());
     for (std::size_t slot = 0; slot < model.assetIds.size(); ++slot) {
         const std::string& assetId = model.assetIds[slot];
         const auto found = graph_.assets.find(assetId);
@@ -137,12 +207,13 @@ bool Engine::Impl::GraphBuilder::buildWavetables(RuntimeDevice& runtime, const D
             return false;
         }
         const AudioAssetView& view = found->second;
-        if (view.samples == nullptr || view.frames < kMinimumCycleFrames ||
-            view.frames > kMaximumCycleFrames) {
+        if (view.samples == nullptr || view.frames < kMinimumWavetableCycleFrames ||
+            view.frames > kMaximumWavetableCycleFrames) {
             error = "synth wavetable cycle must contain 8..262144 decoded frames: " + model.id + "/" + assetId;
             return false;
         }
-        std::vector<float>& mono = runtime.wavetableSamples[slot];
+        RuntimeDevice::Wavetable& wavetable = runtime.wavetables[slot];
+        std::vector<float> mono;
         mono.resize(static_cast<std::size_t>(view.frames));
         for (std::size_t frame = 0; frame < mono.size(); ++frame) {
             const double value = (static_cast<double>(view.samples[frame].l) +
@@ -153,9 +224,11 @@ bool Engine::Impl::GraphBuilder::buildWavetables(RuntimeDevice& runtime, const D
             }
             mono[frame] = static_cast<float>(value);
         }
-        runtime.wavetableLevels[slot] = {
-            std::span<const float>(mono.data(), mono.size()),
-            static_cast<std::uint32_t>(view.frames / 2U)};
+        if (!buildWavetableLevels(mono, wavetable)) {
+            error = "synth wavetable filtering produced a non-finite sample: " +
+                    model.id + "/" + assetId;
+            return false;
+        }
     }
     graph_.rebindWavetables(runtime);
     return true;

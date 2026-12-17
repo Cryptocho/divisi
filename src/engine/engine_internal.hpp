@@ -128,8 +128,11 @@ struct RuntimeDevice {
     std::vector<Stereo> laneOutput;
     std::vector<std::uint32_t> globalSourceIds;
     std::vector<float> globalSourceValues;
-    std::vector<std::vector<float>> wavetableSamples;
-    std::vector<SynthWavetableLevel> wavetableLevels;
+    struct Wavetable {
+        std::vector<std::vector<float>> samples;
+        std::vector<SynthWavetableLevel> levels;
+    };
+    std::vector<Wavetable> wavetables;
     std::uint8_t modularVoiceLimit{};
     std::vector<modular::MidiEvent> modularEvents;
     MasteringSettings masteringSettings{};

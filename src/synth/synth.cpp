@@ -513,8 +513,12 @@ void Synthesizer::copy_state_from(const Synthesizer& other) noexcept {
     unisonGain_ = other.unisonGain_;
     panTable_ = other.panTable_;
     panTableReady_ = other.panTableReady_;
-    wavetableLevels_ = other.wavetableLevels_;
-    wavetableLevelCount_ = other.wavetableLevelCount_;
+    // Retain each target-owned view, filling only slots that have no binding.
+    for (std::size_t slot = 0; slot < wavetableLevelCount_.size(); ++slot) {
+        if (wavetableLevelCount_[slot] != 0) continue;
+        wavetableLevels_[slot] = other.wavetableLevels_[slot];
+        wavetableLevelCount_[slot] = other.wavetableLevelCount_[slot];
+    }
     monoNotes_ = other.monoNotes_;
     monoNoteCount_ = other.monoNoteCount_;
     channelSustain_ = other.channelSustain_;

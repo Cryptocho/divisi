@@ -710,12 +710,11 @@ bool Engine::Impl::applyLivePerformanceTransferFrom(const Impl& source) noexcept
 
 
 void Engine::Impl::rebindWavetables(RuntimeDevice& runtime) noexcept {
-    if (runtime.kind != RuntimeKind::synth || runtime.wavetableLevels.empty()) return;
+    if (runtime.kind != RuntimeKind::synth || runtime.wavetables.empty()) return;
     auto* synth = std::get_if<Synthesizer>(&runtime.state);
     if (synth == nullptr) return;
-    for (std::size_t slot = 0; slot < runtime.wavetableLevels.size(); ++slot) {
-        const SynthWavetableView view{
-            std::span<const SynthWavetableLevel>(&runtime.wavetableLevels[slot], 1)};
+    for (std::size_t slot = 0; slot < runtime.wavetables.size(); ++slot) {
+        const SynthWavetableView view{runtime.wavetables[slot].levels};
         (void)synth->bind_wavetable(static_cast<std::uint8_t>(slot), view);
     }
 }
@@ -2835,9 +2834,9 @@ bool Engine::Impl::prepareCheckpoint(LoopRegion requested,
             for (std::size_t i = 0; i < devices.size(); ++i) {
                 auto* synth = std::get_if<Synthesizer>(&plan.saved[i]);
                 if (!synth) continue;
-                const auto& levels = devices[i].wavetableLevels;
-                for (std::size_t slot = 0; slot < levels.size(); ++slot) {
-                    const SynthWavetableView view{std::span<const SynthWavetableLevel>(&levels[slot], 1)};
+                const auto& wavetables = devices[i].wavetables;
+                for (std::size_t slot = 0; slot < wavetables.size(); ++slot) {
+                    const SynthWavetableView view{wavetables[slot].levels};
                     if (!synth->bind_wavetable(static_cast<std::uint8_t>(slot), view)) return false;
                 }
             }
@@ -2870,7 +2869,6 @@ void Engine::Impl::copyDeviceState(std::size_t index, const FxState& source) noe
             copyNodeStateIfPresent<T>(destination.state, source);
     }, source);
     if (auto* synth = std::get_if<Synthesizer>(&destination.state)) {
-        rebindWavetables(destination);
         if (destination.probeTapsEnabled) synth->enable_taps(true);
     }
 }

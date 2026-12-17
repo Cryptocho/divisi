@@ -1,11 +1,17 @@
+#include <divisi/engine.hpp>
 #include <divisi/synth.hpp>
 
 #include <doctest/doctest.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <numbers>
+#include <span>
+#include <string>
+#include <vector>
 
 using namespace divisi;
 
@@ -463,6 +469,64 @@ TEST_CASE("wavetable binding uses immutable bandlimited mip levels and validates
     CHECK_FALSE(synth.inspect().nonFiniteOutputSeen);
 }
 
+TEST_CASE("synth state copy retains bound target slots and copies unbound source slots") {
+    std::array<float, 64> sourceSlot0{};
+    std::array<float, 64> targetSlot0{};
+    std::array<float, 64> sourceSlot1{};
+    for (std::size_t i = 0; i < sourceSlot0.size(); ++i) {
+        const double phase = 2.0 * std::numbers::pi * static_cast<double>(i) /
+                             static_cast<double>(sourceSlot0.size());
+        targetSlot0[i] = 0.5F;
+        sourceSlot1[i] = static_cast<float>(std::sin(phase));
+    }
+    const std::array<SynthWavetableLevel, 1> source0{{{sourceSlot0, 1}}};
+    const std::array<SynthWavetableLevel, 1> target0{{{targetSlot0, 1}}};
+    const std::array<SynthWavetableLevel, 1> source1{{{sourceSlot1, 1}}};
+
+    Synthesizer source({48'000.0, 2, 11});
+    Synthesizer target({48'000.0, 2, 22});
+    REQUIRE(source.bind_wavetable(0, SynthWavetableView{source0}));
+    REQUIRE(source.bind_wavetable(1, SynthWavetableView{source1}));
+    REQUIRE(target.bind_wavetable(0, SynthWavetableView{target0}));
+    SynthParameters parameters{};
+    parameters.waveform = SynthWaveform::wavetable;
+    parameters.wavetableIndex = 1;
+    parameters.unison = 1;
+    parameters.oscillator2Level = 0.0F;
+    parameters.subLevel = 0.0F;
+    parameters.attackMs = 0.0F;
+    parameters.decayMs = 0.0F;
+    parameters.sustain = 1.0F;
+    source.setParameters(parameters);
+    source.noteOn(1, 60, 1.0F);
+    std::array<Stereo, 16> initial{};
+    source.render(initial.data(), static_cast<std::uint32_t>(initial.size()));
+
+    target.copy_state_from(source);
+    std::array<Stereo, 128> sourceOutput{};
+    std::array<Stereo, 128> targetOutput{};
+    source.render(sourceOutput.data(), static_cast<std::uint32_t>(sourceOutput.size()));
+    target.render(targetOutput.data(), static_cast<std::uint32_t>(targetOutput.size()));
+    for (std::size_t i = 0; i < sourceOutput.size(); ++i) {
+        CHECK(targetOutput[i].l == doctest::Approx(sourceOutput[i].l).epsilon(1.0e-7));
+        CHECK(targetOutput[i].r == doctest::Approx(sourceOutput[i].r).epsilon(1.0e-7));
+    }
+
+    parameters.wavetableIndex = 0;
+    source.setParameters(parameters);
+    target.setParameters(parameters);
+    source.render(sourceOutput.data(), static_cast<std::uint32_t>(sourceOutput.size()));
+    target.render(targetOutput.data(), static_cast<std::uint32_t>(targetOutput.size()));
+    double targetEnergy = 0.0;
+    double sourceEnergy = 0.0;
+    for (std::size_t i = 0; i < sourceOutput.size(); ++i) {
+        targetEnergy += static_cast<double>(targetOutput[i].l) * targetOutput[i].l;
+        sourceEnergy += static_cast<double>(sourceOutput[i].l) * sourceOutput[i].l;
+    }
+    CHECK(targetEnergy > 0.1);
+    CHECK(sourceEnergy < 1.0e-6);
+}
+
 TEST_CASE("128-frame stress render handles 32 voices, 16x2 unison and enabled filter") {
     Synthesizer synth({48000.0, 32, 0xCAFED00DULL});
     SynthParameters parameters{};
@@ -485,4 +549,117 @@ TEST_CASE("128-frame stress render handles 32 voices, 16x2 unison and enabled fi
     CHECK(synth.inspect().renderedFrames == 128);
     CHECK(synth.inspect().outputPeak > 0.0F);
     CHECK_FALSE(synth.inspect().faulted);
+}
+
+TEST_CASE("imported square wavetable suppresses folded fifth-harmonic energy at high pitch") {
+    constexpr std::uint32_t sampleRate = 48'000;
+    constexpr std::size_t tableFrames = 2'049; // Exercise a non-power-of-two periodic cycle.
+    std::vector<Stereo> table(tableFrames);
+    for (std::size_t frame = 0; frame < table.size(); ++frame) {
+        const double phase = 6.28318530717958647692 * static_cast<double>(frame) /
+                             static_cast<double>(table.size());
+        const float value = std::sin(phase) >= 0.0 ? 0.8F : -0.8F;
+        table[frame] = {value, value};
+    }
+
+    constexpr std::uint8_t pitch = 113;
+    Project project;
+    project.id = "wavetable.alias.project";
+    project.sampleRate = sampleRate;
+    project.tempoMap = {{MusicalTime{0, 1}, 120.0, {}}};
+    Track master;
+    master.id = "wavetable.alias.master";
+    master.kind = TrackKind::master;
+    master.order = 1;
+    Track voice;
+    voice.id = "wavetable.alias.voice";
+    voice.kind = TrackKind::instrument;
+    voice.order = 0;
+    voice.outputId = master.id;
+    voice.deviceIds = {"wavetable.alias.synth"};
+    project.tracks = {master, voice};
+
+    Device synth;
+    synth.id = "wavetable.alias.synth";
+    synth.kind = "synth";
+    synth.parameters = {{"level", 1.0}, {"unison", 1.0}, {"detune_cents", 0.0},
+                        {"stereo_width", 0.0}, {"attack_ms", 0.0}, {"decay_ms", 0.0},
+                        {"sustain", 1.0}, {"release_ms", 0.0}, {"sub_level", 0.0},
+                        {"oscillator2_level", 0.0}, {"waveform", 5.0},
+                        {"wavetable_index", 0.0}};
+    synth.assetIds = {"wavetable.alias.asset"};
+    project.devices.push_back(synth);
+
+    project.assets.push_back({"wavetable.alias.asset", "wavetable-alias-hash", "audio/wav",
+                              "memory:wavetable-alias", sampleRate, 2, table.size(), {}});
+
+    const AudioAssetView asset{"wavetable.alias.asset", table.data(), table.size(), sampleRate};
+    EngineCompileOptions options;
+    options.assets = std::span<const AudioAssetView>(&asset, 1);
+    EngineConfig config;
+    config.sampleRate = sampleRate;
+    config.maxFrames = 256;
+    std::string error;
+    auto source = Engine::compile(project, config, options, &error);
+    REQUIRE_MESSAGE(source != nullptr, error);
+    auto engine = Engine::compile(project, config, options, &error);
+    REQUIRE_MESSAGE(engine != nullptr, error);
+    const TrackHandle track = source->find_track(voice.id);
+    REQUIRE(track);
+    PerformanceEvent noteOn;
+    noteOn.track = track;
+    noteOn.token = 77;
+    noteOn.kind = PerformanceEventKind::noteOn;
+    noteOn.pitch = pitch;
+    noteOn.velocity = 1.0F;
+    std::array<float, 1> initialLeft{};
+    std::array<float, 1> initialRight{};
+    REQUIRE(source->render(initialLeft.data(), initialRight.data(), 1,
+                           std::span<const PerformanceEvent>(&noteOn, 1)));
+    REQUIRE(engine->seek(1));
+    REQUIRE(engine->prepare_live_performance_state_transfer_from(
+        source->performance_state_metadata()));
+    REQUIRE(engine->can_apply_live_performance_state_transfer_from(*source));
+    REQUIRE(engine->apply_live_performance_state_transfer_from(*source));
+    source.reset(); // The copied synth must now use the candidate graph's own mip storage.
+
+    std::vector<Stereo> output(8'704);
+    std::vector<float> left(config.maxFrames);
+    std::vector<float> right(config.maxFrames);
+    for (std::size_t start = 0; start < output.size();) {
+        const auto frames = static_cast<std::uint32_t>(
+            std::min<std::size_t>(config.maxFrames, output.size() - start));
+        REQUIRE(engine->render(left.data(), right.data(), frames));
+        for (std::uint32_t frame = 0; frame < frames; ++frame)
+            output[start + frame] = {left[frame], right[frame]};
+        start += frames;
+    }
+
+    const double fundamentalHz = 440.0 * std::exp2((static_cast<double>(pitch) - 69.0) / 12.0);
+    const double foldedFifthHz = static_cast<double>(sampleRate) - 5.0 * fundamentalHz;
+    const auto amplitudeAt = [&](double frequency) {
+        constexpr std::size_t start = 512;
+        constexpr std::size_t frames = 8'192;
+        long double real = 0.0L;
+        long double imaginary = 0.0L;
+        long double windowSum = 0.0L;
+        for (std::size_t frame = 0; frame < frames; ++frame) {
+            const double window = 0.5 - 0.5 * std::cos(
+                6.28318530717958647692 * static_cast<double>(frame) /
+                static_cast<double>(frames - 1U));
+            const double sample = (static_cast<double>(output[start + frame].l) +
+                                   static_cast<double>(output[start + frame].r)) * 0.5;
+            const double phase = 6.28318530717958647692 * frequency *
+                                 static_cast<double>(frame) / sampleRate;
+            real += static_cast<long double>(sample * window * std::cos(phase));
+            imaginary -= static_cast<long double>(sample * window * std::sin(phase));
+            windowSum += window;
+        }
+        return 2.0 * std::hypot(static_cast<double>(real), static_cast<double>(imaginary)) /
+               static_cast<double>(windowSum);
+    };
+    const double fundamental = amplitudeAt(fundamentalHz);
+    const double foldedFifth = amplitudeAt(foldedFifthHz);
+    CHECK(fundamental > 0.05);
+    CHECK(foldedFifth < fundamental * 0.05);
 }

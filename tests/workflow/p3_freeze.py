@@ -13,11 +13,10 @@ import hashlib
 import json
 import math
 import os
-import shutil
 import signal
 import struct
+import subprocess
 import sys
-import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -202,10 +201,9 @@ class FreezeWorkflow(Harness):
         self.evidence["ui_actions"] = "DebugBridge QtTest clicks, key events, and drags only"
         self.evidence["assertion_channel"] = "read-only Python SDK inspect/listen plus read-only private WAV checks"
         self.evidence["mutation_policy"] = "no SDK edit/dispatch and no DebugBridge property writes"
-        self.evidence["isolation"]["short_private_root"] = "fresh owner-only /tmp/p3f-* per run; copied demo and runtime only"
+        self.evidence["isolation"]["short_private_root"] = "fresh owner-only short /tmp root; copied demo and runtime only"
         self.evidence["status"] = "running"
-        self.private_root = Path(tempfile.mkdtemp(prefix="p3f-", dir="/tmp"))
-        self.private_root.chmod(0o700)
+        self.private_root = self.socket_runtime_dir
         self.save_target = self.private_root / "f.divisi"
         self.runtime_number = 0
         self._switch_runtime()
@@ -217,6 +215,8 @@ class FreezeWorkflow(Harness):
         self.gateway_dir = self.private / "g"
         self.debug_socket = self.private / "d.sock"
         self.gateway_socket = self.gateway_dir / "gateway.sock"
+        self.evidence["isolation"]["home_and_xdg"] = str(self.private)
+        self.evidence["isolation"]["gateway_socket"] = str(self.gateway_socket)
         self.evidence.setdefault("private_runtimes", []).append(str(self.private))
 
     def flush(self) -> None:
@@ -1086,26 +1086,10 @@ class FreezeWorkflow(Harness):
         }
         self.flush()
 
-    def close(self) -> None:
-        try:
-            super().close()
-        finally:
-            # All roots are freshly created by this run below /tmp; never follow a
-            # symlink or remove a user-selected directory.
-            root = self.private_root
-            try:
-                if root.is_dir() and not root.is_symlink() and root.parent == Path("/tmp"):
-                    shutil.rmtree(root)
-            except OSError as error:
-                self.evidence.setdefault("cleanup_errors", []).append(str(error))
-                self.evidence["status"] = "failed_cleanup"
-                self.flush()
-
-
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path,
-                        help="optional integrated desktop binary (default: DIVISI_WORKFLOW_BINARY or desktop-dev)")
+                        help="optional integrated desktop binary (default: DIVISI_WORKFLOW_BINARY, or DIVISI_BUILD_DIR/divisi)")
     args = parser.parse_args()
     if args.binary is not None:
         acceptance_module.BINARY = args.binary.expanduser().resolve()

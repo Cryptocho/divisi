@@ -19,12 +19,13 @@ from pathlib import Path
 from typing import Any
 
 os.environ.pop("GIT_PAT", None)
-ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = Path(__file__).resolve().parent
-if str(ROOT / "python") not in sys.path:
-    sys.path.insert(0, str(ROOT / "python"))
 if str(WORKFLOW) not in sys.path:
     sys.path.insert(0, str(WORKFLOW))
+from paths import OUTPUT_DIR, ROOT  # noqa: E402
+
+if str(ROOT / "python") not in sys.path:
+    sys.path.insert(0, str(ROOT / "python"))
 
 from acceptance import qn, require  # noqa: E402
 from production import (  # noqa: E402
@@ -412,7 +413,7 @@ class StretchHarness(ProductionHarness):
         super().__init__(phase="audio", midi_sender=ROOT / "tests/pipewire/audio_sender",
                          midi_duration_ms=10_000)
         previous_root = self.out
-        retained_root = ROOT / "build" / "P3-join" / self.run_id
+        retained_root = OUTPUT_DIR / "P3-join" / self.run_id
         retained_root.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         previous_root.rename(retained_root)
 
@@ -421,9 +422,6 @@ class StretchHarness(ProductionHarness):
 
         self.out = retained_root
         self.private = retained(self.private)
-        self.gateway_dir = retained(self.gateway_dir)
-        self.gateway_socket = retained(self.gateway_socket)
-        self.debug_socket = retained(self.debug_socket)
         self.log_path = retained(self.log_path)
         self.evidence_path = retained(self.evidence_path)
         for attr in (

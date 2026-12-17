@@ -3616,7 +3616,7 @@ def main() -> int:
         description="Run real Studio P4 workflow in the existing private QHD Xvfb/PipeWire harness.",
         epilog=(
             "No GUI/build run is performed by --self-test. Run with "
-            "DIVISI_WORKFLOW_BINARY=build/desktop-dev/divisi."
+            "DIVISI_BUILD_DIR=/path/to/binary-directory or DIVISI_WORKFLOW_BINARY=/path/to/divisi."
         ),
     )
     parser.add_argument("--slice", choices=SLICES, default="all",

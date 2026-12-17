@@ -26,16 +26,19 @@ from pathlib import Path
 from typing import Any, Callable
 
 ROOT = Path(__file__).resolve().parents[2]
-PYTHON = ROOT / ".venv/bin/python"
-PIPEWIRE_RUNNER = ROOT / "tests/pipewire/run-private.sh"
-SCRATCH = ROOT / "build/workflow/compare"
+WORKFLOW_DIR = Path(__file__).resolve().parent
 if str(ROOT / "python") not in sys.path:
     sys.path.insert(0, str(ROOT / "python"))
-if str(Path(__file__).resolve().parent) not in sys.path:
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
+if str(WORKFLOW_DIR) not in sys.path:
+    sys.path.insert(0, str(WORKFLOW_DIR))
+
+from paths import BINARY as DEFAULT_BINARY, CLI as DEFAULT_CLI, OUTPUT_DIR  # noqa: E402
+
+PYTHON = Path(sys.executable)
+PIPEWIRE_RUNNER = ROOT / "tests/pipewire/run-private.sh"
+SCRATCH = OUTPUT_DIR / "compare"
 
 from workflowctl import DebugBridgeClient  # noqa: E402
-from acceptance import BINARY as DEFAULT_BINARY  # noqa: E402
 
 _PRIVATE_ENV_REMOVALS = {
     "GIT_PAT", "GIT_CREDENTIALS", "GIT_CREDENTIALS_FILE", "CREDENTIALS", "CREDENTIALS_FILE",
@@ -2851,7 +2854,7 @@ class CompareWorkflow:
 
 def validate_run_configuration(screen: str) -> tuple[Path, Path, str]:
     binary = DEFAULT_BINARY
-    expected_scratch = ROOT / "build/workflow/compare"
+    expected_scratch = OUTPUT_DIR / "compare"
     if SCRATCH.is_symlink() or SCRATCH.resolve() != expected_scratch:
         raise WorkflowFailure("refusing a redirected compare workflow scratch path")
     if SCRATCH.exists() and not SCRATCH.is_dir():
@@ -2859,19 +2862,16 @@ def validate_run_configuration(screen: str) -> tuple[Path, Path, str]:
     binary = binary.resolve(strict=True)
     if not binary.is_file() or not os.access(binary, os.X_OK):
         raise WorkflowFailure(
-            f"desktop binary is not executable: {binary}; build with `cmake --build --preset desktop-dev` "
-            "or set DIVISI_WORKFLOW_BINARY to an executable override"
+            f"desktop binary is not executable: {binary}; set DIVISI_BUILD_DIR or DIVISI_WORKFLOW_BINARY"
         )
-    cli_value = os.environ.get("DIVISI_WORKFLOW_CLI_BINARY", "")
-    cli_binary = Path(cli_value).expanduser() if cli_value else binary.with_name("divisi-cli")
-    cli_binary = cli_binary.resolve(strict=True)
+    cli_binary = DEFAULT_CLI.resolve(strict=True)
     if not cli_binary.is_file() or not os.access(cli_binary, os.X_OK):
         raise WorkflowFailure(f"standalone divisi-cli is not an executable file: {cli_binary}")
     match = re.fullmatch(r"(\d+)x(\d+)x(16|24|32)", screen)
     if not match or int(match.group(1)) < 2560 or int(match.group(2)) < 1440:
         raise WorkflowFailure("DIVISI_WORKFLOW_XVFB_SCREEN must be at least 2560x1440x24 for QHD validation")
     if not PYTHON.is_file() or not os.access(PYTHON, os.X_OK):
-        raise WorkflowFailure(f"uv-managed interpreter missing: {PYTHON}; use the repository .venv")
+        raise WorkflowFailure(f"current Python interpreter is unavailable: {PYTHON}")
     return binary, cli_binary, screen
 
 

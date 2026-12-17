@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """QHD production acceptance using real QML input, private PipeWire, and the Python SDK.
 
-Build the target desktop first (`cmake --build --preset desktop-dev`), then run in
-the isolated desktop harness. Optional phases start a fresh private desktop and
-replay only their visible-UI prerequisites; they never restore or mutate UI state.
+Build the target desktop first (by default, `cmake --build --preset desktop-dev`,
+or the target selected by `DIVISI_BUILD_DIR`), then run in the isolated desktop
+harness. Optional phases start a fresh private desktop and replay only their
+visible-UI prerequisites; they never restore or mutate UI state.
 """
 from __future__ import annotations
 
@@ -21,23 +22,14 @@ import wave
 from pathlib import Path
 from typing import Any, Iterable
 
-ROOT = Path(__file__).resolve().parents[2]
-if str(ROOT / "python") not in sys.path:
-    sys.path.insert(0, str(ROOT / "python"))
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
+from paths import BINARY, CLI, ROOT  # noqa: E402
 
-from acceptance import BINARY as DEFAULT_BINARY, PIPEWIRE_RUNNER, Harness, clean, qn, require  # noqa: E402
+if str(ROOT / "python") not in sys.path:
+    sys.path.insert(0, str(ROOT / "python"))
 
-_binary_override = os.environ.get("DIVISI_WORKFLOW_BINARY")
-if _binary_override:
-    _candidate_binary = Path(_binary_override).expanduser()
-    if _candidate_binary.is_dir() or (not _candidate_binary.is_file() and _candidate_binary.name != "divisi"):
-        _candidate_binary = _candidate_binary / "divisi"
-    BINARY = _candidate_binary
-else:
-    BINARY = DEFAULT_BINARY
-BINARY = BINARY.resolve()
+from acceptance import PIPEWIRE_RUNNER, Harness, clean, qn, require  # noqa: E402
 
 MIDI_NODE = "divisi-workflow-midi-source"
 MIDI_DURATION_MS = 30_000
@@ -357,8 +349,8 @@ class ProductionHarness(Harness):
 
     def start_desktop(self) -> None:
         require(BINARY.is_file() and os.access(BINARY, os.X_OK),
-                f"集成桌面尚未就绪：{BINARY}（先运行 cmake --build --preset desktop-dev，再在隔离桌面执行）")
-        self.private.mkdir(mode=0o700)
+                f"集成桌面尚未就绪：{BINARY}（请先构建所选二进制，或设置 DIVISI_WORKFLOW_BINARY）")
+        self.private.mkdir(mode=0o700, exist_ok=True)
         home = self.private / "home"
         xdg = self.private / "xdg"
         for directory in (home, xdg, xdg / "config", xdg / "data", xdg / "cache",
@@ -672,7 +664,7 @@ class ProductionHarness(Harness):
                 f"{action}: old Gateway session remained readable after project replacement: "
                 f"{old_connection!r}")
         socket_path = self.gateway_socket.resolve()
-        private_root = self.private.resolve()
+        private_root = self.socket_runtime_dir.resolve()
         require(socket_path.is_relative_to(private_root),
                 f"refusing to reconnect to a Gateway socket outside this run's private tree: {socket_path}")
         old_client.close()
@@ -4337,10 +4329,9 @@ class ProductionHarness(Harness):
                 root.is_relative_to(self.private.resolve()),
                 f"refusing standalone CLI snapshot outside this run's private project root: {root}")
         cli_value = os.environ.get("DIVISI_WORKFLOW_CLI_BINARY", "")
-        cli = Path(cli_value).expanduser() if cli_value else BINARY.with_name("divisi-cli")
         require(not cli_value or Path(cli_value).expanduser().is_absolute(),
                 "DIVISI_WORKFLOW_CLI_BINARY must be an absolute path")
-        cli = cli.resolve()
+        cli = CLI
         require(cli.is_file() and os.access(cli, os.X_OK),
                 f"standalone divisi-cli is unavailable for immutable branch evidence: {cli}")
         env = os.environ.copy()
@@ -5665,13 +5656,14 @@ class ProductionHarness(Harness):
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="在 QHD Xvfb + 私有 PipeWire 中对已构建的集成桌面与 Python SDK 运行真实 UI 验收；先运行 cmake --build --preset desktop-dev，再在隔离桌面执行。",
+        description="在 QHD Xvfb + 私有 PipeWire 中对已构建的集成桌面与 Python SDK 运行真实 UI 验收；默认构建 desktop-dev，或使用 DIVISI_BUILD_DIR / DIVISI_WORKFLOW_BINARY 指定二进制。",
         epilog=(
             "phases replay only their visible prerequisites in a fresh isolated session.\n"
             "Manual persistent desktop/debug access remains available via:\n"
             "  tests/workflow/workflowctl.py desktop\n"
             "  tests/workflow/workflowctl.py debug tree\n"
-            "  tests/workflow/workflowctl.py debug screenshot --output build/workflow/manual/window.png\n"
+            "  tests/workflow/workflowctl.py debug screenshot --output "
+            "$DIVISI_TEST_OUTPUT_DIR/manual/window.png\n"
             "  tests/workflow/workflowctl.py debug click --params '{\"objectName\":\"transport.play\"}'"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,

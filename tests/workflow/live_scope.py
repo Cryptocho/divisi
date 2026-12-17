@@ -641,7 +641,7 @@ def main() -> int:
     parser.add_argument("--screen", help="Private Xvfb screen; at least 2560x1440x16")
     args = parser.parse_args()
     if sys.prefix == sys.base_prefix:
-        parser.error("use the project .venv/bin/python; do not run the workflow with system Python")
+        parser.error("use the project's uv-managed Python environment; do not run with system Python")
     return LiveScopeHarness(args.screen).run()
 
 

@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Repeatable integrated desktop + Python SDK acceptance. Requires a built desktop binary (default: `build/desktop-dev/divisi`) and Xvfb/PipeWire test dependencies; the harness creates a private Xvfb/PipeWire session."""
+"""Repeatable integrated desktop + Python SDK acceptance.
+
+Requires a built desktop binary (default: ``DIVISI_BUILD_DIR/divisi``, with the
+desktop-dev preset as the default build directory) and Xvfb/PipeWire dependencies.
+"""
 from __future__ import annotations
 
 import base64
@@ -13,6 +17,7 @@ import subprocess
 import sys
 import re
 import stat
+import tempfile
 import time
 import traceback
 import math
@@ -20,24 +25,16 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-ROOT = Path(__file__).resolve().parents[2]
-if str(ROOT / "python") not in sys.path:
-    sys.path.insert(0, str(ROOT / "python"))
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
+from paths import BINARY, OUTPUT_DIR, ROOT  # noqa: E402
+
+if str(ROOT / "python") not in sys.path:
+    sys.path.insert(0, str(ROOT / "python"))
 
 from divisi.sdk import DivisiClient, DivisiError  # noqa: E402
 from workflowctl import DebugBridgeClient  # noqa: E402
 
-_binary_override = os.environ.get("DIVISI_WORKFLOW_BINARY")
-if _binary_override:
-    _candidate_binary = Path(_binary_override).expanduser()
-    if _candidate_binary.is_dir() or (not _candidate_binary.is_file() and _candidate_binary.name != "divisi"):
-        _candidate_binary = _candidate_binary / "divisi"
-    BINARY = _candidate_binary
-else:
-    BINARY = ROOT / "build/desktop-dev/divisi"
-BINARY = BINARY.resolve()
 PIPEWIRE_RUNNER = ROOT / "tests/pipewire/run-private.sh"
 
 
@@ -81,14 +78,16 @@ class Harness:
         self.xvfb_screen = os.environ.get("DIVISI_WORKFLOW_XVFB_SCREEN", "2560x1440x24")
         require(re.fullmatch(r"[0-9]+x[0-9]+x(?:16|24|32)", self.xvfb_screen) is not None,
                 f"invalid DIVISI_WORKFLOW_XVFB_SCREEN: {self.xvfb_screen!r}")
-        self.out = ROOT / "build/workflow" / self.run_id
+        self.out = OUTPUT_DIR / self.run_id
+        self.out.mkdir(mode=0o700, parents=True, exist_ok=False)
         self.private = self.out / "private"
-        self.gateway_dir = self.private / "gateway"
-        self.debug_socket = self.private / "debug.sock"
+        self.socket_runtime = tempfile.TemporaryDirectory(prefix="dv-", dir="/tmp")
+        self.socket_runtime_dir = Path(self.socket_runtime.name)
+        self.gateway_dir = self.socket_runtime_dir / "gateway"
+        self.debug_socket = self.socket_runtime_dir / "debug.sock"
         self.gateway_socket = self.gateway_dir / "gateway.sock"
         self.log_path = self.out / "desktop.log"
         self.evidence_path = self.out / "evidence.json"
-        self.out.mkdir(parents=True, exist_ok=False)
         self.evidence: dict[str, Any] = {
             "harness": "tests/workflow/acceptance.py",
             "run_id": self.run_id,
@@ -2061,6 +2060,15 @@ class Harness:
         else:
             self.evidence["sockets_absent_after_cleanup"] = True
         self.log_file.close()
+        try:
+            self.socket_runtime.cleanup()
+            self.evidence["private_socket_runtime_removed"] = True
+        except Exception as error:
+            cleanup_errors.append(f"could not remove private socket runtime: {error}")
+            self.evidence["private_socket_runtime_removed"] = False
+        if cleanup_errors:
+            self.evidence["cleanup_errors"] = cleanup_errors
+            self.evidence["status"] = "failed_cleanup"
         self.evidence["finished_utc"] = datetime.now(timezone.utc).isoformat()
         self.evidence["desktop_returncode"] = self.proc.returncode if self.proc is not None else None
         self.evidence["log"] = str(self.log_path)

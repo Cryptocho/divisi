@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Real QHD UI acceptance for staged note/automation marks and source labels.
 
-Launch: .venv/bin/python tests/workflow/staged_marks.py
+Launch with the project's uv-managed Python: `uv run python tests/workflow/staged_marks.py`
 Optional binary override: DIVISI_WORKFLOW_BINARY=/path/to/divisi
-Evidence is written under build/workflow/<run-id>/ (evidence.json, desktop.log,
+Evidence is written under DIVISI_TEST_OUTPUT_DIR/<run-id>/ (evidence.json, desktop.log,
 plus staged/discarded screenshots). Requires the built desktop and acceptance.py's
 private Xvfb/PipeWire dependencies. This uses a disposable demo in private XDG dirs.
 """

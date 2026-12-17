@@ -18,17 +18,18 @@ from pathlib import Path
 from typing import Any, Callable
 
 ROOT = Path(__file__).resolve().parents[2]
-if str(ROOT / "python") not in sys.path:
-    sys.path.insert(0, str(ROOT / "python"))
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
+if str(ROOT / "python") not in sys.path:
+    sys.path.insert(0, str(ROOT / "python"))
 
 from divisi.sdk import DivisiClient, DivisiError  # noqa: E402
-from acceptance import BINARY as DEFAULT_BINARY, PIPEWIRE_RUNNER  # noqa: E402
+from paths import BINARY as DEFAULT_BINARY, OUTPUT_DIR  # noqa: E402
+from acceptance import PIPEWIRE_RUNNER  # noqa: E402
 from workflowctl import DebugBridgeClient  # noqa: E402
-from compare import CompareWorkflow as _CompareWorkflow  # noqa: E402
+from compare import CompareWorkflow as _CompareWorkflow, sanitized_subprocess_environment  # noqa: E402
 
-SCRATCH = ROOT / "build/workflow/history-actions"
+SCRATCH = OUTPUT_DIR / "history-actions"
 _PRIVATE_ENV_REMOVALS = (
     "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "QT_QUICK_BACKEND",
     "PIPEWIRE_REMOTE", "PIPEWIRE_CORE", "PIPEWIRE_CONFIG_DIR", "PIPEWIRE_CONFIG_PREFIX",
@@ -62,7 +63,7 @@ def _transport_signature(value: dict[str, Any]) -> dict[str, Any]:
 
 def validate_configuration(screen: str) -> tuple[Path, str]:
     binary = DEFAULT_BINARY
-    expected_scratch = ROOT / "build/workflow/history-actions"
+    expected_scratch = OUTPUT_DIR / "history-actions"
     if SCRATCH.is_symlink() or SCRATCH.resolve() != expected_scratch:
         raise WorkflowFailure("拒绝被重定向的历史事务工作流输出路径")
     if SCRATCH.exists() and not SCRATCH.is_dir():
@@ -73,8 +74,6 @@ def validate_configuration(screen: str) -> tuple[Path, str]:
     match = re.fullmatch(r"(\d+)x(\d+)x(16|24|32)", screen)
     if not match or int(match.group(1)) < 2560 or int(match.group(2)) < 1440:
         raise WorkflowFailure("历史 UI 验收必须使用不低于 2560×1440 的隔离 Xvfb")
-    if not (ROOT / ".venv/bin/python").is_file():
-        raise WorkflowFailure("缺少仓库 .venv；请先用 uv 创建或复用虚拟环境")
     if not PIPEWIRE_RUNNER.is_file() or shutil.which("xvfb-run") is None:
         raise WorkflowFailure("缺少隔离 PipeWire/Xvfb 测试运行器")
     return binary, screen
@@ -278,7 +277,7 @@ class HistoryActionsWorkflow:
             directory.mkdir(mode=0o700, parents=True, exist_ok=True)
             directory.chmod(0o700)
         self.log_file = self.log_path.open("wb")
-        env = os.environ.copy()
+        env = sanitized_subprocess_environment()
         env.update({"HOME": str(self.home), "TMPDIR": "/tmp",
                     "XDG_CONFIG_HOME": str(self.xdg / "config"),
                     "XDG_DATA_HOME": str(self.xdg / "data"),

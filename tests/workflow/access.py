@@ -6,9 +6,9 @@ Run only with the private QHD/Xvfb and PipeWire desktop fixture, never a live se
 The harness drives trusted grant controls with DebugBridge/QtTest and then uses
 real SDK, CLI, and MCP clients against the UI-enabled AF_UNIX gateway. It never
 reads or prints an issued credential, stores no screenshots, and keeps private
-HOME/XDG, PipeWire, and evidence in a unique build/access-proof run directory. The
-approved render destination is a separate owner-only temporary directory outside
-the project and private runtime, and is removed during cleanup.
+HOME/XDG and evidence under `DIVISI_TEST_OUTPUT_DIR`; socket paths use a short
+private runtime. The approved render destination is a separate owner-only temporary
+directory outside the project and private runtime, removed during cleanup.
 """
 from __future__ import annotations
 
@@ -39,8 +39,11 @@ if str(ROOT / "python") not in sys.path:
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from acceptance import BINARY as DEFAULT_BINARY, PIPEWIRE_RUNNER, Harness, require  # noqa: E402
+from acceptance import (
+    BINARY as DEFAULT_BINARY, PIPEWIRE_RUNNER, Harness, require,
+)  # noqa: E402
 from divisi.sdk import DivisiClient, DivisiError, read_grant_file  # noqa: E402
+from paths import OUTPUT_DIR  # noqa: E402
 
 QHD = (2560, 1440)
 DENIED_CODES = {"PERMISSION_DENIED", "METHOD_NOT_AVAILABLE", "CAPABILITY_MISSING",
@@ -203,20 +206,22 @@ class AccessHarness(Harness):
                 "DIVISI_WORKFLOW_STRICT_JOB_SCOPES must be 0 or 1 when set")
         self.strict_job_scopes = job_scope_mode == "1"
 
-        self.out = ROOT / "build" / "access-proof" / self.run_id
+        self.out = OUTPUT_DIR / "access-proof" / self.run_id
         self.out.mkdir(mode=0o700, parents=True, exist_ok=False)
-        self.out.chmod(0o700)
         self.private = self.out / "private"
-        self.approved_export_parent = Path(tempfile.mkdtemp(prefix="divisi-a14-export-" + self.run_id + "-"))
-        self.approved_export_parent.chmod(0o700)
+        self.socket_runtime = tempfile.TemporaryDirectory(prefix="dv-a14-", dir="/tmp")
+        self.socket_runtime_dir = Path(self.socket_runtime.name)
+        self.approved_export_runtime = tempfile.TemporaryDirectory(
+            prefix="divisi-a14-export-" + self.run_id + "-")
+        self.approved_export_parent = Path(self.approved_export_runtime.name)
         require(self.approved_export_parent.is_absolute() and
                 not self.approved_export_parent.is_relative_to(ROOT),
                 "approved export fixture must be outside the project workspace")
         self.approved_export_dir = self.approved_export_parent / "approved-export"
         self.outside_export_dir = self.approved_export_parent / "outside"
-        self.gateway_dir = self.private / "gateway"
-        self.debug_socket = self.private / "debug.sock"
-        self.gateway_socket = self.private / "not-started.sock"
+        self.gateway_dir = self.socket_runtime_dir / "gateway"
+        self.debug_socket = self.socket_runtime_dir / "debug.sock"
+        self.gateway_socket = self.socket_runtime_dir / "not-started.sock"
         self.evidence_path = self.out / "evidence.json"
         self.log_path = self.out / "private-desktop-log-unlinked"
         self.log_file = tempfile.TemporaryFile(mode="w+b")  # never persisted
@@ -262,7 +267,7 @@ class AccessHarness(Harness):
     def start_desktop(self) -> None:
         require(self.binary_path.is_file() and os.access(self.binary_path, os.X_OK),
                 "selected opt-in workflow binary is not an executable file")
-        self.private.mkdir(mode=0o700)
+        self.private.mkdir(mode=0o700, exist_ok=True)
         home = self.private / "home"
         xdg = self.private / "xdg"
         for folder in (home, xdg, xdg / "config", xdg / "data", xdg / "cache", xdg / "state",
@@ -3194,26 +3199,23 @@ class AccessHarness(Harness):
         except Exception:
             pass
         try:
+            self.socket_runtime.cleanup()
+        except Exception:
+            self.evidence.setdefault("cleanup_errors", []).append("private socket runtime cleanup failed")
+        try:
             shutil.rmtree(self.private, ignore_errors=False)
         except FileNotFoundError:
             pass
         except OSError:
             self.evidence.setdefault("cleanup_errors", []).append("private run directory cleanup failed")
-        for path in (self.approved_export_parent,):
-            try:
-                info = path.lstat()
-                if stat.S_ISDIR(info.st_mode) and not stat.S_ISLNK(info.st_mode):
-                    path.chmod(0o700)
-                    shutil.rmtree(path, ignore_errors=False)
-                else:
-                    path.unlink()
-            except FileNotFoundError:
-                pass
-            except OSError:
-                self.evidence.setdefault("cleanup_errors", []).append("export output cleanup failed")
+        try:
+            self.approved_export_runtime.cleanup()
+        except Exception:
+            self.evidence.setdefault("cleanup_errors", []).append("export output cleanup failed")
         self.evidence["credential_files_removed"] = credential_files_removed
         self.evidence["private_outputs_removed"] = not any(
-            path.exists() for path in (self.private, self.approved_export_parent))
+            path.exists() for path in
+            (self.private, self.socket_runtime_dir, self.approved_export_parent))
         self.evidence["desktop_log_persisted"] = False
         self.evidence["screenshots_persisted"] = False
         self.evidence["pipewire_teardown"] = "tests/pipewire/run-private.sh EXIT trap"
@@ -3254,7 +3256,7 @@ def run_self_test() -> None:
         require(binary_id == "default-build" and
                 binary_path == DEFAULT_BINARY.resolve(strict=False),
                 "binary resolver did not preserve acceptance.py's default build path")
-        expected_override = ROOT / "build" / "access-proof" / "resolver-self-test" / "divisi"
+        expected_override = OUTPUT_DIR / "access-proof" / "resolver-self-test" / "divisi"
         os.environ[key] = str(expected_override)
         binary_id, binary_path = resolve_workflow_binary()
         require(binary_id == "workflow-override" and
@@ -3284,7 +3286,7 @@ def main() -> int:
     parser.add_argument("--screen", help="Xvfb screen; must be at least 2560x1440x16")
     args = parser.parse_args()
     if sys.prefix == sys.base_prefix:
-        parser.error("use the project .venv/bin/python; do not run the workflow with system Python")
+        parser.error("use the project's uv-managed Python environment; do not run with system Python")
     if args.self_test:
         run_self_test()
         return 0

@@ -147,6 +147,46 @@ TEST_CASE("P3 Engine routes musical scheduling and frame_at through the global c
     CHECK(legacyFixed->frame_at(MusicalTime{32, 1}) == 768'000);
 }
 
+TEST_CASE("live control batches merge stably across pending ring wrap") {
+    Project project = instrumentProject({});
+    Device filter;
+    filter.id = "clock.filter";
+    filter.kind = "filter";
+    filter.parameters = {{"cutoff", 12'000.0}};
+    project.tracks[1].deviceIds.push_back(filter.id);
+    project.devices.push_back(filter);
+
+    EngineConfig config;
+    config.maxFrames = 32;
+    config.controlEventCapacity = 8;
+    auto engine = Engine::compile(project, config);
+    REQUIRE(engine);
+    const ParameterHandle cutoff = engine->find_parameter(filter.id, "cutoff");
+    REQUIRE(cutoff);
+
+    for (std::uint32_t index = 0; index < config.controlEventCapacity; ++index) {
+        const std::uint64_t frame = config.controlEventCapacity - index;
+        REQUIRE(engine->enqueue_parameter(cutoff, frame, 1'000.0 + frame));
+    }
+    (void)render(*engine, 2, config.maxFrames);
+    CHECK(engine->parameter_target(cutoff) == doctest::Approx(1'001.0));
+
+    // The earlier batch has one consumed entry and seven pending. This newer,
+    // overlapping batch forces a wrapped merge; same-frame FIFO must still win.
+    for (std::uint32_t index = 0; index < config.controlEventCapacity; ++index) {
+        const std::uint64_t frame = 13U - index;
+        REQUIRE(engine->enqueue_parameter(cutoff, frame, 10'000.0 + frame));
+    }
+    (void)render(*engine, 1, config.maxFrames);
+    CHECK(engine->parameter_target(cutoff) == doctest::Approx(1'002.0));
+    (void)render(*engine, 3, config.maxFrames);
+    CHECK(engine->parameter_target(cutoff) == doctest::Approx(1'005.0));
+    (void)render(*engine, 1, config.maxFrames);
+    CHECK(engine->parameter_target(cutoff) == doctest::Approx(10'006.0));
+    (void)render(*engine, 7, config.maxFrames);
+    CHECK(engine->parameter_target(cutoff) == doctest::Approx(10'013.0));
+}
+
 TEST_CASE("P3 Engine keeps quarter precision and applies tempo knots on their exact frame") {
     Project project = instrumentProject(
         {note("pre-knot", MusicalTime{29'999, 30'000}, MusicalTime{1, 1'000}),

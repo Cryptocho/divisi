@@ -451,6 +451,9 @@ private:
         terminalReason_{};
     std::vector<RawMidiEvent> rawEvents_;
     std::vector<QueuedMidiEvent> pendingEvents_;
+    std::vector<QueuedMidiEvent> newPendingEvents_;
+    std::vector<QueuedMidiEvent> pendingMerge_;
+    std::size_t pendingEventStart_{};
     std::array<MidiSourceClock, kMidiSourceCapacity> sourceClocks_{};
     std::array<std::array<MidiSourceChannelControls, 16>, kMidiSourceCapacity>
         sourceControls_{};

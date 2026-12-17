@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <iterator>
 #include <limits>
 #include <utility>
 
@@ -1271,9 +1272,9 @@ void MidiRuntime::applyPendingMidi(std::uint64_t currentFrame, std::size_t& curs
                       std::uint64_t timelineStart, std::uint64_t blockLoopPass,
                       std::optional<LoopRegion> loop, bool playing,
                       std::uint32_t sampleRate) noexcept {
-    while (cursor < pendingEvents_.size() &&
-           pendingEvents_[cursor].frame <= currentFrame) {
-        dispatchMidiEvent(pendingEvents_[cursor], graph, monitor, blockStart,
+    while (pendingEventStart_ + cursor < pendingEvents_.size() &&
+           pendingEvents_[pendingEventStart_ + cursor].frame <= currentFrame) {
+        dispatchMidiEvent(pendingEvents_[pendingEventStart_ + cursor], graph, monitor, blockStart,
                           timelineStart, blockLoopPass, loop, playing, sampleRate);
         ++cursor;
     }
@@ -1452,6 +1453,7 @@ void MidiRuntime::storeLossFallback(std::uint32_t sourceSlot,
 
 void MidiRuntime::collectMidiInputs(std::uint64_t blockStart, std::uint32_t outputRate) noexcept {
     rawEvents_.clear();
+    newPendingEvents_.clear();
     RawMidiEvent raw;
     while (inputQueue_.pop(raw)) {
         if (raw.ordinaryQueueItem)
@@ -1486,8 +1488,12 @@ void MidiRuntime::collectMidiInputs(std::uint64_t blockStart, std::uint32_t outp
                                                              const RawMidiEvent& b) {
         if (a.event.sourceSlot != b.event.sourceSlot)
             return a.event.sourceSlot < b.event.sourceSlot;
-        if (a.event.sourceSequence != 0 && b.event.sourceSequence != 0 &&
-            a.event.sourceSequence != b.event.sourceSequence)
+        const bool aSequenced = a.event.sourceSequence != 0;
+        const bool bSequenced = b.event.sourceSequence != 0;
+        // Keep sequenced events in their source order; unsequenced events form
+        // an ordered tail so mixed sequences still have a strict weak ordering.
+        if (aSequenced != bSequenced) return aSequenced;
+        if (aSequenced && a.event.sourceSequence != b.event.sourceSequence)
             return a.event.sourceSequence < b.event.sourceSequence;
         return a.order < b.order;
     });
@@ -1534,7 +1540,8 @@ void MidiRuntime::collectMidiInputs(std::uint64_t blockStart, std::uint32_t outp
                 : 0U;
         if (inputLossCount != 0)
             droppedEvents_.fetch_add(inputLossCount, std::memory_order_relaxed);
-        if (pendingEvents_.size() >= kMidiPendingCapacity) {
+        if (pendingEvents_.size() - pendingEventStart_ + newPendingEvents_.size() >=
+            kMidiPendingCapacity) {
             if (input.kind == MidiInputKind::captureLoss) {
                 storeLossFallback(input.sourceSlot, input.droppedEventCount,
                                       input.droppedEventCountExact);
@@ -1570,13 +1577,14 @@ void MidiRuntime::collectMidiInputs(std::uint64_t blockStart, std::uint32_t outp
         queued.lossReason = input.lossReason;
         queued.terminationReason = input.terminationReason;
         queued.droppedEventsExact = input.droppedEventCountExact;
-        pendingEvents_.push_back(queued);
+        newPendingEvents_.push_back(queued);
     }
     for (std::uint32_t source = 0; source < kMidiSourceCapacity; ++source) {
         const std::uint64_t dropped =
             droppedPending_[source].exchange(0, std::memory_order_acq_rel);
         if (dropped == 0) continue;
-        if (pendingEvents_.size() >= kMidiPendingCapacity) {
+        if (pendingEvents_.size() - pendingEventStart_ + newPendingEvents_.size() >=
+            kMidiPendingCapacity) {
             droppedPending_[source].fetch_add(dropped, std::memory_order_release);
             continue;
         }
@@ -1592,13 +1600,27 @@ void MidiRuntime::collectMidiInputs(std::uint64_t blockStart, std::uint32_t outp
         if (!fallback.droppedEventsExact)
             fallback.droppedEvents = midiInputDroppedEventCountUnknown;
         fallback.lossReason = MidiCaptureLossReason::downstreamRejected;
-        pendingEvents_.push_back(fallback);
+        newPendingEvents_.push_back(fallback);
     }
-    std::sort(pendingEvents_.begin(), pendingEvents_.end(),
+    if (newPendingEvents_.empty()) return;
+    std::sort(newPendingEvents_.begin(), newPendingEvents_.end(),
         [](const QueuedMidiEvent& a, const QueuedMidiEvent& b) {
             if (a.frame != b.frame) return a.frame < b.frame;
             return a.sequence < b.sequence;
         });
+    pendingMerge_.clear();
+    std::merge(pendingEvents_.begin() +
+                   static_cast<std::ptrdiff_t>(pendingEventStart_),
+               pendingEvents_.end(), newPendingEvents_.begin(),
+               newPendingEvents_.end(), std::back_inserter(pendingMerge_),
+        [](const QueuedMidiEvent& a, const QueuedMidiEvent& b) {
+            if (a.frame != b.frame) return a.frame < b.frame;
+            return a.sequence < b.sequence;
+        });
+    pendingEvents_.swap(pendingMerge_);
+    pendingMerge_.clear();
+    newPendingEvents_.clear();
+    pendingEventStart_ = 0;
 }
 
 
@@ -2078,6 +2100,8 @@ std::uint32_t MidiTakeCaptureOwner::requestedTrackSlot() const noexcept {
 
 MidiRuntime::MidiRuntime() {
     pendingEvents_.reserve(kMidiPendingCapacity);
+    newPendingEvents_.reserve(kMidiPendingCapacity);
+    pendingMerge_.reserve(kMidiPendingCapacity);
     rawEvents_.reserve(kMidiPendingCapacity);
     noteQueues_ = std::make_unique<MidiNotePairQueue[]>(kMidiKeyQueueCapacity);
     for (auto& allowed : routeAllowed_)
@@ -2293,11 +2317,10 @@ bool MidiRuntime::hasWetStateForGraph(const Graph& graph,
 
 std::optional<std::uint64_t> MidiRuntime::nextMidiEventAfter(
     std::size_t cursor, std::uint64_t currentFrame) const noexcept {
-    for (std::size_t i = cursor; i < pendingEvents_.size(); ++i) {
-        const std::uint64_t frame = pendingEvents_[i].frame;
-        if (frame > currentFrame) return frame;
-    }
-    return std::nullopt;
+    const std::size_t next = pendingEventStart_ + cursor;
+    if (next >= pendingEvents_.size() || pendingEvents_[next].frame <= currentFrame)
+        return std::nullopt;
+    return pendingEvents_[next].frame;
 }
 
 void MidiRuntime::finishBlock(const MidiBlockContext& context,
@@ -2308,9 +2331,11 @@ void MidiRuntime::finishBlock(const MidiBlockContext& context,
             context.loop, context.playing, context.blockStart);
         take_.finishIfReady(timeline, pass, context.sampleRate);
     }
-    if (consumedMidiEvents != 0)
-        pendingEvents_.erase(pendingEvents_.begin(), pendingEvents_.begin() +
-            static_cast<std::ptrdiff_t>(consumedMidiEvents));
+    pendingEventStart_ += consumedMidiEvents;
+    if (pendingEventStart_ == pendingEvents_.size()) {
+        pendingEvents_.clear();
+        pendingEventStart_ = 0;
+    }
 }
 
 MidiStatsSnapshot MidiRuntime::stats() const noexcept {
@@ -2332,7 +2357,7 @@ MidiStatsSnapshot MidiRuntime::stats() const noexcept {
 
 void MidiRuntime::drainInterruptedTake(const MidiBlockContext& context) noexcept {
     collectMidiInputs(context.blockStart, context.sampleRate);
-    for (std::size_t cursor = 0; cursor < pendingEvents_.size(); ++cursor) {
+    for (std::size_t cursor = pendingEventStart_; cursor < pendingEvents_.size(); ++cursor) {
         QueuedMidiEvent event = pendingEvents_[cursor];
         if (event.frame < context.blockStart ||
             event.kind == MidiInputKind::captureLoss ||
@@ -2347,6 +2372,9 @@ void MidiRuntime::drainInterruptedTake(const MidiBlockContext& context) noexcept
         }
     }
     pendingEvents_.clear();
+    pendingEventStart_ = 0;
+    newPendingEvents_.clear();
+    pendingMerge_.clear();
     rawEvents_.clear();
 
     for (std::uint32_t source = 0; source < kMidiSourceCapacity; ++source) {

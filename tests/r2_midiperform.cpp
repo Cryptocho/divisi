@@ -1483,3 +1483,44 @@ TEST_CASE("MIDI loss ownership counts direct, upstream, and full-critical reject
     CHECK(fullCritical.overflowCount == 1);
     CHECK(!fullCritical.overflowExact);
 }
+
+TEST_CASE("MIDI source-sequence ordering stays valid when unsequenced events are mixed in") {
+    LiveRuntime live;
+    REQUIRE(live.publish_committed_snapshot(snapshot(makeProject(), "r2-mixed-sequence")));
+    REQUIRE(waitForActive(live, "r2-mixed-sequence"));
+    REQUIRE(live.set_active_input_track("r2.midiperform.voice"));
+    REQUIRE(live.play());
+
+    std::array<float, kBlock> left{};
+    std::array<float, kBlock> right{};
+    REQUIRE(processBlock(live, left, right));
+    const std::uint64_t takeId = 9201;
+    REQUIRE(live.begin_take(takeId));
+    REQUIRE(processBlock(live, left, right));
+
+    const std::uint64_t frame = live.transport().monotonicFrame;
+    const std::uint64_t rejectedBefore = live.stats().midiInputRejectedEvents;
+    REQUIRE(live.submit_midi_input(input(frame, 0, 2,
+        MidiInputKind::controlChange, 0, 74, 80)));
+    REQUIRE(live.submit_midi_input(input(frame, 0, 0,
+        MidiInputKind::controlChange, 0, 1, 22)));
+    REQUIRE(live.submit_midi_input(input(frame, 0, 1,
+        MidiInputKind::controlChange, 0, 74, 40)));
+    REQUIRE(live.submit_midi_input(input(frame, kBlock, 3, MidiInputKind::watermark)));
+    REQUIRE(processBlock(live, left, right));
+
+    CHECK(live.stats().midiInputRejectedEvents == rejectedBefore);
+    std::vector<LiveTakeCaptureEvent> controls;
+    LiveTakeCaptureEvent captured;
+    while (live.poll_take_capture(captured))
+        if (captured.captureKind == LiveTakeCaptureKind::midi &&
+            captured.midiKind == MidiInputKind::controlChange)
+            controls.push_back(captured);
+    REQUIRE(controls.size() == 3);
+    CHECK(std::any_of(controls.begin(), controls.end(), [](const auto& event) {
+        return event.controller == 74 && event.value == 40;
+    }));
+    CHECK(std::any_of(controls.begin(), controls.end(), [](const auto& event) {
+        return event.controller == 74 && event.value == 80;
+    }));
+}

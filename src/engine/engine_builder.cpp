@@ -180,6 +180,7 @@ bool Engine::Impl::GraphBuilder::build(std::string& error) {
     for (std::size_t index = 0; index < graph_.parameters.size(); ++index) graph_.publishParameter(index, true);
     graph_.controlQueue.resize(graph_.config.controlEventCapacity);
     graph_.pendingControls.resize(static_cast<std::size_t>(graph_.config.controlEventCapacity) * 2U);
+    graph_.controlSortBuffer.resize(graph_.config.controlEventCapacity);
     graph_.seekLeft.resize(graph_.config.maxFrames);
     graph_.seekRight.resize(graph_.config.maxFrames);
     for (auto& tap : graph_.taps) tap.samples.resize(graph_.config.maxFrames);

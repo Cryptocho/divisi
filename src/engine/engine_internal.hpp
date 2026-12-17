@@ -456,6 +456,7 @@ struct Engine::Impl {
     std::size_t masterTapIndex{kInvalid};
     std::vector<LiveEvent> controlQueue;
     std::vector<LiveEvent> pendingControls;
+    std::vector<LiveEvent> controlSortBuffer;
     std::vector<QueuedPerformanceEvent> performanceEvents;
     std::vector<LivePerformanceVoice> livePerformanceVoices;
     LiveTransferPlan liveTransferPlan;
@@ -463,6 +464,7 @@ struct Engine::Impl {
     std::size_t performanceEventCount{};
     std::size_t performanceEventCursor{};
     std::size_t pendingControlCount{};
+    std::size_t pendingControlHead{};
     std::vector<EngineFault> faultQueue;
     std::atomic<std::uint64_t> faultWrite{};
     std::atomic<std::uint64_t> faultRead{};

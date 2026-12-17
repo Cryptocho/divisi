@@ -38,6 +38,9 @@ void recordGraphDestroyed() noexcept {
     return 4;
 }
 
+[[nodiscard]] constexpr bool liveEventLess(const LiveEvent& a, const LiveEvent& b) noexcept {
+    return a.frame != b.frame ? a.frame < b.frame : a.order < b.order;
+}
 
 [[nodiscard]] bool isBuiltinDeviceKind(std::string_view kind) noexcept {
     if (kind == "synth" || kind == "modular" || kind == "sampler" || kind == "drums") return true;
@@ -1641,7 +1644,10 @@ void Engine::Impl::drainControlQueue() noexcept {
     std::uint64_t read = controlRead.load(std::memory_order_relaxed);
     const std::uint64_t generation = liveGeneration.load(std::memory_order_relaxed);
     const std::size_t capacity = pendingControls.size();
-    while (read < write && pendingControlCount < capacity) {
+    std::size_t batchCount = 0;
+    bool batchOrdered = true;
+    while (read < write && pendingControlCount + batchCount < capacity &&
+           batchCount < controlSortBuffer.size()) {
         LiveEvent event = controlQueue[static_cast<std::size_t>(read % controlQueue.size())];
         ++read;
         if (event.generation != generation ||
@@ -1656,24 +1662,65 @@ void Engine::Impl::drainControlQueue() noexcept {
         }
         if (event.frame < monotonicFrame) event.frame = monotonicFrame;
         event.order = read;
-        std::size_t position = pendingControlCount;
-        while (position > 0) {
-            const LiveEvent& previous = pendingControls[position - 1];
-            if (previous.frame < event.frame ||
-                (previous.frame == event.frame && previous.order <= event.order)) break;
-            pendingControls[position] = previous;
-            --position;
+        if (batchCount != 0 && liveEventLess(event, controlSortBuffer[batchCount - 1]))
+            batchOrdered = false;
+        controlSortBuffer[batchCount++] = event;
+    }
+    if (batchCount != 0) {
+        // Sort only this drain, then merge into the pending ring without shifting its head.
+        if (!batchOrdered) {
+            std::sort(controlSortBuffer.begin(),
+                      controlSortBuffer.begin() + static_cast<std::ptrdiff_t>(batchCount),
+                      liveEventLess);
         }
-        pendingControls[position] = event;
-        ++pendingControlCount;
+
+        if (pendingControlCount == 0) pendingControlHead = 0;
+        const bool appendInOrder = pendingControlCount == 0 ||
+            !liveEventLess(controlSortBuffer[0],
+                pendingControls[(pendingControlHead + pendingControlCount - 1) % capacity]);
+        if (appendInOrder) {
+            for (std::size_t index = 0; index < batchCount; ++index)
+                pendingControls[(pendingControlHead + pendingControlCount + index) % capacity] =
+                    controlSortBuffer[index];
+        } else {
+            // Merge backwards so the occupied pending run is never overwritten unread.
+            std::size_t oldIndex = pendingControlCount;
+            std::size_t newIndex = batchCount;
+            std::size_t output = pendingControlCount + batchCount;
+            while (oldIndex != 0 && newIndex != 0) {
+                const std::size_t oldPosition =
+                    (pendingControlHead + oldIndex - 1) % capacity;
+                const std::size_t outputPosition =
+                    (pendingControlHead + output - 1) % capacity;
+                if (liveEventLess(controlSortBuffer[newIndex - 1],
+                                  pendingControls[oldPosition])) {
+                    pendingControls[outputPosition] = pendingControls[oldPosition];
+                    --oldIndex;
+                } else {
+                    pendingControls[outputPosition] = controlSortBuffer[newIndex - 1];
+                    --newIndex;
+                }
+                --output;
+            }
+            while (newIndex != 0) {
+                pendingControls[(pendingControlHead + output - 1) % capacity] =
+                    controlSortBuffer[newIndex - 1];
+                --newIndex;
+                --output;
+            }
+        }
+        pendingControlCount += batchCount;
     }
     controlRead.store(read, std::memory_order_release);
 }
 
 void Engine::Impl::applyPendingControls() noexcept {
+    const std::size_t capacity = pendingControls.size();
     std::size_t consumed = 0;
-    while (consumed < pendingControlCount && pendingControls[consumed].frame <= monotonicFrame) {
-        const LiveEvent event = pendingControls[consumed++];
+    while (consumed < pendingControlCount &&
+           pendingControls[(pendingControlHead + consumed) % capacity].frame <= monotonicFrame) {
+        const LiveEvent event = pendingControls[(pendingControlHead + consumed) % capacity];
+        ++consumed;
         if (event.generation != liveGeneration.load(std::memory_order_relaxed) ||
             (event.trackFader ? event.parameter >= tracks.size()
                               : event.parameter >= parameters.size())) continue;
@@ -1776,9 +1823,9 @@ void Engine::Impl::applyPendingControls() noexcept {
         }
     }
     if (consumed == 0) return;
-    for (std::size_t index = consumed; index < pendingControlCount; ++index)
-        pendingControls[index - consumed] = pendingControls[index];
     pendingControlCount -= consumed;
+    pendingControlHead = pendingControlCount == 0
+        ? 0 : (pendingControlHead + consumed) % capacity;
 }
 bool Engine::Impl::preparePerformanceEvents(std::span<const PerformanceEvent> input,
                                            std::uint32_t frames) noexcept {

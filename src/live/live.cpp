@@ -15,6 +15,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstring>
+#include <iterator>
 #include <limits>
 #include <mutex>
 #include <stop_token>
@@ -286,6 +287,13 @@ struct ParameterEvent {
     bool trackFader{};
     bool commitHandoff{};
 };
+
+[[nodiscard]] bool parameterEventBefore(const ParameterEvent& a,
+                                        const ParameterEvent& b) noexcept {
+    if (a.frame != b.frame) return a.frame < b.frame;
+    if (a.manual != b.manual) return a.manual;
+    return a.order < b.order;
+}
 
 struct CommitBatchState {
     std::uint64_t request{};
@@ -872,6 +880,9 @@ struct LiveRuntime::Impl {
     BoundedQueue<Graph*, 8> readyQueue; // worker -> render callback
     RetireQueue<kRetireCapacity> retiredQueue; // render callback -> worker
     std::vector<ParameterEvent> pendingEvents;
+    std::vector<ParameterEvent> newPendingEvents;
+    std::vector<ParameterEvent> pendingMerge;
+    std::size_t pendingEventStart{};
     Graph* activeGraph{};        // render thread only
     Graph* stagedGraph{};        // render thread only
     std::atomic<Graph*> activeGraphForCompile{};
@@ -955,6 +966,8 @@ struct LiveRuntime::Impl {
 
     explicit Impl(LiveRuntime* instance) : owner(instance) {
         pendingEvents.reserve(kPendingEventCapacity);
+        newPendingEvents.reserve(kPendingEventCapacity);
+        pendingMerge.reserve(kPendingEventCapacity);
         faultDiagnosticSnapshot.recent.reserve(kFaultHistoryCapacity);
         worker = std::jthread([this](const std::stop_token& stopToken) { workerLoop(stopToken); });
     }
@@ -2414,26 +2427,34 @@ struct LiveRuntime::Impl {
                 completeBaseEvent(event, false);
                 continue;
             }
-            if (pendingEvents.size() >= kPendingEventCapacity) {
+            if (pendingEvents.size() - pendingEventStart + newPendingEvents.size() >=
+                kPendingEventCapacity) {
                 if (event.baseUpdate) completeBaseEvent(event, false);
                 else if (manual) droppedManualEvents.fetch_add(1, std::memory_order_relaxed);
                 else rejectedAgentEvents.fetch_add(1, std::memory_order_relaxed);
                 continue;
             }
-            pendingEvents.push_back(event);
+            newPendingEvents.push_back(event);
         }
     }
 
     void collectQueuedEvents(std::uint64_t currentFrame) noexcept {
+        newPendingEvents.clear();
         collectQueueEvents(manualQueue, true, currentFrame);
         collectQueueEvents(agentQueue, false, currentFrame);
         collectQueueEvents(baseParameterQueue, false, currentFrame);
-        std::sort(pendingEvents.begin(), pendingEvents.end(), [](const ParameterEvent& a,
-                                                                 const ParameterEvent& b) noexcept {
-            if (a.frame != b.frame) return a.frame < b.frame;
-            if (a.manual != b.manual) return a.manual;
-            return a.order < b.order;
-        });
+        if (newPendingEvents.empty()) return;
+        std::sort(newPendingEvents.begin(), newPendingEvents.end(), parameterEventBefore);
+        pendingMerge.clear();
+        std::merge(pendingEvents.begin() +
+                       static_cast<std::ptrdiff_t>(pendingEventStart),
+                   pendingEvents.end(), newPendingEvents.begin(),
+                   newPendingEvents.end(), std::back_inserter(pendingMerge),
+                   parameterEventBefore);
+        pendingEvents.swap(pendingMerge);
+        pendingMerge.clear();
+        newPendingEvents.clear();
+        pendingEventStart = 0;
     }
 
     [[nodiscard]] static bool releaseOverride(Engine& engine, ParameterHandle handle,
@@ -2442,13 +2463,19 @@ struct LiveRuntime::Impl {
     }
 
     void applyDueEvents(std::uint64_t currentFrame, std::uint64_t blockEnd) noexcept {
-        std::size_t write = 0;
-        for (std::size_t i = 0; i < pendingEvents.size(); ++i) {
+        std::size_t dueEnd = pendingEventStart;
+        while (dueEnd < pendingEvents.size() &&
+               pendingEvents[dueEnd].frame <= currentFrame)
+            ++dueEnd;
+        if (dueEnd == pendingEventStart) return;
+
+        newPendingEvents.clear();
+        const auto deferUntilBlockEnd = [&](ParameterEvent pending) noexcept {
+            pending.frame = blockEnd;
+            newPendingEvents.push_back(pending);
+        };
+        for (std::size_t i = pendingEventStart; i < dueEnd; ++i) {
             ParameterEvent pending = pendingEvents[i];
-            if (pending.frame > currentFrame) {
-                pendingEvents[write++] = pending;
-                continue;
-            }
             if (pending.target >= targetCount.load(std::memory_order_acquire)) {
                 completeBaseEvent(pending, false);
                 continue;
@@ -2480,8 +2507,7 @@ struct LiveRuntime::Impl {
                     failedRequest.load(std::memory_order_acquire) == requested;
                 if (!failed &&
                     activeRequest.load(std::memory_order_acquire) != requested) {
-                    pending.frame = blockEnd;
-                    pendingEvents[write++] = pending;
+                    deferUntilBlockEnd(pending);
                     continue;
                 }
             }
@@ -2492,8 +2518,7 @@ struct LiveRuntime::Impl {
             }
             if (!pending.manual && gestureActive) {
                 if (pending.baseUpdate) {
-                    pending.frame = blockEnd;
-                    pendingEvents[write++] = pending;
+                    deferUntilBlockEnd(pending);
                 } else {
                     rejectedAgentEvents.fetch_add(1, std::memory_order_relaxed);
                 }
@@ -2502,8 +2527,7 @@ struct LiveRuntime::Impl {
             if (activeGraph == nullptr || target.branchId != activeGraph->branchId) {
                 const std::uint64_t requested = requestedBranchId.load(std::memory_order_acquire);
                 if (target.branchId == requested) {
-                    pending.frame = blockEnd;
-                    pendingEvents[write++] = pending;
+                    deferUntilBlockEnd(pending);
                 } else if (pending.manual) {
                     droppedManualEvents.fetch_add(1, std::memory_order_relaxed);
                     completeBaseEvent(pending, false);
@@ -2611,8 +2635,7 @@ struct LiveRuntime::Impl {
                     target.branchId == requestedBranchId.load(std::memory_order_acquire) &&
                     activeRequest.load(std::memory_order_acquire) != desired &&
                     failedRequest.load(std::memory_order_acquire) != desired) {
-                    pending.frame = blockEnd;
-                    pendingEvents[write++] = pending;
+                    deferUntilBlockEnd(pending);
                 } else {
                     if (pending.manual) droppedManualEvents.fetch_add(1, std::memory_order_relaxed);
                     else if (!pending.baseUpdate) rejectedAgentEvents.fetch_add(1, std::memory_order_relaxed);
@@ -2666,15 +2689,36 @@ struct LiveRuntime::Impl {
                 }
             }
         }
-        pendingEvents.resize(write);
+        pendingEventStart = dueEnd;
+        if (newPendingEvents.empty()) {
+            if (pendingEventStart == pendingEvents.size()) {
+                pendingEvents.clear();
+                pendingEventStart = 0;
+            }
+            return;
+        }
+
+        std::sort(newPendingEvents.begin(), newPendingEvents.end(),
+                  parameterEventBefore);
+        pendingMerge.clear();
+        std::merge(pendingEvents.begin() + static_cast<std::ptrdiff_t>(pendingEventStart),
+                   pendingEvents.end(), newPendingEvents.begin(),
+                   newPendingEvents.end(), std::back_inserter(pendingMerge),
+                   parameterEventBefore);
+        pendingEvents.swap(pendingMerge);
+        pendingMerge.clear();
+        newPendingEvents.clear();
+        pendingEventStart = 0;
     }
 
     [[nodiscard]] std::uint32_t nextSegmentLength(std::uint64_t currentFrame,
                                                  std::uint32_t remaining,
                                                  std::size_t midiCursor) const noexcept {
         std::uint64_t next = currentFrame + remaining;
-        for (const ParameterEvent& event : pendingEvents)
-            if (event.frame > currentFrame && event.frame < next) next = event.frame;
+        if (pendingEventStart < pendingEvents.size()) {
+            const std::uint64_t eventFrame = pendingEvents[pendingEventStart].frame;
+            if (eventFrame > currentFrame && eventFrame < next) next = eventFrame;
+        }
         if (const auto midiFrame = midi.nextMidiEventAfter(midiCursor, currentFrame);
             midiFrame && *midiFrame < next)
             next = *midiFrame;

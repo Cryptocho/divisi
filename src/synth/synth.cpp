@@ -134,7 +134,8 @@ void Synthesizer::reset() noexcept {
     }
     monoNotes_.fill(MonoNote{});
     monoNoteCount_ = 0;
-    channelSustain_.fill(false);
+    channelSustain_ = {};
+    sharedChannelSustain_ = {};
     channelControls_ = {};
     globalLfoPhase_.fill(0.0F);
     globalLfoValue_.fill(0.5F);
@@ -522,6 +523,7 @@ void Synthesizer::copy_state_from(const Synthesizer& other) noexcept {
     monoNotes_ = other.monoNotes_;
     monoNoteCount_ = other.monoNoteCount_;
     channelSustain_ = other.channelSustain_;
+    sharedChannelSustain_ = other.sharedChannelSustain_;
     channelControls_ = other.channelControls_;
     globalLfoPhase_ = other.globalLfoPhase_;
     globalLfoValue_ = other.globalLfoValue_;
@@ -594,9 +596,11 @@ bool Synthesizer::can_copy_performance_voices_from(const Synthesizer& source,
 
     for (std::size_t channel = 0; channel < affectedChannels.size(); ++channel) {
         if (!affectedChannels[channel]) continue;
-        const bool sourcePedal = source.channelSustain_[channel] || source.sustainPedalDown_;
+        const bool sourcePedal = source.channelSustain_[1][channel] ||
+            source.sustainPedalDown_;
+        const bool targetPedal = channelSustain_[1][channel] || sustainPedalDown_;
         if (sustainPedalDown_ && !sourcePedal) return false;
-        if (channelSustain_[channel] == sourcePedal) continue;
+        if (targetPedal == sourcePedal) continue;
         for (std::size_t i = 0; i < maxVoices_; ++i) {
             const Voice& voice = voices_[i];
             if (voice.active && !selected(voice) && voice.channel == channel) return false;
@@ -679,8 +683,15 @@ bool Synthesizer::copy_performance_voices_from(const Synthesizer& source,
     }
     ageCounter_ = newestAge;
     for (std::size_t channel = 0; channel < affectedChannels.size(); ++channel) {
-        if (affectedChannels[channel])
-            channelSustain_[channel] = source.channelSustain_[channel] || source.sustainPedalDown_;
+        if (affectedChannels[channel]) {
+            if (sharedChannelSustain_[channel]) {
+                channelSustain_[0][channel] = source.channelSustain_[1][channel] ||
+                    source.sustainPedalDown_;
+                sharedChannelSustain_[channel] = channelSustain_[0][channel];
+            }
+            channelSustain_[1][channel] = source.channelSustain_[1][channel] ||
+                source.sustainPedalDown_;
+        }
     }
     return true;
 }

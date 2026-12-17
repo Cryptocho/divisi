@@ -112,7 +112,8 @@ public:
     void noteOff(NoteToken token) noexcept;
     [[nodiscard]] bool set_channel_control(std::uint8_t channel, MidiControlKind kind,
                                            std::uint8_t controller, std::uint16_t value,
-                                           bool performanceSource) noexcept;
+                                           bool performanceSource,
+                                           bool resetSustainOnControllerReset = true) noexcept;
     void latch_tail_controls() noexcept;
     void noteOff(NoteToken token, std::uint8_t midiChannel) noexcept;
     void setSustainPedal(bool down) noexcept;
@@ -135,6 +136,8 @@ public:
 
 private:
     friend class DrumRack;
+    void setSustainPedal(std::uint8_t midiChannel, bool down,
+                         bool performanceSource) noexcept;
     void clear_channel_controls() noexcept { channelControls_ = {}; }
     struct ChannelControlState {
         std::array<std::uint16_t, 128> controllerValues{};
@@ -205,7 +208,7 @@ private:
     std::uint64_t renderedFrames_{};
     std::uint64_t stolenVoices_{};
     float outputPeak_{};
-    std::array<bool, kSamplerMidiChannels> sustainPedalDown_{};
+    std::array<std::array<bool, kSamplerMidiChannels>, 2> sustainPedalDown_{};
     std::array<std::array<ChannelControlState, kSamplerMidiChannels>, 2> channelControls_{};
     bool nonFiniteOutputSeen_{};
 };
@@ -259,9 +262,12 @@ public:
     void reset() noexcept { sampler_.reset(); }
     [[nodiscard]] bool set_channel_control(std::uint8_t channel, MidiControlKind kind,
                                            std::uint8_t controller, std::uint16_t value,
-                                           bool performanceSource) noexcept {
-        return chromatic_ && sampler_.set_channel_control(
-            channel, kind, controller, value, performanceSource);
+                                           bool performanceSource,
+                                           bool resetSustainOnControllerReset = true) noexcept {
+        const bool pedalControl = kind == MidiControlKind::controlChange &&
+            (controller == 64U || controller == 121U || controller == 123U);
+        return (chromatic_ || pedalControl) && sampler_.set_channel_control(
+            channel, kind, controller, value, performanceSource, resetSustainOnControllerReset);
     }
     void latch_tail_controls() noexcept { sampler_.latch_tail_controls(); }
     /// Overwrites chain/lane outputs. Missing routed lane falls back to chain exactly once.

@@ -1515,7 +1515,8 @@ void Engine::Impl::dispatchEvent(const ScheduledEvent& event) noexcept {
 void Engine::Impl::applyChannelControl(std::size_t trackIndex, std::uint8_t channel,
                                        MidiControlKind kind, std::uint8_t controller,
                                        std::uint16_t value, bool performanceSource,
-                                       bool externalReset) noexcept {
+                                       bool externalReset,
+                                       bool preserveSustainOnReset) noexcept {
     if (trackIndex >= tracks.size() || channel >= 16U) return;
     if ((kind == MidiControlKind::controlChange && (controller > 127U || value > 127U)) ||
         (kind == MidiControlKind::pitchBend && (controller != 0U || value > 16383U))) return;
@@ -1530,8 +1531,14 @@ void Engine::Impl::applyChannelControl(std::size_t trackIndex, std::uint8_t chan
         const std::size_t controlIndex = kind == MidiControlKind::pitchBend
             ? ChannelControlState::kPitchBendIndex : controller;
         if (controlIndex >= state.values[channel].size()) return;
-        state.values[channel][controlIndex] = value;
-        state.active[channel][controlIndex] = true;
+        if (kind != MidiControlKind::controlChange || controller != 123U) {
+            state.values[channel][controlIndex] = value;
+            state.active[channel][controlIndex] = true;
+        }
+    }
+    if (kind == MidiControlKind::controlChange && controller == 123U) {
+        state.values[channel][64U] = 0;
+        state.active[channel][64U] = false;
     }
     if (kind == MidiControlKind::controlChange && controller == 64U &&
         performanceSource && externalReset)
@@ -1543,11 +1550,21 @@ void Engine::Impl::applyChannelControl(std::size_t trackIndex, std::uint8_t chan
         if (deviceIndex >= devices.size()) continue;
         RuntimeDevice& device = devices[deviceIndex];
         if (device.kind == RuntimeKind::synth) {
-            if (auto* synth = std::get_if<Synthesizer>(&device.state))
-                (void)synth->set_channel_control(channel, kind, controller, value, performanceSource);
-        } else if (device.kind == RuntimeKind::sampler) {
-            if (auto* rack = std::get_if<DrumRack>(&device.state))
-                (void)rack->set_channel_control(channel, kind, controller, value, performanceSource);
+            if (auto* synth = std::get_if<Synthesizer>(&device.state);
+                synth != nullptr &&
+                !(performanceSource && kind == MidiControlKind::controlChange &&
+                  controller == 64U))
+                (void)synth->set_channel_control(channel, kind, controller, value,
+                                                 performanceSource,
+                                                 !preserveSustainOnReset);
+        } else if (device.kind == RuntimeKind::sampler || device.kind == RuntimeKind::drums) {
+            if (auto* rack = std::get_if<DrumRack>(&device.state);
+                rack != nullptr &&
+                !(performanceSource && kind == MidiControlKind::controlChange &&
+                  controller == 64U))
+                (void)rack->set_channel_control(channel, kind, controller, value,
+                                                performanceSource,
+                                                !preserveSustainOnReset);
         } else if (device.kind == RuntimeKind::modular && externalReset &&
                    kind == MidiControlKind::controlChange &&
                    (controller == 64U || controller == 121U || controller == 123U)) {
@@ -1587,7 +1604,9 @@ void Engine::Impl::restoreChannelControlBank(std::size_t trackIndex, bool perfor
                                              const ChannelControlState& state) noexcept {
     if (trackIndex >= tracks.size()) return;
     const ChannelControlState desired = state;
-    resetChannelControlBank(trackIndex, performanceSource);
+    for (std::uint8_t channel = 0; channel < 16U; ++channel)
+        applyChannelControl(trackIndex, channel, MidiControlKind::controlChange, 121U, 0U,
+                            performanceSource, false, true);
     for (std::uint8_t channel = 0; channel < 16U; ++channel) {
         for (std::size_t controlIndex = 0; controlIndex < desired.active[channel].size(); ++controlIndex) {
             if (!desired.active[channel][controlIndex]) continue;
@@ -1606,7 +1625,7 @@ void Engine::Impl::restoreLoopArrangementControlChannel(
     const ChannelControlState& state) noexcept {
     if (trackIndex >= tracks.size() || channel >= 16U) return;
     applyChannelControl(trackIndex, channel, MidiControlKind::controlChange, 121U, 0U,
-                        false, false);
+                        false, false, true);
     for (std::size_t controlIndex = 0; controlIndex < state.active[channel].size(); ++controlIndex) {
         if (!state.active[channel][controlIndex]) continue;
         const bool bend = controlIndex == ChannelControlState::kPitchBendIndex;
@@ -2022,6 +2041,8 @@ void Engine::Impl::handlePerformanceEvent(const PerformanceEvent& event) noexcep
         const bool down = event.controlValue >= 0.5F;
         if (track.performanceSustain[event.channel] == down) return;
         track.performanceSustain[event.channel] = down;
+        track.performanceControls.values[event.channel][64U] = down ? 127U : 0U;
+        track.performanceControls.active[event.channel][64U] = true;
         queueTrackModularEvent(trackIndex, {modular::EventType::sustain_pedal, 0, 0,
                                             event.channel, 0, down ? 1.0F : 0.0F, true});
         if (!down) {
@@ -2037,6 +2058,8 @@ void Engine::Impl::handlePerformanceEvent(const PerformanceEvent& event) noexcep
     }
     case PerformanceEventKind::allNotesOff:
         track.performanceSustain[event.channel] = false;
+        track.performanceControls.values[event.channel][64U] = 0;
+        track.performanceControls.active[event.channel][64U] = false;
         for (const std::size_t deviceIndex : track.devices) {
             if (deviceIndex < devices.size() && devices[deviceIndex].kind == RuntimeKind::modular) {
                 queueModularEvent(deviceIndex, {modular::EventType::all_notes_off, 0, 0,
@@ -2052,7 +2075,7 @@ void Engine::Impl::handlePerformanceEvent(const PerformanceEvent& event) noexcep
     case PerformanceEventKind::controlChange:
         applyChannelControl(trackIndex, event.channel, MidiControlKind::controlChange,
                             event.controller, event.value, true,
-                            !event.internalControlReset);
+                            !event.internalControlReset, event.internalControlReset);
         return;
     case PerformanceEventKind::pitchBend:
         applyChannelControl(trackIndex, event.channel, MidiControlKind::pitchBend,
@@ -2751,16 +2774,31 @@ bool Engine::Impl::prepareLoopControlState(LoopRegion requested) noexcept {
                 continue;
             }
             ChannelControlState& target = state[trackIndex];
-            if (control.kind == MidiControlKind::controlChange && control.controller == 121U) {
-                target.values[control.channel].fill(0);
-                target.active[control.channel].fill(false);
-                continue;
+            if (control.kind == MidiControlKind::controlChange) {
+                if (control.controller == 121U) {
+                    target.values[control.channel].fill(0);
+                    target.active[control.channel].fill(false);
+                    continue;
+                }
+                if (control.controller == 123U) {
+                    target.values[control.channel][64U] = 0;
+                    target.active[control.channel][64U] = false;
+                    continue;
+                }
             }
             const std::size_t controlIndex = control.kind == MidiControlKind::pitchBend
                 ? ChannelControlState::kPitchBendIndex : control.controller;
             if (controlIndex >= target.values[control.channel].size()) continue;
             target.values[control.channel][controlIndex] = control.value;
             target.active[control.channel][controlIndex] = true;
+        }
+        for (std::size_t trackIndex = 0; trackIndex < state.size(); ++trackIndex) {
+            for (std::uint8_t channel = 0; channel < 16U; ++channel) {
+                const auto& controls = state[trackIndex];
+                if (controls.active[channel][64U] &&
+                    controls.values[channel][64U] >= 64U)
+                    changed[trackIndex][channel] = true;
+            }
         }
         std::vector<LoopControlChannel> changedChannels;
         for (std::size_t trackIndex = 0; trackIndex < changed.size(); ++trackIndex) {

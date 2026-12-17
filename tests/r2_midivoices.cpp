@@ -256,6 +256,118 @@ TEST_CASE("mono synth and chromatic rack retain channel control behavior without
         std::exp2((8191.0 / 8192.0) * 2.0 / 12.0)).epsilon(1e-6));
 }
 
+TEST_CASE("source-scoped sustain and reset release only their own synth and sampler voices") {
+    constexpr NoteToken arrangement = 0x611U;
+    constexpr NoteToken live = kPerformanceTokenBit | 0x612U;
+    Synthesizer synth({48'000.0, 4, 0x612});
+    synth.setParameters(testSynthParameters());
+    synth.noteOn(3, arrangement, 69, 1.0F);
+    synth.noteOn(3, live, 69, 1.0F);
+    REQUIRE(synth.set_channel_control(3, MidiControlKind::controlChange, 64, 127, false));
+    REQUIRE(synth.set_channel_control(3, MidiControlKind::controlChange, 64, 127, true));
+    synth.noteOff(arrangement, 3);
+    synth.noteOff(live, 3);
+    CHECK(synth.inspectVoice(0).sustained);
+    CHECK(synth.inspectVoice(1).sustained);
+
+    REQUIRE(synth.set_channel_control(3, MidiControlKind::controlChange, 121, 0, false));
+    CHECK(synth.inspectVoice(0).stage == SynthEnvelopeStage::release);
+    CHECK(synth.inspectVoice(1).sustained);
+    REQUIRE(synth.set_channel_control(3, MidiControlKind::controlChange, 123, 0, true));
+    CHECK(synth.inspectVoice(1).stage == SynthEnvelopeStage::release);
+
+    std::array<Stereo, 128> samples{};
+    samples.fill({1.0F, 1.0F});
+    Sampler sampler({48'000.0, 4});
+    SamplerSlice slice = testSlice(samples.size());
+    slice.loop = true;
+    slice.loopStartFrame = 0;
+    slice.loopEndFrame = samples.size();
+    slice.releaseMs = 100.0F;
+    REQUIRE(sampler.setSlice(0, {samples.data(), samples.size(), 48'000}, slice));
+    sampler.noteOn(3, arrangement, 60, 1.0F);
+    sampler.noteOn(3, live, 60, 1.0F);
+    REQUIRE(sampler.set_channel_control(3, MidiControlKind::controlChange, 64, 127, false));
+    REQUIRE(sampler.set_channel_control(3, MidiControlKind::controlChange, 64, 127, true));
+    sampler.noteOff(arrangement, 3);
+    sampler.noteOff(live, 3);
+    CHECK(sampler.inspectVoice(0).sustained);
+    CHECK(sampler.inspectVoice(1).sustained);
+
+    REQUIRE(sampler.set_channel_control(3, MidiControlKind::controlChange, 121, 0, false));
+    CHECK(sampler.inspectVoice(0).stage == SamplerEnvelopeStage::release);
+    CHECK(sampler.inspectVoice(1).sustained);
+    REQUIRE(sampler.set_channel_control(3, MidiControlKind::controlChange, 123, 0, true));
+    CHECK(sampler.inspectVoice(1).stage == SamplerEnvelopeStage::release);
+
+    DrumRack drums({48'000.0, 2});
+    DrumPad oneShot{60, 0, 0, 0, true};
+    REQUIRE(drums.setPad(oneShot, {samples.data(), samples.size(), 48'000}, testSlice(samples.size())));
+    REQUIRE(drums.set_channel_control(4, MidiControlKind::controlChange, 64, 127, false));
+    drums.noteOn(4, arrangement, 60, 1.0F);
+    REQUIRE(drums.set_channel_control(4, MidiControlKind::controlChange, 123, 0, false));
+    CHECK(drums.inspectVoice(0).active);
+    CHECK_FALSE(drums.inspectVoice(0).keyDown);
+    DrumPad sustainedPad{61, 0, 0, 1, false};
+    REQUIRE(drums.setPad(sustainedPad, {samples.data(), samples.size(), 48'000}, testSlice(samples.size())));
+    REQUIRE(drums.set_channel_control(5, MidiControlKind::controlChange, 64, 127, false));
+    drums.noteOn(5, 0x614U, 61, 1.0F);
+    drums.noteOff(0x614U, 5);
+    CHECK(drums.inspectVoice(1).sustained);
+    REQUIRE(drums.set_channel_control(5, MidiControlKind::controlChange, 121, 0, false));
+    CHECK(drums.inspectVoice(1).stage == SamplerEnvelopeStage::release);
+    CHECK(drums.inspectVoice(0).active);
+
+    Synthesizer mono({48'000.0, 4, 0x613});
+    SynthParameters monoParameters = testSynthParameters();
+    monoParameters.playMode = SynthPlayMode::mono;
+    mono.setParameters(monoParameters);
+    mono.noteOn(2, live, 69, 1.0F);
+    REQUIRE(mono.set_channel_control(2, MidiControlKind::controlChange, 64, 127, true));
+    mono.noteOff(live, 2);
+    mono.noteOn(2, arrangement, 72, 1.0F);
+    REQUIRE(mono.set_channel_control(2, MidiControlKind::controlChange, 64, 127, false));
+    mono.noteOff(arrangement, 2);
+    CHECK(mono.inspectVoice(0).token == arrangement);
+    REQUIRE(mono.set_channel_control(2, MidiControlKind::controlChange, 121, 0, false));
+    CHECK(mono.inspectVoice(0).token == live);
+    CHECK(mono.inspectVoice(0).sustained);
+    REQUIRE(mono.set_channel_control(2, MidiControlKind::controlChange, 121, 0, true));
+    CHECK(mono.inspectVoice(0).stage == SynthEnvelopeStage::release);
+
+    Synthesizer monoPanic({48'000.0, 4, 0x615});
+    monoPanic.setParameters(monoParameters);
+    monoPanic.noteOn(2, 0x615U, 69, 1.0F);
+    REQUIRE(monoPanic.set_channel_control(2, MidiControlKind::controlChange, 123, 0, false));
+    CHECK(monoPanic.inspectVoice(0).stage == SynthEnvelopeStage::release);
+
+    Synthesizer channelPanic({48'000.0, 4, 0x616});
+    channelPanic.setParameters(testSynthParameters());
+    channelPanic.noteOn(15, 0x616U, 69, 1.0F);
+    channelPanic.all_notes_off(15, false);
+    CHECK(channelPanic.inspectVoice(0).stage == SynthEnvelopeStage::release);
+}
+
+TEST_CASE("performance voice migration can clear a replaced channel's pedal") {
+    constexpr NoteToken liveMask = 1ULL << 63U;
+    constexpr NoteToken sourceToken = liveMask | 0x620U;
+    constexpr NoteToken replacedToken = liveMask | 0x621U;
+    Synthesizer source({48'000.0, 4, 0x620});
+    Synthesizer target({48'000.0, 4, 0x620});
+    source.setParameters(testSynthParameters());
+    target.setParameters(testSynthParameters());
+    source.noteOn(0, sourceToken, 69, 1.0F);
+    target.noteOn(0, replacedToken, 67, 1.0F);
+    REQUIRE(target.set_channel_control(0, MidiControlKind::controlChange, 64, 127, true));
+    target.noteOff(replacedToken, 0);
+    CHECK(target.inspectVoice(0).sustained);
+    REQUIRE(target.can_copy_performance_voices_from(source, liveMask, liveMask));
+    REQUIRE(target.copy_performance_voices_from(source, liveMask, liveMask));
+    CHECK(target.inspectVoice(0).token == sourceToken);
+    target.noteOff(sourceToken, 0);
+    CHECK(target.inspectVoice(0).stage == SynthEnvelopeStage::release);
+}
+
 TEST_CASE("partial performance migration preserves unselected channels and rejects shared conflicts") {
     constexpr NoteToken selected = kPerformanceTokenBit | 1U;
     constexpr NoteToken unselected = kPerformanceTokenBit | 2U;
@@ -339,6 +451,24 @@ TEST_CASE("leaving chromatic mode clears only its melodic controls") {
     CHECK(rack.inspectVoice(0).sourcePosition == doctest::Approx(2.0));
     rack.noteOn(0, 0x721U, 60, 1.0F);
     CHECK(rack.renderSample().l == doctest::Approx(1.0F));
+}
+
+TEST_CASE("switching drum-rack mode preserves channel sustain state") {
+    std::array<Stereo, 64> samples{};
+    samples.fill({1.0F, 1.0F});
+    SamplerSlice slice = testSlice(samples.size());
+    DrumRack rack({48'000.0, 2});
+    rack.setChromatic(true);
+    DrumPad pad{60, 0, 0, 0, false};
+    REQUIRE(rack.setPad(pad, {samples.data(), samples.size(), 48'000}, slice));
+    rack.noteOn(4, 0x722U, 60, 1.0F);
+    rack.setSustainPedal(4, true);
+    rack.noteOff(0x722U, 4);
+    CHECK(rack.inspectVoice(0).sustained);
+    rack.setChromatic(false);
+    CHECK(rack.inspectVoice(0).sustained);
+    rack.setSustainPedal(4, false);
+    CHECK(rack.inspectVoice(0).stage == SamplerEnvelopeStage::release);
 }
 
 TEST_CASE("synth stop latches muted tails and resets control banks for new notes") {

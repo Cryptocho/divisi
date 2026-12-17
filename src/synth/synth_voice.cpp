@@ -201,7 +201,7 @@ void Synthesizer::noteOnWithSeed(std::uint8_t channel, NoteToken token, std::uin
 
 void Synthesizer::noteOnImpl(std::uint8_t channel, NoteToken token, std::uint8_t midiNote,
                              float velocity, std::uint64_t stableSeed, bool explicitSeed) noexcept {
-    if (channel >= channelSustain_.size()) return;
+    if (channel >= channelSustain_[0].size()) return;
     if (!std::isfinite(velocity)) velocity = 0.0F;
     velocity = std::clamp(velocity, 0.0F, 1.0F);
     if (velocity <= 0.0F) {
@@ -218,7 +218,9 @@ void Synthesizer::noteOnImpl(std::uint8_t channel, NoteToken token, std::uint8_t
             if (monoNoteCount_ == monoNotes_.size()) removeMonoNote(0);
             found = monoNoteCount_++;
         }
-        monoNotes_[found] = {token, channel, midiNote, velocity, 0.0F, 0.0F, 0.0F, true, stableSeed, explicitSeed, false};
+        monoNotes_[found] = {token, channel, midiNote, velocity, 0.0F, 0.0F, 0.0F,
+                             true, stableSeed, explicitSeed, false,
+                             (token & kPerformanceTokenBit) != 0U};
         updateMonoTop(parameters_.playMode == SynthPlayMode::mono);
         return;
     }
@@ -257,12 +259,13 @@ void Synthesizer::noteOnImpl(std::uint8_t channel, NoteToken token, std::uint8_t
 
 void Synthesizer::noteOff(NoteToken token) noexcept { noteOff(token, 0); }
 void Synthesizer::noteOff(NoteToken token, std::uint8_t channel) noexcept {
-    if (channel >= channelSustain_.size()) return;
+    if (channel >= channelSustain_[0].size()) return;
+    const bool performanceSource = (token & kPerformanceTokenBit) != 0U;
     if (parameters_.playMode != SynthPlayMode::polyphonic) {
         for (std::size_t i = 0; i < monoNoteCount_; ++i) {
             MonoNote& note = monoNotes_[i];
             if (note.token != token || note.channel != channel || !note.keyDown) continue;
-            if (channelSustain_[channel] || sustainPedalDown_) {
+            if (channelSustain_[performanceSource ? 1U : 0U][channel] || sustainPedalDown_) {
                 note.keyDown = false;
                 note.sustained = true;
                 if (i + 1U == monoNoteCount_) updateMonoTop(false);
@@ -279,28 +282,42 @@ void Synthesizer::noteOff(NoteToken token, std::uint8_t channel) noexcept {
     }
     for (std::size_t i = 0; i < maxVoices_; ++i) {
         Voice& voice = voices_[i];
-        if (!voice.active || voice.token != token || voice.channel != channel || !voice.keyDown) continue;
+        if (!voice.active || voice.token != token || voice.channel != channel ||
+            voice.performanceSource != performanceSource || !voice.keyDown) continue;
         voice.keyDown = false;
-        if (channelSustain_[channel] || sustainPedalDown_) voice.sustained = true;
+        if (channelSustain_[performanceSource ? 1U : 0U][channel] || sustainPedalDown_)
+            voice.sustained = true;
         else releaseVoice(voice);
     }
 }
 
 void Synthesizer::setSustainPedal(bool down) noexcept {
     sustainPedalDown_ = down;
-    for (std::size_t channel = 0; channel < channelSustain_.size(); ++channel)
+    for (std::size_t channel = 0; channel < channelSustain_[0].size(); ++channel)
         set_sustain_pedal(static_cast<std::uint8_t>(channel), down);
 }
 
 void Synthesizer::set_sustain_pedal(std::uint8_t channel, bool down) noexcept {
-    if (channel >= channelSustain_.size()) return;
-    const bool wasDown = channelSustain_[channel];
-    channelSustain_[channel] = down;
+    if (channel >= channelSustain_[0].size()) return;
+    set_sustain_pedal(channel, down, false);
+    set_sustain_pedal(channel, down, true);
+    sharedChannelSustain_[channel] = down;
+}
+
+void Synthesizer::set_sustain_pedal(std::uint8_t channel, bool down,
+                                    bool performanceSource) noexcept {
+    if (channel >= channelSustain_[0].size()) return;
+    sharedChannelSustain_[channel] = false;
+    const std::size_t source = performanceSource ? 1U : 0U;
+    const bool wasDown = channelSustain_[source][channel];
+    channelSustain_[source][channel] = down;
     if (!down && (wasDown || sustainPedalDown_)) {
         if (parameters_.playMode != SynthPlayMode::polyphonic) {
             bool removedTop = false;
             for (std::size_t i = 0; i < monoNoteCount_;) {
-                if (monoNotes_[i].channel == channel && monoNotes_[i].sustained) {
+                if (monoNotes_[i].channel == channel &&
+                    monoNotes_[i].performanceSource == performanceSource &&
+                    monoNotes_[i].sustained) {
                     removedTop = removedTop || i + 1U == monoNoteCount_;
                     removeMonoNote(i);
                 } else ++i;
@@ -309,7 +326,9 @@ void Synthesizer::set_sustain_pedal(std::uint8_t channel, bool down) noexcept {
         } else {
             for (std::size_t i = 0; i < maxVoices_; ++i) {
                 Voice& voice = voices_[i];
-                if (voice.active && voice.channel == channel && voice.sustained && !voice.keyDown)
+                if (voice.active && voice.channel == channel &&
+                    voice.performanceSource == performanceSource &&
+                    voice.sustained && !voice.keyDown)
                     releaseVoice(voice);
             }
         }
@@ -318,7 +337,8 @@ void Synthesizer::set_sustain_pedal(std::uint8_t channel, bool down) noexcept {
 
 void Synthesizer::allNotesOff(bool immediate) noexcept {
     sustainPedalDown_ = false;
-    channelSustain_.fill(false);
+    channelSustain_ = {};
+    sharedChannelSustain_ = {};
     monoNoteCount_ = 0;
     for (std::size_t i = 0; i < maxVoices_; ++i) {
         Voice& voice = voices_[i];
@@ -328,7 +348,7 @@ void Synthesizer::allNotesOff(bool immediate) noexcept {
     }
 }
 void Synthesizer::all_notes_off(std::uint8_t channel, bool immediate) noexcept {
-    if (channel >= channelSustain_.size()) return;
+    if (channel >= channelSustain_[0].size()) return;
     if (parameters_.playMode != SynthPlayMode::polyphonic) {
         for (std::size_t i = 0; i < monoNoteCount_;) {
             if (monoNotes_[i].channel == channel) removeMonoNote(i);
@@ -374,8 +394,9 @@ void Synthesizer::set_note_expression(NoteToken token, float pitchCents,
 }
 bool Synthesizer::set_channel_control(std::uint8_t channel, MidiControlKind kind,
                                       std::uint8_t controller, std::uint16_t value,
-                                      bool performanceSource) noexcept {
-    if (channel >= channelSustain_.size()) return false;
+                                      bool performanceSource,
+                                      bool resetSustainOnControllerReset) noexcept {
+    if (channel >= channelSustain_[0].size()) return false;
     ChannelControlState& state =
         channelControls_[performanceSource ? 1U : 0U][channel];
     if (kind == MidiControlKind::pitchBend) {
@@ -388,10 +409,14 @@ bool Synthesizer::set_channel_control(std::uint8_t channel, MidiControlKind kind
         return false;
     if (controller == 121U) {
         state = ChannelControlState{};
+        if (resetSustainOnControllerReset)
+            set_sustain_pedal(channel, false, performanceSource);
         return true;
     }
-    state.controllerValues[controller] = value;
-    state.controllerSet[controller] = true;
+    if (controller != 123U) {
+        state.controllerValues[controller] = value;
+        state.controllerSet[controller] = true;
+    }
     const float normalized = static_cast<float>(value) / 127.0F;
     switch (controller) {
     case 1U:
@@ -416,6 +441,40 @@ bool Synthesizer::set_channel_control(std::uint8_t channel, MidiControlKind kind
         state.timbre = normalized;
         state.timbreSet = true;
         break;
+    case 64U:
+        set_sustain_pedal(channel, value >= 64U, performanceSource);
+        break;
+    case 123U: {
+        state.controllerValues[64U] = 0;
+        state.controllerSet[64U] = false;
+        set_sustain_pedal(channel, false, performanceSource);
+        if (parameters_.playMode != SynthPlayMode::polyphonic) {
+            Voice& top = voices_[0];
+            if (top.active && top.channel == channel &&
+                top.performanceSource == performanceSource)
+                top.keyDown = false;
+            bool removedTop = false;
+            for (std::size_t i = 0; i < monoNoteCount_;) {
+                const MonoNote& note = monoNotes_[i];
+                if (note.channel == channel && note.performanceSource == performanceSource) {
+                    removedTop = removedTop || i + 1U == monoNoteCount_;
+                    removeMonoNote(i);
+                } else {
+                    ++i;
+                }
+            }
+            if (removedTop) updateMonoTop(parameters_.playMode == SynthPlayMode::mono);
+        } else {
+            for (std::size_t i = 0; i < maxVoices_; ++i) {
+                Voice& voice = voices_[i];
+                if (voice.active && voice.channel == channel &&
+                    voice.performanceSource == performanceSource &&
+                    (voice.keyDown || voice.sustained))
+                    releaseVoice(voice);
+            }
+        }
+        break;
+    }
     default:
         break;
     }
@@ -463,7 +522,8 @@ void Synthesizer::updateMonoTop(bool retrigger) noexcept {
             const Voice& v = voices_[latest];
             monoNotes_[0] = {v.token, static_cast<std::uint8_t>(v.channel), v.midiNote, v.velocity,
                              v.expressionPitchCents, v.pressure, v.timbre, v.keyDown,
-                             v.deterministicSeed, v.explicitSeed, v.sustained};
+                             v.deterministicSeed, v.explicitSeed, v.sustained,
+                             v.performanceSource};
             monoNoteCount_ = 1;
         }
     }

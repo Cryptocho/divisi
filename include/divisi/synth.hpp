@@ -246,7 +246,8 @@ public:
     void set_note_expression(NoteToken token, float pitchCents, float pressure, float timbre) noexcept;
     [[nodiscard]] bool set_channel_control(std::uint8_t channel, MidiControlKind kind,
                                            std::uint8_t controller, std::uint16_t value,
-                                           bool performanceSource) noexcept;
+                                           bool performanceSource,
+                                           bool resetSustainOnControllerReset = true) noexcept;
     void latch_tail_controls() noexcept;
     void set_sync_context(double bpm, double quarterNotePosition) noexcept;
     void set_macro(std::size_t index, float value) noexcept;
@@ -369,9 +370,11 @@ private:
         std::uint64_t deterministicSeed{};
         bool explicitSeed{};
         bool sustained{};
+        bool performanceSource{};
     };
 
     [[nodiscard]] static float sanitize(float value, float low, float high, float fallback) noexcept;
+    void set_sustain_pedal(std::uint8_t channel, bool down, bool performanceSource) noexcept;
     void refreshOscillatorRatios() noexcept;
     void noteOnImpl(std::uint8_t channel, NoteToken token, std::uint8_t midiNote,
                     float velocity, std::uint64_t stableSeed, bool explicitSeed) noexcept;
@@ -405,7 +408,8 @@ private:
     std::array<std::uint8_t, 16> wavetableLevelCount_{};
     std::array<MonoNote, 256> monoNotes_{};
     std::size_t monoNoteCount_{};
-    std::array<bool, 16> channelSustain_{};
+    std::array<std::array<bool, 16>, 2> channelSustain_{};
+    std::array<bool, 16> sharedChannelSustain_{}; // legacy channel pedal API affects both sources
     std::array<std::array<ChannelControlState, 16>, 2> channelControls_{};
     std::array<float, 2> globalLfoPhase_{};
     std::array<float, 2> globalLfoValue_{0.5F, 0.5F};

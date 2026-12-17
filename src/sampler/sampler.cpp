@@ -114,7 +114,8 @@ double Sampler::parameter(SamplerParameter parameterId) const noexcept {
 }
 bool Sampler::set_channel_control(std::uint8_t channel, MidiControlKind kind,
                                   std::uint8_t controller, std::uint16_t value,
-                                  bool performanceSource) noexcept {
+                                  bool performanceSource,
+                                  bool resetSustainOnControllerReset) noexcept {
     if (channel >= kSamplerMidiChannels) return false;
     ChannelControlState& state =
         channelControls_[performanceSource ? 1U : 0U][channel];
@@ -128,10 +129,14 @@ bool Sampler::set_channel_control(std::uint8_t channel, MidiControlKind kind,
         return false;
     if (controller == 121U) {
         state = ChannelControlState{};
+        if (resetSustainOnControllerReset)
+            setSustainPedal(channel, false, performanceSource);
         return true;
     }
-    state.controllerValues[controller] = value;
-    state.controllerSet[controller] = true;
+    if (controller != 123U) {
+        state.controllerValues[controller] = value;
+        state.controllerSet[controller] = true;
+    }
     const float normalized = static_cast<float>(value) / 127.0F;
     switch (controller) {
     case 7U:
@@ -147,6 +152,21 @@ bool Sampler::set_channel_control(std::uint8_t channel, MidiControlKind kind,
     case 11U:
         state.expression = normalized;
         state.expressionSet = true;
+        break;
+    case 64U:
+        setSustainPedal(channel, value >= 64U, performanceSource);
+        break;
+    case 123U:
+        state.controllerValues[64U] = 0;
+        state.controllerSet[64U] = false;
+        setSustainPedal(channel, false, performanceSource);
+        for (std::uint32_t i = 0; i < maxVoices_; ++i) {
+            Voice& voice = voices_[i];
+            if (!voice.active || voice.midiChannel != channel ||
+                voice.performanceSource != performanceSource || !voice.keyDown) continue;
+            voice.keyDown = false;
+            if (!voice.oneShot) releaseVoice(voice);
+        }
         break;
     default:
         break;
@@ -279,7 +299,8 @@ void Sampler::noteOffInternal(NoteToken token, std::uint8_t midiChannel,
             (channelSpecific && voice.midiChannel != midiChannel)) continue;
         voice.keyDown = false;
         if (voice.oneShot) continue;
-        if (sustainPedalDown_[voice.midiChannel]) voice.sustained = true;
+        if (sustainPedalDown_[voice.performanceSource ? 1U : 0U][voice.midiChannel])
+            voice.sustained = true;
         else releaseVoice(voice);
     }
 }
@@ -290,12 +311,22 @@ void Sampler::setSustainPedal(bool down) noexcept {
 }
 
 void Sampler::setSustainPedal(std::uint8_t midiChannel, bool down) noexcept {
-    if (midiChannel >= kSamplerMidiChannels || sustainPedalDown_[midiChannel] == down) return;
-    sustainPedalDown_[midiChannel] = down;
+    if (midiChannel >= kSamplerMidiChannels) return;
+    setSustainPedal(midiChannel, down, false);
+    setSustainPedal(midiChannel, down, true);
+}
+
+void Sampler::setSustainPedal(std::uint8_t midiChannel, bool down,
+                              bool performanceSource) noexcept {
+    if (midiChannel >= kSamplerMidiChannels) return;
+    const std::size_t source = performanceSource ? 1U : 0U;
+    if (sustainPedalDown_[source][midiChannel] == down) return;
+    sustainPedalDown_[source][midiChannel] = down;
     if (down) return;
     for (std::uint32_t i = 0; i < maxVoices_; ++i) {
         Voice& voice = voices_[i];
-        if (voice.active && voice.midiChannel == midiChannel && voice.sustained)
+        if (voice.active && voice.midiChannel == midiChannel &&
+            voice.performanceSource == performanceSource && voice.sustained)
             releaseVoice(voice);
     }
 }
@@ -311,7 +342,8 @@ void Sampler::choke(std::uint8_t group) noexcept {
 
 void Sampler::releaseChannel(std::uint8_t midiChannel, bool immediate) noexcept {
     if (midiChannel >= kSamplerMidiChannels) return;
-    sustainPedalDown_[midiChannel] = false;
+    sustainPedalDown_[0][midiChannel] = false;
+    sustainPedalDown_[1][midiChannel] = false;
     for (std::uint32_t i = 0; i < maxVoices_; ++i) {
         Voice& voice = voices_[i];
         if (!voice.active || voice.midiChannel != midiChannel) continue;
@@ -321,7 +353,7 @@ void Sampler::releaseChannel(std::uint8_t midiChannel, bool immediate) noexcept 
 }
 
 void Sampler::allNotesOff(bool immediate) noexcept {
-    sustainPedalDown_.fill(false);
+    sustainPedalDown_ = {};
     for (std::uint32_t i = 0; i < maxVoices_; ++i) {
         Voice& voice = voices_[i];
         if (!voice.active) continue;
@@ -340,7 +372,7 @@ void Sampler::reset() noexcept {
     renderedFrames_ = 0;
     stolenVoices_ = 0;
     outputPeak_ = 0.0F;
-    sustainPedalDown_.fill(false);
+    sustainPedalDown_ = {};
     channelControls_ = {};
     nonFiniteOutputSeen_ = false;
     EffectFaultStatus::clear_fault();

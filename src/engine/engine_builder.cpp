@@ -1476,7 +1476,9 @@ bool Engine::Impl::GraphBuilder::buildMidiControlsForClip(
     for (std::size_t controlIndex = 0; controlIndex < pattern.midiControls.size(); ++controlIndex) {
         const MidiControlPoint& point = pattern.midiControls[controlIndex];
         const long double pointAt = beatValueLong(point.at);
-        if (sourceOffset > pointAt) {
+        const bool allNotesOff = point.kind == MidiControlKind::controlChange &&
+            point.controller == 123U;
+        if (sourceOffset > pointAt && !allNotesOff) {
             if (clip.loop) {
                 const long double previous =
                     std::ceil((sourceOffset - pointAt) / period) - 1.0L;

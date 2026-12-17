@@ -543,7 +543,8 @@ struct Engine::Impl {
     void applyChannelControl(std::size_t track, std::uint8_t channel,
                              MidiControlKind kind, std::uint8_t controller,
                              std::uint16_t value, bool performanceSource,
-                             bool externalReset = true) noexcept;
+                             bool externalReset = true,
+                             bool preserveSustainOnReset = false) noexcept;
     void resetChannelControlBank(std::size_t track, bool performanceSource) noexcept;
     void restoreChannelControlBank(std::size_t track, bool performanceSource,
                                    const ChannelControlState& state) noexcept;

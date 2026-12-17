@@ -362,6 +362,188 @@ TEST_CASE("arrangement controls keep canonical same-time order and expand clip o
     CHECK(std::abs(static_cast<double>(expanded[0].quarter) - 4.0) < 1.0e-9);
     CHECK(std::abs(static_cast<double>(expanded[1].quarter) - 6.0) < 1.0e-9);
     CHECK(std::abs(static_cast<double>(expanded[2].quarter) - 10.0) < 1.0e-9);
+
+    Project clippedPanicProject = makeProject({},
+        {makeControl("r2.offset.panic", MusicalTime{0, 1},
+                     MidiControlKind::controlChange, 0, 123, 0)});
+    clippedPanicProject.clips.front().length = MusicalTime{6, 1};
+    clippedPanicProject.clips.front().sourceOffset = MusicalTime{2, 1};
+    auto clippedPanicEngine = compileProject(clippedPanicProject, error);
+    REQUIRE_MESSAGE(clippedPanicEngine != nullptr, error);
+    CHECK(clippedPanicEngine->schedule().midiControls.empty());
+}
+
+TEST_CASE("scheduled sustain, controller reset, and all-notes-off are source scoped") {
+    Note first = makeNote("r2.scheduled.sustain", 69, 0);
+    first.length = MusicalTime{1, 1};
+    Note second = makeNote("r2.scheduled.all-off", 72, 1);
+    second.start = MusicalTime{2, 1};
+    second.length = MusicalTime{2, 1};
+    Project project = makeProject({first, second}, {
+        makeControl("r2.scheduled.pedal0", MusicalTime{0, 1},
+                    MidiControlKind::controlChange, 0, 64, 127),
+        makeControl("r2.scheduled.reset0", MusicalTime{2, 1},
+                    MidiControlKind::controlChange, 0, 121, 0),
+        makeControl("r2.scheduled.pedal1", MusicalTime{2, 1},
+                    MidiControlKind::controlChange, 1, 64, 127),
+        makeControl("r2.scheduled.all-off1", MusicalTime{3, 1},
+                    MidiControlKind::controlChange, 1, 123, 0),
+    });
+    std::string error;
+    auto engine = compileProject(project, error, true, 512);
+    REQUIRE_MESSAGE(engine != nullptr, error);
+    const auto probes = subscribeFrequencyProbes(*engine);
+    for (const ProbeHandle probe : probes) REQUIRE(probe);
+    const TrackHandle track = engine->find_track("r2.voice");
+    REQUIRE(track);
+    std::array<float, 512> left{}, right{};
+    REQUIRE(engine->seek(24'001));
+    REQUIRE(engine->render(left.data(), right.data(), 1));
+    CHECK(lastVoice(*engine, probes, 0, false, 69).has_value());
+
+    const std::array<PerformanceEvent, 2> liveStart{{
+        {0, track, 701, 1, PerformanceEventKind::controlChange, 1, 0,
+         0.0F, 0.0F, 64, 127},
+        {0, track, 701, 2, PerformanceEventKind::noteOn, 1, 67,
+         1.0F, 0.0F, 0, 0},
+    }};
+    REQUIRE(engine->render(left.data(), right.data(), 1, liveStart));
+    const PerformanceEvent liveOff{
+        0, track, 701, 3, PerformanceEventKind::noteOff, 1, 67, 0.0F, 0.0F, 0, 0};
+    REQUIRE(engine->render(left.data(), right.data(), 1,
+                           std::span<const PerformanceEvent>(&liveOff, 1)));
+    const auto advanceTo = [&](std::uint64_t target) {
+        while (engine->frame_position() < target) {
+            const auto amount = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+                left.size(), target - engine->frame_position()));
+            if (!engine->render(left.data(), right.data(), amount)) return false;
+        }
+        return true;
+    };
+    REQUIRE(advanceTo(48'001));
+    CHECK_FALSE(lastVoice(*engine, probes, 0, false, 69).has_value());
+    CHECK(lastVoice(*engine, probes, 1, true, 67).has_value());
+    CHECK(lastVoice(*engine, probes, 1, false, 72).has_value());
+
+    REQUIRE(advanceTo(72'001));
+    CHECK_FALSE(lastVoice(*engine, probes, 1, false, 72).has_value());
+    CHECK(lastVoice(*engine, probes, 1, true, 67).has_value());
+
+    const PerformanceEvent livePedalUp{
+        0, track, 0, 4, PerformanceEventKind::sustain, 1, 0, 0.0F, 0.0F, 0, 0};
+    REQUIRE(engine->render(left.data(), right.data(), 1,
+                           std::span<const PerformanceEvent>(&livePedalUp, 1)));
+    CHECK_FALSE(lastVoice(*engine, probes, 1, true, 67).has_value());
+
+    const std::array<PerformanceEvent, 2> secondLiveStart{{
+        {0, track, 0, 5, PerformanceEventKind::controlChange, 1, 0,
+         0.0F, 0.0F, 64, 127},
+        {0, track, 702, 6, PerformanceEventKind::noteOn, 1, 65,
+         1.0F, 0.0F, 0, 0},
+    }};
+    REQUIRE(engine->render(left.data(), right.data(), 1, secondLiveStart));
+    const PerformanceEvent secondLiveOff{
+        0, track, 702, 7, PerformanceEventKind::noteOff, 1, 65, 0.0F, 0.0F, 0, 0};
+    REQUIRE(engine->render(left.data(), right.data(), 1,
+                           std::span<const PerformanceEvent>(&secondLiveOff, 1)));
+    const PerformanceEvent liveAllNotesOff{
+        0, track, 0, 8, PerformanceEventKind::allNotesOff, 1, 0, 0.0F, 0.0F, 0, 0};
+    REQUIRE(engine->render(left.data(), right.data(), 1,
+                           std::span<const PerformanceEvent>(&liveAllNotesOff, 1)));
+    CHECK_FALSE(lastVoice(*engine, probes, 1, true, 65).has_value());
+}
+
+TEST_CASE("scheduled sustain and reset reach sampler and drum-rack voices") {
+    std::vector<Stereo> pcm(48'000, Stereo{0.5F, 0.5F});
+    const auto assetFor = [&](std::string_view id) {
+        return AudioAssetView{id, pcm.data(), pcm.size(), 48'000};
+    };
+    for (const std::string_view kind : {std::string_view("sampler"),
+                                        std::string_view("drums")}) {
+        const std::string suffix(kind);
+        Project project;
+        project.id = "r2.scheduled." + suffix + ".project";
+        project.name = "Scheduled sampler pedal test";
+        project.sampleRate = 48'000;
+        project.tempoMap = {{MusicalTime{0, 1}, 120.0, {}}};
+        Track master;
+        master.id = "r2.scheduled." + suffix + ".master";
+        master.kind = TrackKind::master;
+        master.order = 100;
+        Track instrument;
+        instrument.id = "r2.scheduled." + suffix + ".track";
+        instrument.kind = TrackKind::instrument;
+        instrument.outputId = master.id;
+        const std::string deviceId = "r2.scheduled." + suffix;
+        const std::string limiterId = "r2.scheduled." + suffix + ".limiter";
+        instrument.deviceIds = {deviceId, limiterId};
+        project.tracks = {master, instrument};
+
+        const std::string assetId = "r2.scheduled." + suffix + ".asset";
+        project.assets.push_back({assetId, "r2.scheduled.asset.hash", "audio/wav",
+                                  "memory:r2.scheduled.asset", 48'000, 2, pcm.size(), {}});
+        Device device;
+        device.id = "r2.scheduled." + suffix;
+        device.kind = suffix;
+        device.assetIds = {assetId};
+        SamplePad pad;
+        pad.id = "r2.scheduled." + suffix + ".pad";
+        pad.key = 60;
+        pad.assetId = assetId;
+        pad.endFrame = pcm.size();
+        pad.loop = true;
+        pad.loopEndFrame = pcm.size();
+        device.pads.push_back(pad);
+        project.devices.push_back(std::move(device));
+        Device limiter;
+        limiter.id = limiterId;
+        limiter.kind = "limiter";
+        limiter.parameters = {{"lookahead_frames", 16.0}, {"ceiling_db", 0.0}};
+        project.devices.push_back(std::move(limiter));
+
+        Pattern pattern;
+        pattern.id = "r2.scheduled." + suffix + ".pattern";
+        pattern.loopDuration = MusicalTime{4, 1};
+        Note note = makeNote("r2.scheduled." + suffix + ".note", 60);
+        note.length = MusicalTime{1, 1};
+        pattern.notes.push_back(note);
+        pattern.midiControls = {
+            makeControl("r2.scheduled." + suffix + ".pedal", MusicalTime{0, 1},
+                        MidiControlKind::controlChange, 0, 64, 127),
+            makeControl("r2.scheduled." + suffix + ".reset", MusicalTime{2, 1},
+                        MidiControlKind::controlChange, 0, 121, 0),
+        };
+        project.patterns.push_back(pattern);
+        Clip clip;
+        clip.id = "r2.scheduled." + suffix + ".clip";
+        clip.trackId = instrument.id;
+        clip.length = MusicalTime{4, 1};
+        clip.patternId = pattern.id;
+        project.clips.push_back(clip);
+
+        const AudioAssetView asset = assetFor(assetId);
+        EngineCompileOptions options;
+        options.assets = std::span<const AudioAssetView>(&asset, 1);
+        EngineConfig config;
+        config.maxFrames = 512;
+        std::string error;
+        auto engine = Engine::compile(project, config, options, &error);
+        REQUIRE_MESSAGE(engine != nullptr, error);
+        CHECK(engine->latency_frames() == 16U);
+        std::array<float, 512> left{}, right{};
+        const auto advanceTo = [&](std::uint64_t target) {
+            while (engine->frame_position() < target) {
+                const auto amount = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+                    left.size(), target - engine->frame_position()));
+                if (!engine->render(left.data(), right.data(), amount)) return false;
+            }
+            return true;
+        };
+        REQUIRE(advanceTo(24'512));
+        CHECK(rms(left, right) > 1.0e-5);
+        REQUIRE(advanceTo(48'512));
+        CHECK(rms(left, right) < 1.0e-12);
+    }
 }
 
 TEST_CASE("seek reconstructs arrangement bend and stop clears it before live monitoring") {
@@ -615,6 +797,60 @@ TEST_CASE("carry loops restore controls skipped by a seek or late loop setup") {
     };
     CHECK(renderAfterSeekPastEnd(true) > 1.0e-5);
     CHECK(renderAfterSeekPastEnd(false) > 1.0e-5);
+}
+
+TEST_CASE("carry loops restore entry sustain state and clear CC123 from snapshots") {
+    const auto addLookahead = [](Project& project, std::string id) {
+        project.tracks.back().deviceIds.push_back(id);
+        Device limiter;
+        limiter.id = std::move(id);
+        limiter.kind = "limiter";
+        limiter.parameters = {{"lookahead_frames", 16.0}, {"ceiling_db", 0.0}};
+        project.devices.push_back(std::move(limiter));
+    };
+    for (const bool delayed : {false, true}) {
+        Note note = makeNote("r2.loop.pedal.note", 69);
+        note.start = MusicalTime{1, 4000};
+        note.length = MusicalTime{1, 4000};
+        Project project = makeProject({note}, {
+            makeControl("r2.loop.pedal.down", MusicalTime{0, 1},
+                        MidiControlKind::controlChange, 0, 64, 127),
+        });
+        if (delayed) addLookahead(project, "r2.loop.pedal.limiter");
+        std::string error;
+        auto engine = compileProject(project, error, false, 512);
+        REQUIRE_MESSAGE(engine != nullptr, error);
+        CHECK(engine->latency_frames() == (delayed ? 16U : 0U));
+        REQUIRE(engine->set_loop({6, 24, LoopMode::carryEffectTails}));
+        std::array<float, 96> left{}, right{};
+        REQUIRE(engine->render(left.data(), right.data(), 96));
+        CHECK(rmsRange(left, right, 13, 24) > 1.0e-5);
+        CHECK(rmsRange(left, right, 31, 42) > 1.0e-5);
+    }
+
+    for (const bool delayed : {false, true}) {
+        Note note = makeNote("r2.loop.panic.note", 69);
+        note.start = MusicalTime{1, 2000};
+        note.length = MusicalTime{1, 4000};
+        Project project = makeProject({note}, {
+            makeControl("r2.loop.panic.pedal", MusicalTime{0, 1},
+                        MidiControlKind::controlChange, 0, 64, 127),
+            makeControl("r2.loop.panic.off", MusicalTime{1, 4000},
+                        MidiControlKind::controlChange, 0, 123, 0),
+            makeControl("r2.loop.panic.changed", MusicalTime{1, 1600},
+                        MidiControlKind::controlChange, 0, 7, 127),
+        });
+        if (delayed) addLookahead(project, "r2.loop.panic.limiter");
+        std::string error;
+        auto engine = compileProject(project, error, false, 512);
+        REQUIRE_MESSAGE(engine != nullptr, error);
+        CHECK(engine->latency_frames() == (delayed ? 16U : 0U));
+        REQUIRE(engine->set_loop({12, 30, LoopMode::carryEffectTails}));
+        std::array<float, 96> left{}, right{};
+        REQUIRE(engine->render(left.data(), right.data(), 96));
+        CHECK(rmsRange(left, right, 19, 30) < 1.0e-12);
+        CHECK(rmsRange(left, right, 37, 48) < 1.0e-12);
+    }
 }
 
 TEST_CASE("chromatic sampler receives channel bend and CC controls for live voices") {

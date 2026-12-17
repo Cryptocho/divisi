@@ -35,6 +35,29 @@ OperationResult makeBlankArrangement() {
     return applyOperations(blankProject(), ops);
 }
 
+Project blankSamplerProject() {
+    Project project = blankProject();
+    Asset asset;
+    asset.id = "asset.sample";
+    asset.sampleRate = 48000;
+    asset.channels = 1;
+    asset.frames = 100;
+    project.assets.push_back(asset);
+
+    Track track;
+    track.id = "track.sampler";
+    track.name = "Sampler";
+    track.kind = TrackKind::instrument;
+    track.deviceIds = {"device.sampler"};
+    project.tracks.push_back(track);
+
+    Device device;
+    device.id = "device.sampler";
+    device.kind = "sampler";
+    project.devices.push_back(device);
+    return project;
+}
+
 } // namespace
 
 TEST_CASE("deviceCatalog publishes real stable keys, physical units, and parameter ranges") {
@@ -253,4 +276,228 @@ TEST_CASE("mixer, chain, routing, automation, tempo, and removals use stable IDs
     CHECK(removed.candidate->devices.empty());
     CHECK(findTrack(*removed.candidate, "project.blank.master") != nullptr);
     CHECK(validate(*removed.candidate).ok());
+}
+
+TEST_CASE("Note add and update preserve unknown JSON without duplicating known fields") {
+    const auto initial = makeBlankArrangement();
+    REQUIRE(initial.ok());
+    const json extension = {{"nested", {{"values", json::array({1, nullptr, {{"enabled", true}}})}}}};
+
+    const auto added = applyOperations(*initial.candidate, json::array({
+        {{"op", "note.add"}, {"pattern_id", "pattern.phrase"}, {"scope", "shared"},
+         {"note", {{"id", "note.extended"}, {"start", rational(1)}, {"length", rational(1, 2)},
+                   {"pitch", 65}, {"channel", 3}, {"velocity_midi", 96}, {"velocity_unit", "midi"},
+                   {"future_null", nullptr}, {"future_nested", extension}}}},
+    }));
+    REQUIRE(added.ok());
+    const auto* pattern = findPattern(*added.candidate, "pattern.phrase");
+    REQUIRE(pattern != nullptr);
+    REQUIRE(pattern->notes.size() == 2);
+    const auto& note = pattern->notes.back();
+    CHECK(note.extensions.rawValues.size() == 2);
+    CHECK(json::parse(note.extensions.rawValues.at("future_null")).is_null());
+    CHECK(json::parse(note.extensions.rawValues.at("future_nested")) == extension);
+    CHECK_FALSE(note.extensions.rawValues.contains("velocity_midi"));
+    CHECK_FALSE(note.extensions.rawValues.contains("velocity_unit"));
+    CHECK_FALSE(note.extensions.rawValues.contains("channel"));
+
+    Project importedAliases = *added.candidate;
+    auto* importedPattern = findPattern(importedAliases, "pattern.phrase");
+    REQUIRE(importedPattern != nullptr);
+    importedPattern->notes.back().extensions.rawValues["velocity_midi"] = "96";
+    importedPattern->notes.back().extensions.rawValues["velocity_unit"] = "\"midi\"";
+
+    const auto pitchEdit = applyOperations(importedAliases, json::array({
+        {{"op", "note.update"}, {"pattern_id", "pattern.phrase"}, {"note_id", "note.extended"},
+         {"scope", "shared"}, {"fields", {{"pitch", 66}}}},
+    }));
+    REQUIRE(pitchEdit.ok());
+    const auto* pitchPattern = findPattern(*pitchEdit.candidate, "pattern.phrase");
+    REQUIRE(pitchPattern != nullptr);
+    const auto& pitchEditedNote = pitchPattern->notes.back();
+    CHECK(pitchEditedNote.pitch == 66);
+    CHECK(pitchEditedNote.extensions.rawValues.at("velocity_midi") == "96");
+    CHECK(pitchEditedNote.extensions.rawValues.at("velocity_unit") == "\"midi\"");
+
+    const auto updated = applyOperations(*pitchEdit.candidate, json::array({
+        {{"op", "note.update"}, {"pattern_id", "pattern.phrase"}, {"note_id", "note.extended"},
+         {"scope", "shared"}, {"fields", {{"velocity_midi", 64}, {"velocity_unit", "midi"},
+                                              {"future_null", nullptr}, {"future_update", extension}}}},
+    }));
+    REQUIRE(updated.ok());
+    pattern = findPattern(*updated.candidate, "pattern.phrase");
+    REQUIRE(pattern != nullptr);
+    REQUIRE(pattern->notes.size() == 2);
+    const auto& updatedNote = pattern->notes.back();
+    CHECK(updatedNote.velocity == doctest::Approx(64.0 / 127.0));
+    CHECK(updatedNote.extensions.rawValues.size() == 3);
+    CHECK(json::parse(updatedNote.extensions.rawValues.at("future_null")).is_null());
+    CHECK(json::parse(updatedNote.extensions.rawValues.at("future_nested")) == extension);
+    CHECK(json::parse(updatedNote.extensions.rawValues.at("future_update")) == extension);
+
+    const json serializedProject = toJson(*updated.candidate);
+    const auto& serializedNotes = serializedProject.at("patterns").at(0).at("notes");
+    const auto serializedNote = std::find_if(serializedNotes.begin(), serializedNotes.end(),
+        [&](const json& item) { return item.at("id") == updatedNote.id; });
+    REQUIRE(serializedNote != serializedNotes.end());
+    const json& serialized = *serializedNote;
+    CHECK(serialized.at("velocity").get<double>() == doctest::Approx(64.0 / 127.0));
+    CHECK(serialized.at("channel") == 3);
+    CHECK_FALSE(serialized.contains("velocity_midi"));
+    CHECK_FALSE(serialized.contains("velocity_unit"));
+    CHECK(serialized.at("future_null").is_null());
+    CHECK(serialized.at("future_nested") == extension);
+    CHECK(serialized.at("future_update") == extension);
+}
+
+TEST_CASE("flat Note operations and note.copy keep operation metadata out of extensions") {
+    const auto initial = makeBlankArrangement();
+    REQUIRE(initial.ok());
+    const auto result = applyOperations(*initial.candidate, json::array({
+        {{"op", "note.add"}, {"pattern_id", "pattern.phrase"}, {"scope", "shared"},
+         {"id", "note.flat"}, {"start", rational(1)}, {"length", rational(1, 4)},
+         {"pitch", 67}, {"future_flat", nullptr}},
+        {{"op", "note.update"}, {"pattern_id", "pattern.phrase"}, {"note_id", "note.flat"},
+         {"scope", "shared"}, {"cents", 12.0}, {"future_update", {{"kept", true}}}},
+        {{"op", "note.copy"}, {"pattern_id", "pattern.phrase"}, {"note_id", "note.flat"},
+         {"new_id", "note.copy"}, {"scope", "shared"}, {"fields", json::object()},
+         {"velocity_midi", 50}, {"channel", 9}, {"cents", 4.0},
+         {"copy_extension", {{"x", 1}}}},
+    }));
+    REQUIRE(result.ok());
+    const auto* pattern = findPattern(*result.candidate, "pattern.phrase");
+    REQUIRE(pattern != nullptr);
+    REQUIRE(pattern->notes.size() == 3);
+    const auto note = std::find_if(pattern->notes.begin(), pattern->notes.end(),
+                                   [](const Note& item) { return item.id == "note.flat"; });
+    REQUIRE(note != pattern->notes.end());
+    CHECK(note->cents == doctest::Approx(12.0));
+    CHECK(note->extensions.rawValues.size() == 2);
+    CHECK(json::parse(note->extensions.rawValues.at("future_flat")).is_null());
+    CHECK(json::parse(note->extensions.rawValues.at("future_update")) == json({{"kept", true}}));
+    const auto copy = std::find_if(pattern->notes.begin(), pattern->notes.end(),
+                                   [](const Note& item) { return item.id == "note.copy"; });
+    REQUIRE(copy != pattern->notes.end());
+    CHECK(copy->extensions.rawValues.size() == 3);
+    CHECK(copy->velocity == doctest::Approx(50.0 / 127.0));
+    CHECK(copy->channel == 9);
+    CHECK(copy->cents == doctest::Approx(4.0));
+    CHECK(json::parse(copy->extensions.rawValues.at("copy_extension")) == json({{"x", 1}}));
+    CHECK_FALSE(copy->extensions.rawValues.contains("op"));
+    CHECK_FALSE(copy->extensions.rawValues.contains("fields"));
+    CHECK_FALSE(copy->extensions.rawValues.contains("changes"));
+    CHECK_FALSE(copy->extensions.rawValues.contains("pattern_id"));
+    CHECK_FALSE(copy->extensions.rawValues.contains("note_id"));
+    CHECK_FALSE(copy->extensions.rawValues.contains("new_id"));
+    CHECK_FALSE(copy->extensions.rawValues.contains("scope"));
+}
+
+TEST_CASE("SamplePad add and update canonicalize aliases and preserve envelope and extension data") {
+    const json padBody = {
+        {"id", "pad.one"}, {"key", 36}, {"assetId", "asset.sample"},
+        {"startFrame", 0}, {"endFrame", 100}, {"rootKey", 36},
+        {"attackMs", 5.0}, {"decayMs", 20.0}, {"pitchEnvDecayMs", 8.0},
+        {"future_null", nullptr}, {"future_nested", {{"shape", json::array({1, 2})}}}
+    };
+    const auto added = applyOperations(blankSamplerProject(), json::array({
+        {{"op", "pad.add"}, {"device_id", "device.sampler"},
+         {"pad", padBody}},
+    }));
+    REQUIRE(added.ok());
+    const auto* device = findDevice(*added.candidate, "device.sampler");
+    REQUIRE(device != nullptr);
+    REQUIRE(device->pads.size() == 1);
+    const auto& pad = device->pads.front();
+    CHECK(pad.attackMs == doctest::Approx(5.0));
+    CHECK(pad.decayMs == doctest::Approx(20.0));
+    CHECK(pad.pitchEnvDecayMs == doctest::Approx(8.0));
+    CHECK(pad.extensions.rawValues.size() == 2);
+    CHECK(json::parse(pad.extensions.rawValues.at("future_null")).is_null());
+    CHECK_FALSE(pad.extensions.rawValues.contains("assetId"));
+    CHECK_FALSE(pad.extensions.rawValues.contains("attackMs"));
+    CHECK_FALSE(pad.extensions.rawValues.contains("pitchEnvDecayMs"));
+
+    Project importedAliases = *added.candidate;
+    auto* importedDevice = findDevice(importedAliases, "device.sampler");
+    REQUIRE(importedDevice != nullptr);
+    REQUIRE(importedDevice->pads.size() == 1);
+    importedDevice->pads.front().extensions.rawValues["assetId"] = "\"legacy.asset\"";
+    importedDevice->pads.front().extensions.rawValues["attackMs"] = "5.0";
+    importedDevice->pads.front().extensions.rawValues["outputTrackId"] = "\"legacy.track\"";
+
+    const auto updated = applyOperations(importedAliases, json::array({
+        {{"op", "pad.update"}, {"device_id", "device.sampler"}, {"pad_id", "pad.one"},
+         {"fields", {{"attackMs", 12.0}, {"rootKey", 37}, {"future_null", nullptr},
+                     {"future_update", {{"kept", true}}}}}},
+    }));
+    REQUIRE(updated.ok());
+    device = findDevice(*updated.candidate, "device.sampler");
+    REQUIRE(device != nullptr);
+    REQUIRE(device->pads.size() == 1);
+    const auto& updatedPad = device->pads.front();
+    CHECK(updatedPad.attackMs == doctest::Approx(12.0));
+    CHECK(updatedPad.rootKey == 37);
+    CHECK(updatedPad.extensions.rawValues.size() == 2);
+    CHECK_FALSE(updatedPad.extensions.rawValues.contains("future_null"));
+    CHECK(json::parse(updatedPad.extensions.rawValues.at("future_nested")) ==
+          json({{"shape", json::array({1, 2})}}));
+    CHECK(json::parse(updatedPad.extensions.rawValues.at("future_update")) == json({{"kept", true}}));
+    CHECK_FALSE(updatedPad.extensions.rawValues.contains("attack_ms"));
+    CHECK_FALSE(updatedPad.extensions.rawValues.contains("attackMs"));
+    CHECK_FALSE(updatedPad.extensions.rawValues.contains("root_key"));
+    CHECK_FALSE(updatedPad.extensions.rawValues.contains("rootKey"));
+    CHECK_FALSE(updatedPad.extensions.rawValues.contains("assetId"));
+    CHECK_FALSE(updatedPad.extensions.rawValues.contains("outputTrackId"));
+    const json serializedProject = toJson(*updated.candidate);
+    const auto serializedDevice = std::find_if(serializedProject.at("devices").begin(),
+        serializedProject.at("devices").end(),
+        [](const json& item) { return item.at("id") == "device.sampler"; });
+    REQUIRE(serializedDevice != serializedProject.at("devices").end());
+    const auto serializedPad = std::find_if(serializedDevice->at("pads").begin(),
+        serializedDevice->at("pads").end(),
+        [](const json& item) { return item.at("id") == "pad.one"; });
+    REQUIRE(serializedPad != serializedDevice->at("pads").end());
+    CHECK_FALSE(serializedPad->contains("assetId"));
+    CHECK_FALSE(serializedPad->contains("attackMs"));
+    CHECK(serializedPad->contains("asset_id"));
+    CHECK(serializedPad->at("future_nested") == json({{"shape", json::array({1, 2})}}));
+    CHECK(serializedPad->at("future_update") == json({{"kept", true}}));
+    CHECK(validate(*updated.candidate).ok());
+}
+
+TEST_CASE("flat SamplePad add and update keep operation metadata out of extensions") {
+    const auto result = applyOperations(blankSamplerProject(), json::array({
+        {{"op", "pad.add"}, {"device_id", "device.sampler"}, {"id", "pad.flat"}, {"key", 41},
+         {"assetId", "asset.sample"}, {"startFrame", 0}, {"endFrame", 100}, {"attackMs", 4.0},
+         {"future_flat", nullptr}},
+        {{"op", "pad.update"}, {"device_id", "device.sampler"}, {"pad_id", "pad.flat"},
+         {"attackMs", 9.0}, {"future_update", {{"kept", true}}}},
+    }));
+    REQUIRE(result.ok());
+    const auto* device = findDevice(*result.candidate, "device.sampler");
+    REQUIRE(device != nullptr);
+    REQUIRE(device->pads.size() == 1);
+    const auto& pad = device->pads.front();
+    CHECK(pad.attackMs == doctest::Approx(9.0));
+    CHECK(pad.extensions.rawValues.size() == 2);
+    CHECK(json::parse(pad.extensions.rawValues.at("future_flat")).is_null());
+    CHECK(json::parse(pad.extensions.rawValues.at("future_update")) == json({{"kept", true}}));
+    for (const auto key : {"op", "device_id", "pad_id", "assetId", "attackMs", "attack_ms"})
+        CHECK_FALSE(pad.extensions.rawValues.contains(key));
+
+    const json serializedProject = toJson(*result.candidate);
+    const auto serializedDevice = std::find_if(serializedProject.at("devices").begin(),
+        serializedProject.at("devices").end(),
+        [](const json& item) { return item.at("id") == "device.sampler"; });
+    REQUIRE(serializedDevice != serializedProject.at("devices").end());
+    const auto serializedPad = std::find_if(serializedDevice->at("pads").begin(),
+        serializedDevice->at("pads").end(),
+        [](const json& item) { return item.at("id") == "pad.flat"; });
+    REQUIRE(serializedPad != serializedDevice->at("pads").end());
+    const json& serialized = *serializedPad;
+    CHECK(serialized.at("attack_ms").get<double>() == doctest::Approx(9.0));
+    CHECK_FALSE(serialized.contains("device_id"));
+    CHECK_FALSE(serialized.contains("pad_id"));
+    CHECK(serialized.at("future_flat").is_null());
+    CHECK(serialized.at("future_update") == json({{"kept", true}}));
 }

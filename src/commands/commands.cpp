@@ -304,6 +304,35 @@ void requireFreshId(const Project& p, const std::string& id, std::string_view pa
         fail(std::string(path), "invalid_id", "IDs must be non-empty and slash-free");
     if (hasId(p, id, replacingControls)) fail(std::string(path), "duplicate_id", "ID already exists: " + id);
 }
+const std::set<std::string, std::less<>> kNoteFields{
+    "id", "start", "length", "pitch", "channel", "cents", "velocity",
+    "velocity_midi", "velocity_unit", "pitch_expression", "pressure_expression",
+    "timbre_expression"
+};
+const std::set<std::string, std::less<>> kNoteOperationFields{
+    "op", "pattern_id", "patternId", "note_id", "noteId", "scope", "clip_id",
+    "clipId", "new_pattern_id", "newPatternId", "new_id", "newId", "fields", "changes"
+};
+const std::set<std::string, std::less<>> kSamplePadFields{
+    "id", "key", "asset_id", "assetId", "start_frame", "startFrame", "end_frame",
+    "endFrame", "root_key", "rootKey", "tuning_cents", "tuningCents", "gain",
+    "loop_start_frame", "loopStartFrame", "loop_end_frame", "loopEndFrame", "loop",
+    "fade_in_frames", "fadeInFrames", "fade_out_frames", "fadeOutFrames", "attack_ms",
+    "attackMs", "decay_ms", "decayMs", "sustain", "release_ms", "releaseMs",
+    "pitch_env_semitones", "pitchEnvSemitones", "pitch_env_decay_ms",
+    "pitchEnvDecayMs", "choke_group", "chokeGroup", "output_track_id", "outputTrackId"
+};
+void updateExtensions(JsonExtensions& extensions, const Json& fields,
+                      const std::set<std::string, std::less<>>& knownFields,
+                      bool nullDeletes, bool clearKnown = true) {
+    if (clearKnown)
+        for (const auto& key : knownFields) extensions.rawValues.erase(key);
+    for (auto field = fields.begin(); field != fields.end(); ++field) {
+        if (knownFields.contains(field.key())) continue;
+        if (nullDeletes && field.value().is_null()) extensions.rawValues.erase(field.key());
+        else extensions.rawValues[field.key()] = field.value().dump();
+    }
+}
 Track& track(Project& p, const Json& op, std::string_view path = "track_id") {
     const auto id = text(op, {"track_id", "trackId", "id"}, path);
     auto* found = findTrack(p, id);
@@ -357,11 +386,10 @@ void checkTrackOutput(const Project& p, const Track& t, std::string_view path) {
         fail(std::string(path), "invalid_reference", "track output must reference another bus or master");
 }
 
-Note makeNote(const Project& p, const Json& src, bool allowIdFallback = false) {
+Note makeNote(const Project& p, const Json& src) {
     if (!src.is_object()) fail("note", "invalid_type", "note must be an object");
     Note n;
-    if (allowIdFallback && src.contains("id")) n.id = typed<std::string>(src.at("id"), "note.id", "string");
-    else n.id = text(src, {"id"}, "note.id");
+    n.id = text(src, {"id"}, "note.id");
     requireFreshId(p, n.id, "note.id");
     n.start = requiredTime(src, {"start"}, "note.start");
     n.length = requiredTime(src, {"length"}, "note.length");
@@ -386,6 +414,7 @@ Note makeNote(const Project& p, const Json& src, bool allowIdFallback = false) {
         } else if (velocityUnit != "normalized") fail("note.velocity_unit", "invalid_unit", "velocity unit must be normalized or midi");
     }
     if (n.velocity < 0.0 || n.velocity > 1.0) fail("note.velocity", "out_of_range", "normalized velocity must be in [0,1]");
+    updateExtensions(n.extensions, src, kNoteFields, false);
     return n;
 }
 
@@ -511,25 +540,30 @@ void updateClip(Clip& c, const Json& raw, const Project& p) {
     if (f.contains("transpose")) c.transpose = typed<std::int32_t>(f.at("transpose"), "fields.transpose", "integer");
     if (f.contains("gain")) c.gain = typed<double>(f.at("gain"), "fields.gain", "number");
 }
-void updateNote(Note& n, const Json& raw) {
-    if (raw.contains("start")) n.start = timeValue(raw.at("start"), "fields.start");
-    if (raw.contains("length")) {
-        n.length = timeValue(raw.at("length"), "fields.length");
+void updateNote(Note& n, const Json& fields) {
+    if (!fields.is_object()) fail("fields", "invalid_type", "fields must be an object");
+    if (fields.contains("start")) {
+        n.start = timeValue(fields.at("start"), "fields.start");
+    }
+    if (fields.contains("length")) {
+        n.length = timeValue(fields.at("length"), "fields.length");
         if (n.length.numerator <= 0) fail("fields.length", "invalid_duration", "note length must be positive");
     }
-    if (raw.contains("pitch")) {
-        const auto p = typed<std::int64_t>(raw.at("pitch"), "fields.pitch", "MIDI pitch");
+    if (fields.contains("pitch")) {
+        const auto p = typed<std::int64_t>(fields.at("pitch"), "fields.pitch", "MIDI pitch");
         if (p < 0 || p > 127) fail("fields.pitch", "out_of_range", "MIDI pitch must be in [0,127]");
         n.pitch = static_cast<std::uint8_t>(p);
     }
-    if (raw.contains("cents")) n.cents = typed<double>(raw.at("cents"), "fields.cents", "number");
-    if (raw.contains("velocity_midi")) {
-        const double midi = typed<double>(raw.at("velocity_midi"), "fields.velocity_midi", "MIDI velocity");
+    if (fields.contains("cents")) {
+        n.cents = typed<double>(fields.at("cents"), "fields.cents", "number");
+    }
+    if (fields.contains("velocity_midi")) {
+        const double midi = typed<double>(fields.at("velocity_midi"), "fields.velocity_midi", "MIDI velocity");
         if (midi < 0 || midi > 127) fail("fields.velocity_midi", "out_of_range", "MIDI velocity must be in [0,127]");
         n.velocity = midi / 127.0;
-    } else if (raw.contains("velocity")) {
-        double value = typed<double>(raw.at("velocity"), "fields.velocity", "number");
-        const auto unit = optionalText(raw, {"velocity_unit"}, "normalized", "fields.velocity_unit");
+    } else if (fields.contains("velocity")) {
+        double value = typed<double>(fields.at("velocity"), "fields.velocity", "number");
+        const auto unit = optionalText(fields, {"velocity_unit"}, "normalized", "fields.velocity_unit");
         if (unit == "midi") {
             if (value < 0 || value > 127) fail("fields.velocity", "out_of_range", "MIDI velocity must be in [0,127]");
             value /= 127.0;
@@ -537,11 +571,16 @@ void updateNote(Note& n, const Json& raw) {
         n.velocity = value;
     }
     if (n.velocity < 0.0 || n.velocity > 1.0) fail("fields.velocity", "out_of_range", "normalized velocity must be in [0,1]");
-    if (raw.contains("channel")) {
-        const auto channel = typed<std::int64_t>(raw.at("channel"), "fields.channel", "MIDI channel");
+    if (fields.contains("velocity") || fields.contains("velocity_midi")) {
+        n.extensions.rawValues.erase("velocity_midi");
+        n.extensions.rawValues.erase("velocity_unit");
+    }
+    if (fields.contains("channel")) {
+        const auto channel = typed<std::int64_t>(fields.at("channel"), "fields.channel", "MIDI channel");
         if (channel < 0 || channel > 15) fail("fields.channel", "out_of_range", "MIDI channel must be in [0,15]");
         n.channel = static_cast<std::uint8_t>(channel);
     }
+    updateExtensions(n.extensions, fields, kNoteFields, false, false);
 }
 
 bool samplerKind(std::string_view kind) noexcept {
@@ -630,15 +669,7 @@ SamplePad makeSamplePad(const Project& p, const Device& d, const Json& body,
     pad.chokeGroup = optionalText(body, {"choke_group", "chokeGroup"}, {}, std::string(path) + ".choke_group");
     pad.outputTrackId = optionalText(body, {"output_track_id", "outputTrackId"}, {}, std::string(path) + ".output_track_id");
     validateSamplePad(p, d, pad, path);
-    const std::set<std::string, std::less<>> known{
-        "id", "key", "asset_id", "assetId", "start_frame", "startFrame", "end_frame", "endFrame",
-        "root_key", "rootKey", "tuning_cents", "tuningCents", "gain", "loop_start_frame", "loopStartFrame",
-        "loop_end_frame", "loopEndFrame", "loop", "fade_in_frames", "fadeInFrames", "fade_out_frames",
-        "fadeOutFrames", "attack_ms", "attackMs", "decay_ms", "decayMs", "sustain", "release_ms",
-        "releaseMs", "pitch_env_semitones", "pitchEnvSemitones", "pitch_env_decay_ms",
-        "pitchEnvDecayMs", "choke_group", "chokeGroup", "output_track_id", "outputTrackId"};
-    for (auto it = body.begin(); it != body.end(); ++it)
-        if (!known.contains(it.key())) pad.extensions.rawValues.emplace(it.key(), it.value().dump());
+    updateExtensions(pad.extensions, body, kSamplePadFields, false);
     return pad;
 }
 
@@ -751,16 +782,7 @@ void updateSamplePad(const Project& p, Device& d, SamplePad& pad,
     }
     requireUniquePadKey(d, pad.key, pad.id, std::string(path) + ".key");
     validateSamplePad(p, d, pad, path);
-    const std::set<std::string, std::less<>> knownFields{
-        "id", "key", "asset_id", "start_frame", "end_frame", "root_key", "tuning_cents", "gain",
-        "loop_start_frame", "loop_end_frame", "loop", "fade_in_frames", "fade_out_frames",
-        "attack_ms", "decay_ms", "sustain", "release_ms", "pitch_env_semitones",
-        "pitch_env_decay_ms", "choke_group", "output_track_id"};
-    for (auto field = fields.begin(); field != fields.end(); ++field) {
-        if (knownFields.contains(field.key())) continue;
-        if (field.value().is_null()) pad.extensions.rawValues.erase(field.key());
-        else pad.extensions.rawValues[field.key()] = field.value().dump();
-    }
+    updateExtensions(pad.extensions, fields, kSamplePadFields, true);
 }
 
 std::string scopeOf(const Json& op) {
@@ -1114,7 +1136,11 @@ void applyP2DeviceOperation(Project& p, const Json& op, std::string_view kind) {
             }
             d.pads.insert(d.pads.end(), std::make_move_iterator(added.begin()), std::make_move_iterator(added.end()));
         } else {
-            const Json body = readObject(op, {"pad"}, "pad");
+            Json body = readObject(op, {"pad"}, "pad");
+            if (!lookup(op, {"pad"})) {
+                for (const auto field : {"op", "device_id", "deviceId", "pad_id", "padId"})
+                    body.erase(field);
+            }
             SamplePad pad = makeSamplePad(p, d, body, "pad");
             requireUniquePadKey(d, pad.key, {}, "pad.key");
             d.pads.push_back(std::move(pad));
@@ -1126,7 +1152,12 @@ void applyP2DeviceOperation(Project& p, const Json& op, std::string_view kind) {
         const auto id = text(op, {"pad_id", "padId"}, "pad_id");
         auto found = std::find_if(d.pads.begin(), d.pads.end(), [id](const SamplePad& pad) { return pad.id == id; });
         if (found == d.pads.end()) fail("pad_id", "invalid_reference", "unknown pad ID: " + id);
+        const bool hasFields = lookup(op, {"fields", "changes"}) != nullptr;
         Json fields = fieldsFor(op);
+        if (!hasFields) {
+            for (const auto field : {"op", "device_id", "deviceId", "pad_id", "padId"})
+                fields.erase(field);
+        }
         if (kind == "pad.output.set") {
             fields = Json{{"output_track_id", required(op, {"output_track_id", "outputTrackId"}, "output_track_id")}};
         }
@@ -1431,7 +1462,10 @@ void applyOne(Project& p, const Json& op) {
     } else if (kind == "note.create" || kind == "note.add") {
         const auto patternId = text(op, {"pattern_id", "patternId"}, "pattern_id");
         auto& pat = pattern(p, patternId);
-        const Json noteObj = readObject(op, {"note"}, "note");
+        const bool hasNoteBody = lookup(op, {"note"}) != nullptr;
+        Json noteObj = readObject(op, {"note"}, "note");
+        if (!hasNoteBody)
+            for (const auto& key : kNoteOperationFields) noteObj.erase(key);
         Note n = makeNote(p, noteObj);
         const auto scope = scopeOf(op);
         if (scope == "shared") pat.notes.push_back(std::move(n));
@@ -1458,12 +1492,12 @@ void applyOne(Project& p, const Json& op) {
             if (scopeOf(op) != "shared") fail("scope", "invalid_scope", "note.copy mutates its shared Pattern; use scope=shared");
             Note copy = *sourceNote;
             copy.id = text(op, {"new_id", "newId", "id"}, "new_id"); requireFreshId(p, copy.id, "new_id");
-            if (op.contains("start")) copy.start = timeValue(op.at("start"), "start");
-            if (op.contains("length")) copy.length = timeValue(op.at("length"), "length");
-            if (op.contains("pitch")) {
-                const auto pitch = integer(op, {"pitch"}, "pitch"); if (pitch < 0 || pitch > 127) fail("pitch", "out_of_range", "MIDI pitch must be in [0,127]"); copy.pitch = static_cast<std::uint8_t>(pitch);
-            }
-            updateNote(copy, op);
+            if (lookup(op, {"fields", "changes"}))
+                updateNote(copy, fieldsFor(op));
+            Json flatOverrides = op;
+            for (const auto& key : kNoteOperationFields) flatOverrides.erase(key);
+            flatOverrides.erase("id");
+            updateNote(copy, flatOverrides);
             source.notes.push_back(std::move(copy));
         } else {
             std::string effectiveId;
@@ -1471,7 +1505,13 @@ void applyOne(Project& p, const Json& op) {
             auto it = std::find_if(pat.notes.begin(), pat.notes.end(), [&](const Note& n) { return n.id == effectiveId; });
             if (it == pat.notes.end()) fail("note_id", "invalid_reference", "note disappeared while copying pattern");
             if (kind == "note.remove" || kind == "note.delete") pat.notes.erase(it);
-            else updateNote(*it, fieldsFor(op));
+            else if (lookup(op, {"fields", "changes"})) updateNote(*it, fieldsFor(op));
+            else {
+                Json flatFields = fieldsFor(op);
+                for (const auto& key : kNoteOperationFields) flatFields.erase(key);
+                flatFields.erase("id");
+                updateNote(*it, flatFields);
+            }
         }
     } else if (kind == "device.create" || kind == "device.insert") {
         const Json body = readObject(op, {"device"}, "device");

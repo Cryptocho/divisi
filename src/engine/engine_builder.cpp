@@ -2,6 +2,8 @@
 
 #include <divisi/catalog.hpp>
 
+#include "../model/device_compatibility.hpp"
+
 #include <pocketfft_hdronly.h>
 
 #include <algorithm>
@@ -1002,13 +1004,9 @@ bool Engine::Impl::GraphBuilder::buildRoutes(std::string& error) {
                 error = "excluded reference track cannot be a sidechain source: " + device.sidechainTrackId;
                 return false;
             }
-            if (device.kind == RuntimeKind::mastering) {
-                error = "mastering device " + device.id +
-                        " does not support sidechain input; route its detector to a supported dynamics effect";
-                return false;
-            }
-            if (device.kind == RuntimeKind::modular) {
-                error = "modular instrument " + device.id + " does not accept sidechain input";
+            if (!detail::supports_direct_device_sidechain(device.kindName)) {
+                error = "device " + device.id + " of kind " + device.kindName +
+                        " does not support direct sidechain input";
                 return false;
             }
             device.sidechainTrack = source->second;

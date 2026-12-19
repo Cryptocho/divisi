@@ -8,6 +8,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include "../model/device_compatibility.hpp"
 #include "../model/entity_fields.hpp"
 
 #include <algorithm>
@@ -956,6 +957,92 @@ void ensureMaster(Project& p) {
     p.tracks.push_back(std::move(master));
 }
 
+void clearTrackInboundReferences(Project& p, const Id& id) {
+    std::erase_if(p.clips, [&](const Clip& clip) { return clip.trackId == id; });
+    for (auto& track : p.tracks) {
+        if (track.outputId == id) track.outputId.clear();
+        std::erase_if(track.sends, [&](const Send& send) { return send.targetTrackId == id; });
+    }
+    for (auto& device : p.devices) {
+        if (device.sidechainTrackId == id) device.sidechainTrackId.clear();
+        for (auto& pad : device.pads) {
+            if (pad.outputTrackId != id) continue;
+            pad.outputTrackId.clear();
+            pad.extensions.rawValues.erase("output_track_id");
+            pad.extensions.rawValues.erase("outputTrackId");
+        }
+    }
+}
+
+void clearDeviceInboundReferences(Project& p, const std::set<std::string>& ids) {
+    if (ids.empty()) return;
+    for (auto& track : p.tracks) {
+        std::erase_if(track.deviceIds, [&](const Id& id) { return ids.contains(id); });
+    }
+    std::erase_if(p.automation, [&](const Automation& lane) { return ids.contains(lane.target.deviceId); });
+    std::erase_if(p.modulations, [&](const Modulation& modulation) {
+        return ids.contains(modulation.sourceDeviceId) || ids.contains(modulation.target.deviceId);
+    });
+}
+
+void validateDeviceKindReferences(const Project& p, const Device& device,
+                                  std::string_view newKind, bool changesKind) {
+    for (const auto& modulation : p.modulations) {
+        if (modulation.sourceDeviceId == device.id &&
+            !catalog_modulation_source(newKind, modulation.sourcePort))
+            fail("fields.kind", "dependency_exists",
+                 "device kind change would invalidate modulation source port: " + modulation.sourcePort);
+        if (modulation.target.deviceId != device.id) continue;
+        const auto* targetSpec = catalog_parameter(newKind, modulation.target.key);
+        if (!targetSpec || !targetSpec->automatable || targetSpec->readOnly)
+            fail("fields.kind", "dependency_exists",
+                 "device kind change would invalidate modulation target: " + modulation.target.key);
+    }
+    if (!device.sidechainTrackId.empty() &&
+        !detail::supports_direct_device_sidechain(newKind))
+        fail("fields.kind", "dependency_exists",
+             "device kind change would make sidechain input unsupported for kind: " + std::string(newKind));
+    if (!changesKind) return;
+    for (const auto& lane : p.automation) {
+        if (lane.target.deviceId != device.id) continue;
+        const auto* spec = catalog_parameter(newKind, lane.target.key);
+        if (!spec)
+            fail("fields.kind", "dependency_exists",
+                 "device kind change would invalidate automation lane " + lane.id +
+                     " target parameter: " + lane.target.key);
+        const auto* oldSpec = catalog_parameter(device.kind, lane.target.key);
+        if (!oldSpec || oldSpec->unit != spec->unit)
+            fail("fields.kind", "dependency_exists",
+                 "device kind change would change the unit of automation lane " + lane.id +
+                     " target parameter: " + lane.target.key);
+        if (!spec->automatable || spec->readOnly)
+            fail("fields.kind", "dependency_exists",
+                 "device kind change would make automation lane " + lane.id +
+                     " target non-automatable: " + lane.target.key);
+        for (std::size_t i = 0; i < lane.points.size(); ++i) {
+            const double value = lane.points[i].value;
+            if (!catalog_parameter_value_valid(*spec, value)) {
+                fail("fields.kind", "dependency_exists",
+                     "device kind change would invalidate automation lane " + lane.id +
+                         " point " + std::to_string(i) + " for parameter: " + lane.target.key);
+            }
+        }
+    }
+}
+
+void ensureTrackRemovalPreservesDeviceOwnership(const Project& p, const Track& removingTrack,
+                                                const std::set<std::string>& deviceIds) {
+    for (const auto& id : deviceIds) {
+        if (!findDevice(p, id)) continue;
+        for (const auto& other : p.tracks) {
+            if (&other != &removingTrack &&
+                std::find(other.deviceIds.begin(), other.deviceIds.end(), id) != other.deviceIds.end())
+                fail("track_id", "shared_device",
+                     "removing this track would delete a device owned by another track: " + id);
+        }
+    }
+}
+
 void applyP2DeviceOperation(Project& p, const Json& op, std::string_view kind) {
     if (kind == "device.asset.bind") {
         auto& d = device(p, text(op, {"device_id", "deviceId"}, "device_id"));
@@ -1020,40 +1107,7 @@ void applyP2DeviceOperation(Project& p, const Json& op, std::string_view kind) {
                 parameters[key] = value;
             }
         }
-        for (const auto& modulation : p.modulations) {
-            if (modulation.sourceDeviceId == d.id && !catalog_modulation_source(newKind, modulation.sourcePort))
-                fail("fields.kind", "dependency_exists", "device kind change would invalidate modulation source port: " + modulation.sourcePort);
-            if (modulation.target.deviceId == d.id && !catalog_parameter(newKind, modulation.target.key))
-                fail("fields.kind", "dependency_exists", "device kind change would invalidate modulation target: " + modulation.target.key);
-        }
-        if (changesKind) {
-            for (const auto& lane : p.automation) {
-                if (lane.target.deviceId != d.id) continue;
-                const auto* spec = catalog_parameter(newKind, lane.target.key);
-                if (!spec)
-                    fail("fields.kind", "dependency_exists",
-                         "device kind change would invalidate automation lane " + lane.id +
-                             " target parameter: " + lane.target.key);
-                const auto* oldSpec = catalog_parameter(d.kind, lane.target.key);
-                if (!oldSpec || oldSpec->unit != spec->unit)
-                    fail("fields.kind", "dependency_exists",
-                         "device kind change would change the unit of automation lane " + lane.id +
-                             " target parameter: " + lane.target.key);
-                if (!spec->automatable || spec->readOnly)
-                    fail("fields.kind", "dependency_exists",
-                         "device kind change would make automation lane " + lane.id +
-                             " target non-automatable: " + lane.target.key);
-                for (std::size_t i = 0; i < lane.points.size(); ++i) {
-                    const double value = lane.points[i].value;
-                    if (!std::isfinite(value) || value < spec->min || value > spec->max ||
-                        (spec->valueType != ParamValueType::continuous && std::floor(value) != value)) {
-                        fail("fields.kind", "dependency_exists",
-                             "device kind change would invalidate automation lane " + lane.id +
-                                 " point " + std::to_string(i) + " for parameter: " + lane.target.key);
-                    }
-                }
-            }
-        }
+        validateDeviceKindReferences(p, d, newKind, changesKind);
         d.kind = newKind;
         d.parameters = std::move(parameters);
         if (changesKind)
@@ -1247,24 +1301,11 @@ void applyOne(Project& p, const Json& op) {
         auto it = std::find_if(p.tracks.begin(), p.tracks.end(), [&](const Track& t) { return t.id == id; });
         if (it == p.tracks.end()) fail("track_id", "invalid_reference", "unknown track ID: " + id);
         std::set<std::string> deviceIds(it->deviceIds.begin(), it->deviceIds.end());
-        p.clips.erase(std::remove_if(p.clips.begin(), p.clips.end(), [&](const Clip& c) { return c.trackId == id; }), p.clips.end());
+        ensureTrackRemovalPreservesDeviceOwnership(p, *it, deviceIds);
         p.tracks.erase(it);
-        for (auto& t : p.tracks) {
-            if (t.outputId == id) t.outputId.clear();
-            t.sends.erase(std::remove_if(t.sends.begin(), t.sends.end(), [&](const Send& s) { return s.targetTrackId == id; }), t.sends.end());
-        }
-        for (auto& d : p.devices) {
-            if (d.sidechainTrackId == id) d.sidechainTrackId.clear();
-            for (auto& pad : d.pads) {
-                if (pad.outputTrackId != id) continue;
-                pad.outputTrackId.clear();
-                pad.extensions.rawValues.erase("output_track_id");
-                pad.extensions.rawValues.erase("outputTrackId");
-            }
-        }
-        p.devices.erase(std::remove_if(p.devices.begin(), p.devices.end(), [&](const Device& d) { return deviceIds.contains(d.id); }), p.devices.end());
-        p.automation.erase(std::remove_if(p.automation.begin(), p.automation.end(), [&](const Automation& a) { return deviceIds.contains(a.target.deviceId); }), p.automation.end());
-        p.modulations.erase(std::remove_if(p.modulations.begin(), p.modulations.end(), [&](const Modulation& m) { return deviceIds.contains(m.sourceDeviceId) || deviceIds.contains(m.target.deviceId); }), p.modulations.end());
+        clearTrackInboundReferences(p, id);
+        clearDeviceInboundReferences(p, deviceIds);
+        std::erase_if(p.devices, [&](const Device& device) { return deviceIds.contains(device.id); });
     } else if (kind == "clip.create" || kind == "clip.add") {
         const Json body = readObject(op, {"clip"}, "clip");
         Clip c;
@@ -1580,10 +1621,9 @@ void applyOne(Project& p, const Json& op) {
     } else if (kind == "device.remove") {
         const auto id = text(op, {"device_id", "deviceId", "id"}, "device_id");
         if (!findDevice(p, id)) fail("device_id", "invalid_reference", "unknown device ID: " + id);
-        for (auto& t : p.tracks) t.deviceIds.erase(std::remove(t.deviceIds.begin(), t.deviceIds.end(), id), t.deviceIds.end());
-        p.devices.erase(std::remove_if(p.devices.begin(), p.devices.end(), [&](const Device& d) { return d.id == id; }), p.devices.end());
-        p.automation.erase(std::remove_if(p.automation.begin(), p.automation.end(), [&](const Automation& a) { return a.target.deviceId == id; }), p.automation.end());
-        p.modulations.erase(std::remove_if(p.modulations.begin(), p.modulations.end(), [&](const Modulation& m) { return m.sourceDeviceId == id || m.target.deviceId == id; }), p.modulations.end());
+        const std::set<std::string> deviceIds{id};
+        clearDeviceInboundReferences(p, deviceIds);
+        std::erase_if(p.devices, [&](const Device& device) { return device.id == id; });
     } else if (kind == "device.asset.bind" || kind == "device.asset.unbind" ||
                kind == "device.sidechain.set" || kind == "device.kind.set" ||
                kind == "preset.apply" || kind == "device.preset.apply" ||

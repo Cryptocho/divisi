@@ -2,6 +2,7 @@
 #include <divisi/catalog.hpp>
 #include <divisi/timeline_clock.hpp>
 
+#include "device_compatibility.hpp"
 #include "entity_fields.hpp"
 
 #include <nlohmann/json.hpp>
@@ -626,6 +627,14 @@ ValidationResult validate(const Project& project) {
             const auto owner = deviceOwners.find(device.id);
             if (owner != deviceOwners.end() && owner->second == device.sidechainTrackId) {
                 issue(result, path + ".sidechainTrackId", "self_sidechain", "device cannot use its own track as external sidechain source");
+            }
+            if (!detail::supports_direct_device_sidechain(device.kind)) {
+                const std::string message = device.kind == "mastering"
+                    ? "mastering device " + device.id +
+                          " does not support sidechain input; route its detector to a supported dynamics effect"
+                    : "modular instrument " + device.id + " does not accept sidechain input";
+                issue(result, path + ".sidechainTrackId", "unsupported_sidechain_kind",
+                      message);
             }
         }
         checkExtensions(result, device.extensions, path + ".$extensions", wire::device,

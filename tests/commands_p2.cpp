@@ -426,6 +426,175 @@ TEST_CASE("removing a pad output bus returns routed pads to their owning track")
     CHECK(validate(*removed.candidate).ok());
 }
 
+TEST_CASE("track removal clears inbound routes and device dependencies without losing unrelated state") {
+    const auto created = applyOperations(importedProject(), json::array({
+        {{"op", "track.create"}, {"track", {{"id", "track.owner"}, {"kind", "bus"}}}},
+        {{"op", "track.create"}, {"track", {{"id", "track.source"}, {"kind", "instrument"}}}},
+        {{"op", "track.create"}, {"track", {{"id", "track.survivor"}, {"kind", "instrument"}}}},
+        {{"op", "device.create"}, {"device", {{"id", "device.dead"}, {"kind", "synth"}, {"track_id", "track.owner"}}}},
+        {{"op", "device.create"}, {"device", {{"id", "device.control"}, {"kind", "synth"}, {"track_id", "track.source"}}}},
+        {{"op", "device.create"}, {"device", {{"id", "device.drums"}, {"kind", "drums"}, {"track_id", "track.source"}}}},
+        {{"op", "device.create"}, {"device", {{"id", "device.filter"}, {"kind", "filter"}, {"track_id", "track.survivor"}}}},
+        {{"op", "device.asset.bind"}, {"device_id", "device.drums"}, {"asset_id", "asset.kick"}},
+        {{"op", "pad.create"}, {"device_id", "device.drums"},
+         {"pad", {{"id", "pad.owner_bus"}, {"key", 36}, {"asset_id", "asset.kick"},
+                  {"start_frame", 0}, {"end_frame", 512}, {"output_track_id", "track.owner"}}}},
+        {{"op", "track.update"}, {"track_id", "track.source"}, {"fields", {{"output_id", "track.owner"}}}},
+        {{"op", "routing.send.add"}, {"track_id", "track.source"}, {"id", "send.owner"},
+         {"target_track_id", "track.owner"}},
+        {{"op", "device.sidechain.set"}, {"device_id", "device.filter"}, {"source_track_id", "track.owner"}},
+        {{"op", "automation.create"}, {"automation", {{"id", "automation.dead"},
+         {"target", "device.dead/macro1"}, {"unit", "normalized"},
+         {"points", json::array({{{"at", musicalTime(0)}, {"value", 0.5}}})}}}},
+        {{"op", "automation.create"}, {"automation", {{"id", "automation.keep"},
+         {"target", "device.filter/cutoff"}, {"unit", "Hz"},
+         {"points", json::array({{{"at", musicalTime(0)}, {"value", 8000}}})}}}},
+        {{"op", "modulation.connect"}, {"id", "mod.into_dead"}, {"source", "device.control/lfo1"},
+         {"target", "device.dead/macro1"}, {"depth", 0.25}, {"unit", "normalized"}},
+        {{"op", "modulation.connect"}, {"id", "mod.out_of_dead"}, {"source", "device.dead/lfo1"},
+         {"target", "device.filter/cutoff"}, {"depth", -0.5}, {"unit", "octave"}},
+        {{"op", "modulation.connect"}, {"id", "mod.keep"}, {"source", "device.control/lfo1"},
+         {"target", "device.filter/cutoff"}, {"depth", 0.25}, {"unit", "octave"}},
+        {{"op", "clip.create"}, {"clip", {{"id", "clip.owner"}, {"track_id", "track.owner"},
+         {"start", musicalTime(0)}, {"length", musicalTime(4)}, {"asset_id", "asset.kick"}}}},
+    }));
+    REQUIRE(created.ok());
+
+    Project before = *created.candidate;
+    auto* drums = findDevice(before, "device.drums");
+    REQUIRE(drums != nullptr);
+    drums->pads.front().extensions.rawValues["output_track_id"] = R"("track.owner")";
+    drums->pads.front().extensions.rawValues["outputTrackId"] = R"("track.owner")";
+    drums->pads.front().extensions.rawValues["vendor_pad"] = R"({"retain":true})";
+    findTrack(before, "track.source")->extensions.rawValues["vendor_track"] = R"("retain")";
+
+    Project sharedDevice = before;
+    findTrack(sharedDevice, "track.survivor")->deviceIds.push_back("device.dead");
+    const auto rejectedSharedOwner = applyOperations(sharedDevice, json::array({
+        {{"op", "track.delete"}, {"trackId", "track.owner"}, {"future_field", "ignored"}},
+    }));
+    CHECK_FALSE(rejectedSharedOwner.ok());
+    REQUIRE(rejectedSharedOwner.issues.size() == 1);
+    CHECK(rejectedSharedOwner.issues.front().code == "shared_device");
+    CHECK(findDevice(sharedDevice, "device.dead") != nullptr);
+
+    const auto removed = applyOperations(before, json::array({
+        {{"op", "track.delete"}, {"trackId", "track.owner"}, {"future_field", "ignored"}},
+    }));
+    REQUIRE(removed.ok());
+    const Project& result = *removed.candidate;
+    CHECK(findTrack(result, "track.owner") == nullptr);
+    CHECK(findDevice(result, "device.dead") == nullptr);
+    CHECK(result.clips.empty());
+    const auto* source = findTrack(result, "track.source");
+    REQUIRE(source != nullptr);
+    CHECK(source->outputId.empty());
+    CHECK(source->sends.empty());
+    CHECK(source->extensions.rawValues.at("vendor_track") == R"("retain")");
+    const auto* filter = findDevice(result, "device.filter");
+    REQUIRE(filter != nullptr);
+    CHECK(filter->sidechainTrackId.empty());
+    REQUIRE(result.automation.size() == 1);
+    CHECK(result.automation.front().id == "automation.keep");
+    REQUIRE(result.modulations.size() == 1);
+    CHECK(result.modulations.front().id == "mod.keep");
+    const auto* survivingDrums = findDevice(result, "device.drums");
+    REQUIRE(survivingDrums != nullptr);
+    REQUIRE(survivingDrums->pads.size() == 1);
+    CHECK(survivingDrums->pads.front().outputTrackId.empty());
+    CHECK_FALSE(survivingDrums->pads.front().extensions.rawValues.contains("output_track_id"));
+    CHECK_FALSE(survivingDrums->pads.front().extensions.rawValues.contains("outputTrackId"));
+    CHECK(survivingDrums->pads.front().extensions.rawValues.at("vendor_pad") == R"({"retain":true})");
+    CHECK(validate(result).ok());
+}
+
+TEST_CASE("device removal clears all chain and modulation dependencies") {
+    const auto created = applyOperations(importedProject(), json::array({
+        {{"op", "track.create"}, {"track", {{"id", "track.main"}, {"kind", "instrument"}}}},
+        {{"op", "track.create"}, {"track", {{"id", "track.other"}, {"kind", "instrument"}}}},
+        {{"op", "device.create"}, {"device", {{"id", "device.source"}, {"kind", "synth"}, {"track_id", "track.main"}}}},
+        {{"op", "device.create"}, {"device", {{"id", "device.removed"}, {"kind", "synth"}, {"track_id", "track.main"}}}},
+        {{"op", "device.create"}, {"device", {{"id", "device.filter"}, {"kind", "filter"}, {"track_id", "track.other"}}}},
+        {{"op", "automation.create"}, {"automation", {{"id", "automation.removed"},
+         {"target", "device.removed/macro1"}, {"unit", "normalized"},
+         {"points", json::array({{{"at", musicalTime(0)}, {"value", 0.5}}})}}}},
+        {{"op", "automation.create"}, {"automation", {{"id", "automation.keep"},
+         {"target", "device.filter/cutoff"}, {"unit", "Hz"},
+         {"points", json::array({{{"at", musicalTime(0)}, {"value", 8000}}})}}}},
+        {{"op", "modulation.connect"}, {"id", "mod.into_removed"}, {"source", "device.source/lfo1"},
+         {"target", "device.removed/macro1"}, {"depth", 0.25}, {"unit", "normalized"}},
+        {{"op", "modulation.connect"}, {"id", "mod.out_of_removed"}, {"source", "device.removed/lfo1"},
+         {"target", "device.filter/cutoff"}, {"depth", -0.5}, {"unit", "octave"}},
+        {{"op", "modulation.connect"}, {"id", "mod.keep"}, {"source", "device.source/lfo1"},
+         {"target", "device.filter/cutoff"}, {"depth", 0.25}, {"unit", "octave"}},
+    }));
+    REQUIRE(created.ok());
+
+    Project sharedDevice = *created.candidate;
+    findTrack(sharedDevice, "track.other")->deviceIds.push_back("device.removed");
+    const auto removed = applyOperations(sharedDevice, json::array({
+        {{"op", "device.remove"}, {"id", "device.removed"}, {"future_field", "ignored"}},
+    }));
+    REQUIRE(removed.ok());
+    CHECK(findDevice(*removed.candidate, "device.removed") == nullptr);
+    CHECK(findTrack(*removed.candidate, "track.main")->deviceIds == std::vector<Id>({"device.source"}));
+    CHECK(findTrack(*removed.candidate, "track.other")->deviceIds == std::vector<Id>({"device.filter"}));
+    REQUIRE(removed.candidate->automation.size() == 1);
+    CHECK(removed.candidate->automation.front().id == "automation.keep");
+    REQUIRE(removed.candidate->modulations.size() == 1);
+    CHECK(removed.candidate->modulations.front().id == "mod.keep");
+    CHECK(validate(*removed.candidate).ok());
+}
+
+TEST_CASE("device kind changes reject unsupported modulation targets and sidechains") {
+    const auto created = applyOperations(importedProject(), json::array({
+        {{"op", "track.create"}, {"track", {{"id", "track.main"}, {"kind", "instrument"}}}},
+        {{"op", "track.create"}, {"track", {{"id", "track.side"}, {"kind", "audio"}}}},
+        {{"op", "device.create"}, {"device", {{"id", "device.envelope"}, {"kind", "envelope"}, {"track_id", "track.main"}}}},
+        {{"op", "device.create"}, {"device", {{"id", "device.source"}, {"kind", "lfo"}, {"track_id", "track.main"}}}},
+        {{"op", "device.create"}, {"device", {{"id", "device.compressor"}, {"kind", "compressor"}, {"track_id", "track.main"}}}},
+        {{"op", "device.sidechain.set"}, {"device_id", "device.compressor"}, {"source_track_id", "track.side"}},
+    }));
+    REQUIRE(created.ok());
+
+    Project withReadOnlyTarget = *created.candidate;
+    Modulation modulation;
+    modulation.id = "mod.read_only_target";
+    modulation.sourceDeviceId = "device.source";
+    modulation.sourcePort = "out";
+    modulation.target = {"device.envelope", "out"};
+    withReadOnlyTarget.modulations.push_back(modulation);
+    const auto readOnlyTarget = applyOperations(withReadOnlyTarget, json::array({
+        {{"op", "device.kind.set"}, {"device_id", "device.envelope"},
+         {"kind", "lfo"}, {"reset_parameters", true}},
+    }));
+    CHECK_FALSE(readOnlyTarget.ok());
+    REQUIRE(readOnlyTarget.issues.size() == 1);
+    CHECK(readOnlyTarget.issues.front().code == "dependency_exists");
+    CHECK(readOnlyTarget.issues.front().message.find("modulation target") != std::string::npos);
+
+    for (const auto kind : {"modular", "mastering"}) {
+        const auto incompatible = applyOperations(*created.candidate, json::array({
+            {{"op", "device.kind.set"}, {"device_id", "device.compressor"},
+             {"kind", kind}, {"reset_parameters", true}},
+        }));
+        CHECK_FALSE(incompatible.ok());
+        REQUIRE(incompatible.issues.size() == 1);
+        CHECK(incompatible.issues.front().code == "dependency_exists");
+        CHECK(incompatible.issues.front().message.find("sidechain") != std::string::npos);
+
+        const auto setSidechain = applyOperations(importedProject(), json::array({
+            {{"op", "track.create"}, {"track", {{"id", "track.main"}, {"kind", "instrument"}}}},
+            {{"op", "track.create"}, {"track", {{"id", "track.side"}, {"kind", "audio"}}}},
+            {{"op", "device.create"}, {"device", {{"id", "device.target"}, {"kind", kind}, {"track_id", "track.main"}}}},
+            {{"op", "device.sidechain.set"}, {"device_id", "device.target"}, {"source_track_id", "track.side"}},
+        }));
+        CHECK_FALSE(setSidechain.ok());
+        REQUIRE(setSidechain.issues.size() == 1);
+        CHECK(setSidechain.issues.front().code == "unsupported_sidechain_kind");
+    }
+}
+
 TEST_CASE("global modulation source ports are preserved; per-note sources are not graph ports") {
     const auto start = applyOperations(importedProject(), json::array({
         {{"op", "track.create"}, {"track", {{"id", "track.synth"}, {"kind", "instrument"}}}},

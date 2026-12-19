@@ -86,6 +86,7 @@ MidiTakeEvent takeEvent(MidiTakeEventKind kind, std::uint8_t channel,
     result.monotonicFrame = monotonicFrame;
     result.timelineFrame = timelineFrame;
     result.loopPass = 0;
+    result.sourceSlot = 0;
     return result;
 }
 
@@ -366,6 +367,63 @@ TEST_CASE("MIDI take operations materialize matching typed Pattern controls and 
     REQUIRE(durablePattern != nullptr);
     CHECK(durablePattern->midiControls == takenPattern->midiControls);
     CHECK(reopened.head().headRevision == committed.id);
+    reopened.close();
+}
+
+TEST_CASE("recorded CC120 is committed as a replayable timed control point") {
+    Project project = fixture();
+    MidiTakeStart start;
+    start.takeId = "take.cc120";
+    start.branch = "main";
+    start.headRevision = "head.frozen";
+    start.trackId = "track.instrument";
+    start.project = project;
+    start.monotonicStartFrame = 1'000;
+    start.timelineStartFrame = 0;
+    start.sampleRate = 48'000.0;
+    MidiTakeRecorder recorder(std::move(start));
+
+    CHECK(recorder.record(takeEvent(MidiTakeEventKind::noteOn, 2, 60, 100, 0, 0,
+                                    501, 1, 2'000, 1'000)));
+    CHECK(recorder.record(takeEvent(MidiTakeEventKind::controlChange, 2, 0, 0, 120, 64,
+                                    0, 2, 13'000, 12'000)));
+    CHECK(recorder.record(takeEvent(MidiTakeEventKind::noteOn, 2, 62, 90, 0, 0,
+                                    502, 3, 15'000, 14'000)));
+    CHECK(recorder.record(takeEvent(MidiTakeEventKind::noteOff, 2, 62, 0, 0, 0,
+                                    502, 4, 25'000, 24'000)));
+    const auto plan = recorder.finish(MidiTakeBoundary{97'000, 96'000, 0});
+    REQUIRE(plan.state == TakePlanState::ready);
+    REQUIRE(plan.notes.size() == 2);
+    CHECK(plan.notes[0].sourceEndFrame == 13'000);
+    CHECK(plan.notes[1].sourceEndFrame == 25'000);
+    REQUIRE(plan.midiControls.size() == 1);
+    CHECK(plan.midiControls[0].kind == MidiControlKind::controlChange);
+    CHECK(plan.midiControls[0].channel == 2);
+    CHECK(plan.midiControls[0].controller == 120);
+    CHECK(plan.midiControls[0].value == 64);
+
+    const auto applied = applyOperations(project, plan.operations);
+    REQUIRE(applied.ok());
+    const auto* pattern = findPattern(*applied.candidate, plan.patternId);
+    REQUIRE(pattern != nullptr);
+    REQUIRE(pattern->midiControls.size() == 1);
+    CHECK(pattern->midiControls[0].controller == 120);
+    CHECK(pattern->midiControls[0].value == 64);
+
+    TemporaryRepository temporary;
+    auto repository = Repository::create(temporary.root, project, "MIDI Test", "Initial");
+    const auto before = repository.head();
+    const auto committed = repository.commit("main", before.headRevision, *applied.candidate,
+        CommitInfo{"MIDI Test", "Record CC120", {}});
+    repository.close();
+    auto reopened = Repository::open(temporary.root);
+    const auto durable = reopened.loadRevision(committed.id);
+    const auto* replayPattern = findPattern(durable, plan.patternId);
+    REQUIRE(replayPattern != nullptr);
+    REQUIRE(replayPattern->midiControls.size() == 1);
+    CHECK(replayPattern->midiControls[0].kind == MidiControlKind::controlChange);
+    CHECK(replayPattern->midiControls[0].controller == 120);
+    CHECK(replayPattern->midiControls[0].value == 64);
     reopened.close();
 }
 

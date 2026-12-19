@@ -6754,7 +6754,8 @@ struct StudioController::Worker {
                 const divisi::MidiTakeEvent event{
                     *kind, captured.channel, captured.pitch, captured.velocity, captured.token,
                     captured.sequence, captured.monotonicFrame, captured.timelineFrame,
-                    captured.loopPass, captured.controller, captured.value};
+                    captured.loopPass, captured.controller, captured.value,
+                    static_cast<std::uint8_t>(captured.sourceSlot)};
                 try {
                     if (!take.recorder->record(event)) {
                         take.recorder->markOverflow();

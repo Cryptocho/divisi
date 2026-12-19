@@ -1957,7 +1957,11 @@ void MidiTakeCaptureOwner::recordMidi(const QueuedMidiEvent& event, std::uint64_
         (stopPending_ && event.frame >= stopFrame_)) return;
     LiveTakeCaptureEvent capture;
     capture.captureKind = LiveTakeCaptureKind::midi;
-    capture.midiKind = event.kind;
+    // CC120 is dispatched as allNotesOff so the live path can stop voices
+    // immediately. Preserve its controller identity in the take so playback
+    // can stop one-shots as well as fold held notes.
+    capture.midiKind = event.kind == MidiInputKind::allNotesOff && event.data1 == 120U
+        ? MidiInputKind::controlChange : event.kind;
     capture.takeId = activeId_;
     capture.monotonicFrame = event.frame;
     capture.timelineFrame = timelineFrame;
@@ -1969,7 +1973,7 @@ void MidiTakeCaptureOwner::recordMidi(const QueuedMidiEvent& event, std::uint64_
     capture.channel = event.channel;
     capture.pitch = event.data1;
     capture.velocity = event.data2;
-    if (event.kind == MidiInputKind::controlChange) {
+    if (capture.midiKind == MidiInputKind::controlChange) {
         capture.controller = event.data1;
         capture.value = event.data2;
     } else if (event.kind == MidiInputKind::pitchBend) {

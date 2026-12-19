@@ -34,6 +34,7 @@ struct MidiTakeEvent {
     std::uint64_t loopPass{};
     std::uint8_t controller{}; // MIDI CC number; pitch bend uses zero
     std::uint16_t value{};     // 7-bit CC value or unsigned 14-bit pitch bend
+    std::uint8_t sourceSlot{kUnspecifiedMidiSourceSlot}; // Live input identity; not persisted
 };
 
 /// Typed channel control retained with its original source timing.

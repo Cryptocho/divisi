@@ -76,6 +76,7 @@ using namespace divisi;
     result.monotonicFrame = monotonicFrame;
     result.timelineFrame = timelineFrame;
     result.loopPass = loopPass;
+    result.sourceSlot = 0;
     return result;
 }
 
@@ -238,6 +239,213 @@ TEST_CASE("tokenless repeated-key input pairs FIFO and all-notes-off closes ever
     CHECK(plan.notes[2].sourceStartFrame == mono + 50);
     CHECK(plan.notes[2].sourceEndFrame == mono + 60);
 }
+
+TEST_CASE("CC120 closes held and pedal-held notes, resets sustain, and remains timed") {
+    Project project = blankProject();
+    constexpr std::uint64_t mono = 8'000;
+    constexpr std::uint64_t timeline = 7'321;
+    MidiTakeRecorder recorder(takeStart(project, "take.cc120", mono, timeline));
+
+    CHECK(recorder.record(event(MidiTakeEventKind::sustain, 0, 0, 127, 0, 1,
+                                mono + 10, timeline + 10)));
+    CHECK(recorder.record(event(MidiTakeEventKind::noteOn, 0, 60, 100, 21, 2,
+                                mono + 20, timeline + 20)));
+    CHECK(recorder.record(event(MidiTakeEventKind::noteOff, 0, 60, 0, 21, 3,
+                                mono + 30, timeline + 30)));
+    CHECK(recorder.record(event(MidiTakeEventKind::noteOn, 0, 62, 100, 22, 4,
+                                mono + 40, timeline + 40)));
+    auto soundOff = event(MidiTakeEventKind::controlChange, 0, 0, 0, 0, 5,
+                          mono + 50, timeline + 50);
+    soundOff.controller = 120;
+    soundOff.value = 7;
+    CHECK(recorder.record(soundOff));
+
+    // New events following CC120 must not inherit the old pedal state.
+    CHECK(recorder.record(event(MidiTakeEventKind::noteOn, 0, 64, 90, 23, 6,
+                                mono + 60, timeline + 60)));
+    CHECK(recorder.record(event(MidiTakeEventKind::noteOff, 0, 64, 0, 23, 7,
+                                mono + 70, timeline + 70)));
+
+    // CC123 retains its existing all-notes-off fold and is not a hard-stop CC.
+    CHECK(recorder.record(event(MidiTakeEventKind::noteOn, 1, 67, 90, 24, 8,
+                                mono + 80, timeline + 80)));
+    CHECK(recorder.record(event(MidiTakeEventKind::allNotesOff, 1, 123, 0, 0, 9,
+                                mono + 90, timeline + 90)));
+
+    const TakePlan plan = recorder.finish(MidiTakeBoundary{mono + 100, timeline + 100, 0});
+    REQUIRE(plan.state == TakePlanState::ready);
+    REQUIRE(plan.notes.size() == 4);
+    CHECK(plan.closedAtStop == 0);
+    const TakeNote* pedalHeld = takeNoteByToken(plan, 21);
+    const TakeNote* heldKey = takeNoteByToken(plan, 22);
+    const TakeNote* followup = takeNoteByToken(plan, 23);
+    const TakeNote* releasedByAllNotesOff = takeNoteByToken(plan, 24);
+    REQUIRE(pedalHeld != nullptr);
+    REQUIRE(heldKey != nullptr);
+    REQUIRE(followup != nullptr);
+    REQUIRE(releasedByAllNotesOff != nullptr);
+    CHECK(pedalHeld->sourceEndFrame == mono + 50);
+    CHECK(heldKey->sourceEndFrame == mono + 50);
+    CHECK(followup->sourceEndFrame == mono + 70);
+    CHECK(releasedByAllNotesOff->sourceEndFrame == mono + 90);
+    REQUIRE(plan.midiControls.size() == 1);
+    CHECK(plan.midiControls[0].kind == MidiControlKind::controlChange);
+    CHECK(plan.midiControls[0].channel == 0);
+    CHECK(plan.midiControls[0].controller == 120);
+    CHECK(plan.midiControls[0].value == 7);
+}
+
+TEST_CASE("CC120 rejects a key-up one-shot from another same-channel MIDI source") {
+    Project project = blankProject();
+    constexpr std::uint64_t mono = 9'000;
+    constexpr std::uint64_t timeline = 8'321;
+    MidiTakeRecorder recorder(takeStart(project, "take.cc120.ambiguous", mono, timeline));
+
+    auto otherSourceNote = event(MidiTakeEventKind::noteOn, 0, 64, 100, 32, 2,
+                                 mono + 10, timeline + 10);
+    otherSourceNote.sourceSlot = 4;
+    auto otherSourceOff = event(MidiTakeEventKind::noteOff, 0, 64, 0, 32, 3,
+                                mono + 20, timeline + 20);
+    otherSourceOff.sourceSlot = 4;
+    auto soundOff = event(MidiTakeEventKind::controlChange, 0, 0, 0, 0, 4,
+                          mono + 30, timeline + 30);
+    soundOff.controller = 120;
+    soundOff.sourceSlot = 3;
+    CHECK(recorder.record(otherSourceNote));
+    CHECK(recorder.record(otherSourceOff));
+    CHECK(recorder.record(soundOff));
+
+    const TakePlan plan = recorder.finish(MidiTakeBoundary{mono + 100, timeline + 100, 0});
+    CHECK(plan.state == TakePlanState::invalid);
+    CHECK(plan.error.find("CC120") != std::string::npos);
+    CHECK(plan.error.find("channel 1") != std::string::npos);
+
+    MidiTakeRecorder pedalRecorder(takeStart(project, "take.cc120.pedal", mono, timeline));
+    auto otherSourcePedal = event(MidiTakeEventKind::sustain, 0, 0, 127, 0, 1,
+                                  mono + 10, timeline + 10);
+    otherSourcePedal.sourceSlot = 4;
+    CHECK(pedalRecorder.record(otherSourcePedal));
+    CHECK(pedalRecorder.record(soundOff));
+    const TakePlan pedalPlan =
+        pedalRecorder.finish(MidiTakeBoundary{mono + 100, timeline + 100, 0});
+    CHECK(pedalPlan.state == TakePlanState::invalid);
+    CHECK(pedalPlan.error.find("CC120") != std::string::npos);
+    CHECK(pedalPlan.error.find("sustain") != std::string::npos);
+
+    const LoopRegion loop{24'000, 48'000, LoopMode::restartFromPreRoll};
+    MidiTakeRecorder loopRecorder(
+        takeStart(project, "take.cc120.loop", mono, 47'000, 5, loop));
+    auto loopSoundOff = event(MidiTakeEventKind::controlChange, 0, 0, 0, 0, 1,
+                              mono + 100, 25'000, 6);
+    loopSoundOff.controller = 120;
+    loopSoundOff.sourceSlot = 3;
+    auto laterLoopNote = event(MidiTakeEventKind::noteOn, 0, 69, 90, 41, 2,
+                               mono + 200, 45'000, 6);
+    laterLoopNote.sourceSlot = 4;
+    auto laterLoopOff = event(MidiTakeEventKind::noteOff, 0, 69, 0, 41, 3,
+                              mono + 300, 46'000, 6);
+    laterLoopOff.sourceSlot = 4;
+    CHECK(loopRecorder.record(loopSoundOff));
+    CHECK(loopRecorder.record(laterLoopNote));
+    CHECK(loopRecorder.record(laterLoopOff));
+    const TakePlan loopPlan =
+        loopRecorder.finish(MidiTakeBoundary{mono + 1'000, 25'000, 7});
+    CHECK(loopPlan.state == TakePlanState::invalid);
+    CHECK(loopPlan.error.find("CC120") != std::string::npos);
+    CHECK(loopPlan.error.find("source scope") != std::string::npos);
+}
+
+TEST_CASE("CC121 resets all source pedals while CC123 releases only its input source") {
+    Project project = blankProject();
+    constexpr std::uint64_t mono = 10'000;
+    constexpr std::uint64_t timeline = 9'321;
+
+    MidiTakeRecorder resetRecorder(takeStart(project, "take.cc121.sources", mono, timeline));
+    auto sourceBPedal = event(MidiTakeEventKind::sustain, 0, 0, 127, 0, 1,
+                              mono + 10, timeline + 10);
+    sourceBPedal.sourceSlot = 4;
+    CHECK(resetRecorder.record(sourceBPedal));
+    auto pedalHeldNote = event(MidiTakeEventKind::noteOn, 0, 60, 100, 51, 2,
+                               mono + 20, timeline + 20);
+    pedalHeldNote.sourceSlot = 4;
+    CHECK(resetRecorder.record(pedalHeldNote));
+    auto pedalHeldOff = event(MidiTakeEventKind::noteOff, 0, 60, 0, 51, 3,
+                              mono + 30, timeline + 30);
+    pedalHeldOff.sourceSlot = 4;
+    CHECK(resetRecorder.record(pedalHeldOff));
+    auto reset = event(MidiTakeEventKind::controlChange, 0, 0, 0, 121, 0,
+                       mono + 40, timeline + 40);
+    reset.controller = 121;
+    reset.sourceSlot = 3;
+    CHECK(resetRecorder.record(reset));
+    auto afterReset = event(MidiTakeEventKind::noteOn, 0, 62, 90, 52, 5,
+                            mono + 50, timeline + 50);
+    afterReset.sourceSlot = 4;
+    CHECK(resetRecorder.record(afterReset));
+    auto afterResetOff = event(MidiTakeEventKind::noteOff, 0, 62, 0, 52, 6,
+                               mono + 60, timeline + 60);
+    afterResetOff.sourceSlot = 4;
+    CHECK(resetRecorder.record(afterResetOff));
+    const TakePlan resetPlan =
+        resetRecorder.finish(MidiTakeBoundary{mono + 100, timeline + 100, 0});
+    REQUIRE(resetPlan.state == TakePlanState::ready);
+    const TakeNote* resetHeldNote = takeNoteByToken(resetPlan, 51);
+    const TakeNote* resetFollowupNote = takeNoteByToken(resetPlan, 52);
+    REQUIRE(resetHeldNote != nullptr);
+    REQUIRE(resetFollowupNote != nullptr);
+    CHECK(resetHeldNote->sourceEndFrame == mono + 40);
+    CHECK(resetFollowupNote->sourceEndFrame == mono + 60);
+    REQUIRE(resetPlan.midiControls.size() == 1);
+    CHECK(resetPlan.midiControls[0].controller == 121);
+
+    MidiTakeRecorder allNotesOffRecorder(
+        takeStart(project, "take.cc123.sources", mono, timeline));
+    auto sourceANote = event(MidiTakeEventKind::noteOn, 0, 64, 100, 61, 1,
+                             mono + 10, timeline + 10);
+    sourceANote.sourceSlot = 3;
+    auto sourceBNote = event(MidiTakeEventKind::noteOn, 0, 67, 100, 62, 2,
+                             mono + 20, timeline + 20);
+    sourceBNote.sourceSlot = 4;
+    CHECK(allNotesOffRecorder.record(sourceANote));
+    CHECK(allNotesOffRecorder.record(sourceBNote));
+    auto sourceAOff = event(MidiTakeEventKind::allNotesOff, 0, 123, 0, 0, 3,
+                            mono + 30, timeline + 30);
+    sourceAOff.sourceSlot = 3;
+    CHECK(allNotesOffRecorder.record(sourceAOff));
+    auto sourceBNoteOff = event(MidiTakeEventKind::noteOff, 0, 67, 0, 62, 4,
+                                mono + 50, timeline + 50);
+    sourceBNoteOff.sourceSlot = 4;
+    CHECK(allNotesOffRecorder.record(sourceBNoteOff));
+    const TakePlan allNotesOffPlan =
+        allNotesOffRecorder.finish(MidiTakeBoundary{mono + 100, timeline + 100, 0});
+    REQUIRE(allNotesOffPlan.state == TakePlanState::ready);
+    const TakeNote* sourceANoteResult = takeNoteByToken(allNotesOffPlan, 61);
+    const TakeNote* sourceBNoteResult = takeNoteByToken(allNotesOffPlan, 62);
+    REQUIRE(sourceANoteResult != nullptr);
+    REQUIRE(sourceBNoteResult != nullptr);
+    CHECK(sourceANoteResult->sourceEndFrame == mono + 30);
+    CHECK(sourceBNoteResult->sourceEndFrame == mono + 50);
+    CHECK(allNotesOffPlan.midiControls.empty());
+
+    MidiTakeRecorder unspecifiedRecorder(
+        takeStart(project, "take.cc123.unspecified", mono, timeline));
+    CHECK(unspecifiedRecorder.record(sourceANote));
+    CHECK(unspecifiedRecorder.record(sourceBNote));
+    auto unspecifiedOff = event(MidiTakeEventKind::allNotesOff, 0, 123, 0, 0, 3,
+                                mono + 30, timeline + 30);
+    unspecifiedOff.sourceSlot = kUnspecifiedMidiSourceSlot;
+    CHECK(unspecifiedRecorder.record(unspecifiedOff));
+    const TakePlan unspecifiedPlan =
+        unspecifiedRecorder.finish(MidiTakeBoundary{mono + 100, timeline + 100, 0});
+    REQUIRE(unspecifiedPlan.state == TakePlanState::ready);
+    const TakeNote* unspecifiedA = takeNoteByToken(unspecifiedPlan, 61);
+    const TakeNote* unspecifiedB = takeNoteByToken(unspecifiedPlan, 62);
+    REQUIRE(unspecifiedA != nullptr);
+    REQUIRE(unspecifiedB != nullptr);
+    CHECK(unspecifiedA->sourceEndFrame == mono + 30);
+    CHECK(unspecifiedB->sourceEndFrame == mono + 30);
+}
+
 TEST_CASE("loop take folds overdub passes and splits held notes at the loop boundary") {
     Project project = blankProject();
     project.tempoMap = {{MusicalTime{0, 1}, 120.0, {}}};

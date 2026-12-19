@@ -321,7 +321,18 @@ TakePlan MidiTakeRecorder::finish(MidiTakeBoundary stop) {
 
         std::vector<OpenNote> open;
         std::vector<ClosedNote> closed;
-        std::array<bool, 16> sustain{};
+        std::array<std::array<bool, 16>, kMidiSourceSlotCount + 1U> sustainBySource{};
+        std::array<std::array<bool, kMidiSourceSlotCount + 1U>, 16> sourceSawNote{};
+        std::array<std::array<bool, kMidiSourceSlotCount + 1U>, 16> sourceSawNoteAnywhere{};
+        // Note-off cannot prove a one-shot has stopped; a folded CC120 repeats
+        // at the same loop position, so later-pass notes can also be affected.
+        if (state.start.loop) {
+            for (const CapturedEvent& captured : events) {
+                const MidiTakeEvent& event = captured.event;
+                if (event.kind == MidiTakeEventKind::noteOn && event.velocity != 0)
+                    sourceSawNoteAnywhere[event.channel][midiSourceIndex(event.sourceSlot)] = true;
+            }
+        }
         std::uint64_t unmatchedOffs{};
         std::uint64_t closedAtStop{};
         std::optional<std::uint64_t> previousCoordinate;
@@ -347,18 +358,31 @@ TakePlan MidiTakeRecorder::finish(MidiTakeBoundary stop) {
             note.sustained = false;
             closed.push_back({note.onset, position, monotonicFrame});
         };
-        const auto releasePedalHeld = [&](std::uint8_t channel, Position position, std::uint64_t monotonicFrame) {
+        const auto releasePedalHeld = [&](std::uint8_t sourceSlot, std::uint8_t channel,
+                                          Position position, std::uint64_t monotonicFrame) {
+            const std::size_t source = midiSourceIndex(sourceSlot);
+            for (auto& note : open) {
+                if (note.active && midiSourceIndex(note.onset.sourceSlot) == source &&
+                    note.onset.channel == channel && note.sustained)
+                    closeOne(note, position, monotonicFrame);
+            }
+        };
+        const auto releaseAllPedalHeld = [&](std::uint8_t channel, Position position,
+                                             std::uint64_t monotonicFrame) {
             for (auto& note : open) {
                 if (note.active && note.onset.channel == channel && note.sustained)
                     closeOne(note, position, monotonicFrame);
             }
         };
         const auto noteOff = [&](std::uint8_t channel, std::uint8_t pitch,
-                                 std::uint64_t token, Position position,
+                                 std::uint64_t token, std::uint8_t sourceSlot,
+                                 Position position,
                                  std::uint64_t monotonicFrame) {
+            const std::size_t source = midiSourceIndex(sourceSlot);
             const auto found = std::find_if(open.begin(), open.end(), [&](const OpenNote& note) {
                 return note.active && note.keyHeld && note.onset.channel == channel &&
                        note.onset.pitch == pitch &&
+                       midiSourceIndex(note.onset.sourceSlot) == source &&
                        (token == 0 || note.onset.token == token);
             });
             if (found == open.end()) {
@@ -366,7 +390,7 @@ TakePlan MidiTakeRecorder::finish(MidiTakeBoundary stop) {
                 return;
             }
             found->keyHeld = false;
-            if (sustain[channel]) found->sustained = true;
+            if (sustainBySource[source][channel]) found->sustained = true;
             else closeOne(*found, position, monotonicFrame);
         };
 
@@ -377,32 +401,65 @@ TakePlan MidiTakeRecorder::finish(MidiTakeBoundary stop) {
             switch (event.kind) {
             case MidiTakeEventKind::noteOn:
                 if (event.velocity == 0) {
-                    noteOff(event.channel, event.pitch, event.token, position, event.monotonicFrame);
+                    noteOff(event.channel, event.pitch, event.token, event.sourceSlot,
+                            position, event.monotonicFrame);
                 } else {
+                    sourceSawNote[event.channel][midiSourceIndex(event.sourceSlot)] = true;
                     open.push_back({event, true, true, false});
                 }
                 break;
             case MidiTakeEventKind::noteOff:
-                noteOff(event.channel, event.pitch, event.token, position, event.monotonicFrame);
+                noteOff(event.channel, event.pitch, event.token, event.sourceSlot,
+                        position, event.monotonicFrame);
                 break;
             case MidiTakeEventKind::sustain: {
                 const bool down = event.velocity >= 64;
-                if (sustain[event.channel] && !down)
-                    releasePedalHeld(event.channel, position, event.monotonicFrame);
-                sustain[event.channel] = down;
+                const std::size_t source = midiSourceIndex(event.sourceSlot);
+                if (sustainBySource[source][event.channel] && !down)
+                    releasePedalHeld(event.sourceSlot, event.channel, position,
+                                     event.monotonicFrame);
+                sustainBySource[source][event.channel] = down;
                 break;
             }
             case MidiTakeEventKind::allNotesOff:
                 for (auto& note : open) {
-                    if (note.active && note.onset.channel == event.channel)
+                    if (note.active && note.onset.channel == event.channel &&
+                        (event.sourceSlot == kUnspecifiedMidiSourceSlot ||
+                         midiSourceIndex(note.onset.sourceSlot) ==
+                             midiSourceIndex(event.sourceSlot)))
                         closeOne(note, position, event.monotonicFrame);
                 }
-                sustain[event.channel] = false;
+                if (event.sourceSlot == kUnspecifiedMidiSourceSlot) {
+                    for (auto& sourceSustain : sustainBySource)
+                        sourceSustain[event.channel] = false;
+                } else {
+                    sustainBySource[midiSourceIndex(event.sourceSlot)][event.channel] = false;
+                }
                 break;
             case MidiTakeEventKind::controlChange:
-                if (event.controller == 121) {
-                    releasePedalHeld(event.channel, position, event.monotonicFrame);
-                    sustain[event.channel] = false;
+                if (event.controller == 120) {
+                    const std::size_t eventSource = midiSourceIndex(event.sourceSlot);
+                    for (std::size_t source = 0; source < sustainBySource.size(); ++source) {
+                        const bool otherSource = source != eventSource;
+                        if (otherSource &&
+                            (sustainBySource[source][event.channel] ||
+                             (state.start.loop
+                                 ? sourceSawNoteAnywhere[event.channel][source]
+                                 : sourceSawNote[event.channel][source])))
+                            return fail("CC120 on channel " +
+                                        std::to_string(static_cast<unsigned>(event.channel) + 1U) +
+                                        " may stop another input's sounding note or reset its sustain; the take format cannot preserve source scope");
+                    }
+                    for (auto& note : open) {
+                        if (note.active && note.onset.channel == event.channel &&
+                            midiSourceIndex(note.onset.sourceSlot) == eventSource)
+                            closeOne(note, position, event.monotonicFrame);
+                    }
+                    sustainBySource[eventSource][event.channel] = false;
+                } else if (event.controller == 121) {
+                    releaseAllPedalHeld(event.channel, position, event.monotonicFrame);
+                    for (auto& sourceSustain : sustainBySource)
+                        sourceSustain[event.channel] = false;
                 }
                 controlEvents.push_back(event);
                 break;

@@ -412,6 +412,10 @@ public:
     /// Resolve stable device ID + local parameter key outside the callback.
     [[nodiscard]] ParameterHandle find_parameter(std::string_view deviceId,
                                                 std::string_view key) const noexcept;
+    /// Whether this compiled parameter accepts live edits, independent of its
+    /// track's MIDI performance eligibility. Includes freeze locks and
+    /// model-only/read-only catalog settings.
+    [[nodiscard]] bool accepts_live_parameter_writes(ParameterHandle handle) const noexcept;
     /// Queue a sample-timed live change in monotonic output-frame time. Single
     /// producer / render consumer; arbitrary timestamps are sorted in a fixed
     /// capacity pending buffer so far-future events do not block earlier controls.

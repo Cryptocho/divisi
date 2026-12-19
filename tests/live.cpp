@@ -267,6 +267,100 @@ TEST_CASE("A08: candidate graph stays isolated until block-boundary adoption") {
     CHECK(live.transport().state == LiveTransportSnapshot::State::playing);
     CHECK(live.stats().graphAdoptions >= 2);
 }
+
+TEST_CASE("live parameter writability does not require MIDI performance eligibility") {
+    Project project = makeLiveProject(1.0);
+    Track* master = findTrack(project, "live.master");
+    REQUIRE(master != nullptr);
+    Device gain;
+    gain.id = "live.master.gain";
+    gain.kind = "gain";
+    gain.parameters = {{"gain_db", 0.0}};
+    master->deviceIds.push_back(gain.id);
+    project.devices.push_back(std::move(gain));
+
+    LiveRuntime live;
+    LiveRuntime reference;
+    REQUIRE(live.publish_committed_snapshot(snapshot(project, "master-gain-r1")));
+    REQUIRE(reference.publish_committed_snapshot(snapshot(project, "master-gain-r1")));
+    REQUIRE(waitForActive(live, live.graph_status().request, "master-gain-r1"));
+    REQUIRE(waitForActive(reference, reference.graph_status().request, "master-gain-r1"));
+    REQUIRE(live.play());
+    REQUIRE(reference.play());
+
+    std::array<float, kBlock> left{}, right{}, referenceLeft{}, referenceRight{};
+    const auto renderPair = [&]() {
+        const bool liveRendered = processBlock(live, left, right);
+        const bool referenceRendered = processBlock(
+            reference, referenceLeft, referenceRight);
+        CHECK(liveRendered);
+        CHECK(referenceRendered);
+        float livePeak = 0.0F;
+        float referencePeak = 0.0F;
+        for (std::size_t i = 0; i < left.size(); ++i) {
+            livePeak = std::max({livePeak, std::abs(left[i]), std::abs(right[i])});
+            referencePeak = std::max({referencePeak, std::abs(referenceLeft[i]),
+                                      std::abs(referenceRight[i])});
+        }
+        return std::pair{livePeak, referencePeak};
+    };
+    std::pair<float, float> peaks{};
+    for (int block = 0; block < 8; ++block) peaks = renderPair();
+    REQUIRE(peaks.second > 1.0e-6F);
+    CHECK(peaks.first / peaks.second == doctest::Approx(1.0).epsilon(0.02));
+
+    const LiveParameterTarget target{"main", ParameterAddress{"live.master.gain", "gain_db"}};
+    constexpr std::uint64_t previewGeneration = 1;
+    REQUIRE(live.invalidate_agent_target(target, previewGeneration));
+    REQUIRE(live.parameter_gesture_begin({target, previewGeneration, 0.0}));
+    REQUIRE(live.parameter_gesture_change({target, previewGeneration, -12.0}));
+    for (int block = 0; block < 12; ++block) peaks = renderPair();
+    CHECK(peaks.first / peaks.second ==
+          doctest::Approx(std::pow(10.0, -12.0 / 20.0)).epsilon(0.05));
+
+    auto parameters = live.parameter_snapshots();
+    auto gainParameter = std::find_if(parameters.begin(), parameters.end(),
+        [&](const auto& item) { return item.target.address == target.address; });
+    REQUIRE(gainParameter != parameters.end());
+    CHECK(gainParameter->manualGestureActive);
+    CHECK(gainParameter->effectiveValue == doctest::Approx(-12.0).epsilon(1e-5));
+
+    REQUIRE(live.parameter_gesture_end({target, previewGeneration, -12.0}));
+    for (int block = 0; block < 12; ++block) peaks = renderPair();
+    CHECK(peaks.first / peaks.second == doctest::Approx(1.0).epsilon(0.02));
+    parameters = live.parameter_snapshots();
+    gainParameter = std::find_if(parameters.begin(), parameters.end(),
+        [&](const auto& item) { return item.target.address == target.address; });
+    REQUIRE(gainParameter != parameters.end());
+    CHECK_FALSE(gainParameter->manualGestureActive);
+    CHECK(gainParameter->baseValue == doctest::Approx(0.0).epsilon(1e-5));
+    CHECK(gainParameter->effectiveValue == doctest::Approx(0.0).epsilon(1e-5));
+
+    constexpr std::uint64_t commitGeneration = 2;
+    REQUIRE(live.invalidate_agent_target(target, commitGeneration));
+    REQUIRE(live.parameter_gesture_begin({target, commitGeneration, 0.0}));
+    REQUIRE(live.parameter_gesture_change({target, commitGeneration, -12.0}));
+    peaks = renderPair();
+    Project committed = project;
+    Device* committedGain = findDevice(committed, "live.master.gain");
+    REQUIRE(committedGain != nullptr);
+    committedGain->parameters["gain_db"] = -6.0;
+    REQUIRE(live.publish_committed_snapshot(
+        snapshot(std::move(committed), "master-gain-r2")));
+    const std::uint64_t request = live.graph_status().request;
+    REQUIRE(waitForCompile(live));
+    REQUIRE(live.parameter_gesture_end_committed(
+        {target, commitGeneration, -6.0}));
+    REQUIRE(waitForActive(live, request, "master-gain-r2"));
+
+    parameters = live.parameter_snapshots();
+    gainParameter = std::find_if(parameters.begin(), parameters.end(),
+        [&](const auto& item) { return item.target.address == target.address; });
+    REQUIRE(gainParameter != parameters.end());
+    CHECK_FALSE(gainParameter->manualGestureActive);
+    CHECK(gainParameter->baseValue == doctest::Approx(-6.0).epsilon(1e-5));
+    CHECK(gainParameter->effectiveValue == doctest::Approx(-6.0).epsilon(1e-5));
+}
 TEST_CASE("parameter-only committed snapshots update changed base without rebuilding or interrupting another gesture") {
     LiveRuntime live;
     REQUIRE(live.publish_committed_snapshot(snapshot(makeLiveProject(1.0), "r1")));

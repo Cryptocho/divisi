@@ -3591,6 +3591,16 @@ ParameterHandle Engine::find_parameter(std::string_view deviceId, std::string_vi
     return parameter == device->second.end() ? ParameterHandle{} : ParameterHandle{parameter->second};
 }
 
+bool Engine::accepts_live_parameter_writes(ParameterHandle handle) const noexcept {
+    if (!impl_ || !handle || handle.value >= impl_->parameters.size()) return false;
+    const RuntimeParameter& parameter = impl_->parameters[handle.value];
+    if (parameter.readOnly || parameter.freezeLocked ||
+        parameter.device >= impl_->devices.size()) return false;
+    const RuntimeDevice& device = impl_->devices[parameter.device];
+    const ParamSpec* spec = catalog_parameter(device.kindName, parameter.key);
+    return spec != nullptr && !spec->readOnly && !spec->requiresRebuild;
+}
+
 bool Engine::enqueue_parameter(ParameterHandle handle, std::uint64_t frame, double value) noexcept {
     if (!impl_ || !handle || handle.value >= impl_->parameters.size() || !std::isfinite(value)) return false;
     const std::uint64_t current = impl_->publishedMonotonic.load(std::memory_order_acquire);

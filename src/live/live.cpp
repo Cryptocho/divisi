@@ -2021,22 +2021,7 @@ struct LiveRuntime::Impl {
                                          track.faderDb, track.faderDb});
             }
             buildLiveWetTrackSlots(*graph);
-            const auto deviceAcceptsLiveWrites = [&](std::string_view deviceId) noexcept {
-                for (const Track& ownerTrack : request.source->project->tracks) {
-                    if (std::find(ownerTrack.deviceIds.begin(), ownerTrack.deviceIds.end(),
-                                  deviceId) == ownerTrack.deviceIds.end()) continue;
-                    const TrackHandle mainTrack = graph->engine->find_track(ownerTrack.id);
-                    const TrackHandle monitorTrack =
-                        graph->monitorEngine->find_track(ownerTrack.id);
-                    if (!mainTrack || !monitorTrack ||
-                        !graph->engine->accepts_live_performance(mainTrack) ||
-                        !graph->monitorEngine->accepts_live_performance(monitorTrack))
-                        return false;
-                }
-                return true;
-            };
             for (const Device& device : request.source->project->devices) {
-                const bool deviceLiveWritable = deviceAcceptsLiveWrites(device.id);
                 for (const auto& [key, ignored] : device.parameters) {
                     (void)ignored;
                     LiveParameterTarget target{graph->branch, ParameterAddress{device.id, key}};
@@ -2052,7 +2037,9 @@ struct LiveRuntime::Impl {
                         }
                         graph->targetSlots.push_back(slot);
                         graph->parameters.push_back({slot, handle, {}});
-                        graph->parameters.back().liveWriteAllowed = deviceLiveWritable;
+                        graph->parameters.back().liveWriteAllowed =
+                            graph->engine->accepts_live_parameter_writes(handle) &&
+                            graph->monitorEngine->accepts_live_parameter_writes(monitorHandle);
                         graph->parameters.back().monitorHandle = monitorHandle;
                         graph->parameters.back().mainBaseValue =
                             graph->engine->parameter_base_value(handle);
@@ -2076,7 +2063,9 @@ struct LiveRuntime::Impl {
                         }
                         graph->targetSlots.push_back(slot);
                         graph->parameters.push_back({slot, handle, {}});
-                        graph->parameters.back().liveWriteAllowed = deviceLiveWritable;
+                        graph->parameters.back().liveWriteAllowed =
+                            graph->engine->accepts_live_parameter_writes(handle) &&
+                            graph->monitorEngine->accepts_live_parameter_writes(monitorHandle);
                         graph->parameters.back().monitorHandle = monitorHandle;
                         graph->parameters.back().mainBaseValue =
                             graph->engine->parameter_base_value(handle);

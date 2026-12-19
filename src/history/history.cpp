@@ -1795,13 +1795,6 @@ MergeResult merge(const Project& base, const Project& current, const Project& ca
     try {
         deriveSnapshotSchemaVersion(merged, current, candidate, result.applied);
         Project applied = divisi::fromJson(merged);
-        const auto validation = validate(applied);
-        if (!validation.ok()) {
-            addValidationErrors(result, validation);
-            result.project = current;
-            result.applied.clear();
-            return result;
-        }
         result.project = std::move(applied);
     } catch (const std::exception& error) {
         result.errors.push_back({ChangeSelector{ChangeEntity::project, "project", "$validation", {}, {}, std::nullopt, std::nullopt},

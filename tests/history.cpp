@@ -1,6 +1,8 @@
 #include <divisi/history.hpp>
+#include <divisi/commands.hpp>
 
 #include <doctest/doctest.h>
+#include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <string>
@@ -86,7 +88,7 @@ Project projectFixture() {
 
     Automation lane;
     lane.id = "automation.cutoff";
-    lane.target = {"device.filter", "cutoff_hz"};
+    lane.target = {"device.filter", "cutoff"};
     lane.points = {{MusicalTime{0}, 10000.0, {}}, {MusicalTime{2}, 9000.0, {}},
                    {MusicalTime{4}, 8000.0, {}}, {MusicalTime{6}, 7000.0, {}},
                    {MusicalTime{8}, 6000.0, {}}};
@@ -199,6 +201,19 @@ const Automation* findAutomation(const Project& project, const std::string& id) 
     return found == project.automation.end() ? nullptr : &*found;
 }
 
+Project releaseAutomationFixture() {
+    Project project = projectFixture();
+    Device* device = findDevice(project, "device.filter");
+    device->kind = "synth";
+    device->algorithmVersion = 2;
+    device->parameters = {{"release_ms", 100.0}};
+    Automation* lane = findAutomation(project, "automation.cutoff");
+    lane->id = "automation.release";
+    lane->target = {"device.filter", "release_ms"};
+    lane->points = {{MusicalTime{0}, 100.0, {}}};
+    return project;
+}
+
 } // namespace
 
 TEST_CASE("diff uses stable IDs, logical fields, and excludes revision metadata") {
@@ -295,6 +310,99 @@ TEST_CASE("selecting a copied Pattern rebind imports its dependency and protects
     CHECK(stale.conflicts.front().reason == "pattern_copy_source_changed");
     CHECK(findClip(stale.project, "clip.first")->patternId == "pattern.shared");
     CHECK(findPattern(stale.project, "pattern.copy") == nullptr);
+}
+
+TEST_CASE("history rejects cross-branch automation made invalid by device kind changes") {
+    using nlohmann::json;
+    const Project base = releaseAutomationFixture();
+    REQUIRE(validate(base).ok());
+    const auto hasMergedReleaseRangeError = [](const MergeResult& result) {
+        if (result.ok() || result.errors.empty()) return false;
+        const auto& error = result.errors.front();
+        return error.code == "dependency_or_validation_error" &&
+               error.message.find(
+                   "automation[0].points[0].value (out_of_range)") != std::string::npos;
+    };
+    const auto filtered = applyOperations(base, json::array({
+        {{"op", "device.kind.set"}, {"device_id", "device.filter"},
+         {"kind", "filter"}, {"reset_parameters", true}},
+    }));
+    REQUIRE(filtered.ok());
+    REQUIRE(filtered.candidate.has_value());
+    const auto raisedRelease = applyOperations(base, json::array({
+        {{"op", "automation.point.set"}, {"automation_id", "automation.release"},
+         {"at", {{"numerator", 0}, {"denominator", 1}}},
+         {"value", 10000.0}, {"unit", "ms"}},
+    }));
+    REQUIRE(raisedRelease.ok());
+    REQUIRE(raisedRelease.candidate.has_value());
+
+    const auto merged = merge(base, *filtered.candidate, *raisedRelease.candidate);
+    CHECK_FALSE(merged.ok());
+    CHECK(hasMergedReleaseRangeError(merged));
+
+    const auto pointChanges = diff(base, *raisedRelease.candidate);
+    std::vector<ChangeSelection> pointSelection;
+    for (const auto& change : pointChanges) {
+        if (change.selector.entity == ChangeEntity::automation &&
+            change.selector.id == "automation.release") {
+            pointSelection.push_back({change.selector, SelectionDecision::takeCandidate});
+        }
+    }
+    REQUIRE_FALSE(pointSelection.empty());
+    const auto selected = selectiveMerge(base, *filtered.candidate,
+                                         *raisedRelease.candidate, pointSelection);
+    CHECK_FALSE(selected.ok());
+    CHECK(hasMergedReleaseRangeError(selected));
+
+    const auto takeAllChanges = [](const std::vector<Change>& changes) {
+        std::vector<ChangeSelection> selections;
+        selections.reserve(changes.size());
+        for (const auto& change : changes)
+            selections.push_back({change.selector, SelectionDecision::takeCandidate});
+        return selections;
+    };
+    const auto filteredChanges = diff(base, *filtered.candidate);
+    const std::vector<MergeContribution> contributions{
+        {base, *filtered.candidate, takeAllChanges(filteredChanges)},
+        {base, *raisedRelease.candidate, takeAllChanges(pointChanges)},
+    };
+    const auto multiSource = mergeContributions(base, contributions);
+    CHECK_FALSE(multiSource.ok());
+    CHECK(hasMergedReleaseRangeError(multiSource));
+
+    const auto reverted = reverse(*raisedRelease.candidate, *filtered.candidate, base);
+    CHECK_FALSE(reverted.ok());
+    CHECK(hasMergedReleaseRangeError(reverted));
+}
+
+TEST_CASE("history rejects distinct automation IDs merged onto one parameter") {
+    Project base = projectFixture();
+    base.automation.clear();
+    REQUIRE(validate(base).ok());
+
+    Automation leftLane;
+    leftLane.id = "automation.left";
+    leftLane.target = {"device.filter", "cutoff"};
+    leftLane.points = {{MusicalTime{0}, 5000.0, {}}};
+    Project left = base;
+    left.automation.push_back(leftLane);
+    REQUIRE(validate(left).ok());
+
+    Automation rightLane;
+    rightLane.id = "automation.right";
+    rightLane.target = {"device.filter", "cutoff"};
+    rightLane.points = {{MusicalTime{0}, 7000.0, {}}};
+    Project right = base;
+    right.automation.push_back(rightLane);
+    REQUIRE(validate(right).ok());
+
+    const auto merged = merge(base, left, right);
+    CHECK_FALSE(merged.ok());
+    REQUIRE_FALSE(merged.errors.empty());
+    CHECK(merged.errors.front().code == "dependency_or_validation_error");
+    CHECK(merged.errors.front().message.find("(duplicate_automation_target)") !=
+          std::string::npos);
 }
 
 TEST_CASE("automation merges disjoint intervals and reports overlapping intervals") {

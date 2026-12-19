@@ -111,11 +111,30 @@ TEST_CASE("Journal rejects catalog-invalid automation before creating a reposito
     lane.target = {synth->id, "unison"};
     lane.points = {{divisi::MusicalTime{0}, 3.5, {}}};
     project.automation.push_back(lane);
-    CHECK(divisi::validate(project).ok());
+    CHECK_FALSE(divisi::validate(project).ok());
 
     CHECK_THROWS_AS((void)divisi::Repository::create(temporary.root, std::move(project)),
                     divisi::JournalError);
     CHECK_FALSE(std::filesystem::exists(temporary.root));
+
+    TemporaryProject validTemporary;
+    auto repository = divisi::Repository::create(
+        validTemporary.root, divisi::make_demo_project());
+    const auto head = repository.head();
+    auto invalidCommit = repository.loadRevision(head.headRevision);
+    const auto commitSynth = std::find_if(invalidCommit.devices.begin(), invalidCommit.devices.end(),
+        [](const divisi::Device& device) { return device.kind == "synth"; });
+    REQUIRE(commitSynth != invalidCommit.devices.end());
+    divisi::Automation invalidLane;
+    invalidLane.id = "automation.invalid.discrete.commit";
+    invalidLane.target = {commitSynth->id, "unison"};
+    invalidLane.points = {{divisi::MusicalTime{0}, 3.5, {}}};
+    invalidCommit.automation.push_back(invalidLane);
+    CHECK_THROWS_AS((void)repository.commit(
+                        "main", head.headRevision, std::move(invalidCommit),
+                        divisi::CommitInfo{"Alice", "Invalid automation", {}}),
+                    divisi::JournalError);
+    CHECK(repository.head().headRevision == head.headRevision);
 }
 
 TEST_CASE("Journal creates immutable revisions and atomically moves branch heads") {

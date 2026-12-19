@@ -1,4 +1,5 @@
 #include <divisi/model.hpp>
+#include <divisi/catalog.hpp>
 #include <divisi/timeline_clock.hpp>
 
 #include <nlohmann/json.hpp>
@@ -778,11 +779,16 @@ ValidationResult validate(const Project& project) {
         checkExtensions(result, clip.extensions, path + ".$extensions");
     }
 
+    std::set<ParameterAddress> automationTargets;
     for (std::size_t i = 0; i < project.automation.size(); ++i) {
         const auto& lane = project.automation[i];
         const std::string path = "automation[" + std::to_string(i) + "]";
         checkId(result, ids, lane.id, path + ".id");
         checkAddress(result, lane.target, path + ".target");
+        if (!lane.points.empty() && !automationTargets.insert(lane.target).second) {
+            issue(result, path + ".target", "duplicate_automation_target",
+                  "multiple automation lanes target one parameter; merge them before compile");
+        }
         if (!deviceIds.contains(lane.target.deviceId)) issue(result, path + ".target.deviceId", "missing_device", "automation target device does not exist");
         if (lane.interpolation != "step" && lane.interpolation != "linear" && lane.interpolation != "cubic") issue(result, path + ".interpolation", "invalid_interpolation", "interpolation must be step, linear, or cubic");
         MusicalTime prev{-1, 1};
@@ -813,6 +819,10 @@ ValidationResult validate(const Project& project) {
     }
 
     checkExtensions(result, project.extensions, "$extensions");
+    for (auto& catalogIssue : validate_catalog_automation(project)) {
+        issue(result, std::move(catalogIssue.path), std::move(catalogIssue.code),
+              std::move(catalogIssue.message));
+    }
     return result;
 }
 

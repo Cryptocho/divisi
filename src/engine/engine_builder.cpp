@@ -1625,11 +1625,6 @@ bool Engine::Impl::GraphBuilder::prepareModularEventBuffers(std::string& error) 
 }
 
 bool Engine::Impl::GraphBuilder::buildAutomationAndModulation(std::string& error) {
-    const auto catalogIssues = validate_catalog_automation(graph_.project);
-    if (!catalogIssues.empty()) {
-        error = catalogIssues.front().message;
-        return false;
-    }
     auto findParameterIndex = [&](const ParameterAddress& address) -> std::uint32_t {
         const auto device = graph_.parameterLookup.find(address.deviceId);
         if (device == graph_.parameterLookup.end()) return kInvalid;
@@ -1648,28 +1643,11 @@ bool Engine::Impl::GraphBuilder::buildAutomationAndModulation(std::string& error
             error = "automation targets read-only parameter " + automation.target.deviceId + "/" + automation.target.key;
             return false;
         }
-        const auto modelDevice = modelDevices_.find(automation.target.deviceId);
-        if (modelDevice != modelDevices_.end()) {
-            const ParamSpec* spec = catalog_parameter(modelDevice->second->kind, automation.target.key);
-            if (!spec && modelDevice->second->kind != "external") {
-                error = "automation targets unknown catalog parameter " +
-                        automation.target.deviceId + "/" + automation.target.key;
-                return false;
-            }
-            if (spec && (!spec->automatable || spec->readOnly)) {
-                error = "automation targets non-automatable parameter " +
-                        automation.target.deviceId + "/" + automation.target.key;
-                return false;
-            }
-        }
+        if (automation.points.empty()) continue;
         target.legacyParentIndex = kInvalid;
         if (automation.interpolation != "linear" && automation.interpolation != "cubic" &&
             automation.interpolation != "step" && automation.interpolation != "hold") {
             error = "unsupported automation interpolation: " + automation.interpolation;
-            return false;
-        }
-        if (!target.automation.empty()) {
-            error = "multiple automation lanes target one parameter; merge them before compile";
             return false;
         }
         target.interpolation = automation.interpolation;

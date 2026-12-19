@@ -6,12 +6,20 @@
 #include <divisi/sampler.hpp>
 #include <divisi/synth.hpp>
 
+#include "project.hpp"
+
 #include <doctest/doctest.h>
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <stdexcept>
 #include <string>
+#include <system_error>
+#include <utility>
 
 namespace {
 using nlohmann::json;
@@ -89,7 +97,7 @@ TEST_CASE("global modulation source catalog excludes per-note synthesis state") 
     CHECK(std::none_of(sourceList.begin(), sourceList.end(), [](const CatalogModulationSource& source) { return source.key == "env2"; }));
 }
 
-TEST_CASE("engine validates imported automation against catalog automatable metadata") {
+TEST_CASE("model and engine validate automation against catalog metadata") {
     Project project;
     project.id = "project.non_automatable_catalog_parameter";
 
@@ -116,7 +124,7 @@ TEST_CASE("engine validates imported automation against catalog automatable meta
     lane.target = {"device.lfo", "curve_00"};
     lane.points = {{MusicalTime{0, 1}, 0.5, {}}};
     project.automation.push_back(lane);
-    CHECK(validate(project).ok());
+    CHECK_FALSE(validate(project).ok());
 
     std::string error;
     CHECK_FALSE(Engine::compile(project, {}, {}, &error));
@@ -124,7 +132,7 @@ TEST_CASE("engine validates imported automation against catalog automatable meta
 
     Project unknownTarget = project;
     unknownTarget.automation.front().target.key = "invented_parameter";
-    CHECK(validate(unknownTarget).ok());
+    CHECK_FALSE(validate(unknownTarget).ok());
     error.clear();
     CHECK_FALSE(Engine::compile(unknownTarget, {}, {}, &error));
     CHECK(error.find("automation targets unknown parameter device.lfo/invented_parameter") != std::string::npos);
@@ -132,11 +140,99 @@ TEST_CASE("engine validates imported automation against catalog automatable meta
     Project fractionalDiscrete = project;
     fractionalDiscrete.automation.front().target = {"device.synth", "unison"};
     fractionalDiscrete.automation.front().points.front().value = 3.5;
-    CHECK(validate(fractionalDiscrete).ok());
+    CHECK_FALSE(validate(fractionalDiscrete).ok());
     const auto discreteIssues = validate_catalog_automation(fractionalDiscrete);
     REQUIRE(discreteIssues.size() == 1);
     CHECK(discreteIssues.front().code == "out_of_range");
     CHECK(discreteIssues.front().message.find("integer") != std::string::npos);
+    Project validImport = project;
+    validImport.automation.front().target = {"device.synth", "level"};
+    validImport.automation.front().points.front().value = 0.5;
+    json invalidAutomationJson = toJson(validImport);
+    invalidAutomationJson["automation"][0]["target"]["key"] = "unison";
+    invalidAutomationJson["automation"][0]["points"][0]["value"] = 3.5;
+    CHECK_THROWS_AS((static_cast<void>(fromJson(invalidAutomationJson))), ModelError);
+    CHECK_THROWS_AS((static_cast<void>(decodeProject(invalidAutomationJson.dump()))), ModelError);
+
+    const auto projectPath = std::filesystem::temp_directory_path() /
+        ("divisi-cli-invalid-automation-" + std::to_string(
+            std::chrono::steady_clock::now().time_since_epoch().count()) + ".json");
+    struct RemoveProjectFile {
+        std::filesystem::path path;
+        ~RemoveProjectFile() {
+            std::error_code ignored;
+            std::filesystem::remove(path, ignored);
+        }
+    } removeProjectFile{projectPath};
+    {
+        std::ofstream output(projectPath, std::ios::binary);
+        REQUIRE(output.good());
+        output << invalidAutomationJson.dump();
+        output.close();
+        REQUIRE(output.good());
+    }
+    const std::string projectPathText = projectPath.string();
+    divisi::cli::Options cliOptions;
+    cliOptions.project = projectPathText;
+    bool cliRejected = false;
+    try {
+        (void)divisi::cli::open_project_source(cliOptions);
+    } catch (const std::runtime_error& error) {
+        cliRejected = true;
+        CHECK(std::string(error.what()).find("out_of_range") != std::string::npos);
+    }
+    CHECK(cliRejected);
+
+    Automation emptyDuplicate = validImport.automation.front();
+    emptyDuplicate.id = "automation.empty_duplicate";
+    emptyDuplicate.points.clear();
+    Project duplicateTargets = validImport;
+    Automation populatedDuplicate = validImport.automation.front();
+    populatedDuplicate.id = "automation.populated_duplicate";
+    duplicateTargets.automation.push_back(populatedDuplicate);
+    const auto duplicateIssues = validate(duplicateTargets);
+    REQUIRE_FALSE(duplicateIssues.ok());
+    CHECK(duplicateIssues.issues.back().path == "automation[1].target");
+    CHECK(duplicateIssues.issues.back().code == "duplicate_automation_target");
+
+    Project emptyThenPopulated = duplicateTargets;
+    emptyThenPopulated.automation.insert(emptyThenPopulated.automation.begin(),
+                                         emptyDuplicate);
+    const auto reversedDuplicateIssues = validate(emptyThenPopulated);
+    REQUIRE_FALSE(reversedDuplicateIssues.ok());
+    CHECK(reversedDuplicateIssues.issues.back().path == "automation[2].target");
+    std::string duplicateError;
+    CHECK_FALSE(Engine::compile(emptyThenPopulated, {}, {}, &duplicateError));
+    CHECK(duplicateError.find("automation[2].target") != std::string::npos);
+
+    json emptyLaneJson = toJson(validImport);
+    json emptyLane = emptyLaneJson["automation"][0];
+    emptyLane["id"] = "automation.empty_duplicate";
+    emptyLane["points"] = json::array();
+    emptyLaneJson["automation"].insert(emptyLaneJson["automation"].begin(),
+                                       std::move(emptyLane));
+    const Project decodedEmptyLane = fromJson(emptyLaneJson);
+    CHECK(decodedEmptyLane.automation.size() == 2);
+    CHECK(decodeProject(emptyLaneJson.dump()).automation.size() == 2);
+
+    Project emptyUnknownTarget = validImport;
+    emptyUnknownTarget.automation.front().target.key = "invented_parameter";
+    emptyUnknownTarget.automation.front().points.clear();
+    const auto emptyUnknownIssues = validate(emptyUnknownTarget);
+    REQUIRE_FALSE(emptyUnknownIssues.ok());
+    CHECK(emptyUnknownIssues.issues.back().code == "capability_missing");
+    json invalidEmptyLaneJson = toJson(validImport);
+    invalidEmptyLaneJson["automation"][0]["target"]["key"] = "invented_parameter";
+    invalidEmptyLaneJson["automation"][0]["points"] = json::array();
+    CHECK_THROWS_AS((static_cast<void>(fromJson(invalidEmptyLaneJson))), ModelError);
+
+    json duplicateAutomationJson = emptyLaneJson;
+    json duplicateLane = duplicateAutomationJson["automation"][1];
+    duplicateLane["id"] = "automation.populated_duplicate";
+    duplicateAutomationJson["automation"].push_back(std::move(duplicateLane));
+    CHECK_THROWS_AS((static_cast<void>(fromJson(duplicateAutomationJson))), ModelError);
+    CHECK_THROWS_AS((static_cast<void>(decodeProject(duplicateAutomationJson.dump()))), ModelError);
+
     const auto unchangedEdit = applyOperations(fractionalDiscrete, json::array());
     CHECK_FALSE(unchangedEdit.ok());
     REQUIRE(unchangedEdit.issues.size() == 1);
@@ -148,8 +244,24 @@ TEST_CASE("engine validates imported automation against catalog automatable meta
     CHECK_FALSE(validate_catalog_automation(outOfRange).empty());
     CHECK_FALSE(applyOperations(outOfRange, json::array()).ok());
 
+    Project readOnly = project;
+    readOnly.devices.back().kind = "envelope";
+    readOnly.automation.front().target = {"device.lfo", "out"};
+    const auto readOnlyIssues = validate(readOnly);
+    REQUIRE_FALSE(readOnlyIssues.ok());
+    CHECK(readOnlyIssues.issues.front().code == "not_automatable");
+    CHECK(readOnlyIssues.issues.front().message.find("read-only parameter") != std::string::npos);
+
     Project externalPlaceholder = fractionalDiscrete;
     externalPlaceholder.devices.front().kind = "external";
+    externalPlaceholder.devices.front().algorithmVersion = 1;
+    ExternalBinding binding;
+    binding.format = "fixture";
+    binding.classId = "test.external";
+    binding.version = "1";
+    binding.moduleFingerprint = std::string(64, 'a');
+    externalPlaceholder.devices.front().external = std::move(binding);
+    CHECK(validate(externalPlaceholder).ok());
     CHECK(validate_catalog_automation(externalPlaceholder).empty());
 }
 

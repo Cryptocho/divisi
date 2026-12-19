@@ -291,6 +291,7 @@ if(BUILD_TESTING)
         tests/observation.cpp
         tests/observation_views.cpp
         tests/gateway.cpp
+        app/cli/project.cpp
         app/cli/options_test.cpp
     )
     target_include_directories(divisi-tests PRIVATE "${PROJECT_SOURCE_DIR}/app/cli")

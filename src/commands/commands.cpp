@@ -2021,9 +2021,6 @@ OperationResult applyOperations(const Project& original, const nlohmann::json& o
     const auto validation = validate(candidate);
     for (const auto& issue : validation.issues)
         result.issues.push_back({issue.path, issue.code, issue.message, ops.empty() ? std::nullopt : std::optional<std::size_t>(ops.size() - 1)});
-    for (const auto& issue : validate_catalog_automation(candidate))
-        result.issues.push_back({issue.path, issue.code, issue.message,
-                                 ops.empty() ? std::nullopt : std::optional<std::size_t>(ops.size() - 1)});
     if (!result.issues.empty()) return result;
     result.candidate = std::move(candidate);
     return result;

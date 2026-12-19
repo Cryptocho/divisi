@@ -1,5 +1,4 @@
 #include <divisi/pack.hpp>
-#include <divisi/catalog.hpp>
 
 #include "journal_schema.hpp"
 
@@ -2441,11 +2440,7 @@ PackReport unpackPack(const std::filesystem::path& packFile,
                 fail("pack snapshot failed SHA-256 verification");
             }
             try {
-                const Project snapshot = decodeProjectSnapshot(snapshotBytes);
-                const auto automationValidation = validate_catalog_automation(snapshot);
-                if (!automationValidation.empty())
-                    fail("pack snapshot contains invalid automation: " +
-                         automationValidation.front().message);
+                (void)decodeProjectSnapshot(snapshotBytes);
             } catch (const JournalError&) {
                 throw;
             } catch (const std::exception& error) {
@@ -2460,10 +2455,7 @@ PackReport unpackPack(const std::filesystem::path& packFile,
         if (digest.finish() != manifest.snapshotHash) fail("snapshot payload failed SHA-256 verification");
         try {
             Project snapshot = decodeProject(parsed.snapshotBytes);
-            const auto validation = validate(snapshot);
-            const auto automationValidation = validate_catalog_automation(snapshot);
-            if (!validation.ok() || !automationValidation.empty() ||
-                snapshot.id != manifest.project.projectId ||
+            if (snapshot.id != manifest.project.projectId ||
                 snapshot.schemaVersion != manifest.project.schemaVersion) {
                 fail("snapshot-only project does not match pack metadata");
             }

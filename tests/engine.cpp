@@ -1138,6 +1138,57 @@ TEST_CASE("sample-driven parameters smooth manual steps without smearing automat
     CHECK(std::abs(movingReturn.back().l - exactReturn.back().l) < 1.0e-6F);
 }
 
+TEST_CASE("empty automation lanes do not change playback regardless of lane order") {
+    Project project = makeSynthProject(120.0,
+        {makeNote("empty.order.note", MusicalTime{0, 1}, MusicalTime{8, 1})});
+    Automation populated;
+    populated.id = "automation.populated";
+    populated.target = {"test.synth", "level"};
+    populated.interpolation = "step";
+    populated.points = {{MusicalTime{0, 1}, 0.25, {}},
+                        {MusicalTime{1, 16}, 1.0, {}}};
+    project.automation.push_back(populated);
+
+    Automation empty;
+    empty.id = "automation.empty.first";
+    empty.target = populated.target;
+    empty.interpolation = "linear";
+    Project emptyFirst = project;
+    emptyFirst.automation.insert(emptyFirst.automation.begin(), empty);
+
+    empty.id = "automation.empty.last";
+    empty.interpolation = "cubic";
+    Project emptyLast = project;
+    emptyLast.automation.push_back(empty);
+    REQUIRE(validate(emptyFirst).ok());
+    REQUIRE(validate(emptyLast).ok());
+
+    EngineConfig config;
+    config.maxFrames = 128;
+    auto reference = Engine::compile(project, config);
+    auto withEmptyFirst = Engine::compile(emptyFirst, config);
+    auto withEmptyLast = Engine::compile(emptyLast, config);
+    REQUIRE(reference);
+    REQUIRE(withEmptyFirst);
+    REQUIRE(withEmptyLast);
+
+    const auto referencePcm = render(*reference, 1024, config.maxFrames);
+    const auto emptyFirstPcm = render(*withEmptyFirst, 1024, config.maxFrames);
+    const auto emptyLastPcm = render(*withEmptyLast, 1024, config.maxFrames);
+    CHECK(residualRms(referencePcm, emptyFirstPcm) == 0.0);
+    CHECK(residualRms(referencePcm, emptyLastPcm) == 0.0);
+
+    const auto referenceParameter = reference->find_parameter("test.synth", "level");
+    const auto emptyFirstParameter = withEmptyFirst->find_parameter("test.synth", "level");
+    const auto emptyLastParameter = withEmptyLast->find_parameter("test.synth", "level");
+    REQUIRE(referenceParameter);
+    REQUIRE(emptyFirstParameter);
+    REQUIRE(emptyLastParameter);
+    CHECK(reference->parameter_target(referenceParameter) == doctest::Approx(0.25));
+    CHECK(withEmptyFirst->parameter_target(emptyFirstParameter) == doctest::Approx(0.25));
+    CHECK(withEmptyLast->parameter_target(emptyLastParameter) == doctest::Approx(0.25));
+}
+
 TEST_CASE("A11: seek with crossing note and reverb tail matches full-render crop") {
     constexpr double bpm = 127.0;
     Project project = makeSynthProject(bpm,

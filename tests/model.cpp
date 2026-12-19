@@ -152,7 +152,7 @@ divisi::Project sampleProject() {
 
     Automation lane;
     lane.id = "automation.cutoff";
-    lane.target = {"device.lead", "cutoff"};
+    lane.target = {"device.lead", "filter_cutoff_hz"};
     lane.points = {{MusicalTime{0, 1}, 12000.0, {}}, {MusicalTime{4, 1}, 4200.0, {}}};
     project.automation.push_back(lane);
 

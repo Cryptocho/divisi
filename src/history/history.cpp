@@ -1,9 +1,12 @@
 #include <divisi/history.hpp>
 
+#include "../model/entity_fields.hpp"
+
 #include <algorithm>
 #include <charconv>
 #include <map>
 #include <set>
+#include <span>
 #include <stdexcept>
 #include <string_view>
 #include <system_error>
@@ -15,6 +18,7 @@ namespace {
 
 using Json = nlohmann::json;
 using ObjectMap = std::map<std::string, Json, std::less<>>;
+namespace wire = detail::wire_fields;
 
 std::string musicalTimeKey(const Json& value) {
     const auto n = value.at("numerator").get<std::int64_t>();
@@ -63,44 +67,24 @@ ObjectMap byTime(const Json& array, std::string_view key) {
     return result;
 }
 
-std::set<std::string, std::less<>> knownFields(ChangeEntity entity) {
-    using Set = std::set<std::string, std::less<>>;
+std::span<const std::string_view> knownFields(ChangeEntity entity) {
     switch (entity) {
-    case ChangeEntity::project:
-        return {"id", "name", "schema_version", "sample_rate", "revision_id", "parent_revision_id",
-                "tempo_map", "time_signature_map", "outputs", "tracks", "devices", "patterns", "clips",
-                "automation", "modulations", "assets"};
-    case ChangeEntity::tempoPoint: return {"at", "bpm"};
-    case ChangeEntity::timeSignaturePoint: return {"at", "numerator", "denominator"};
-    case ChangeEntity::output: return {"id", "name", "channels"};
-    case ChangeEntity::track:
-        return {"id", "name", "kind", "order", "enabled", "muted", "solo", "output_id", "device_ids",
-                "sends", "fader_db", "pan", "color", "pre_fader_freeze"};
-    case ChangeEntity::send:
-        return {"id", "target_track_id", "gain", "pre_fader", "sidechain"};
-    case ChangeEntity::device:
-        return {"id", "kind", "algorithm_version", "seed", "parameters", "asset_ids",
-                "sidechain_track_id", "sidechain_pre_fader", "pads"};
-    case ChangeEntity::pad:
-        return {"id", "key", "asset_id", "start_frame", "end_frame", "root_key", "tuning_cents",
-                "gain", "loop_start_frame", "loop_end_frame", "loop", "fade_in_frames",
-                "fade_out_frames", "attack_ms", "decay_ms", "sustain", "release_ms",
-                "pitch_env_semitones", "pitch_env_decay_ms", "choke_group", "output_track_id"};
-    case ChangeEntity::pattern: return {"id", "name", "loop_duration", "notes", "midi_controls"};
-    case ChangeEntity::note:
-        return {"id", "start", "length", "pitch", "channel", "cents", "velocity", "pitch_expression",
-                "pressure_expression", "timbre_expression"};
-    case ChangeEntity::clip:
-        return {"id", "track_id", "start", "length", "timebase", "pattern_id", "asset_id",
-                "source_start_frame", "source_end_frame", "loop", "transpose", "gain", "source_offset",
-                "absolute_frame_anchor", "absolute_duration_frames", "playback_mask"};
-    case ChangeEntity::automation: return {"id", "target", "interpolation", "points"};
-    case ChangeEntity::modulation:
-        return {"id", "source_device_id", "source_port", "target", "amount", "bipolar", "mapping"};
-    case ChangeEntity::asset:
-        return {"id", "content_hash", "media_type", "uri", "sample_rate", "channels", "frames"};
+    case ChangeEntity::project: return wire::project;
+    case ChangeEntity::tempoPoint: return wire::tempoPoint;
+    case ChangeEntity::timeSignaturePoint: return wire::timeSignaturePoint;
+    case ChangeEntity::output: return wire::output;
+    case ChangeEntity::track: return wire::track;
+    case ChangeEntity::send: return wire::send;
+    case ChangeEntity::device: return wire::device;
+    case ChangeEntity::pad: return wire::samplePad;
+    case ChangeEntity::pattern: return wire::pattern;
+    case ChangeEntity::note: return wire::note;
+    case ChangeEntity::clip: return wire::clip;
+    case ChangeEntity::automation: return wire::automation;
+    case ChangeEntity::modulation: return wire::modulation;
+    case ChangeEntity::asset: return wire::asset;
     }
-    return Set{};
+    return {};
 }
 
 ChangeSelector selector(ChangeEntity entity, std::string id, std::string field,
@@ -254,9 +238,10 @@ void diffObject(std::vector<Change>& changes, ChangeEntity entity, const std::st
         const Json* right = memberOrNull(after, field);
         if (!left && !right) continue;
         if (entity == ChangeEntity::device && field == "parameters") {
-            diffMapField(changes, entity, id, parent, field, left ? *left : Json::object(), right ? *right : Json::object());
+            diffMapField(changes, entity, id, parent, std::string(field),
+                         left ? *left : Json::object(), right ? *right : Json::object());
         } else if (entity == ChangeEntity::device && field == "asset_ids") {
-            diffStableIds(changes, entity, id, parent, field,
+            diffStableIds(changes, entity, id, parent, std::string(field),
                           left ? *left : Json::array(), right ? *right : Json::array());
         } else if ((entity == ChangeEntity::automation || entity == ChangeEntity::modulation) && field == "target") {
             const Json empty = Json::object();
@@ -268,14 +253,16 @@ void diffObject(std::vector<Change>& changes, ChangeEntity entity, const std::st
                 addChange(changes, selector(entity, id, std::string("target.") + targetField, {}, parent), targetLeft, targetRight);
             }
         } else {
-            addChange(changes, selector(entity, id, field, {}, parent), left, right,
+            addChange(changes, selector(entity, id, std::string(field), {}, parent), left, right,
                       entity == ChangeEntity::pattern && field == "midi_controls");
         }
     }
 
     std::set<std::string, std::less<>> extensionKeys;
-    for (auto it = before.begin(); it != before.end(); ++it) if (!known.contains(it.key())) extensionKeys.insert(it.key());
-    for (auto it = after.begin(); it != after.end(); ++it) if (!known.contains(it.key())) extensionKeys.insert(it.key());
+    for (auto it = before.begin(); it != before.end(); ++it)
+        if (!wire::contains(known, it.key())) extensionKeys.insert(it.key());
+    for (auto it = after.begin(); it != after.end(); ++it)
+        if (!wire::contains(known, it.key())) extensionKeys.insert(it.key());
     for (const auto& key : extensionKeys) {
         const Json* left = memberOrNull(before, key);
         const Json* right = memberOrNull(after, key);

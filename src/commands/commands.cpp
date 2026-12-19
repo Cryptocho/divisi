@@ -8,6 +8,8 @@
 
 #include <nlohmann/json.hpp>
 
+#include "../model/entity_fields.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -17,6 +19,7 @@
 #include <limits>
 #include <map>
 #include <set>
+#include <span>
 #include <stdexcept>
 #include <string_view>
 #include <type_traits>
@@ -25,6 +28,7 @@
 namespace divisi {
 namespace {
 using Json = nlohmann::json;
+namespace wire = detail::wire_fields;
 
 struct CommandError final : std::runtime_error {
     std::string path;
@@ -303,31 +307,28 @@ void requireFreshId(const Project& p, const std::string& id, std::string_view pa
         fail(std::string(path), "invalid_id", "IDs must be non-empty and slash-free");
     if (hasId(p, id, replacingControls)) fail(std::string(path), "duplicate_id", "ID already exists: " + id);
 }
-const std::set<std::string, std::less<>> kNoteFields{
-    "id", "start", "length", "pitch", "channel", "cents", "velocity",
-    "velocity_midi", "velocity_unit", "pitch_expression", "pressure_expression",
-    "timbre_expression"
-};
+constexpr std::string_view kNoteCommandAliases[]{"velocity_midi", "velocity_unit"};
 const std::set<std::string, std::less<>> kNoteOperationFields{
     "op", "pattern_id", "patternId", "note_id", "noteId", "scope", "clip_id",
     "clipId", "new_pattern_id", "newPatternId", "new_id", "newId", "fields", "changes"
 };
-const std::set<std::string, std::less<>> kSamplePadFields{
-    "id", "key", "asset_id", "assetId", "start_frame", "startFrame", "end_frame",
-    "endFrame", "root_key", "rootKey", "tuning_cents", "tuningCents", "gain",
-    "loop_start_frame", "loopStartFrame", "loop_end_frame", "loopEndFrame", "loop",
-    "fade_in_frames", "fadeInFrames", "fade_out_frames", "fadeOutFrames", "attack_ms",
-    "attackMs", "decay_ms", "decayMs", "sustain", "release_ms", "releaseMs",
-    "pitch_env_semitones", "pitchEnvSemitones", "pitch_env_decay_ms",
-    "pitchEnvDecayMs", "choke_group", "chokeGroup", "output_track_id", "outputTrackId"
+constexpr std::string_view kSamplePadCommandAliases[]{
+    "assetId", "startFrame", "endFrame", "rootKey", "tuningCents",
+    "loopStartFrame", "loopEndFrame", "fadeInFrames", "fadeOutFrames",
+    "attackMs", "decayMs", "releaseMs", "pitchEnvSemitones",
+    "pitchEnvDecayMs", "chokeGroup", "outputTrackId"
 };
 void updateExtensions(JsonExtensions& extensions, const Json& fields,
-                      const std::set<std::string, std::less<>>& knownFields,
+                      std::span<const std::string_view> knownFields,
+                      std::span<const std::string_view> commandAliases,
                       bool nullDeletes, bool clearKnown = true) {
-    if (clearKnown)
-        for (const auto& key : knownFields) extensions.rawValues.erase(key);
+    if (clearKnown) {
+        for (const auto key : knownFields) extensions.rawValues.erase(std::string(key));
+        for (const auto key : commandAliases) extensions.rawValues.erase(std::string(key));
+    }
     for (auto field = fields.begin(); field != fields.end(); ++field) {
-        if (knownFields.contains(field.key())) continue;
+        if (wire::contains(knownFields, field.key()) ||
+            wire::contains(commandAliases, field.key())) continue;
         if (nullDeletes && field.value().is_null()) extensions.rawValues.erase(field.key());
         else extensions.rawValues[field.key()] = field.value().dump();
     }
@@ -413,7 +414,7 @@ Note makeNote(const Project& p, const Json& src) {
         } else if (velocityUnit != "normalized") fail("note.velocity_unit", "invalid_unit", "velocity unit must be normalized or midi");
     }
     if (n.velocity < 0.0 || n.velocity > 1.0) fail("note.velocity", "out_of_range", "normalized velocity must be in [0,1]");
-    updateExtensions(n.extensions, src, kNoteFields, false);
+    updateExtensions(n.extensions, src, wire::note, kNoteCommandAliases, false);
     return n;
 }
 
@@ -579,7 +580,7 @@ void updateNote(Note& n, const Json& fields) {
         if (channel < 0 || channel > 15) fail("fields.channel", "out_of_range", "MIDI channel must be in [0,15]");
         n.channel = static_cast<std::uint8_t>(channel);
     }
-    updateExtensions(n.extensions, fields, kNoteFields, false, false);
+    updateExtensions(n.extensions, fields, wire::note, kNoteCommandAliases, false, false);
 }
 
 bool samplerKind(std::string_view kind) noexcept {
@@ -668,7 +669,7 @@ SamplePad makeSamplePad(const Project& p, const Device& d, const Json& body,
     pad.chokeGroup = optionalText(body, {"choke_group", "chokeGroup"}, {}, std::string(path) + ".choke_group");
     pad.outputTrackId = optionalText(body, {"output_track_id", "outputTrackId"}, {}, std::string(path) + ".output_track_id");
     validateSamplePad(p, d, pad, path);
-    updateExtensions(pad.extensions, body, kSamplePadFields, false);
+    updateExtensions(pad.extensions, body, wire::samplePad, kSamplePadCommandAliases, false);
     return pad;
 }
 
@@ -781,7 +782,7 @@ void updateSamplePad(const Project& p, Device& d, SamplePad& pad,
     }
     requireUniquePadKey(d, pad.key, pad.id, std::string(path) + ".key");
     validateSamplePad(p, d, pad, path);
-    updateExtensions(pad.extensions, fields, kSamplePadFields, true);
+    updateExtensions(pad.extensions, fields, wire::samplePad, kSamplePadCommandAliases, true);
 }
 
 std::string scopeOf(const Json& op) {
@@ -825,10 +826,9 @@ MidiControlPoint makeMidiControl(const Project& p, const Json& src, std::string_
     point.value = static_cast<std::uint16_t>(value);
     if (point.kind == MidiControlKind::pitchBend && point.controller != 0)
         fail(std::string(path) + ".controller", "invalid_value", "pitch-bend controller must be zero");
-    const std::set<std::string, std::less<>> knownFields{
-        "id", "at", "kind", "channel", "controller", "value"};
     for (auto field = src.begin(); field != src.end(); ++field)
-        if (!knownFields.contains(field.key())) point.extensions.rawValues[field.key()] = field.value().dump();
+        if (!wire::contains(wire::midiControlPoint, field.key()))
+            point.extensions.rawValues[field.key()] = field.value().dump();
     return point;
 }
 std::vector<MidiControlPoint> makeMidiControls(const Project& p, const Json& values,

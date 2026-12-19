@@ -6,15 +6,19 @@
 #include <initializer_list>
 #include <algorithm>
 #include <limits>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
 
+#include "entity_fields.hpp"
+
 namespace divisi {
 namespace {
 
 using Json = nlohmann::json;
+namespace wire = detail::wire_fields;
 template <typename Range, typename Convert>
 Json idOrderedArray(const Range& range, Convert convert) {
     using Value = typename Range::value_type;
@@ -71,23 +75,28 @@ void rejectUnknownProperties(const Json& object, std::initializer_list<std::stri
         }
     }
 }
-JsonExtensions readExtensions(const Json& object, std::initializer_list<std::string_view> known,
-                              std::string_view path) {
+JsonExtensions readExtensions(const Json& object, std::span<const std::string_view> known,
+                              std::string_view path,
+                              std::span<const std::string_view> additionalKnown = {}) {
     requireObject(object, path);
     JsonExtensions result;
     for (auto it = object.begin(); it != object.end(); ++it) {
-        bool recognized = false;
-        for (const auto key : known) {
-            if (it.key() == key) { recognized = true; break; }
-        }
+        const auto matches = [&](std::span<const std::string_view> fields) {
+            return std::find(fields.begin(), fields.end(), std::string_view(it.key())) != fields.end();
+        };
+        const bool recognized = matches(known) || matches(additionalKnown);
         if (!recognized) result.rawValues.emplace(it.key(), it.value().dump(-1, ' ', false, Json::error_handler_t::strict));
     }
     return result;
 }
 
-void mergeExtensions(Json& object, const JsonExtensions& extensions) {
+void mergeExtensions(Json& object, const JsonExtensions& extensions,
+                     std::span<const std::string_view> known = {}) {
     for (const auto& [key, raw] : extensions.rawValues) {
-        if (object.contains(key)) throw ModelError("extension property collides with known property: " + key);
+        if (object.contains(key) ||
+            std::find(known.begin(), known.end(), std::string_view(key)) != known.end()) {
+            throw ModelError("extension property collides with known property: " + key);
+        }
         Json value;
         try {
             value = Json::parse(raw);
@@ -97,12 +106,6 @@ void mergeExtensions(Json& object, const JsonExtensions& extensions) {
         object[key] = std::move(value);
     }
 }
-void rejectExtensionCollision(const JsonExtensions& extensions, std::string_view key) {
-    if (extensions.rawValues.contains(key)) {
-        throw ModelError("extension property collides with known property: " + std::string(key));
-    }
-}
-
 Json musicalTimeJson(const MusicalTime& time) {
     return Json{{"denominator", time.denominator}, {"numerator", time.numerator}};
 }
@@ -295,7 +298,7 @@ ClipTimebase readTimebase(const Json& value, std::string_view path) {
 
 Json toJson(const TempoPoint& value) {
     Json out{{"at", musicalTimeJson(value.at)}, {"bpm", value.bpm}};
-    mergeExtensions(out, value.extensions);
+    mergeExtensions(out, value.extensions, wire::tempoPoint);
     return out;
 }
 TempoPoint readTempoPoint(const Json& value, std::string_view path) {
@@ -303,12 +306,12 @@ TempoPoint readTempoPoint(const Json& value, std::string_view path) {
     TempoPoint result;
     result.at = readMusicalTime(required<Json>(value, "at", path), std::string(path) + ".at");
     result.bpm = required<double>(value, "bpm", path);
-    result.extensions = readExtensions(value, {"at", "bpm"}, path);
+    result.extensions = readExtensions(value, wire::tempoPoint, path);
     return result;
 }
 Json toJson(const TimeSignaturePoint& value) {
     Json out{{"at", musicalTimeJson(value.at)}, {"denominator", value.denominator}, {"numerator", value.numerator}};
-    mergeExtensions(out, value.extensions);
+    mergeExtensions(out, value.extensions, wire::timeSignaturePoint);
     return out;
 }
 TimeSignaturePoint readTimeSignaturePoint(const Json& value, std::string_view path) {
@@ -317,14 +320,14 @@ TimeSignaturePoint readTimeSignaturePoint(const Json& value, std::string_view pa
     result.at = readMusicalTime(required<Json>(value, "at", path), std::string(path) + ".at");
     result.numerator = static_cast<std::uint16_t>(requiredUnsigned(value, "numerator", 65535, path));
     result.denominator = static_cast<std::uint16_t>(requiredUnsigned(value, "denominator", 65535, path));
-    result.extensions = readExtensions(value, {"at", "numerator", "denominator"}, path);
+    result.extensions = readExtensions(value, wire::timeSignaturePoint, path);
     return result;
 }
 
 Json toJson(const Send& value) {
     Json out{{"gain", value.gain}, {"id", value.id}, {"pre_fader", value.preFader},
              {"sidechain", value.sidechain}, {"target_track_id", value.targetTrackId}};
-    mergeExtensions(out, value.extensions);
+    mergeExtensions(out, value.extensions, wire::send);
     return out;
 }
 Send readSend(const Json& value, std::string_view path) {
@@ -335,7 +338,7 @@ Send readSend(const Json& value, std::string_view path) {
     result.gain = required<double>(value, "gain", path);
     result.preFader = withDefault<bool>(value, "pre_fader", false, path);
     result.sidechain = withDefault<bool>(value, "sidechain", false, path);
-    result.extensions = readExtensions(value, {"id", "target_track_id", "gain", "pre_fader", "sidechain"}, path);
+    result.extensions = readExtensions(value, wire::send, path);
     return result;
 }
 
@@ -347,9 +350,8 @@ Json toJson(const Track& value) {
              {"name", value.name}, {"order", value.order}, {"output_id", value.outputId},
              {"pan", value.pan}, {"sends", std::move(sends)}, {"solo", value.solo},
              {"color", value.color ? Json(*value.color) : Json(nullptr)}};
-    rejectExtensionCollision(value.extensions, "pre_fader_freeze");
     if (value.preFaderFreeze) out["pre_fader_freeze"] = toJson(*value.preFaderFreeze);
-    mergeExtensions(out, value.extensions);
+    mergeExtensions(out, value.extensions, wire::track);
     return out;
 }
 Track readTrack(const Json& value, std::string_view path) {
@@ -378,7 +380,7 @@ Track readTrack(const Json& value, std::string_view path) {
     if (value.contains("pre_fader_freeze")) {
         result.preFaderFreeze = readTrackFreeze(value.at("pre_fader_freeze"), std::string(path) + ".pre_fader_freeze");
     }
-    result.extensions = readExtensions(value, {"id", "name", "kind", "order", "enabled", "muted", "solo", "output_id", "device_ids", "sends", "fader_db", "pan", "color", "pre_fader_freeze"}, path);
+    result.extensions = readExtensions(value, wire::track, path);
     return result;
 }
 Json toJson(const SamplePad& value) {
@@ -391,7 +393,7 @@ Json toJson(const SamplePad& value) {
              {"pitch_env_semitones", value.pitchEnvSemitones}, {"release_ms", value.releaseMs},
              {"root_key", static_cast<unsigned int>(value.rootKey)}, {"start_frame", value.startFrame},
              {"sustain", value.sustain}, {"tuning_cents", value.tuningCents}};
-    mergeExtensions(out, value.extensions);
+    mergeExtensions(out, value.extensions, wire::samplePad);
     return out;
 }
 SamplePad readSamplePad(const Json& value, std::string_view path) {
@@ -423,7 +425,7 @@ SamplePad readSamplePad(const Json& value, std::string_view path) {
     result.pitchEnvDecayMs = withDefault<double>(value, "pitch_env_decay_ms", 0.0, path);
     result.chokeGroup = withDefault<std::string>(value, "choke_group", {}, path);
     result.outputTrackId = withDefault<Id>(value, "output_track_id", {}, path);
-    result.extensions = readExtensions(value, {"id", "key", "asset_id", "start_frame", "end_frame", "root_key", "tuning_cents", "gain", "loop_start_frame", "loop_end_frame", "loop", "fade_in_frames", "fade_out_frames", "attack_ms", "decay_ms", "sustain", "release_ms", "pitch_env_semitones", "pitch_env_decay_ms", "choke_group", "output_track_id"}, path);
+    result.extensions = readExtensions(value, wire::samplePad, path);
     return result;
 }
 
@@ -431,17 +433,15 @@ Json toJson(const Device& value) {
     Json out{{"algorithm_version", value.algorithmVersion}, {"asset_ids", value.assetIds}, {"id", value.id},
              {"kind", value.kind}, {"parameters", value.parameters}, {"seed", value.seed},
              {"sidechain_pre_fader", value.sidechainPreFader}, {"sidechain_track_id", value.sidechainTrackId}};
-    rejectExtensionCollision(value.extensions, "pads");
     if (!value.pads.empty()) {
         Json pads = Json::array();
         for (const auto& pad : value.pads) pads.push_back(toJson(pad)); // vector order is explicit pad reorder state
         out["pads"] = std::move(pads);
     }
     if (value.external) {
-        rejectExtensionCollision(value.extensions, "external");
         out["external"] = externalBindingToJson(*value.external);
     }
-    mergeExtensions(out, value.extensions);
+    mergeExtensions(out, value.extensions, wire::device);
     return out;
 }
 Device readDevice(const Json& value, std::string_view path, std::uint32_t onWireSchemaVersion) {
@@ -469,18 +469,20 @@ Device readDevice(const Json& value, std::string_view path, std::uint32_t onWire
         } catch (const std::exception& error) {
             throw ModelError("invalid project JSON at " + std::string(path) + ".external: " + error.what());
         }
-        result.extensions = readExtensions(value, {"id", "kind", "algorithm_version", "seed", "parameters", "asset_ids", "sidechain_track_id", "sidechain_pre_fader", "pads", "external"}, path);
+        constexpr std::string_view externalField[]{"external"};
+        result.extensions = readExtensions(value, wire::device, path,
+                                           externalField);
     } else {
         // A non-external device may still carry an opaque legacy extension
         // named "external", including in a mixed schema-v3 snapshot.
-        result.extensions = readExtensions(value, {"id", "kind", "algorithm_version", "seed", "parameters", "asset_ids", "sidechain_track_id", "sidechain_pre_fader", "pads"}, path);
+        result.extensions = readExtensions(value, wire::device, path);
     }
     return result;
 }
 
 Json toJson(const NamedOutput& value) {
     Json out{{"channels", value.channels}, {"id", value.id}, {"name", value.name}};
-    mergeExtensions(out, value.extensions);
+    mergeExtensions(out, value.extensions, wire::output);
     return out;
 }
 NamedOutput readOutput(const Json& value, std::string_view path) {
@@ -489,13 +491,13 @@ NamedOutput readOutput(const Json& value, std::string_view path) {
     result.id = required<Id>(value, "id", path);
     result.name = required<std::string>(value, "name", path);
     result.channels = static_cast<std::uint16_t>(withDefaultUnsigned(value, "channels", 2, 65535, path));
-    result.extensions = readExtensions(value, {"id", "name", "channels"}, path);
+    result.extensions = readExtensions(value, wire::output, path);
     return result;
 }
 
 Json toJson(const ExpressionPoint& value) {
     Json out{{"offset", musicalTimeJson(value.offset)}, {"value", value.value}};
-    mergeExtensions(out, value.extensions);
+    mergeExtensions(out, value.extensions, wire::expressionPoint);
     return out;
 }
 ExpressionPoint readExpressionPoint(const Json& value, std::string_view path) {
@@ -503,7 +505,7 @@ ExpressionPoint readExpressionPoint(const Json& value, std::string_view path) {
     ExpressionPoint result;
     result.offset = readMusicalTime(required<Json>(value, "offset", path), std::string(path) + ".offset");
     result.value = required<double>(value, "value", path);
-    result.extensions = readExtensions(value, {"offset", "value"}, path);
+    result.extensions = readExtensions(value, wire::expressionPoint, path);
     return result;
 }
 
@@ -516,9 +518,8 @@ Json toJson(const Note& value) {
              {"pitch", static_cast<unsigned int>(value.pitch)}, {"pitch_expression", std::move(pitch)},
              {"pressure_expression", std::move(pressure)}, {"start", musicalTimeJson(value.start)},
              {"timbre_expression", std::move(timbre)}, {"velocity", value.velocity}};
-    rejectExtensionCollision(value.extensions, "channel");
     if (value.channel != 0) out["channel"] = static_cast<unsigned int>(value.channel);
-    mergeExtensions(out, value.extensions);
+    mergeExtensions(out, value.extensions, wire::note);
     return out;
 }
 std::string midiControlKindName(MidiControlKind kind) {
@@ -539,7 +540,7 @@ Json toJson(const MidiControlPoint& value) {
     Json out{{"at", musicalTimeJson(value.at)}, {"channel", static_cast<unsigned int>(value.channel)},
              {"controller", static_cast<unsigned int>(value.controller)}, {"id", value.id},
              {"kind", midiControlKindName(value.kind)}, {"value", static_cast<unsigned int>(value.value)}};
-    mergeExtensions(out, value.extensions);
+    mergeExtensions(out, value.extensions, wire::midiControlPoint);
     return out;
 }
 MidiControlPoint readMidiControlPoint(const Json& value, std::string_view path) {
@@ -554,7 +555,7 @@ MidiControlPoint readMidiControlPoint(const Json& value, std::string_view path) 
     result.value = static_cast<std::uint16_t>(exactUnsignedInteger(required<Json>(value, "value", path), valueMaximum, std::string(path) + ".value"));
     if (result.kind == MidiControlKind::pitchBend && result.controller != 0)
         throw ModelError("invalid project JSON at " + std::string(path) + ".controller: pitch bend controller must be zero");
-    result.extensions = readExtensions(value, {"id", "at", "kind", "channel", "controller", "value"}, path);
+    result.extensions = readExtensions(value, wire::midiControlPoint, path);
     return result;
 }
 std::vector<MidiControlPoint> readMidiControlArray(const Json& object, const char* key, std::string_view path) {
@@ -590,7 +591,7 @@ Note readNote(const Json& value, std::string_view path) {
     if (channel > std::numeric_limits<std::uint8_t>::max()) throw ModelError("invalid MIDI channel at " + std::string(path));
     result.channel = static_cast<std::uint8_t>(channel);
     result.timbreExpression = readExpressionArray(value, "timbre_expression", path);
-    result.extensions = readExtensions(value, {"id", "start", "length", "pitch", "cents", "velocity", "pitch_expression", "pressure_expression", "timbre_expression", "channel"}, path);
+    result.extensions = readExtensions(value, wire::note, path);
     return result;
 }
 
@@ -598,13 +599,12 @@ Json toJson(const Pattern& value) {
     Json notes = idOrderedArray(value.notes, [](const Note& note) { return toJson(note); });
     Json out{{"id", value.id}, {"loop_duration", musicalTimeJson(value.loopDuration)},
              {"name", value.name}, {"notes", std::move(notes)}};
-    rejectExtensionCollision(value.extensions, "midi_controls");
     if (!value.midiControls.empty()) {
         Json controls = Json::array();
         for (const auto& point : value.midiControls) controls.push_back(toJson(point));
         out["midi_controls"] = std::move(controls); // time order and equal-time vector order are meaningful
     }
-    mergeExtensions(out, value.extensions);
+    mergeExtensions(out, value.extensions, wire::pattern);
     return out;
 }
 Pattern readPattern(const Json& value, std::string_view path) {
@@ -618,7 +618,7 @@ Pattern readPattern(const Json& value, std::string_view path) {
         for (std::size_t i = 0; i < value.at("notes").size(); ++i) result.notes.push_back(readNote(value.at("notes")[i], std::string(path) + ".notes[" + std::to_string(i) + "]"));
     }
     result.midiControls = readMidiControlArray(value, "midi_controls", path);
-    result.extensions = readExtensions(value, {"id", "name", "notes", "loop_duration", "midi_controls"}, path);
+    result.extensions = readExtensions(value, wire::pattern, path);
     return result;
 }
 
@@ -629,13 +629,12 @@ Json toJson(const Clip& value) {
              {"source_offset", musicalTimeJson(value.sourceOffset)}, {"source_start_frame", value.sourceStartFrame},
              {"start", musicalTimeJson(value.start)}, {"timebase", timebaseName(value.timebase)},
              {"track_id", value.trackId}, {"transpose", value.transpose}};
-    rejectExtensionCollision(value.extensions, "playback_mask");
     if (!value.playbackMask.empty()) {
         Json groups = Json::array();
         for (const auto& group : value.playbackMask) groups.push_back(toJson(group));
         out["playback_mask"] = std::move(groups);
     }
-    mergeExtensions(out, value.extensions);
+    mergeExtensions(out, value.extensions, wire::clip);
     return out;
 }
 Clip readClip(const Json& value, std::string_view path) {
@@ -673,7 +672,7 @@ Clip readClip(const Json& value, std::string_view path) {
                 groups[i], std::string(path) + ".playback_mask[" + std::to_string(i) + "]"));
         }
     }
-    result.extensions = readExtensions(value, {"id", "track_id", "start", "length", "timebase", "pattern_id", "asset_id", "source_start_frame", "source_end_frame", "loop", "transpose", "gain", "source_offset", "absolute_frame_anchor", "absolute_duration_frames", "playback_mask"}, path);
+    result.extensions = readExtensions(value, wire::clip, path);
     return result;
 }
 
@@ -687,7 +686,7 @@ ParameterAddress readAddress(const Json& value, std::string_view path) {
 
 Json toJson(const AutomationPoint& value) {
     Json out{{"at", musicalTimeJson(value.at)}, {"value", value.value}};
-    mergeExtensions(out, value.extensions);
+    mergeExtensions(out, value.extensions, wire::automationPoint);
     return out;
 }
 AutomationPoint readAutomationPoint(const Json& value, std::string_view path) {
@@ -695,14 +694,14 @@ AutomationPoint readAutomationPoint(const Json& value, std::string_view path) {
     AutomationPoint result;
     result.at = readMusicalTime(required<Json>(value, "at", path), std::string(path) + ".at");
     result.value = required<double>(value, "value", path);
-    result.extensions = readExtensions(value, {"at", "value"}, path);
+    result.extensions = readExtensions(value, wire::automationPoint, path);
     return result;
 }
 Json toJson(const Automation& value) {
     Json points = Json::array();
     for (const auto& point : value.points) points.push_back(toJson(point));
     Json out{{"id", value.id}, {"interpolation", value.interpolation}, {"points", std::move(points)}, {"target", toJson(value.target)}};
-    mergeExtensions(out, value.extensions);
+    mergeExtensions(out, value.extensions, wire::automation);
     return out;
 }
 Automation readAutomation(const Json& value, std::string_view path) {
@@ -715,16 +714,15 @@ Automation readAutomation(const Json& value, std::string_view path) {
         requireArray(value.at("points"), std::string(path) + ".points");
         for (std::size_t i = 0; i < value.at("points").size(); ++i) result.points.push_back(readAutomationPoint(value.at("points")[i], std::string(path) + ".points[" + std::to_string(i) + "]"));
     }
-    result.extensions = readExtensions(value, {"id", "target", "interpolation", "points"}, path);
+    result.extensions = readExtensions(value, wire::automation, path);
     return result;
 }
 
 Json toJson(const Modulation& value) {
     Json out{{"amount", value.amount}, {"bipolar", value.bipolar}, {"id", value.id}, {"mapping", value.mapping},
              {"source_device_id", value.sourceDeviceId}, {"target", toJson(value.target)}};
-    rejectExtensionCollision(value.extensions, "source_port");
     if (value.sourcePort != "out") out["source_port"] = value.sourcePort;
-    mergeExtensions(out, value.extensions);
+    mergeExtensions(out, value.extensions, wire::modulation);
     return out;
 }
 Modulation readModulation(const Json& value, std::string_view path) {
@@ -737,14 +735,14 @@ Modulation readModulation(const Json& value, std::string_view path) {
     result.bipolar = withDefault<bool>(value, "bipolar", true, path);
     result.mapping = withDefault<std::string>(value, "mapping", "linear", path);
     result.sourcePort = withDefault<std::string>(value, "source_port", "out", path);
-    result.extensions = readExtensions(value, {"id", "source_device_id", "source_port", "target", "amount", "bipolar", "mapping"}, path);
+    result.extensions = readExtensions(value, wire::modulation, path);
     return result;
 }
 
 Json toJson(const Asset& value) {
     Json out{{"channels", value.channels}, {"content_hash", value.contentHash}, {"frames", value.frames},
              {"id", value.id}, {"media_type", value.mediaType}, {"sample_rate", value.sampleRate}, {"uri", value.uri}};
-    mergeExtensions(out, value.extensions);
+    mergeExtensions(out, value.extensions, wire::asset);
     return out;
 }
 Asset readAsset(const Json& value, std::string_view path) {
@@ -757,7 +755,7 @@ Asset readAsset(const Json& value, std::string_view path) {
     result.sampleRate = static_cast<std::uint32_t>(withDefaultUnsigned(value, "sample_rate", 0, std::numeric_limits<std::uint32_t>::max(), path));
     result.channels = static_cast<std::uint16_t>(withDefaultUnsigned(value, "channels", 0, 65535, path));
     result.frames = withDefaultUnsigned(value, "frames", 0, std::numeric_limits<std::uint64_t>::max(), path);
-    result.extensions = readExtensions(value, {"id", "content_hash", "media_type", "uri", "sample_rate", "channels", "frames"}, path);
+    result.extensions = readExtensions(value, wire::asset, path);
     return result;
 }
 
@@ -816,7 +814,7 @@ nlohmann::json toJson(const Project& project) {
              {"patterns", std::move(patterns)}, {"revision_id", project.revisionId}, {"sample_rate", project.sampleRate},
              {"schema_version", snapshotSchemaVersion(project)}, {"tempo_map", std::move(tempo)},
              {"time_signature_map", std::move(meter)}, {"tracks", std::move(tracks)}};
-    mergeExtensions(out, project.extensions);
+    mergeExtensions(out, project.extensions, wire::project);
     return out;
 }
 
@@ -849,7 +847,7 @@ Project readProjectJson(const Json& json, bool normalizeAbsoluteCoordinates) {
         result.automation = readArray<Automation>(json, "automation", "$", readAutomation);
         result.modulations = readArray<Modulation>(json, "modulations", "$", readModulation);
         result.assets = readArray<Asset>(json, "assets", "$", readAsset);
-        result.extensions = readExtensions(json, {"id", "name", "schema_version", "sample_rate", "revision_id", "parent_revision_id", "tempo_map", "time_signature_map", "outputs", "tracks", "devices", "patterns", "clips", "automation", "modulations", "assets"}, "$");
+        result.extensions = readExtensions(json, wire::project, "$");
         if (onWireSchemaVersion != snapshotSchemaVersion(result)) {
             throw ModelError("snapshot schema_version does not match playback-mask, freeze, or external binding fields");
         }

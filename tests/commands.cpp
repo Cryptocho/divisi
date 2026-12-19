@@ -397,6 +397,8 @@ TEST_CASE("SamplePad add and update canonicalize aliases and preserve envelope a
         {"id", "pad.one"}, {"key", 36}, {"assetId", "asset.sample"},
         {"startFrame", 0}, {"endFrame", 100}, {"rootKey", 36},
         {"attackMs", 5.0}, {"decayMs", 20.0}, {"pitchEnvDecayMs", 8.0},
+        {"tuningCents", 2.5}, {"fadeInFrames", 4}, {"fadeOutFrames", 6},
+        {"releaseMs", 18.0}, {"pitchEnvSemitones", -3.0}, {"chokeGroup", "kick"},
         {"future_null", nullptr}, {"future_nested", {{"shape", json::array({1, 2})}}}
     };
     const auto added = applyOperations(blankSamplerProject(), json::array({
@@ -411,11 +413,19 @@ TEST_CASE("SamplePad add and update canonicalize aliases and preserve envelope a
     CHECK(pad.attackMs == doctest::Approx(5.0));
     CHECK(pad.decayMs == doctest::Approx(20.0));
     CHECK(pad.pitchEnvDecayMs == doctest::Approx(8.0));
+    CHECK(pad.tuningCents == doctest::Approx(2.5));
+    CHECK(pad.fadeInFrames == 4);
+    CHECK(pad.fadeOutFrames == 6);
+    CHECK(pad.releaseMs == doctest::Approx(18.0));
+    CHECK(pad.pitchEnvSemitones == doctest::Approx(-3.0));
+    CHECK(pad.chokeGroup == "kick");
     CHECK(pad.extensions.rawValues.size() == 2);
     CHECK(json::parse(pad.extensions.rawValues.at("future_null")).is_null());
     CHECK_FALSE(pad.extensions.rawValues.contains("assetId"));
     CHECK_FALSE(pad.extensions.rawValues.contains("attackMs"));
     CHECK_FALSE(pad.extensions.rawValues.contains("pitchEnvDecayMs"));
+    CHECK_FALSE(pad.extensions.rawValues.contains("fadeInFrames"));
+    CHECK_FALSE(pad.extensions.rawValues.contains("releaseMs"));
 
     Project importedAliases = *added.candidate;
     auto* importedDevice = findDevice(importedAliases, "device.sampler");
@@ -427,7 +437,8 @@ TEST_CASE("SamplePad add and update canonicalize aliases and preserve envelope a
 
     const auto updated = applyOperations(importedAliases, json::array({
         {{"op", "pad.update"}, {"device_id", "device.sampler"}, {"pad_id", "pad.one"},
-         {"fields", {{"attackMs", 12.0}, {"rootKey", 37}, {"future_null", nullptr},
+         {"fields", {{"attackMs", 12.0}, {"rootKey", 37}, {"fadeOutFrames", 3},
+                     {"future_null", nullptr},
                      {"future_update", {{"kept", true}}}}}},
     }));
     REQUIRE(updated.ok());
@@ -437,6 +448,7 @@ TEST_CASE("SamplePad add and update canonicalize aliases and preserve envelope a
     const auto& updatedPad = device->pads.front();
     CHECK(updatedPad.attackMs == doctest::Approx(12.0));
     CHECK(updatedPad.rootKey == 37);
+    CHECK(updatedPad.fadeOutFrames == 3);
     CHECK(updatedPad.extensions.rawValues.size() == 2);
     CHECK_FALSE(updatedPad.extensions.rawValues.contains("future_null"));
     CHECK(json::parse(updatedPad.extensions.rawValues.at("future_nested")) ==
@@ -448,6 +460,7 @@ TEST_CASE("SamplePad add and update canonicalize aliases and preserve envelope a
     CHECK_FALSE(updatedPad.extensions.rawValues.contains("rootKey"));
     CHECK_FALSE(updatedPad.extensions.rawValues.contains("assetId"));
     CHECK_FALSE(updatedPad.extensions.rawValues.contains("outputTrackId"));
+    CHECK_FALSE(updatedPad.extensions.rawValues.contains("fadeOutFrames"));
     const json serializedProject = toJson(*updated.candidate);
     const auto serializedDevice = std::find_if(serializedProject.at("devices").begin(),
         serializedProject.at("devices").end(),

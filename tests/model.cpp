@@ -1,4 +1,5 @@
 #include <divisi/model.hpp>
+#include <divisi/history.hpp>
 #include <divisi/timeline_clock.hpp>
 
 #include <doctest/doctest.h>
@@ -7,6 +8,7 @@
 #include <algorithm>
 #include <limits>
 #include <stdexcept>
+#include <string_view>
 
 namespace {
 
@@ -340,6 +342,13 @@ TEST_CASE("Project JSON codec is deterministic and preserves unknown fields") {
     using namespace divisi;
     Project project = sampleProject();
     project.revisionId = "revision.codec-fixture";
+    project.outputs.front().extensions.rawValues["future_output"] = R"({"shape":"stereo"})";
+    project.tracks.front().sends.front().extensions.rawValues["future_send"] = "true";
+    findDevice(project, "device.kick")->pads.front().extensions.rawValues["future_pad"] = R"([1,2])";
+    project.patterns.front().extensions.rawValues["future_pattern"] = R"("pattern")";
+    project.automation.front().extensions.rawValues["future_automation"] = R"({"unit":"future"})";
+    project.modulations.front().extensions.rawValues["future_modulation"] = "17";
+    project.assets.front().extensions.rawValues["future_asset"] = R"({"opaque":true})";
     CHECK(validate(project).ok());
 
     const auto encoded = encodeProject(project);
@@ -394,7 +403,104 @@ TEST_CASE("Project JSON codec is deterministic and preserves unknown fields") {
     CHECK((decodedAudio->sourceOffset == MusicalTime{1, 2}));
     CHECK(decodedAudio->absoluteFrameAnchor == 512);
     CHECK(decoded.extensions.rawValues.at("future_project") == R"({"features":["a","b"],"version":9})");
+    CHECK(decoded.outputs.front().extensions.rawValues.at("future_output") == R"({"shape":"stereo"})");
+    const auto* decodedKick = findTrack(decoded, "track.kick");
+    REQUIRE(decodedKick != nullptr);
+    REQUIRE_FALSE(decodedKick->sends.empty());
+    CHECK(decodedKick->sends.front().extensions.rawValues.at("future_send") == "true");
+    CHECK(findDevice(decoded, "device.kick")->pads.front().extensions.rawValues.at("future_pad") == "[1,2]");
+    CHECK(decoded.patterns.front().extensions.rawValues.at("future_pattern") == R"("pattern")");
+    CHECK(decoded.automation.front().extensions.rawValues.at("future_automation") == R"({"unit":"future"})");
+    CHECK(decoded.modulations.front().extensions.rawValues.at("future_modulation") == "17");
+    CHECK(decoded.assets.front().extensions.rawValues.at("future_asset") == R"({"opaque":true})");
     CHECK(toJson(decoded) == toJson(project));
+}
+
+TEST_CASE("History uses canonical wire fields while retaining unknown properties as extensions") {
+    using namespace divisi;
+    const Project base = sampleProject();
+    Project candidate = base;
+    auto* lead = findTrack(candidate, "track.lead");
+    REQUIRE(lead != nullptr);
+    lead->faderDb = -4.0;
+    lead->extensions.rawValues["future_track"] = R"({"mode":"opaque"})";
+    auto* drums = findDevice(candidate, "device.kick");
+    REQUIRE(drums != nullptr);
+    drums->pads.front().gain = 0.7;
+    drums->pads.front().extensions.rawValues["future_pad"] = "null";
+
+    const auto changes = history::diff(base, candidate);
+    const auto hasChange = [&](history::ChangeEntity entity, std::string_view id,
+                               std::string_view field, std::string_view key = {}) {
+        return std::any_of(changes.begin(), changes.end(), [&](const history::Change& change) {
+            return change.selector.entity == entity && change.selector.id == id &&
+                change.selector.field == field && change.selector.key == key;
+        });
+    };
+    CHECK(hasChange(history::ChangeEntity::track, "track.lead", "fader_db"));
+    CHECK(hasChange(history::ChangeEntity::track, "track.lead", "$extensions", "future_track"));
+    CHECK(hasChange(history::ChangeEntity::pad, "pad.kick", "gain"));
+    CHECK(hasChange(history::ChangeEntity::pad, "pad.kick", "$extensions", "future_pad"));
+
+    const auto merged = history::merge(base, base, candidate);
+    REQUIRE(merged.ok());
+    const auto* mergedLead = findTrack(merged.project, "track.lead");
+    REQUIRE(mergedLead != nullptr);
+    CHECK(mergedLead->faderDb == doctest::Approx(-4.0));
+    CHECK(mergedLead->extensions.rawValues.at("future_track") == R"({"mode":"opaque"})");
+    const auto* mergedDrums = findDevice(merged.project, "device.kick");
+    REQUIRE(mergedDrums != nullptr);
+    CHECK(mergedDrums->pads.front().gain == doctest::Approx(0.7));
+    CHECK(mergedDrums->pads.front().extensions.rawValues.at("future_pad") == "null");
+}
+
+TEST_CASE("Project validation rejects extension collisions but preserves legacy extension names") {
+    using namespace divisi;
+    auto trackCollision = sampleProject();
+    auto* lead = findTrack(trackCollision, "track.lead");
+    REQUIRE(lead != nullptr);
+    lead->extensions.rawValues["pre_fader_freeze"] = "{}";
+    const auto trackResult = validate(trackCollision);
+    CHECK(std::any_of(trackResult.issues.begin(), trackResult.issues.end(), [](const auto& issue) {
+        return issue.code == "extension_field_collision" &&
+            issue.path == "tracks[1].$extensions.pre_fader_freeze";
+    }));
+
+    auto noteCollision = sampleProject();
+    auto* pattern = findPattern(noteCollision, "pattern.lead");
+    REQUIRE(pattern != nullptr);
+    pattern->notes.front().extensions.rawValues["channel"] = "3";
+    const auto noteResult = validate(noteCollision);
+    CHECK(std::any_of(noteResult.issues.begin(), noteResult.issues.end(), [](const auto& issue) {
+        return issue.code == "extension_field_collision" &&
+            issue.path == "patterns[0].notes[0].$extensions.channel";
+    }));
+
+    auto deviceCollision = sampleProject();
+    auto* drums = findDevice(deviceCollision, "device.kick");
+    REQUIRE(drums != nullptr);
+    drums->extensions.rawValues["pads"] = "[]";
+    const auto deviceResult = validate(deviceCollision);
+    CHECK(std::any_of(deviceResult.issues.begin(), deviceResult.issues.end(), [](const auto& issue) {
+        return issue.code == "extension_field_collision" &&
+            issue.path == "devices[0].$extensions.pads";
+    }));
+
+    auto legacyNames = sampleProject();
+    auto* synth = findDevice(legacyNames, "device.lead");
+    REQUIRE(synth != nullptr);
+    synth->extensions.rawValues["external"] = R"({"legacy":true})";
+    pattern = findPattern(legacyNames, "pattern.lead");
+    REQUIRE(pattern != nullptr);
+    pattern->notes.front().extensions.rawValues["velocity_midi"] = "96";
+    CHECK(validate(legacyNames).ok());
+    const auto encoded = toJson(legacyNames);
+    const auto encodedSynth = std::find_if(encoded.at("devices").begin(), encoded.at("devices").end(),
+        [](const nlohmann::json& item) { return item.at("id") == "device.lead"; });
+    REQUIRE(encodedSynth != encoded.at("devices").end());
+    const nlohmann::json expectedLegacyExternal{{"legacy", true}};
+    CHECK(encodedSynth->at("external") == expectedLegacyExternal);
+    CHECK(encoded.at("patterns")[0].at("notes")[0].at("velocity_midi") == 96);
 }
 
 TEST_CASE("absolute clip import normalizes coordinates while snapshots stay exact") {

@@ -2,6 +2,8 @@
 #include <divisi/catalog.hpp>
 #include <divisi/timeline_clock.hpp>
 
+#include "entity_fields.hpp"
+
 #include <nlohmann/json.hpp>
 #include <array>
 #include <charconv>
@@ -12,6 +14,7 @@
 #include <limits>
 #include <numeric>
 #include <set>
+#include <span>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -23,6 +26,8 @@ namespace {
 
 using Wide = __int128_t;
 using UWide = __uint128_t;
+namespace wire = detail::wire_fields;
+constexpr std::string_view kExternalDeviceField[]{"external"};
 
 UWide magnitude(std::int64_t value) noexcept {
     if (value >= 0) return static_cast<UWide>(value);
@@ -102,11 +107,17 @@ void checkTime(ValidationResult& result, const MusicalTime& time, const std::str
 }
 
 void checkExtensions(ValidationResult& result, const JsonExtensions& extensions,
-                     const std::string& path) {
+                     const std::string& path,
+                     std::span<const std::string_view> knownFields,
+                     std::span<const std::string_view> additionalKnownFields = {}) {
     for (const auto& [key, value] : extensions.rawValues) {
         if (key.empty()) {
             issue(result, path, "invalid_extension_key", "extension property names cannot be empty");
             continue;
+        }
+        if (wire::contains(knownFields, key) || wire::contains(additionalKnownFields, key)) {
+            issue(result, path + "." + key, "extension_field_collision",
+                  "extension property collides with a known property");
         }
         try {
             const auto parsed = nlohmann::json::parse(value);
@@ -410,7 +421,7 @@ ValidationResult validate(const Project& project) {
         if (!finite(point.bpm) || point.bpm <= 0.0) issue(result, path + ".bpm", "invalid_tempo", "tempo must be finite and positive");
         if (i && validTime(previousTime) && validTime(point.at) && !(previousTime < point.at)) issue(result, path + ".at", "unsorted_tempo_map", "tempo points must be strictly ordered");
         previousTime = point.at;
-        checkExtensions(result, point.extensions, path + ".$extensions");
+        checkExtensions(result, point.extensions, path + ".$extensions", wire::tempoPoint);
     }
     if (!project.tempoMap.empty() && validTime(project.tempoMap.front().at) && !(project.tempoMap.front().at == MusicalTime{0, 1})) {
         issue(result, "tempoMap[0].at", "missing_initial_tempo", "first tempo point must be at quarter-note zero");
@@ -424,7 +435,7 @@ ValidationResult validate(const Project& project) {
         if (!point.numerator || !point.denominator) issue(result, path, "invalid_time_signature", "time-signature values must be positive");
         if (i && validTime(previousTime) && validTime(point.at) && !(previousTime < point.at)) issue(result, path + ".at", "unsorted_time_signature_map", "time-signature points must be strictly ordered");
         previousTime = point.at;
-        checkExtensions(result, point.extensions, path + ".$extensions");
+        checkExtensions(result, point.extensions, path + ".$extensions", wire::timeSignaturePoint);
     }
     if (!project.timeSignatureMap.empty() && validTime(project.timeSignatureMap.front().at) && !(project.timeSignatureMap.front().at == MusicalTime{0, 1})) {
         issue(result, "timeSignatureMap[0].at", "missing_initial_time_signature", "first time signature must be at quarter-note zero");
@@ -445,7 +456,7 @@ ValidationResult validate(const Project& project) {
         checkId(result, ids, output.id, path + ".id");
         outputIds.insert(output.id);
         if (output.channels == 0) issue(result, path + ".channels", "invalid_channel_count", "output must have at least one channel");
-        checkExtensions(result, output.extensions, path + ".$extensions");
+        checkExtensions(result, output.extensions, path + ".$extensions", wire::output);
     }
 
     for (std::size_t i = 0; i < project.tracks.size(); ++i) {
@@ -484,7 +495,7 @@ ValidationResult validate(const Project& project) {
             const std::string sendPath = path + ".sends[" + std::to_string(j) + "]";
             checkId(result, ids, send.id, sendPath + ".id");
             if (!finite(send.gain) || send.gain < 0.0) issue(result, sendPath + ".gain", "invalid_gain", "send gain must be finite and non-negative");
-            checkExtensions(result, send.extensions, sendPath + ".$extensions");
+            checkExtensions(result, send.extensions, sendPath + ".$extensions", wire::send);
         }
         if (track.preFaderFreeze) {
             const auto& freeze = *track.preFaderFreeze;
@@ -513,7 +524,7 @@ ValidationResult validate(const Project& project) {
                 issue(result, freezePath, "invalid_freeze_track", "only audio or instrument tracks can have a PRE-fader freeze");
             }
         }
-        checkExtensions(result, track.extensions, path + ".$extensions");
+        checkExtensions(result, track.extensions, path + ".$extensions", wire::track);
     }
     if (masterCount > 1) issue(result, "tracks", "multiple_masters", "a playable project can have at most one master track");
     if (hasPlayableTrack && masterCount != 1) issue(result, "tracks", "missing_master", "playable projects require exactly one master track");
@@ -606,7 +617,7 @@ ValidationResult validate(const Project& project) {
                 const auto owner = deviceOwners.find(device.id);
                 if (owner != deviceOwners.end() && owner->second == pad.outputTrackId) issue(result, padPath + ".outputTrackId", "pad_output_cycle", "pad cannot output to its owning track");
             }
-            checkExtensions(result, pad.extensions, padPath + ".$extensions");
+            checkExtensions(result, pad.extensions, padPath + ".$extensions", wire::samplePad);
         }
         if (!device.sidechainTrackId.empty() && !trackIds.contains(device.sidechainTrackId)) {
             issue(result, path + ".sidechainTrackId", "missing_track", "sidechain source track does not exist");
@@ -617,7 +628,10 @@ ValidationResult validate(const Project& project) {
                 issue(result, path + ".sidechainTrackId", "self_sidechain", "device cannot use its own track as external sidechain source");
             }
         }
-        checkExtensions(result, device.extensions, path + ".$extensions");
+        checkExtensions(result, device.extensions, path + ".$extensions", wire::device,
+                        device.external || device.kind == "external"
+                            ? std::span<const std::string_view>(kExternalDeviceField)
+                            : std::span<const std::string_view>{});
     }
 
     for (std::size_t i = 0; i < project.patterns.size(); ++i) {
@@ -646,13 +660,14 @@ ValidationResult validate(const Project& project) {
                     if (k && validTime(prev) && validTime(point.offset) && !(prev < point.offset)) issue(result, exprPath + ".offset", "unsorted_expression", "expression points must be strictly ordered");
                     prev = point.offset;
                     if (!finite(point.value)) issue(result, exprPath + ".value", "non_finite", "expression value must be finite");
-                    checkExtensions(result, point.extensions, exprPath + ".$extensions");
+                    checkExtensions(result, point.extensions, exprPath + ".$extensions",
+                                    wire::expressionPoint);
                 }
             };
             checkExpression(note.pitchExpression, "pitchExpression");
             checkExpression(note.pressureExpression, "pressureExpression");
             checkExpression(note.timbreExpression, "timbreExpression");
-            checkExtensions(result, note.extensions, notePath + ".$extensions");
+            checkExtensions(result, note.extensions, notePath + ".$extensions", wire::note);
         }
         std::optional<MusicalTime> previousControlTime;
         for (std::size_t j = 0; j < pattern.midiControls.size(); ++j) {
@@ -675,9 +690,10 @@ ValidationResult validate(const Project& project) {
                 if (control.controller != 0) issue(result, controlPath + ".controller", "invalid_midi_controller", "pitch-bend controller must be zero");
                 if (control.value > 16383) issue(result, controlPath + ".value", "invalid_midi_control_value", "pitch-bend value must be in [0,16383]");
             }
-            checkExtensions(result, control.extensions, controlPath + ".$extensions");
+            checkExtensions(result, control.extensions, controlPath + ".$extensions",
+                            wire::midiControlPoint);
         }
-        checkExtensions(result, pattern.extensions, path + ".$extensions");
+        checkExtensions(result, pattern.extensions, path + ".$extensions", wire::pattern);
     }
 
     for (std::size_t i = 0; i < project.assets.size(); ++i) {
@@ -686,7 +702,7 @@ ValidationResult validate(const Project& project) {
         checkId(result, ids, asset.id, path + ".id");
         assetIds.insert(asset.id);
         if (asset.channels && !asset.sampleRate) issue(result, path + ".sampleRate", "invalid_asset_metadata", "assets with channels must specify a sample rate");
-        checkExtensions(result, asset.extensions, path + ".$extensions");
+        checkExtensions(result, asset.extensions, path + ".$extensions", wire::asset);
     }
     for (std::size_t i = 0; i < project.tracks.size(); ++i) {
         const auto& track = project.tracks[i];
@@ -776,7 +792,7 @@ ValidationResult validate(const Project& project) {
             issue(result, path + ".absoluteDurationFrames", "absolute_frame_overflow", "absolute clip frame interval overflows uint64");
         }
         if (!finite(clip.gain) || clip.gain < 0.0) issue(result, path + ".gain", "invalid_gain", "clip gain must be finite and non-negative");
-        checkExtensions(result, clip.extensions, path + ".$extensions");
+        checkExtensions(result, clip.extensions, path + ".$extensions", wire::clip);
     }
 
     std::set<ParameterAddress> automationTargets;
@@ -799,9 +815,10 @@ ValidationResult validate(const Project& project) {
             if (j && validTime(prev) && validTime(point.at) && !(prev < point.at)) issue(result, pointPath + ".at", "unsorted_automation", "automation points must be strictly ordered");
             prev = point.at;
             if (!finite(point.value)) issue(result, pointPath + ".value", "non_finite", "automation values must be finite");
-            checkExtensions(result, point.extensions, pointPath + ".$extensions");
+            checkExtensions(result, point.extensions, pointPath + ".$extensions",
+                            wire::automationPoint);
         }
-        checkExtensions(result, lane.extensions, path + ".$extensions");
+        checkExtensions(result, lane.extensions, path + ".$extensions", wire::automation);
     }
     for (std::size_t i = 0; i < project.modulations.size(); ++i) {
         const auto& modulation = project.modulations[i];
@@ -815,10 +832,10 @@ ValidationResult validate(const Project& project) {
         if (!deviceIds.contains(modulation.target.deviceId)) issue(result, path + ".target.deviceId", "missing_device", "modulation target device does not exist");
         if (!finite(modulation.amount)) issue(result, path + ".amount", "non_finite", "modulation amount must be finite");
         if (modulation.mapping != "linear" && modulation.mapping != "unipolar" && modulation.mapping != "exponential" && modulation.mapping != "octave" && modulation.mapping != "octaves") issue(result, path + ".mapping", "invalid_mapping", "unsupported modulation mapping");
-        checkExtensions(result, modulation.extensions, path + ".$extensions");
+        checkExtensions(result, modulation.extensions, path + ".$extensions", wire::modulation);
     }
 
-    checkExtensions(result, project.extensions, "$extensions");
+    checkExtensions(result, project.extensions, "$extensions", wire::project);
     for (auto& catalogIssue : validate_catalog_automation(project)) {
         issue(result, std::move(catalogIssue.path), std::move(catalogIssue.code),
               std::move(catalogIssue.message));

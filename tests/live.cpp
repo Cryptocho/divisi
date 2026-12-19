@@ -361,6 +361,51 @@ TEST_CASE("live parameter writability does not require MIDI performance eligibil
     CHECK(gainParameter->baseValue == doctest::Approx(-6.0).epsilon(1e-5));
     CHECK(gainParameter->effectiveValue == doctest::Approx(-6.0).epsilon(1e-5));
 }
+
+TEST_CASE("physical graph adoption invalidates snapshots for taps removed from the graph") {
+    LiveRuntime live;
+    REQUIRE(live.publish_committed_snapshot(snapshot(makeLiveProject(1.0), "tap-remove-r1")));
+    REQUIRE(waitForActive(live, live.graph_status().request, "tap-remove-r1"));
+    REQUIRE(live.play());
+    REQUIRE(waitForActive(live, live.graph_status().request, "tap-remove-r1"));
+
+    std::array<float, kBlock> left{};
+    std::array<float, kBlock> right{};
+    REQUIRE(processBlock(live, left, right));
+    const auto oldTap = live.tap_snapshot("live.filter");
+    REQUIRE(oldTap.has_value());
+    CHECK(std::any_of(oldTap->samples.begin(), oldTap->samples.end(),
+                      [](Stereo sample) {
+                          return std::abs(sample.l) > 1.0e-6F ||
+                                 std::abs(sample.r) > 1.0e-6F;
+                      }));
+
+    const std::uint64_t physicalAdoptions = live.stats().graphAdoptions;
+    Project logicalUpdate = makeLiveProject(1.0);
+    Device* synth = findDevice(logicalUpdate, "live.synth");
+    REQUIRE(synth != nullptr);
+    synth->parameters["level"] = 0.75;
+    REQUIRE(live.publish_committed_snapshot(
+        snapshot(std::move(logicalUpdate), "tap-remove-logical-r2")));
+    const std::uint64_t logicalRequest = live.graph_status().request;
+    REQUIRE(waitForActive(live, logicalRequest, "tap-remove-logical-r2"));
+    CHECK(live.stats().graphAdoptions == physicalAdoptions);
+    CHECK(live.tap_snapshot("live.filter").has_value());
+
+    Project next = makeLiveProject(1.0);
+    Track* voice = findTrack(next, "live.voice");
+    REQUIRE(voice != nullptr);
+    voice->deviceIds.erase(std::remove(voice->deviceIds.begin(), voice->deviceIds.end(),
+                                       "live.filter"), voice->deviceIds.end());
+    next.devices.erase(std::remove_if(next.devices.begin(), next.devices.end(),
+        [](const Device& device) { return device.id == "live.filter"; }), next.devices.end());
+    next.modulations.clear();
+    REQUIRE(live.publish_committed_snapshot(snapshot(std::move(next), "tap-remove-r3")));
+    const std::uint64_t request = live.graph_status().request;
+    REQUIRE(waitForActive(live, request, "tap-remove-r3"));
+    CHECK_FALSE(live.tap_snapshot("live.filter").has_value());
+}
+
 TEST_CASE("parameter-only committed snapshots update changed base without rebuilding or interrupting another gesture") {
     LiveRuntime live;
     REQUIRE(live.publish_committed_snapshot(snapshot(makeLiveProject(1.0), "r1")));

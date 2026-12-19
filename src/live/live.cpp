@@ -2347,6 +2347,14 @@ struct LiveRuntime::Impl {
             record.right[i].store(samples[i].r, std::memory_order_relaxed);
         }
         record.frames.store(count, std::memory_order_relaxed);
+        record.valid.store(true, std::memory_order_relaxed);
+        record.sequence.fetch_add(1, std::memory_order_release);
+    }
+
+    void invalidateTap(TapRecord& record) noexcept {
+        (void)record.sequence.fetch_add(1, std::memory_order_acq_rel);
+        record.frames.store(0, std::memory_order_relaxed);
+        record.valid.store(false, std::memory_order_relaxed);
         record.sequence.fetch_add(1, std::memory_order_release);
     }
 
@@ -3024,6 +3032,9 @@ struct LiveRuntime::Impl {
         }
         Graph* previous = std::exchange(activeGraph, stagedGraph);
         stagedGraph = nullptr;
+        if (previous != nullptr)
+            for (const TapBinding& binding : previous->taps)
+                if (binding.record != nullptr) invalidateTap(*binding.record);
         deferredRefreshRequest = 0;
         pendingParameterApplications = 0;
         activeGraphForCompile.store(activeGraph, std::memory_order_release);
@@ -3972,6 +3983,11 @@ struct LiveRuntime::Impl {
         for (unsigned int attempt = 0; attempt < 3; ++attempt) {
             const std::uint64_t before = record->sequence.load(std::memory_order_acquire);
             if ((before & 1U) != 0U) continue;
+            if (!record->valid.load(std::memory_order_relaxed)) {
+                if (record->sequence.load(std::memory_order_acquire) == before)
+                    return std::nullopt;
+                continue;
+            }
             const std::uint32_t count = record->frames.load(std::memory_order_relaxed);
             LiveTapSnapshot snapshot;
             snapshot.nodeId = record->nodeId;

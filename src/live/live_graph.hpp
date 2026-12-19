@@ -144,6 +144,7 @@ struct TapRecord {
     std::unique_ptr<std::atomic<float>[]> left;
     std::unique_ptr<std::atomic<float>[]> right;
     std::atomic<std::uint64_t> sequence{};
+    std::atomic<bool> valid{};
     std::atomic<std::uint64_t> firstFrame{};
     std::atomic<std::uint32_t> frames{};
     std::atomic<std::uint32_t> delayCompensationFrames{};

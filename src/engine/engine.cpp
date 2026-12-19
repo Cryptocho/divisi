@@ -26,18 +26,6 @@ void recordGraphDestroyed() noexcept {
     ++counters.snapshot.totalDestroyed;
 }
 
-[[nodiscard]] constexpr std::uint8_t performancePriority(PerformanceEventKind kind) noexcept {
-    switch (kind) {
-    case PerformanceEventKind::allNotesOff: return 0;
-    case PerformanceEventKind::sustain: return 1;
-    case PerformanceEventKind::noteOff:
-    case PerformanceEventKind::controlChange:
-    case PerformanceEventKind::pitchBend: return 2;
-    case PerformanceEventKind::noteOn: return 3;
-    }
-    return 4;
-}
-
 [[nodiscard]] constexpr bool liveEventLess(const LiveEvent& a, const LiveEvent& b) noexcept {
     return a.frame != b.frame ? a.frame < b.frame : a.order < b.order;
 }
@@ -1855,9 +1843,6 @@ bool Engine::Impl::preparePerformanceEvents(std::span<const PerformanceEvent> in
                               const QueuedPerformanceEvent& b) noexcept {
         if (a.event.frameOffset != b.event.frameOffset)
             return a.event.frameOffset < b.event.frameOffset;
-        const std::uint8_t priorityA = performancePriority(a.event.kind);
-        const std::uint8_t priorityB = performancePriority(b.event.kind);
-        if (priorityA != priorityB) return priorityA < priorityB;
         if (a.event.sequence != b.event.sequence) return a.event.sequence < b.event.sequence;
         return a.inputOrder < b.inputOrder;
     };

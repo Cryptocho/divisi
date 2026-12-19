@@ -185,7 +185,8 @@ enum class PerformanceEventKind : std::uint8_t {
 /// A sample-offset event for one render block. `token` is a caller-assigned
 /// identity in [1,2^63), paired unchanged across note-on/off; Engine sets the
 /// high bit internally for live voices, while arrangement tokens stay in the low-bit namespace.
-/// Same-offset controls/off precede on; `sequence` preserves ordering within that priority.
+/// Same-offset events are ordered by ascending `sequence`; equal sequences retain
+/// their order in the supplied span. `token` is identity, not ordering.
 /// Sustain `controlValue` and note-on `velocity` are normalized [0,1].
 struct PerformanceEvent {
     std::uint32_t frameOffset{};

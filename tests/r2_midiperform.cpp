@@ -347,11 +347,12 @@ TEST_CASE("live MIDI controls sound, survive note dispatch, and produce an audib
     REQUIRE(live.submit_midi_input(input(eventFrame, kBlock, 6,
         MidiInputKind::watermark)));
 
-    REQUIRE(reference.submit_midi_input(input(eventFrame, 16, 1,
+    const std::uint64_t referenceEventFrame = reference.transport().monotonicFrame;
+    REQUIRE(reference.submit_midi_input(input(referenceEventFrame, 16, 1,
         MidiInputKind::noteOn, 2, 60, 96)));
-    REQUIRE(reference.submit_midi_input(input(eventFrame, 96, 2,
+    REQUIRE(reference.submit_midi_input(input(referenceEventFrame, 96, 2,
         MidiInputKind::noteOff, 2, 60, 0)));
-    REQUIRE(reference.submit_midi_input(input(eventFrame, kBlock, 3,
+    REQUIRE(reference.submit_midi_input(input(referenceEventFrame, kBlock, 3,
         MidiInputKind::watermark)));
     REQUIRE(processBlock(live, liveLeft, liveRight));
     REQUIRE(processBlock(reference, referenceLeft, referenceRight));
@@ -469,6 +470,95 @@ TEST_CASE("live MIDI controls sound, survive note dispatch, and produce an audib
     CHECK(difference > 1.0e-4);
     CHECK(auditionEnergy < unmodulatedEnergy * 0.8);
 }
+
+TEST_CASE("same-frame live MIDI pairs preserve sequence and arrival order without ghost voices") {
+    Project project = makeProject();
+    LiveRuntime live;
+    REQUIRE(live.publish_committed_snapshot(snapshot(project, "r2-same-frame-order")));
+    REQUIRE(waitForActive(live, "r2-same-frame-order"));
+    REQUIRE(live.set_active_input_track("r2.midiperform.voice"));
+    REQUIRE(live.play());
+
+    std::array<float, kBlock> left{}, right{};
+    REQUIRE(processBlock(live, left, right));
+
+    // Same-key overlapping note-ons are paired FIFO by the live source, then
+    // Engine must dispatch each same-frame token in that source sequence.
+    const std::uint64_t sequenceFrame = live.transport().monotonicFrame;
+    REQUIRE(live.submit_midi_input(input(sequenceFrame, 0, 1,
+        MidiInputKind::noteOn, 2, 60, 96)));
+    REQUIRE(live.submit_midi_input(input(sequenceFrame, 0, 2,
+        MidiInputKind::noteOn, 2, 60, 96)));
+    REQUIRE(live.submit_midi_input(input(sequenceFrame, 0, 3,
+        MidiInputKind::noteOff, 2, 60, 0)));
+    REQUIRE(live.submit_midi_input(input(sequenceFrame, 0, 4,
+        MidiInputKind::noteOff, 2, 60, 0)));
+    REQUIRE(live.submit_midi_input(input(sequenceFrame, kBlock, 5,
+        MidiInputKind::watermark)));
+    REQUIRE(processBlock(live, left, right));
+    CHECK(live.stats().midiActiveNotes == 0);
+    REQUIRE(processBlock(live, left, right));
+    CHECK(energy(left, right) < 1.0e-12);
+
+    // A source can deliver a same-frame batch in queue order different from its
+    // explicit sequence; the pending merge must not restore the wrong note order.
+    const std::uint64_t reversedFrame = live.transport().monotonicFrame;
+    REQUIRE(live.submit_midi_input(input(reversedFrame, 0, 7,
+        MidiInputKind::noteOff, 2, 60, 0)));
+    REQUIRE(live.submit_midi_input(input(reversedFrame, 0, 6,
+        MidiInputKind::noteOn, 2, 60, 96)));
+    REQUIRE(live.submit_midi_input(input(reversedFrame, kBlock, 8,
+        MidiInputKind::watermark)));
+    REQUIRE(processBlock(live, left, right));
+    CHECK(live.stats().midiActiveNotes == 0);
+    REQUIRE(processBlock(live, left, right));
+    CHECK(energy(left, right) < 1.0e-12);
+
+    // With no source sequence, equal-offset arrival order remains the tie-break.
+    const std::uint64_t unsequencedFrame = live.transport().monotonicFrame;
+    REQUIRE(live.submit_midi_input(input(unsequencedFrame, 0, 0,
+        MidiInputKind::noteOn, 2, 60, 96)));
+    REQUIRE(live.submit_midi_input(input(unsequencedFrame, 0, 0,
+        MidiInputKind::noteOff, 2, 60, 0)));
+    REQUIRE(live.submit_midi_input(input(unsequencedFrame, kBlock, 0,
+        MidiInputKind::watermark)));
+    REQUIRE(processBlock(live, left, right));
+    CHECK(live.stats().midiActiveNotes == 0);
+    REQUIRE(processBlock(live, left, right));
+    CHECK(energy(left, right) < 1.0e-12);
+
+    // Source-local sequence ordering must not replace arrival precedence
+    // between independent sources or let the source-slot sort reorder controls.
+    const std::uint64_t competingFrame = live.transport().monotonicFrame;
+    REQUIRE(live.submit_midi_input(input(competingFrame, 0, 1,
+        MidiInputKind::controlChange, 2, 7, 0, 1)));
+    REQUIRE(live.submit_midi_input(input(competingFrame, 0, 9,
+        MidiInputKind::controlChange, 2, 7, 127, 0)));
+    REQUIRE(live.submit_midi_input(input(competingFrame, 0, 2,
+        MidiInputKind::noteOn, 2, 60, 96, 1)));
+    REQUIRE(live.submit_midi_input(input(competingFrame, kBlock, 3,
+        MidiInputKind::watermark, 0, 0, 0, 1)));
+    REQUIRE(live.submit_midi_input(input(competingFrame, kBlock, 10,
+        MidiInputKind::watermark, 0, 0, 0, 0)));
+    REQUIRE(processBlock(live, left, right));
+    CHECK(live.stats().midiActiveNotes == 1);
+    CHECK(std::all_of(left.begin(), left.end(),
+        [](float sample) { return std::isfinite(sample); }));
+    CHECK(std::all_of(right.begin(), right.end(),
+        [](float sample) { return std::isfinite(sample); }));
+    CHECK(energy(left, right) > 1.0e-8);
+
+    const std::uint64_t releaseFrame = live.transport().monotonicFrame;
+    REQUIRE(live.submit_midi_input(input(releaseFrame, 0, 4,
+        MidiInputKind::noteOff, 2, 60, 0, 1)));
+    REQUIRE(live.submit_midi_input(input(releaseFrame, kBlock, 5,
+        MidiInputKind::watermark, 0, 0, 0, 1)));
+    REQUIRE(live.submit_midi_input(input(releaseFrame, kBlock, 11,
+        MidiInputKind::watermark, 0, 0, 0, 0)));
+    REQUIRE(processBlock(live, left, right));
+    CHECK(live.stats().midiActiveNotes == 0);
+}
+
 TEST_CASE("control-only Take folds loop passes, preserves tie order, and excludes its stop boundary") {
     Project project = makeProject();
     MidiTakeStart start;

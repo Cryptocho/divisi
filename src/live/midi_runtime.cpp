@@ -9,6 +9,65 @@
 
 namespace divisi::live_detail {
 
+namespace {
+// Synthetic state is appended before this block's queued MIDI. At a shared
+// frame, sequence zero keeps that replay ahead of real input; equal prelude
+// sequences retain their append order in Engine.
+constexpr std::uint64_t kReplayPreludeSequence = 0;
+
+void reorderSameFrameSourceSequenceSlots(std::vector<QueuedMidiEvent>& events,
+                                         std::vector<QueuedMidiEvent>& scratch) noexcept {
+    const auto sourceSequenceLess = [](const QueuedMidiEvent& a,
+                                       const QueuedMidiEvent& b) noexcept {
+        if (a.frame != b.frame) return a.frame < b.frame;
+        if (a.sourceSlot != b.sourceSlot) return a.sourceSlot < b.sourceSlot;
+        const bool aSequenced = a.sourceSequence != 0;
+        const bool bSequenced = b.sourceSequence != 0;
+        if (aSequenced != bSequenced) return aSequenced;
+        if (aSequenced && a.sourceSequence != b.sourceSequence)
+            return a.sourceSequence < b.sourceSequence;
+        return a.sequence < b.sequence;
+    };
+    std::sort(events.begin(), events.end(), sourceSequenceLess);
+    // Keep the original arrival slots, but assign each same-frame source's
+    // sequenced events those slots in sourceSequence order. Unsequenced events
+    // and other sources retain their own slots.
+    for (std::size_t begin = 0; begin < events.size();) {
+        if (events[begin].sourceSequence == 0) {
+            ++begin;
+            continue;
+        }
+        std::size_t end = begin + 1U;
+        while (end < events.size() &&
+               events[end].frame == events[begin].frame &&
+               events[end].sourceSlot == events[begin].sourceSlot &&
+               events[end].sourceSequence != 0)
+            ++end;
+        bool inverted = false;
+        for (std::size_t index = begin + 1U; index < end; ++index) {
+            if (events[index].sequence < events[index - 1U].sequence) {
+                inverted = true;
+                break;
+            }
+        }
+        if (inverted) {
+            scratch.clear();
+            scratch.insert(scratch.end(),
+                events.begin() + static_cast<std::ptrdiff_t>(begin),
+                events.begin() + static_cast<std::ptrdiff_t>(end));
+            std::sort(scratch.begin(), scratch.end(),
+                [](const QueuedMidiEvent& a, const QueuedMidiEvent& b) noexcept {
+                    return a.sequence < b.sequence;
+                });
+            for (std::size_t index = begin; index < end; ++index)
+                events[index].sequence = scratch[index - begin].sequence;
+            scratch.clear();
+        }
+        begin = end;
+    }
+}
+} // namespace
+
 void MidiRuntime::rememberTransportBlock(std::uint64_t monotonicStart,
                                          std::uint64_t monotonicEnd,
                                          std::uint64_t timelineStart,
@@ -464,32 +523,27 @@ void MidiRuntime::capturePausedLiveChannels(Graph& graph) noexcept {
             MidiChannelControls& state = trackControls_[trackSlot][channel];
             bool& dirty = targetMonitor ? state.monitorDirty : state.mainDirty;
             if (!dirty) continue;
-            std::uint64_t resetSequence = state.resetSequence;
-            if (resetSequence == 0 && state.replaySequence != 0)
-                resetSequence = state.replaySequence - 1U;
             complete = appendControlPerformance(graph, trackSlot, channel,
                 PerformanceEventKind::controlChange, 121, 0, liveKeyboardSourceSlot,
-                resetSequence, true) && complete;
+                kReplayPreludeSequence, true) && complete;
             for (std::uint8_t cc = 0; cc < 128; ++cc) {
                 if (!controlTouched(state, cc)) continue;
                 complete = appendControlPerformance(graph, trackSlot, channel,
                     PerformanceEventKind::controlChange, cc, state.ccValues[cc],
-                    state.ccSources[cc], state.replaySequence) && complete;
+                    state.ccSources[cc], kReplayPreludeSequence) && complete;
             }
             if (state.pitchBendTouched)
                 complete = appendControlPerformance(graph, trackSlot, channel,
                     PerformanceEventKind::pitchBend, 0, state.pitchBend,
-                    state.pitchBendSource, state.replaySequence) && complete;
+                    state.pitchBendSource, kReplayPreludeSequence) && complete;
             if (complete) dirty = false;
         }
     }
     for (const MidiActiveNote& note : activeNotes_) {
         if (!note.active ||
             (note.sourceSlot != liveKeyboardSourceSlot && !includeExternal)) continue;
-        const std::uint64_t sequence =
-            eventSequence_.fetch_add(1, std::memory_order_relaxed) + 1U;
         complete = appendPerformance(graph, note.trackSlot, PerformanceEventKind::noteOn,
-            note.token, sequence, note.channel, note.pitch, note.velocity, 0.0F,
+            note.token, kReplayPreludeSequence, note.channel, note.pitch, note.velocity, 0.0F,
             note.sourceSlot) && complete;
     }
     if (includeExternal) {
@@ -497,10 +551,9 @@ void MidiRuntime::capturePausedLiveChannels(Graph& graph) noexcept {
             const MidiSourceClock& source = sourceClocks_[sourceSlot];
             for (std::uint8_t channel = 0; channel < 16; ++channel) {
                 if (!source.sustainDown[channel]) continue;
-                const std::uint64_t sequence =
-                    eventSequence_.fetch_add(1, std::memory_order_relaxed) + 1U;
                 complete = appendPerformance(graph, source.sustainTrackSlot[channel],
-                    PerformanceEventKind::sustain, 0, sequence, channel, 0, 0, 1.0F,
+                    PerformanceEventKind::sustain, 0, kReplayPreludeSequence,
+                    channel, 0, 0, 1.0F,
                     sourceSlot) && complete;
             }
         }
@@ -518,10 +571,9 @@ void MidiRuntime::capturePausedLiveChannels(Graph& graph) noexcept {
         const std::uint16_t mask = graph.pausedLiveChannels[trackSlot];
         for (std::uint8_t channel = 0; channel < 16; ++channel) {
             if ((mask & (std::uint16_t{1} << channel)) == 0) continue;
-            const std::uint64_t sequence =
-                eventSequence_.fetch_add(1, std::memory_order_relaxed) + 1U;
             complete = appendPerformance(graph, trackSlot,
-                PerformanceEventKind::allNotesOff, 0, sequence, channel, 0, 0, 0.0F,
+                PerformanceEventKind::allNotesOff, 0, kReplayPreludeSequence,
+                channel, 0, 0, 0.0F,
                 liveKeyboardSourceSlot) && complete;
         }
     }
@@ -1512,11 +1564,23 @@ void MidiRuntime::collectMidiInputs(std::uint64_t blockStart, std::uint32_t outp
             return a.event.sourceSequence < b.event.sourceSequence;
         return a.order < b.order;
     });
+    bool sourceSequenceArrivalInversion = false;
+    std::uint32_t sequencedSourceSlot = std::numeric_limits<std::uint32_t>::max();
+    std::uint64_t previousSequencedArrivalOrder = 0;
+    // Raw events are source/sequence sorted; a falling enqueue order is the
+    // uncommon case that needs same-frame slot correction.
     for (const RawMidiEvent& rawEvent : rawEvents_) {
         const MidiInputEvent& input = rawEvent.event;
         const bool keyboard = input.sourceSlot == liveKeyboardSourceSlot;
         if (keyboard && rawEvent.keyboardGeneration !=
             keyboardGeneration_.load(std::memory_order_acquire)) continue;
+        if (input.sourceSequence != 0) {
+            if (input.sourceSlot == sequencedSourceSlot &&
+                rawEvent.order < previousSequencedArrivalOrder)
+                sourceSequenceArrivalInversion = true;
+            sequencedSourceSlot = input.sourceSlot;
+            previousSequencedArrivalOrder = rawEvent.order;
+        }
         MidiSourceClock& clock = sourceClocks_[input.sourceSlot];
         const std::uint64_t frame = keyboard ? input.sourceFrame
             : mapSourceFrame(input, clock, blockStart, outputRate);
@@ -1577,6 +1641,7 @@ void MidiRuntime::collectMidiInputs(std::uint64_t blockStart, std::uint32_t outp
         QueuedMidiEvent queued;
         queued.frame = frame;
         queued.sequence = rawEvent.order;
+        queued.sourceSequence = input.sourceSequence;
         queued.sourceSlot = input.sourceSlot;
         queued.kind = input.kind;
         queued.channel = input.channel;
@@ -1618,20 +1683,20 @@ void MidiRuntime::collectMidiInputs(std::uint64_t blockStart, std::uint32_t outp
         newPendingEvents_.push_back(fallback);
     }
     if (newPendingEvents_.empty()) return;
-    std::sort(newPendingEvents_.begin(), newPendingEvents_.end(),
-        [](const QueuedMidiEvent& a, const QueuedMidiEvent& b) {
-            if (a.frame != b.frame) return a.frame < b.frame;
-            return a.sequence < b.sequence;
-        });
+    if (sourceSequenceArrivalInversion)
+        reorderSameFrameSourceSequenceSlots(newPendingEvents_, pendingMerge_);
+    const auto eventLess = [](const QueuedMidiEvent& a,
+                              const QueuedMidiEvent& b) noexcept {
+        if (a.frame != b.frame) return a.frame < b.frame;
+        return a.sequence < b.sequence;
+    };
+    std::sort(newPendingEvents_.begin(), newPendingEvents_.end(), eventLess);
     pendingMerge_.clear();
     std::merge(pendingEvents_.begin() +
                    static_cast<std::ptrdiff_t>(pendingEventStart_),
                pendingEvents_.end(), newPendingEvents_.begin(),
                newPendingEvents_.end(), std::back_inserter(pendingMerge_),
-        [](const QueuedMidiEvent& a, const QueuedMidiEvent& b) {
-            if (a.frame != b.frame) return a.frame < b.frame;
-            return a.sequence < b.sequence;
-        });
+        eventLess);
     pendingEvents_.swap(pendingMerge_);
     pendingMerge_.clear();
     newPendingEvents_.clear();

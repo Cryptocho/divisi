@@ -287,6 +287,105 @@ TEST_CASE("absolute audio windows rescale their endpoints independently at the e
     CHECK(error.find("integer") != std::string::npos);
 }
 
+TEST_CASE("same-frame performance events honor sequence then arrival order in normal and PDC engines") {
+    for (const bool withPdc : {false, true}) {
+        Project project = instrumentProject({});
+        if (withPdc) {
+            project.tracks[1].deviceIds.push_back("clock.limiter");
+            Device limiter;
+            limiter.id = "clock.limiter";
+            limiter.kind = "limiter";
+            limiter.parameters = {{"lookahead_frames", 16.0}};
+            project.devices.push_back(std::move(limiter));
+        }
+        EngineConfig config;
+        config.maxFrames = 128;
+        config.performanceEventCapacity = 16;
+        auto engine = Engine::compile(project, config);
+        REQUIRE(engine);
+        if (withPdc) CHECK(engine->latency_frames() > 0);
+        const TrackHandle track = engine->find_track("clock.voice");
+        REQUIRE(track);
+
+        const auto makeEvent = [track](PerformanceEventKind kind, std::uint64_t token,
+                                       std::uint64_t sequence, std::uint8_t pitch = 60,
+                                       float control = 0.0F) {
+            PerformanceEvent event;
+            event.track = track;
+            event.token = token;
+            event.sequence = sequence;
+            event.kind = kind;
+            event.channel = 0;
+            event.pitch = pitch;
+            event.velocity = 0.9F;
+            event.controlValue = control;
+            return event;
+        };
+        std::array<float, 128> left{}, right{};
+        const auto renderAndCheck = [&](std::span<const PerformanceEvent> events,
+                                        bool expectedLive) {
+            REQUIRE(engine->render(left.data(), right.data(), 128, events));
+            CHECK(engine->has_live_performance_for_track(track) == expectedLive);
+        };
+        const auto checkCase = [&](std::span<const PerformanceEvent> events,
+                                   bool expectedLive) {
+            renderAndCheck(events, expectedLive);
+            const PerformanceEvent panic = makeEvent(
+                PerformanceEventKind::allNotesOff, 0, 1000);
+            renderAndCheck(std::span<const PerformanceEvent>(&panic, 1), false);
+        };
+
+        // The batch is unsorted in memory; ascending sequence still pairs the
+        // note-on with its note-off instead of allowing kind priority to hang it.
+        const std::array<PerformanceEvent, 2> unsortedPair{{
+            makeEvent(PerformanceEventKind::noteOff, 101, 2),
+            makeEvent(PerformanceEventKind::noteOn, 101, 1),
+        }};
+        checkCase(unsortedPair, false);
+
+        // When sequence values tie, the original span order is the deterministic
+        // tie-break: on/off closes, while off/on leaves the later note active.
+        const std::array<PerformanceEvent, 2> tiedOnOff{{
+            makeEvent(PerformanceEventKind::noteOn, 102, 3),
+            makeEvent(PerformanceEventKind::noteOff, 102, 3),
+        }};
+        checkCase(tiedOnOff, false);
+        const std::array<PerformanceEvent, 2> tiedOffOn{{
+            makeEvent(PerformanceEventKind::noteOff, 103, 4),
+            makeEvent(PerformanceEventKind::noteOn, 103, 4),
+        }};
+        checkCase(tiedOffOn, true);
+
+        const std::array<PerformanceEvent, 4> sameTokenRetrigger{{
+            makeEvent(PerformanceEventKind::noteOn, 104, 5),
+            makeEvent(PerformanceEventKind::noteOff, 104, 6),
+            makeEvent(PerformanceEventKind::noteOn, 104, 7),
+            makeEvent(PerformanceEventKind::noteOff, 104, 8),
+        }};
+        checkCase(sameTokenRetrigger, false);
+        const std::array<PerformanceEvent, 4> sameKeyRetrigger{{
+            makeEvent(PerformanceEventKind::noteOn, 105, 9, 60),
+            makeEvent(PerformanceEventKind::noteOff, 105, 10, 60),
+            makeEvent(PerformanceEventKind::noteOn, 106, 11, 60),
+            makeEvent(PerformanceEventKind::noteOff, 106, 12, 60),
+        }};
+        checkCase(sameKeyRetrigger, false);
+
+        const std::array<PerformanceEvent, 4> sustainAndNote{{
+            makeEvent(PerformanceEventKind::sustain, 0, 13, 0, 1.0F),
+            makeEvent(PerformanceEventKind::noteOn, 107, 14),
+            makeEvent(PerformanceEventKind::noteOff, 107, 15),
+            makeEvent(PerformanceEventKind::sustain, 0, 16, 0, 0.0F),
+        }};
+        checkCase(sustainAndNote, false);
+        const std::array<PerformanceEvent, 2> noteThenPanic{{
+            makeEvent(PerformanceEventKind::noteOn, 108, 17),
+            makeEvent(PerformanceEventKind::allNotesOff, 0, 18),
+        }};
+        checkCase(noteThenPanic, false);
+    }
+}
+
 TEST_CASE("clock boundary loop replay stays exact across short wraps and sub-block sizes") {
     Project project = instrumentProject(
         {note("crossing-loop-note", MusicalTime{0, 1}, MusicalTime{8, 1})},

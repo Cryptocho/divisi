@@ -50,6 +50,7 @@ struct QueuedMidiEvent {
     MidiCaptureLossReason lossReason{};
     MidiSourceTerminationReason terminationReason{};
     bool droppedEventsExact{true};
+    std::uint64_t sourceSequence{};
 };
 
 struct RawMidiEvent {

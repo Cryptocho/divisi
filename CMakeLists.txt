@@ -40,8 +40,11 @@ divisi_library(modular src/synth/modular.cpp)
 
 divisi_library(effects src/effects/effects.cpp src/effects/mastering.cpp)
 target_link_libraries(divisi_synth PRIVATE divisi::effects)
+target_link_libraries(divisi_synth PUBLIC divisi::catalog_metadata)
+target_link_libraries(divisi_effects PUBLIC divisi::catalog_metadata)
 
 divisi_library(sampler src/sampler/sampler.cpp src/sampler/kit.cpp)
+target_link_libraries(divisi_sampler PUBLIC divisi::catalog_metadata)
 
 divisi_library(audition src/audition/audition.cpp)
 
@@ -56,7 +59,8 @@ divisi_target_options(divisi-faust-supervisor)
 add_dependencies(divisi_faust_lab divisi-faust-supervisor)
 
 divisi_library(catalog src/commands/catalog.cpp)
-target_link_libraries(divisi_catalog PUBLIC nlohmann_json::nlohmann_json PRIVATE
+target_link_libraries(divisi_catalog PUBLIC nlohmann_json::nlohmann_json
+    divisi::catalog_metadata PRIVATE
     divisi::synth divisi::effects divisi::sampler divisi::modular)
 
 divisi_library(modular_codec src/commands/modular_codec.cpp)
@@ -191,7 +195,7 @@ if(DIVISI_BUILD_DESKTOP)
     install(TARGETS divisi RUNTIME DESTINATION "bin")
 endif()
 set(divisi_production_targets
-    divisi_model divisi_synth divisi_modular divisi_effects divisi_engine divisi_freeze divisi_external_dependencies
+    divisi_catalog_metadata divisi_model divisi_synth divisi_modular divisi_effects divisi_engine divisi_freeze divisi_external_dependencies
     divisi_modular_codec divisi_demo divisi_media
     divisi_audition divisi_script divisi_faust_lab
     divisi_sampler divisi_catalog divisi_pipewire divisi_commands divisi_journal divisi_history divisi_take divisi_recording divisi_analysis divisi_delivery divisi_live

@@ -260,6 +260,7 @@ struct RuntimeTrack {
     std::uint16_t modularScheduledBurst{};
     std::uint16_t modularInternalCapacity{};
     std::array<bool, 16> performanceSustain{};
+    std::array<std::array<bool, kMidiSourceSlotCount + 1U>, 16> performanceSustainBySource{};
     ChannelControlState arrangementControls{};
     ChannelControlState performanceControls{};
 };
@@ -370,6 +371,7 @@ struct LivePerformanceVoice {
     float velocity{};
     bool releasePending{};
     bool active{true};
+    std::uint8_t sourceSlot{kUnspecifiedMidiSourceSlot};
 };
 
 
@@ -393,6 +395,7 @@ struct Engine::Impl {
         bool hasUntransferableInstrument{};
         std::size_t sourceSmallStateDeviceCount{};
         std::vector<std::size_t> sourceSynthDevices;
+        std::vector<std::size_t> sourceModularDevices;
         std::vector<LiveTransferDevicePair> smallStatePairs;
     };
     struct LiveTransferPlan {
@@ -542,13 +545,17 @@ struct Engine::Impl {
     void applyPerformanceEventsAt(std::uint32_t blockOffset) noexcept;
     void handlePerformanceEvent(const PerformanceEvent& event) noexcept;
     void queueModularEvent(std::size_t device, modular::MidiEvent event) noexcept;
+    void queueModularPedalState(
+        std::size_t device, std::uint8_t channel,
+        const std::array<bool, kMidiSourceSlotCount + 1U>& sourcePedals) noexcept;
     void queueTrackModularEvent(std::size_t track, modular::MidiEvent event) noexcept;
     void syncMasteringSettings(std::size_t device) noexcept;
     void applyChannelControl(std::size_t track, std::uint8_t channel,
                              MidiControlKind kind, std::uint8_t controller,
                              std::uint16_t value, bool performanceSource,
                              bool externalReset = true,
-                             bool preserveSustainOnReset = false) noexcept;
+                             bool preserveSustainOnReset = false,
+                             std::uint8_t sourceSlot = kUnspecifiedMidiSourceSlot) noexcept;
     void resetChannelControlBank(std::size_t track, bool performanceSource) noexcept;
     void restoreChannelControlBank(std::size_t track, bool performanceSource,
                                    const ChannelControlState& state) noexcept;

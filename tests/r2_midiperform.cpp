@@ -180,6 +180,7 @@ void addUnrelatedTrack(Project& project, std::string_view suffix) {
     event.loopPass = captured.loopPass;
     event.controller = captured.controller;
     event.value = captured.value;
+    event.sourceSlot = static_cast<std::uint8_t>(captured.sourceSlot);
     return event;
 }
 
@@ -1146,6 +1147,94 @@ TEST_CASE("monitor replays cached CC state after repeated pause engine resets") 
         MidiInputKind::watermark)));
     REQUIRE(processBlock(live, left, right));
     CHECK(live.stats().midiActiveNotes == 0);
+}
+
+TEST_CASE("pause-frame live replay is a prelude to same-frame CC120") {
+    Project project = makeProject();
+    Device* synth = findDevice(project, "r2.midiperform.synth");
+    REQUIRE(synth != nullptr);
+    synth->parameters["waveform"] = 0.0;
+    synth->parameters["release_ms"] = 0.0;
+    LiveRuntime live;
+    REQUIRE(live.publish_committed_snapshot(snapshot(project, "r2-pause-cc120")));
+    REQUIRE(waitForActive(live, "r2-pause-cc120"));
+    REQUIRE(live.set_active_input_track("r2.midiperform.voice"));
+    REQUIRE(live.play());
+    std::array<float, kBlock> left{}, right{};
+    REQUIRE(processBlock(live, left, right));
+
+    const std::uint64_t noteFrame = live.transport().monotonicFrame;
+    REQUIRE(live.submit_midi_input(input(noteFrame, 0, 1,
+        MidiInputKind::noteOn, 2, 60, 100)));
+    REQUIRE(live.submit_midi_input(input(noteFrame, kBlock, 2,
+        MidiInputKind::watermark)));
+    REQUIRE(processBlock(live, left, right));
+    REQUIRE(live.stats().midiActiveNotes == 1);
+
+    REQUIRE(live.pause());
+    const std::uint64_t pauseFrame = live.transport().monotonicFrame;
+    REQUIRE(live.submit_midi_input(input(pauseFrame, 0, 3,
+        MidiInputKind::controlChange, 2, 120, 0)));
+    REQUIRE(live.submit_midi_input(input(pauseFrame, kBlock, 4,
+        MidiInputKind::watermark)));
+    REQUIRE(processBlock(live, left, right));
+    CHECK(live.transport().state == LiveTransportSnapshot::State::paused);
+    CHECK(live.stats().midiActiveNotes == 0);
+    const std::uint64_t releaseFrame = live.transport().monotonicFrame;
+    REQUIRE(live.submit_midi_input(input(releaseFrame, 0, 5,
+        MidiInputKind::noteOff, 2, 60, 0)));
+    REQUIRE(live.submit_midi_input(input(releaseFrame, kBlock, 6,
+        MidiInputKind::watermark)));
+    REQUIRE(processBlock(live, left, right));
+    CHECK(live.stats().midiActiveNotes == 0);
+    REQUIRE(processBlock(live, left, right));
+    CHECK(energy(left, right) < 1.0e-12);
+}
+
+TEST_CASE("resume replay is a prelude to same-frame CC120") {
+    Project project = makeProject();
+    Device* synth = findDevice(project, "r2.midiperform.synth");
+    REQUIRE(synth != nullptr);
+    synth->parameters["waveform"] = 0.0;
+    synth->parameters["release_ms"] = 0.0;
+    LiveRuntime live;
+    REQUIRE(live.publish_committed_snapshot(snapshot(project, "r2-resume-cc120")));
+    REQUIRE(waitForActive(live, "r2-resume-cc120"));
+    REQUIRE(live.set_active_input_track("r2.midiperform.voice"));
+    REQUIRE(live.play());
+    std::array<float, kBlock> left{}, right{};
+    REQUIRE(processBlock(live, left, right));
+
+    const std::uint64_t noteFrame = live.transport().monotonicFrame;
+    REQUIRE(live.submit_midi_input(input(noteFrame, 0, 1,
+        MidiInputKind::noteOn, 2, 60, 100)));
+    REQUIRE(live.submit_midi_input(input(noteFrame, kBlock, 2,
+        MidiInputKind::watermark)));
+    REQUIRE(processBlock(live, left, right));
+    REQUIRE(live.stats().midiActiveNotes == 1);
+
+    REQUIRE(live.pause());
+    REQUIRE(processBlock(live, left, right));
+    REQUIRE(live.transport().state == LiveTransportSnapshot::State::paused);
+    REQUIRE(live.stats().midiActiveNotes == 1);
+    REQUIRE(live.play());
+    const std::uint64_t resumeFrame = live.transport().monotonicFrame;
+    REQUIRE(live.submit_midi_input(input(resumeFrame, 0, 3,
+        MidiInputKind::controlChange, 2, 120, 0)));
+    REQUIRE(live.submit_midi_input(input(resumeFrame, kBlock, 4,
+        MidiInputKind::watermark)));
+    REQUIRE(processBlock(live, left, right));
+    CHECK(live.transport().state == LiveTransportSnapshot::State::playing);
+    CHECK(live.stats().midiActiveNotes == 0);
+    const std::uint64_t releaseFrame = live.transport().monotonicFrame;
+    REQUIRE(live.submit_midi_input(input(releaseFrame, 0, 5,
+        MidiInputKind::noteOff, 2, 60, 0)));
+    REQUIRE(live.submit_midi_input(input(releaseFrame, kBlock, 6,
+        MidiInputKind::watermark)));
+    REQUIRE(processBlock(live, left, right));
+    CHECK(live.stats().midiActiveNotes == 0);
+    REQUIRE(processBlock(live, left, right));
+    CHECK(energy(left, right) < 1.0e-12);
 }
 
 TEST_CASE("disconnecting successive sources never resurrects an offline CC value") {

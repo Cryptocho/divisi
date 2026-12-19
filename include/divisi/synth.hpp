@@ -233,10 +233,12 @@ public:
 
     // token identifies one note lifetime; same-token retrigger remains deterministic.
     void noteOn(NoteToken token, std::uint8_t midiNote, float velocity) noexcept;
-    void noteOn(std::uint8_t channel, NoteToken token, std::uint8_t midiNote, float velocity) noexcept;
+    void noteOn(std::uint8_t channel, NoteToken token, std::uint8_t midiNote, float velocity,
+                std::uint8_t sourceSlot = kUnspecifiedMidiSourceSlot) noexcept;
     // Explicit arrangement seed is independent of runtime token and instrument seed.
     void noteOnWithSeed(std::uint8_t channel, NoteToken token, std::uint8_t midiNote,
-                        float velocity, std::uint64_t stableSeed) noexcept;
+                        float velocity, std::uint64_t stableSeed,
+                        std::uint8_t sourceSlot = kUnspecifiedMidiSourceSlot) noexcept;
     void noteOff(NoteToken token) noexcept;
     void noteOff(NoteToken token, std::uint8_t channel) noexcept;
     void setSustainPedal(bool down) noexcept;
@@ -247,7 +249,8 @@ public:
     [[nodiscard]] bool set_channel_control(std::uint8_t channel, MidiControlKind kind,
                                            std::uint8_t controller, std::uint16_t value,
                                            bool performanceSource,
-                                           bool resetSustainOnControllerReset = true) noexcept;
+                                           bool resetSustainOnControllerReset = true,
+                                           std::uint8_t sourceSlot = kUnspecifiedMidiSourceSlot) noexcept;
     void latch_tail_controls() noexcept;
     void set_sync_context(double bpm, double quarterNotePosition) noexcept;
     void set_macro(std::size_t index, float value) noexcept;
@@ -304,6 +307,7 @@ private:
         NoteToken token{};
         std::uint32_t channel{};
         bool performanceSource{};
+        std::uint8_t sourceSlot{kUnspecifiedMidiSourceSlot};
         std::uint8_t midiNote{};
         float velocity{};
         std::uint64_t deterministicSeed{};
@@ -371,18 +375,22 @@ private:
         bool explicitSeed{};
         bool sustained{};
         bool performanceSource{};
+        std::uint8_t sourceSlot{kUnspecifiedMidiSourceSlot};
     };
 
     [[nodiscard]] static float sanitize(float value, float low, float high, float fallback) noexcept;
-    void set_sustain_pedal(std::uint8_t channel, bool down, bool performanceSource) noexcept;
+    void set_sustain_pedal(std::uint8_t channel, bool down, bool performanceSource,
+                           std::uint8_t sourceSlot) noexcept;
     void refreshOscillatorRatios() noexcept;
     void noteOnImpl(std::uint8_t channel, NoteToken token, std::uint8_t midiNote,
-                    float velocity, std::uint64_t stableSeed, bool explicitSeed) noexcept;
+                    float velocity, std::uint64_t stableSeed, bool explicitSeed,
+                    std::uint8_t sourceSlot) noexcept;
     void startVoice(Voice& voice, NoteToken token, std::uint8_t midiNote, float velocity,
-                    std::uint8_t channel, std::uint64_t stableSeed, bool explicitSeed) noexcept;
+                    std::uint8_t channel, std::uint64_t stableSeed, bool explicitSeed,
+                    std::uint8_t sourceSlot) noexcept;
     void retargetVoice(Voice& voice, NoteToken token, std::uint8_t midiNote, float velocity,
                        std::uint8_t channel, bool legato, std::uint64_t stableSeed,
-                       bool explicitSeed) noexcept;
+                       bool explicitSeed, std::uint8_t sourceSlot) noexcept;
     void releaseVoice(Voice& voice) noexcept;
     [[nodiscard]] float sampleWavetable(std::size_t bank, float phase, float increment) const noexcept;
     void releaseEnvelope(Voice& voice, bool second) noexcept;
@@ -408,7 +416,8 @@ private:
     std::array<std::uint8_t, 16> wavetableLevelCount_{};
     std::array<MonoNote, 256> monoNotes_{};
     std::size_t monoNoteCount_{};
-    std::array<std::array<bool, 16>, 2> channelSustain_{};
+    std::array<std::array<std::array<bool, 16>, kMidiSourceSlotCount + 1U>, 2>
+        channelSustain_{};
     std::array<bool, 16> sharedChannelSustain_{}; // legacy channel pedal API affects both sources
     std::array<std::array<ChannelControlState, 16>, 2> channelControls_{};
     std::array<float, 2> globalLfoPhase_{};

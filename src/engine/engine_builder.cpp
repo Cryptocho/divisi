@@ -7,6 +7,7 @@
 #include <pocketfft_hdronly.h>
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <cmath>
 #include <complex>
@@ -1489,12 +1490,56 @@ bool Engine::Impl::GraphBuilder::buildMidiControlsForClip(
         expandedControls.push_back({&point, sourceOrder, repetition, sourceAt, frame, quarter});
         return true;
     };
+    struct PriorPedalCommand {
+        long double sourceAt{};
+        std::uint64_t repetition{};
+        std::size_t sourceOrder{};
+        std::uint8_t controller{};
+        bool active{};
+    };
+    // CC120/123 are not replayed as snapshots, but their pedal-clearing effect
+    // suppresses an older CC64 chase at the cropped clip entry.
+    std::array<PriorPedalCommand, 16> priorPedalCommands{};
+    for (std::size_t controlIndex = 0; controlIndex < pattern.midiControls.size(); ++controlIndex) {
+        const MidiControlPoint& point = pattern.midiControls[controlIndex];
+        if (point.kind != MidiControlKind::controlChange ||
+            (point.controller != 64U && point.controller != 120U &&
+             point.controller != 123U)) continue;
+        const long double pointAt = beatValueLong(point.at);
+        if (!(sourceOffset > pointAt)) continue;
+        long double sourceAt = pointAt;
+        std::uint64_t repetition = 0;
+        if (clip.loop) {
+            const long double previous =
+                std::ceil((sourceOffset - pointAt) / period) - 1.0L;
+            if (previous > static_cast<long double>(std::numeric_limits<std::uint64_t>::max())) {
+                error = "clip source offset produces too many MIDI control repetitions: " + clip.id;
+                return false;
+            }
+            if (previous < 0.0L) continue;
+            repetition = static_cast<std::uint64_t>(previous);
+            sourceAt = static_cast<long double>(repetition) * period + pointAt;
+        }
+        if (!(sourceAt < sourceOffset)) continue;
+        PriorPedalCommand& latest = priorPedalCommands[point.channel];
+        if (!latest.active || sourceAt > latest.sourceAt ||
+            (sourceAt == latest.sourceAt &&
+             (repetition > latest.repetition ||
+              (repetition == latest.repetition && controlIndex > latest.sourceOrder)))) {
+            latest = {sourceAt, repetition, controlIndex, point.controller, true};
+        }
+    }
     for (std::size_t controlIndex = 0; controlIndex < pattern.midiControls.size(); ++controlIndex) {
         const MidiControlPoint& point = pattern.midiControls[controlIndex];
         const long double pointAt = beatValueLong(point.at);
-        const bool allNotesOff = point.kind == MidiControlKind::controlChange &&
-            point.controller == 123U;
-        if (sourceOffset > pointAt && !allNotesOff) {
+        const bool oneShotCommand = point.kind == MidiControlKind::controlChange &&
+            (point.controller == 120U || point.controller == 123U);
+        const PriorPedalCommand& priorPedal =
+            priorPedalCommands[point.channel];
+        const bool pedalResetBeforeOffset = point.kind == MidiControlKind::controlChange &&
+            point.controller == 64U && priorPedal.active &&
+            (priorPedal.controller == 120U || priorPedal.controller == 123U);
+        if (sourceOffset > pointAt && !oneShotCommand && !pedalResetBeforeOffset) {
             if (clip.loop) {
                 const long double previous =
                     std::ceil((sourceOffset - pointAt) / period) - 1.0L;
@@ -1577,10 +1622,12 @@ bool Engine::Impl::GraphBuilder::prepareModularEventBuffers(std::string& error) 
         if (device.kind != RuntimeKind::modular) continue;
         RuntimeTrack& track = graph_.tracks[device.track];
         track.hasModularInstrument = true;
+        // A restart restores two pedal banks and replays one performance-pedal
+        // snapshot per channel; each replayed voice may queue on plus off.
         internalCapacity[device.track] = std::max(
             internalCapacity[device.track],
             3U * static_cast<std::size_t>(device.modularVoiceLimit) +
-                4U * modular::kMaxChannels);
+                3U * modular::kMaxChannels);
     }
     for (std::size_t begin = 0; begin < graph_.events.size();) {
         std::size_t end = begin + 1;
@@ -1844,6 +1891,8 @@ void Engine::Impl::GraphBuilder::buildTransferEligibility() {
             if (device.kind == RuntimeKind::synth) {
                 hasSynth = true;
                 if (sawStateEffect) orderedChain = false;
+            } else if (device.kind == RuntimeKind::modular) {
+                // Modular voices are checked directly during transfer preflight.
             } else if (device.kind == RuntimeKind::envelope || device.kind == RuntimeKind::filter) {
                 hasSmallState = true;
                 sawStateEffect = true;

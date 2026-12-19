@@ -333,6 +333,7 @@ void Engine::Impl::stageMidi(std::size_t id, const PdcTag& tag) noexcept {
     if (tag.release) {
         livePerformanceVoices.clear();
         midi.target.performanceSustain.fill(false);
+        midi.target.performanceSustainBySource = {};
         resetChannelControlBank(device.track, false);
         resetChannelControlBank(device.track, true);
     } else if (tag.wrap) {

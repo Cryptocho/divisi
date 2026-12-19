@@ -363,14 +363,52 @@ TEST_CASE("arrangement controls keep canonical same-time order and expand clip o
     CHECK(std::abs(static_cast<double>(expanded[1].quarter) - 6.0) < 1.0e-9);
     CHECK(std::abs(static_cast<double>(expanded[2].quarter) - 10.0) < 1.0e-9);
 
-    Project clippedPanicProject = makeProject({},
-        {makeControl("r2.offset.panic", MusicalTime{0, 1},
-                     MidiControlKind::controlChange, 0, 123, 0)});
-    clippedPanicProject.clips.front().length = MusicalTime{6, 1};
-    clippedPanicProject.clips.front().sourceOffset = MusicalTime{2, 1};
-    auto clippedPanicEngine = compileProject(clippedPanicProject, error);
-    REQUIRE_MESSAGE(clippedPanicEngine != nullptr, error);
-    CHECK(clippedPanicEngine->schedule().midiControls.empty());
+    Project clippedCommandsProject = makeProject({}, {
+        makeControl("r2.offset.all-notes-off", MusicalTime{0, 1},
+                    MidiControlKind::controlChange, 0, 123, 0),
+        makeControl("r2.offset.all-sound-off", MusicalTime{0, 1},
+                    MidiControlKind::controlChange, 0, 120, 0),
+    });
+    clippedCommandsProject.clips.front().length = MusicalTime{6, 1};
+    clippedCommandsProject.clips.front().sourceOffset = MusicalTime{2, 1};
+    auto clippedCommandsEngine = compileProject(clippedCommandsProject, error);
+    REQUIRE_MESSAGE(clippedCommandsEngine != nullptr, error);
+    CHECK(clippedCommandsEngine->schedule().midiControls.empty());
+}
+
+TEST_CASE("clip crop does not chase CC64 after an earlier CC120 or CC123") {
+    for (const std::uint8_t resetController : {std::uint8_t{120}, std::uint8_t{123}}) {
+        Note note = makeNote("r2.crop.pedal.note", 69);
+        note.start = MusicalTime{3, 1};
+        note.length = MusicalTime{1, 4};
+        Project project = makeProject({note}, {
+            makeControl("r2.crop.pedal.down", MusicalTime{0, 1},
+                        MidiControlKind::controlChange, 0, 64, 127),
+            makeControl("r2.crop.pedal.reset", MusicalTime{1, 1},
+                        MidiControlKind::controlChange, 0, resetController, 0),
+        });
+        project.patterns.front().loopDuration = MusicalTime{4, 1};
+        project.clips.front().length = MusicalTime{2, 1};
+        project.clips.front().sourceOffset = MusicalTime{2, 1};
+        std::string error;
+        auto engine = compileProject(project, error, false, 512);
+        REQUIRE_MESSAGE(engine != nullptr, error);
+        CHECK(engine->schedule().midiControls.empty());
+
+        std::array<float, 512> left{}, right{};
+        while (engine->frame_position() < 24'576U) {
+            const auto amount = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+                left.size(), 24'576U - engine->frame_position()));
+            REQUIRE(engine->render(left.data(), right.data(), amount));
+        }
+        CHECK(rms(left, right) > 1.0e-5);
+        while (engine->frame_position() < 32'768U) {
+            const auto amount = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+                left.size(), 32'768U - engine->frame_position()));
+            REQUIRE(engine->render(left.data(), right.data(), amount));
+        }
+        CHECK(rms(left, right) < 1.0e-12);
+    }
 }
 
 TEST_CASE("scheduled sustain, controller reset, and all-notes-off are source scoped") {
@@ -544,6 +582,250 @@ TEST_CASE("scheduled sustain and reset reach sampler and drum-rack voices") {
         REQUIRE(advanceTo(48'512));
         CHECK(rms(left, right) < 1.0e-12);
     }
+}
+
+TEST_CASE("Engine CC120 hard-silences selected MIDI source without harming arrangement voices") {
+    Project project = makeProject({makeNote("r2.cc120.arrangement", 72)});
+    Track other;
+    other.id = "r2.cc120.other";
+    other.name = "Other instrument";
+    other.kind = TrackKind::instrument;
+    other.order = 1;
+    other.outputId = "r2.master";
+    other.deviceIds = {"r2.cc120.other.synth"};
+    project.tracks.push_back(other);
+    project.devices.push_back(makeSynthDevice("r2.cc120.other.synth"));
+    std::string error;
+    auto engine = compileProject(project, error);
+    REQUIRE_MESSAGE(engine != nullptr, error);
+    const auto probes = subscribeFrequencyProbes(*engine);
+    for (const ProbeHandle probe : probes) REQUIRE(probe);
+    const TrackHandle track = engine->find_track("r2.voice");
+    REQUIRE(track);
+    const TrackHandle otherTrack = engine->find_track("r2.cc120.other");
+    REQUIRE(otherTrack);
+
+    std::array<float, 256> left{}, right{};
+    PerformanceEvent first{0, track, 701, 1, PerformanceEventKind::noteOn,
+                           0, 69, 1.0F, 0.0F, 0, 0};
+    first.sourceSlot = 2;
+    PerformanceEvent sameChannelOtherSource{0, track, 702, 2,
+        PerformanceEventKind::noteOn, 0, 65, 1.0F, 0.0F, 0, 0};
+    sameChannelOtherSource.sourceSlot = 5;
+    PerformanceEvent otherChannelSameSource{0, track, 703, 3,
+        PerformanceEventKind::noteOn, 2, 60, 1.0F, 0.0F, 0, 0};
+    otherChannelSameSource.sourceSlot = 5;
+    PerformanceEvent otherTrackFirst{0, otherTrack, 704, 4,
+        PerformanceEventKind::noteOn, 0, 67, 1.0F, 0.0F, 0, 0};
+    otherTrackFirst.sourceSlot = 2;
+    PerformanceEvent otherTrackSecond{0, otherTrack, 705, 5,
+        PerformanceEventKind::noteOn, 0, 68, 1.0F, 0.0F, 0, 0};
+    otherTrackSecond.sourceSlot = 5;
+    const std::array<PerformanceEvent, 5> starts{
+        first, sameChannelOtherSource, otherChannelSameSource,
+        otherTrackFirst, otherTrackSecond};
+    REQUIRE(engine->render(left.data(), right.data(), 1, starts));
+    CHECK(engine->has_live_performance_for_track(otherTrack));
+    CHECK(lastVoice(*engine, probes, 0, false, 72).has_value());
+    CHECK(lastVoice(*engine, probes, 0, true, 69).has_value());
+    CHECK(lastVoice(*engine, probes, 0, true, 65).has_value());
+    CHECK(lastVoice(*engine, probes, 2, true, 60).has_value());
+    CHECK(engine->has_live_performance_for_track(otherTrack));
+
+    PerformanceEvent directCc120{0, track, 0, 4, PerformanceEventKind::controlChange,
+                                 0, 0, 0.0F, 0.0F, 120, 0};
+    directCc120.sourceSlot = 2;
+    REQUIRE(engine->render(left.data(), right.data(), 1,
+                           std::span<const PerformanceEvent>(&directCc120, 1)));
+    CHECK_FALSE(lastVoice(*engine, probes, 0, true, 69).has_value());
+    CHECK(lastVoice(*engine, probes, 0, true, 65).has_value());
+    CHECK(lastVoice(*engine, probes, 2, true, 60).has_value());
+    CHECK(lastVoice(*engine, probes, 0, false, 72).has_value());
+    CHECK(engine->has_live_performance_for_track(otherTrack));
+
+    PerformanceEvent mappedCc120{0, track, 0, 5, PerformanceEventKind::allNotesOff,
+                                 0, 0, 0.0F, 0.0F, 120, 0};
+    mappedCc120.sourceSlot = 5;
+    REQUIRE(engine->render(left.data(), right.data(), 1,
+                           std::span<const PerformanceEvent>(&mappedCc120, 1)));
+    CHECK_FALSE(lastVoice(*engine, probes, 0, true, 65).has_value());
+    CHECK(lastVoice(*engine, probes, 2, true, 60).has_value());
+    CHECK(lastVoice(*engine, probes, 0, false, 72).has_value());
+
+    PerformanceEvent cc123{0, track, 0, 6, PerformanceEventKind::allNotesOff,
+                           2, 0, 0.0F, 0.0F, 123, 0};
+    cc123.sourceSlot = 5;
+    REQUIRE(engine->render(left.data(), right.data(), 1,
+                           std::span<const PerformanceEvent>(&cc123, 1)));
+    CHECK_FALSE(lastVoice(*engine, probes, 2, true, 60).has_value());
+    CHECK(lastVoice(*engine, probes, 0, false, 72).has_value());
+    CHECK_FALSE(engine->has_live_performance_for_track(track));
+    CHECK(engine->has_live_performance_for_track(otherTrack));
+}
+
+TEST_CASE("scheduled CC123 preserves one-shot drums while CC120 cuts them immediately") {
+    std::vector<Stereo> pcm(48'000, Stereo{0.5F, 0.5F});
+    std::array<double, 2> outputRms{};
+    const std::array<std::uint8_t, 2> controllers{123, 120};
+    for (std::size_t index = 0; index < controllers.size(); ++index) {
+        const std::uint8_t controller = controllers[index];
+        const std::string suffix = std::to_string(controller);
+        const std::string assetId = "r2.oneshot." + suffix + ".asset";
+        Project project;
+        project.id = "r2.oneshot." + suffix + ".project";
+        project.name = "Scheduled one-shot MIDI command";
+        project.sampleRate = 48'000;
+        project.tempoMap = {{MusicalTime{0, 1}, 120.0, {}}};
+        Track master;
+        master.id = "r2.oneshot.master";
+        master.kind = TrackKind::master;
+        master.order = 100;
+        Track instrument;
+        instrument.id = "r2.oneshot.track";
+        instrument.kind = TrackKind::instrument;
+        instrument.outputId = master.id;
+        instrument.deviceIds = {"r2.oneshot.drums"};
+        project.tracks = {master, instrument};
+        project.assets.push_back({assetId, "r2.oneshot.asset.hash", "audio/wav",
+                                  "memory:r2.oneshot.asset", 48'000, 2, pcm.size(), {}});
+
+        Device drums;
+        drums.id = "r2.oneshot.drums";
+        drums.kind = "drums";
+        drums.assetIds = {assetId};
+        SamplePad pad;
+        pad.id = "r2.oneshot.pad";
+        pad.key = 60;
+        pad.assetId = assetId;
+        pad.endFrame = pcm.size();
+        drums.pads.push_back(pad);
+        project.devices.push_back(std::move(drums));
+
+        Pattern pattern;
+        pattern.id = "r2.oneshot.pattern";
+        pattern.loopDuration = MusicalTime{4, 1};
+        Note note = makeNote("r2.oneshot.note", 60);
+        note.length = MusicalTime{2, 1};
+        pattern.notes.push_back(note);
+        pattern.midiControls.push_back(makeControl(
+            "r2.oneshot.command", MusicalTime{1, 4},
+            MidiControlKind::controlChange, 0, controller, 0));
+        project.patterns.push_back(std::move(pattern));
+        Clip clip;
+        clip.id = "r2.oneshot.clip";
+        clip.trackId = instrument.id;
+        clip.length = MusicalTime{4, 1};
+        clip.patternId = "r2.oneshot.pattern";
+        project.clips.push_back(std::move(clip));
+
+        const AudioAssetView asset{assetId, pcm.data(), pcm.size(), 48'000};
+        EngineCompileOptions options;
+        options.assets = std::span<const AudioAssetView>(&asset, 1);
+        EngineConfig config;
+        config.maxFrames = 512;
+        std::string error;
+        auto engine = Engine::compile(project, config, options, &error);
+        REQUIRE_MESSAGE(engine != nullptr, error);
+        std::array<float, 512> left{}, right{};
+        while (engine->frame_position() < 12'288U) {
+            const auto amount = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+                left.size(), 12'288U - engine->frame_position()));
+            REQUIRE(engine->render(left.data(), right.data(), amount));
+        }
+        outputRms[index] = rms(left, right);
+    }
+    CHECK(outputRms[0] > 1.0e-5);  // CC123 releases gated notes, not one-shots.
+    CHECK(outputRms[1] < 1.0e-12); // CC120 cuts even a one-shot in flight.
+}
+
+TEST_CASE("PDC CC120 stops only the selected track for a MIDI source") {
+    Project project = makeProject({});
+    project.tracks.back().deviceIds.push_back("r2.cc120.pdc.limiter");
+    Device limiter;
+    limiter.id = "r2.cc120.pdc.limiter";
+    limiter.kind = "limiter";
+    limiter.parameters = {{"lookahead_frames", 1.0}, {"ceiling_db", 0.0}};
+    project.devices.push_back(std::move(limiter));
+
+    Track other;
+    other.id = "r2.cc120.pdc.other";
+    other.name = "Other instrument";
+    other.kind = TrackKind::instrument;
+    other.order = 1;
+    other.outputId = "r2.master";
+    other.deviceIds = {"r2.cc120.pdc.other.synth"};
+    project.tracks.push_back(std::move(other));
+    project.devices.push_back(makeSynthDevice("r2.cc120.pdc.other.synth"));
+
+    EngineConfig config;
+    config.maxFrames = 512;
+    std::string error;
+    auto engine = Engine::compile(project, config, {}, &error);
+    REQUIRE_MESSAGE(engine != nullptr, error);
+    CHECK(engine->latency_frames() == 1U);
+    const TrackHandle firstTrack = engine->find_track("r2.voice");
+    const TrackHandle otherTrack = engine->find_track("r2.cc120.pdc.other");
+    REQUIRE(firstTrack);
+    REQUIRE(otherTrack);
+    std::array<float, 512> left{}, right{};
+    PerformanceEvent firstNote{0, firstTrack, 801, 1,
+        PerformanceEventKind::noteOn, 0, 60, 1.0F, 0.0F, 0, 0};
+    firstNote.sourceSlot = 6;
+    PerformanceEvent otherNote{0, otherTrack, 802, 2,
+        PerformanceEventKind::noteOn, 0, 64, 1.0F, 0.0F, 0, 0};
+    otherNote.sourceSlot = 6;
+    const std::array<PerformanceEvent, 2> notes{firstNote, otherNote};
+    REQUIRE(engine->render(left.data(), right.data(), 1, notes));
+    CHECK(engine->has_live_performance_for_track(firstTrack));
+    CHECK(engine->has_live_performance_for_track(otherTrack));
+
+    PerformanceEvent stop{0, firstTrack, 0, 3,
+        PerformanceEventKind::allNotesOff, 0, 0, 0.0F, 0.0F, 120, 0};
+    stop.sourceSlot = 6;
+    REQUIRE(engine->render(left.data(), right.data(), 1,
+                           std::span<const PerformanceEvent>(&stop, 1)));
+    CHECK_FALSE(engine->has_live_performance_for_track(firstTrack));
+    CHECK(engine->has_live_performance_for_track(otherTrack));
+}
+
+TEST_CASE("internal CC121 replay preserves live sustain until an external pedal-up") {
+    Project project = makeProject({});
+    std::string error;
+    auto engine = compileProject(project, error);
+    REQUIRE_MESSAGE(engine != nullptr, error);
+    const auto probes = subscribeFrequencyProbes(*engine);
+    for (const ProbeHandle probe : probes) REQUIRE(probe);
+    const TrackHandle track = engine->find_track("r2.voice");
+    REQUIRE(track);
+    std::array<float, 256> left{}, right{};
+
+    PerformanceEvent pedalDown{0, track, 0, 1, PerformanceEventKind::sustain,
+        0, 0, 0.0F, 1.0F, 0, 0};
+    pedalDown.sourceSlot = 5;
+    PerformanceEvent noteOn{0, track, 901, 2, PerformanceEventKind::noteOn,
+        0, 60, 1.0F, 0.0F, 0, 0};
+    noteOn.sourceSlot = 5;
+    PerformanceEvent noteOff{0, track, 901, 3, PerformanceEventKind::noteOff,
+        0, 60, 0.0F, 0.0F, 0, 0};
+    noteOff.sourceSlot = 5;
+    const std::array<PerformanceEvent, 3> heldUnderPedal{pedalDown, noteOn, noteOff};
+    REQUIRE(engine->render(left.data(), right.data(), 1, heldUnderPedal));
+    CHECK(lastVoice(*engine, probes, 0, true, 60).has_value());
+
+    PerformanceEvent internalReset{0, track, 0, 4,
+        PerformanceEventKind::controlChange, 0, 0, 0.0F, 0.0F, 121, 0};
+    internalReset.internalControlReset = true;
+    internalReset.sourceSlot = kUnspecifiedMidiSourceSlot;
+    REQUIRE(engine->render(left.data(), right.data(), 1,
+                           std::span<const PerformanceEvent>(&internalReset, 1)));
+    CHECK(lastVoice(*engine, probes, 0, true, 60).has_value());
+
+    PerformanceEvent pedalUp{0, track, 0, 5, PerformanceEventKind::sustain,
+        0, 0, 0.0F, 0.0F, 0, 0};
+    pedalUp.sourceSlot = 5;
+    REQUIRE(engine->render(left.data(), right.data(), 1,
+                           std::span<const PerformanceEvent>(&pedalUp, 1)));
+    CHECK_FALSE(lastVoice(*engine, probes, 0, true, 60).has_value());
 }
 
 TEST_CASE("seek reconstructs arrangement bend and stop clears it before live monitoring") {
@@ -799,7 +1081,7 @@ TEST_CASE("carry loops restore controls skipped by a seek or late loop setup") {
     CHECK(renderAfterSeekPastEnd(false) > 1.0e-5);
 }
 
-TEST_CASE("carry loops restore entry sustain state and clear CC123 from snapshots") {
+TEST_CASE("carry loops restore sustain state without snapshotting one-shot off commands") {
     const auto addLookahead = [](Project& project, std::string id) {
         project.tracks.back().deviceIds.push_back(id);
         Device limiter;
@@ -848,6 +1130,31 @@ TEST_CASE("carry loops restore entry sustain state and clear CC123 from snapshot
         REQUIRE(engine->set_loop({12, 30, LoopMode::carryEffectTails}));
         std::array<float, 96> left{}, right{};
         REQUIRE(engine->render(left.data(), right.data(), 96));
+        CHECK(rmsRange(left, right, 19, 30) < 1.0e-12);
+        CHECK(rmsRange(left, right, 37, 48) < 1.0e-12);
+    }
+
+    for (const bool delayed : {false, true}) {
+        Note note = makeNote("r2.loop.sound-off.note", 69);
+        note.start = MusicalTime{1, 2000};
+        note.length = MusicalTime{1, 4000};
+        Project project = makeProject({note}, {
+            makeControl("r2.loop.sound-off.pedal", MusicalTime{0, 1},
+                        MidiControlKind::controlChange, 0, 64, 127),
+            makeControl("r2.loop.sound-off.command", MusicalTime{1, 4000},
+                        MidiControlKind::controlChange, 0, 120, 0),
+            makeControl("r2.loop.sound-off.changed", MusicalTime{1, 1600},
+                        MidiControlKind::controlChange, 0, 7, 127),
+        });
+        if (delayed) addLookahead(project, "r2.loop.sound-off.limiter");
+        std::string error;
+        auto engine = compileProject(project, error, false, 512);
+        REQUIRE_MESSAGE(engine != nullptr, error);
+        CHECK(engine->latency_frames() == (delayed ? 16U : 0U));
+        REQUIRE(engine->set_loop({12, 30, LoopMode::carryEffectTails}));
+        std::array<float, 96> left{}, right{};
+        REQUIRE(engine->render(left.data(), right.data(), 96));
+        CHECK(rmsRange(left, right, 13, 18) > 1.0e-5);
         CHECK(rmsRange(left, right, 19, 30) < 1.0e-12);
         CHECK(rmsRange(left, right, 37, 48) < 1.0e-12);
     }

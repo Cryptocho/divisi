@@ -106,14 +106,19 @@ public:
 
     /// Channels are zero-based (0..15); legacy note-on uses channel 0 while legacy off/pedal/panic are global.
     void noteOn(NoteToken token, std::uint8_t midiNote, float velocity,
-                std::uint16_t sliceIndex = 0) noexcept;
+                std::uint16_t sliceIndex = 0,
+                std::uint8_t sourceSlot = kUnspecifiedMidiSourceSlot) noexcept;
     void noteOn(std::uint8_t midiChannel, NoteToken token, std::uint8_t midiNote,
-                float velocity, std::uint16_t sliceIndex = 0) noexcept;
+                float velocity, std::uint16_t sliceIndex = 0,
+                std::uint8_t sourceSlot = kUnspecifiedMidiSourceSlot) noexcept;
     void noteOff(NoteToken token) noexcept;
+    /// CC123 and ordinary note-off release gated voices but intentionally let
+    /// one-shot voices play through; CC120 hard-stops the selected channel/source.
     [[nodiscard]] bool set_channel_control(std::uint8_t channel, MidiControlKind kind,
                                            std::uint8_t controller, std::uint16_t value,
                                            bool performanceSource,
-                                           bool resetSustainOnControllerReset = true) noexcept;
+                                           bool resetSustainOnControllerReset = true,
+                                           std::uint8_t sourceSlot = kUnspecifiedMidiSourceSlot) noexcept;
     void latch_tail_controls() noexcept;
     void noteOff(NoteToken token, std::uint8_t midiChannel) noexcept;
     void setSustainPedal(bool down) noexcept;
@@ -171,6 +176,7 @@ private:
         std::uint32_t pitchEnvelopeRemaining{};
         std::uint8_t chokeGroup{};
         std::uint8_t outputIndex{kDrumChainOutput};
+        std::uint8_t sourceSlot{kUnspecifiedMidiSourceSlot};
         SamplerEnvelopeStage stage{SamplerEnvelopeStage::idle};
         bool active{};
         bool keyDown{};
@@ -185,10 +191,13 @@ private:
 
     void noteOnRouted(std::uint8_t midiChannel, NoteToken token, std::uint8_t midiNote,
                       float velocity, std::uint16_t sliceIndex, std::uint8_t chokeGroup,
-                      std::uint8_t outputIndex, bool oneShot) noexcept;
+                      std::uint8_t outputIndex, bool oneShot,
+                      std::uint8_t sourceSlot) noexcept;
     void releaseChannel(std::uint8_t midiChannel, bool immediate) noexcept;
     void noteOffInternal(NoteToken token, std::uint8_t midiChannel,
                          bool channelSpecific) noexcept;
+    void setSustainPedal(std::uint8_t midiChannel, bool down, bool performanceSource,
+                         std::uint8_t sourceSlot) noexcept;
     void choke(std::uint8_t group) noexcept;
     void renderLanes(Stereo* laneOutputs, std::size_t laneCount,
                      std::uint32_t frames, bool add) noexcept;
@@ -208,7 +217,8 @@ private:
     std::uint64_t renderedFrames_{};
     std::uint64_t stolenVoices_{};
     float outputPeak_{};
-    std::array<std::array<bool, kSamplerMidiChannels>, 2> sustainPedalDown_{};
+    std::array<std::array<std::array<bool, kSamplerMidiChannels>,
+                          kMidiSourceSlotCount + 1U>, 2> sustainPedalDown_{};
     std::array<std::array<ChannelControlState, kSamplerMidiChannels>, 2> channelControls_{};
     bool nonFiniteOutputSeen_{};
 };
@@ -246,7 +256,8 @@ public:
     }
     void noteOn(NoteToken token, std::uint8_t midiKey, float velocity) noexcept;
     void noteOn(std::uint8_t midiChannel, NoteToken token, std::uint8_t midiKey,
-                float velocity) noexcept;
+                float velocity,
+                std::uint8_t sourceSlot = kUnspecifiedMidiSourceSlot) noexcept;
     void noteOff(NoteToken token) noexcept { sampler_.noteOff(token); }
     void noteOff(NoteToken token, std::uint8_t midiChannel) noexcept {
         sampler_.noteOff(token, midiChannel);
@@ -263,11 +274,14 @@ public:
     [[nodiscard]] bool set_channel_control(std::uint8_t channel, MidiControlKind kind,
                                            std::uint8_t controller, std::uint16_t value,
                                            bool performanceSource,
-                                           bool resetSustainOnControllerReset = true) noexcept {
+                                           bool resetSustainOnControllerReset = true,
+                                           std::uint8_t sourceSlot = kUnspecifiedMidiSourceSlot) noexcept {
         const bool pedalControl = kind == MidiControlKind::controlChange &&
-            (controller == 64U || controller == 121U || controller == 123U);
+            (controller == 64U || controller == 120U || controller == 121U ||
+             controller == 123U);
         return (chromatic_ || pedalControl) && sampler_.set_channel_control(
-            channel, kind, controller, value, performanceSource, resetSustainOnControllerReset);
+            channel, kind, controller, value, performanceSource,
+            resetSustainOnControllerReset, sourceSlot);
     }
     void latch_tail_controls() noexcept { sampler_.latch_tail_controls(); }
     /// Overwrites chain/lane outputs. Missing routed lane falls back to chain exactly once.

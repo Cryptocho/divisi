@@ -1,6 +1,9 @@
 #include <divisi/modular.hpp>
+#include <divisi/engine.hpp>
+#include <divisi/modular_codec.hpp>
 
 #include <doctest/doctest.h>
+#include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <array>
@@ -11,6 +14,9 @@
 #include <cstdlib>
 #include <limits>
 #include <span>
+#include <string>
+#include <utility>
+#include <vector>
 
 namespace {
 using namespace divisi::modular;
@@ -64,6 +70,66 @@ using namespace divisi::modular;
         imaginary -= static_cast<double>(samples[i]) * std::sin(phase);
     }
     return static_cast<float>(2.0 * std::hypot(real, imaginary) / static_cast<double>(count));
+}
+
+[[nodiscard]] divisi::Project engine_modular_project(bool withPdc,
+                                                      bool arrangementPedal = false,
+                                                      bool heldBeforeLoop = false) {
+    using namespace divisi;
+    Project project;
+    project.id = "p4.modular.engine.project";
+    project.tempoMap = {{MusicalTime{0, 1}, 120.0, {}}};
+
+    Track voice;
+    voice.id = "p4.modular.engine.voice";
+    voice.kind = TrackKind::instrument;
+    voice.order = 0;
+    voice.outputId = "p4.modular.engine.master";
+    voice.deviceIds = {"p4.modular.engine.instrument"};
+    Track master;
+    master.id = "p4.modular.engine.master";
+    master.kind = TrackKind::master;
+    master.order = 100;
+    if (withPdc) master.deviceIds = {"p4.modular.engine.limiter"};
+    project.tracks = {voice, master};
+
+    Device modularDevice;
+    modularDevice.id = "p4.modular.engine.instrument";
+    modularDevice.kind = "modular";
+    modularDevice.parameters = {{"level", 1.0}};
+    modularDevice.extensions.rawValues["modular_patch"] =
+        divisi::modularPatchToJson(envelope_patch()).dump();
+    project.devices.push_back(std::move(modularDevice));
+    if (withPdc) {
+        Device limiter;
+        limiter.id = "p4.modular.engine.limiter";
+        limiter.kind = "limiter";
+        limiter.parameters = {{"lookahead_frames", 16.0}, {"ceiling_db", 0.0}};
+        project.devices.push_back(std::move(limiter));
+    }
+
+    Pattern pattern;
+    pattern.id = "p4.modular.engine.pattern";
+    pattern.loopDuration = MusicalTime{2, 1};
+    Note note;
+    note.id = "p4.modular.engine.note";
+    note.start = heldBeforeLoop ? MusicalTime{0, 1} : MusicalTime{1, 2};
+    note.length = MusicalTime{1, 4};
+    note.pitch = 60;
+    note.velocity = 1.0;
+    pattern.notes.push_back(note);
+    if (arrangementPedal)
+        pattern.midiControls.push_back(
+            {"p4.modular.engine.pedal", MusicalTime{0, 1},
+             MidiControlKind::controlChange, 0, 64, 127});
+    project.patterns.push_back(pattern);
+    Clip clip;
+    clip.id = "p4.modular.engine.clip";
+    clip.trackId = voice.id;
+    clip.patternId = pattern.id;
+    clip.length = MusicalTime{2, 1};
+    project.clips.push_back(clip);
+    return project;
 }
 
 [[nodiscard]] MidiEvent note_on(std::uint32_t offset = 0, NoteId id = 77, std::uint8_t noteNumber = 60) {
@@ -258,6 +324,100 @@ TEST_CASE("modular source-scoped sustain keeps arrangement and performance voice
         {EventType::sustain_pedal, 0, 0, 0, 0, 0.0F, true},
     }};
     REQUIRE(renderer.render(release.data(), release.size(), performanceUp));
+    CHECK(renderer.active_voices() == 0);
+}
+
+TEST_CASE("modular all-sound-off cuts only the selected MIDI source slot") {
+    const CompileResult compiled = compile(envelope_patch(), {48000.0, 128, 2, 460});
+    REQUIRE(compiled);
+    Renderer renderer{};
+    REQUIRE(renderer.prepare(compiled.patch));
+    std::array<float, 128> output{};
+    const std::array<MidiEvent, 4> notes{{
+        {EventType::note_on, 0, 914, 4, 60, 1.0F, true, 3},
+        {EventType::note_on, 0, 914, 4, 67, 1.0F, true, 7},
+        {EventType::sustain_pedal, 0, 0, 4, 0, 1.0F, true, 3},
+        {EventType::sustain_pedal, 0, 0, 4, 0, 1.0F, true, 7},
+    }};
+    REQUIRE(renderer.render(output.data(), output.size(), notes));
+    REQUIRE(renderer.active_voices() == 2);
+    const std::array<MidiEvent, 1> stopOne{{
+        {EventType::all_sound_off, 0, 0, 4, 0, 0.0F, true, 3},
+    }};
+    REQUIRE(renderer.render(output.data(), output.size(), stopOne));
+    CHECK(renderer.active_voices() == 1);
+    const std::array<MidiEvent, 2> retriggerOne{{
+        {EventType::note_on, 0, 915, 4, 60, 1.0F, true, 3},
+        {EventType::note_off, 64, 915, 4, 60, 0.0F, true, 3},
+    }};
+    REQUIRE(renderer.render(output.data(), output.size(), retriggerOne));
+    std::array<float, 1'024> tail{};
+    for (std::size_t offset = 0; offset < tail.size(); offset += output.size())
+        REQUIRE(renderer.render(tail.data() + offset, output.size()));
+    CHECK(renderer.active_voices() == 1);
+    renderer.all_sound_off(4, true);
+    CHECK(renderer.active_voices() == 0);
+}
+
+TEST_CASE("modular sustain and all-notes-off are scoped to each MIDI source slot") {
+    const CompileResult compiled = compile(envelope_patch(), {48000.0, 128, 2, 461});
+    REQUIRE(compiled);
+    Renderer renderer{};
+    REQUIRE(renderer.prepare(compiled.patch));
+    std::array<float, 128> held{};
+    const std::array<MidiEvent, 6> events{{
+        {EventType::note_on, 0, 917, 2, 60, 1.0F, true, 3},
+        {EventType::note_on, 0, 917, 2, 67, 1.0F, true, 7},
+        {EventType::sustain_pedal, 0, 0, 2, 0, 1.0F, true, 3},
+        {EventType::sustain_pedal, 0, 0, 2, 0, 1.0F, true, 7},
+        {EventType::note_off, 64, 917, 2, 60, 0.0F, true, 3},
+        {EventType::note_off, 64, 917, 2, 67, 0.0F, true, 7},
+    }};
+    REQUIRE(renderer.render(held.data(), held.size(), events));
+    REQUIRE(renderer.active_voices() == 2);
+
+    std::array<float, 1'024> tail{};
+    const std::array<MidiEvent, 1> stopOne{{
+        {EventType::all_notes_off, 0, 0, 2, 0, 0.0F, true, 3},
+    }};
+    REQUIRE(renderer.render(tail.data(), held.size(), stopOne));
+    for (std::size_t offset = held.size(); offset < tail.size(); offset += held.size())
+        REQUIRE(renderer.render(tail.data() + offset, held.size()));
+    CHECK(renderer.active_voices() == 1);
+    const std::array<MidiEvent, 1> releaseOther{{
+        {EventType::sustain_pedal, 0, 0, 2, 0, 0.0F, true, 7},
+    }};
+    REQUIRE(renderer.render(tail.data(), held.size(), releaseOther));
+    for (std::size_t offset = held.size(); offset < tail.size(); offset += held.size())
+        REQUIRE(renderer.render(tail.data() + offset, held.size()));
+    CHECK(renderer.active_voices() == 0);
+}
+
+TEST_CASE("modular pedal snapshots safely preserve the unspecified source slot") {
+    const CompileResult compiled = compile(envelope_patch(), {48000.0, 1024, 1, 462});
+    REQUIRE(compiled);
+    Renderer renderer{};
+    REQUIRE(renderer.prepare(compiled.patch));
+    std::array<float, 1024> output{};
+    const std::array<MidiEvent, 3> held{{
+        {EventType::note_on, 0, 918, 0, 60, 1.0F, true},
+        {EventType::sustain_pedal, 0, 0, 0, 0, 1.0F, true},
+        {EventType::note_off, 64, 918, 0, 60, 0.0F, true},
+    }};
+    REQUIRE(renderer.render(output.data(), 128, held));
+    REQUIRE(renderer.active_voices() == 1);
+
+    const std::array<MidiEvent, 1> snapshotDown{{
+        {EventType::sustain_pedal_state, 0, 0, 0, 0, 1.0F, true,
+         kAllSourceSlots, 0},
+    }};
+    REQUIRE(renderer.render(output.data(), 128, snapshotDown));
+    CHECK(renderer.active_voices() == 1);
+    const std::array<MidiEvent, 1> snapshotUp{{
+        {EventType::sustain_pedal_state, 0, 0, 0, 0, 0.0F, true,
+         kAllSourceSlots, 0},
+    }};
+    REQUIRE(renderer.render(output.data(), output.size(), snapshotUp));
     CHECK(renderer.active_voices() == 0);
 }
 
@@ -460,4 +620,195 @@ TEST_CASE("modular renderer rejects malformed event offsets and bounds") {
     CHECK_FALSE(renderer.render(output.data(), output.size(), unorderedOrOutOfRange));
     CHECK(std::all_of(output.begin(), output.end(), [](float sample) { return sample == 0.0F; }));
     CHECK_FALSE(renderer.render(output.data(), kMaxBlockFrames + 1));
+}
+
+TEST_CASE("engine restores modular arrangement sustain over carry and restart loops with and without PDC") {
+    using namespace divisi;
+    constexpr std::uint64_t loopStart = 12'000;
+    constexpr std::uint64_t loopEnd = 24'000;
+    constexpr std::size_t outputFrames = 36'000;
+    const std::array<LoopMode, 2> modes{
+        LoopMode::carryEffectTails, LoopMode::restartFromPreRoll};
+    for (const bool withPdc : {false, true}) {
+        for (const LoopMode mode : modes) {
+            EngineConfig config;
+            config.maxFrames = 256;
+            auto engine = Engine::compile(engine_modular_project(withPdc, true), config);
+            REQUIRE(engine);
+            REQUIRE(engine->set_loop({loopStart, loopEnd, mode}));
+            std::vector<float> left(outputFrames);
+            std::vector<float> right(outputFrames);
+            for (std::size_t offset = 0; offset < outputFrames; offset += config.maxFrames) {
+                const auto count = static_cast<std::uint32_t>(
+                    std::min<std::size_t>(config.maxFrames, outputFrames - offset));
+                REQUIRE(engine->render(left.data() + offset, right.data() + offset, count));
+            }
+            CHECK(rms(left.data() + 22'000, 1'000) > 0.05F);
+            CHECK(rms(left.data() + 34'000, 1'000) > 0.05F);
+        }
+    }
+}
+
+TEST_CASE("modular restart repeats already sustained note PCM directly and through PDC") {
+    using namespace divisi;
+    constexpr std::uint64_t loopStart = 12'000;
+    constexpr std::uint64_t loopEnd = 24'000;
+    constexpr std::size_t outputFrames = 36'000;
+    constexpr std::size_t edge = 64;
+    constexpr std::size_t compareFrames = 12'000 - 2 * edge;
+    for (const bool withPdc : {false, true}) {
+        EngineConfig config;
+        config.maxFrames = 256;
+        auto engine = Engine::compile(engine_modular_project(withPdc, true, true), config);
+        REQUIRE(engine);
+        REQUIRE(engine->set_loop({loopStart, loopEnd, LoopMode::restartFromPreRoll}));
+        std::vector<float> left(outputFrames);
+        std::vector<float> right(outputFrames);
+        for (std::size_t offset = 0; offset < outputFrames; offset += config.maxFrames) {
+            const auto count = static_cast<std::uint32_t>(
+                std::min<std::size_t>(config.maxFrames, outputFrames - offset));
+            REQUIRE(engine->render(left.data() + offset, right.data() + offset, count));
+        }
+        const float* firstPass = left.data() + loopStart + edge;
+        const float* secondPass = left.data() + loopEnd + edge;
+        CHECK(rms(secondPass, compareFrames) > 0.05F);
+        CHECK(difference_rms(firstPass, secondPass, compareFrames) < 1.0e-7F);
+    }
+}
+
+TEST_CASE("live transfer restores compatible modular performance pedal and accepts pedal-up") {
+    using namespace divisi;
+    EngineConfig config;
+    config.maxFrames = 1024;
+    const Project project = engine_modular_project(false);
+    auto source = Engine::compile(project, config);
+    auto candidate = Engine::compile(project, config);
+    REQUIRE(source);
+    REQUIRE(candidate);
+    const TrackHandle sourceTrack = source->find_track("p4.modular.engine.voice");
+    const TrackHandle candidateTrack = candidate->find_track("p4.modular.engine.voice");
+    REQUIRE(sourceTrack);
+    REQUIRE(candidateTrack);
+    PerformanceEvent pedalDownThree{
+        0, sourceTrack, 0, 1, PerformanceEventKind::sustain, 3, 0, 0.0F, 1.0F};
+    pedalDownThree.sourceSlot = 3;
+    PerformanceEvent pedalDownSeven{
+        0, sourceTrack, 0, 2, PerformanceEventKind::sustain, 3, 0, 0.0F, 1.0F};
+    pedalDownSeven.sourceSlot = 7;
+    const std::array<PerformanceEvent, 2> pedalDown{pedalDownThree, pedalDownSeven};
+    std::array<float, 1> oneLeft{}, oneRight{};
+    REQUIRE(source->render(oneLeft.data(), oneRight.data(), 1,
+                           pedalDown));
+    REQUIRE(candidate->seek(1));
+    REQUIRE(candidate->prepare_live_performance_state_transfer_from(
+        source->performance_state_metadata()));
+    REQUIRE(candidate->can_apply_live_performance_state_transfer_from(*source));
+    REQUIRE(candidate->apply_live_performance_state_transfer_from(*source));
+
+    const std::array<PerformanceEvent, 4> sourceNoteEvents{{
+        {0, sourceTrack, 915, 2, PerformanceEventKind::noteOn, 3, 60,
+         1.0F, 0.0F, 0, 0, false, 3},
+        {0, sourceTrack, 916, 3, PerformanceEventKind::noteOn, 3, 67,
+         1.0F, 0.0F, 0, 0, false, 7},
+        {16, sourceTrack, 915, 4, PerformanceEventKind::noteOff, 3, 60,
+         0.0F, 0.0F, 0, 0, false, 3},
+        {16, sourceTrack, 916, 5, PerformanceEventKind::noteOff, 3, 67,
+         0.0F, 0.0F, 0, 0, false, 7},
+    }};
+    const std::array<PerformanceEvent, 4> candidateNoteEvents{{
+        {0, candidateTrack, 915, 2, PerformanceEventKind::noteOn, 3, 60,
+         1.0F, 0.0F, 0, 0, false, 3},
+        {0, candidateTrack, 916, 3, PerformanceEventKind::noteOn, 3, 67,
+         1.0F, 0.0F, 0, 0, false, 7},
+        {16, candidateTrack, 915, 4, PerformanceEventKind::noteOff, 3, 60,
+         0.0F, 0.0F, 0, 0, false, 3},
+        {16, candidateTrack, 916, 5, PerformanceEventKind::noteOff, 3, 67,
+         0.0F, 0.0F, 0, 0, false, 7},
+    }};
+    std::array<float, 64> sourceLeft{}, sourceRight{}, candidateLeft{}, candidateRight{};
+    REQUIRE(source->render(sourceLeft.data(), sourceRight.data(), sourceLeft.size(),
+                           sourceNoteEvents));
+    REQUIRE(candidate->render(candidateLeft.data(), candidateRight.data(), candidateLeft.size(),
+                              candidateNoteEvents));
+    CHECK(rms(sourceLeft.data() + 32, 32) > 0.05F);
+    CHECK(rms(candidateLeft.data() + 32, 32) > 0.05F);
+    CHECK(difference_rms(sourceLeft.data(), candidateLeft.data(), sourceLeft.size()) < 1.0e-7F);
+
+    PerformanceEvent sourcePedalUpThree{
+        0, sourceTrack, 0, 6, PerformanceEventKind::sustain, 3, 0, 0.0F, 0.0F};
+    sourcePedalUpThree.sourceSlot = 3;
+    PerformanceEvent candidatePedalUpThree{
+        0, candidateTrack, 0, 6, PerformanceEventKind::sustain, 3, 0, 0.0F, 0.0F};
+    candidatePedalUpThree.sourceSlot = 3;
+    std::array<float, 1'024> sourceSlotThreeTail{}, sourceSlotThreeRight{};
+    std::array<float, 1'024> candidateSlotThreeTail{}, candidateSlotThreeRight{};
+    REQUIRE(source->render(sourceSlotThreeTail.data(), sourceSlotThreeRight.data(),
+                           sourceSlotThreeTail.size(),
+                           std::span<const PerformanceEvent>(&sourcePedalUpThree, 1)));
+    REQUIRE(candidate->render(candidateSlotThreeTail.data(), candidateSlotThreeRight.data(),
+                              candidateSlotThreeTail.size(),
+                              std::span<const PerformanceEvent>(&candidatePedalUpThree, 1)));
+    CHECK(difference_rms(sourceSlotThreeTail.data(), candidateSlotThreeTail.data(),
+                         sourceSlotThreeTail.size()) < 1.0e-7F);
+    CHECK(rms(sourceSlotThreeTail.data() + 896, 128) > 0.05F);
+
+    PerformanceEvent sourcePedalUpSeven{
+        0, sourceTrack, 0, 7, PerformanceEventKind::sustain, 3, 0, 0.0F, 0.0F};
+    sourcePedalUpSeven.sourceSlot = 7;
+    PerformanceEvent candidatePedalUpSeven{
+        0, candidateTrack, 0, 7, PerformanceEventKind::sustain, 3, 0, 0.0F, 0.0F};
+    candidatePedalUpSeven.sourceSlot = 7;
+    std::array<float, 1'024> sourceTail{}, sourceTailRight{}, candidateTail{}, candidateTailRight{};
+    REQUIRE(source->render(sourceTail.data(), sourceTailRight.data(), sourceTail.size(),
+                           std::span<const PerformanceEvent>(&sourcePedalUpSeven, 1)));
+    REQUIRE(candidate->render(candidateTail.data(), candidateTailRight.data(), candidateTail.size(),
+                              std::span<const PerformanceEvent>(&candidatePedalUpSeven, 1)));
+    CHECK(difference_rms(sourceTail.data(), candidateTail.data(), sourceTail.size()) < 1.0e-7F);
+    CHECK(rms(sourceTail.data(), 128) > rms(sourceTail.data() + 896, 128));
+    CHECK(rms(candidateTail.data() + 896, 128) < 0.03F);
+}
+
+TEST_CASE("live transfer still rejects incompatible or active modular state") {
+    using namespace divisi;
+    EngineConfig config;
+    config.maxFrames = 128;
+    const Project project = engine_modular_project(false);
+    auto source = Engine::compile(project, config);
+    REQUIRE(source);
+    const TrackHandle sourceTrack = source->find_track("p4.modular.engine.voice");
+    REQUIRE(sourceTrack);
+    const PerformanceEvent pedalDown{
+        0, sourceTrack, 0, 1, PerformanceEventKind::sustain, 3, 0, 0.0F, 1.0F};
+    std::array<float, 1> left{}, right{};
+    REQUIRE(source->render(left.data(), right.data(), 1,
+                           std::span<const PerformanceEvent>(&pedalDown, 1)));
+
+    Project changedPatch = project;
+    PatchGraph graph = envelope_patch();
+    node(graph, 10).oscillator.level = 0.5F;
+    for (Device& device : changedPatch.devices) {
+        if (device.id == "p4.modular.engine.instrument")
+            device.extensions.rawValues["modular_patch"] =
+                divisi::modularPatchToJson(graph).dump();
+    }
+    auto incompatible = Engine::compile(changedPatch, config);
+    REQUIRE(incompatible);
+    REQUIRE(incompatible->prepare_live_performance_state_transfer_from(
+        source->performance_state_metadata()));
+    CHECK_FALSE(incompatible->can_apply_live_performance_state_transfer_from(*source));
+
+    auto activeSource = Engine::compile(project, config);
+    auto activeTarget = Engine::compile(project, config);
+    REQUIRE(activeSource);
+    REQUIRE(activeTarget);
+    const TrackHandle activeSourceTrack = activeSource->find_track("p4.modular.engine.voice");
+    REQUIRE(activeSourceTrack);
+    const std::array<PerformanceEvent, 2> activeEvents{{
+        {0, activeSourceTrack, 0, 1, PerformanceEventKind::sustain, 3, 0, 0.0F, 1.0F},
+        {0, activeSourceTrack, 916, 2, PerformanceEventKind::noteOn, 3, 60, 1.0F, 0.0F},
+    }};
+    REQUIRE(activeSource->render(left.data(), right.data(), 1, activeEvents));
+    REQUIRE(activeTarget->prepare_live_performance_state_transfer_from(
+        activeSource->performance_state_metadata()));
+    CHECK_FALSE(activeTarget->can_apply_live_performance_state_transfer_from(*activeSource));
 }

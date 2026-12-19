@@ -1,5 +1,7 @@
 #pragma once
 
+#include <divisi/types.hpp>
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -158,15 +160,21 @@ struct CompileResult {
 // Compile/validate off the realtime thread; every failure identifies the offending graph node.
 [[nodiscard]] CompileResult compile(const PatchGraph& graph, const CompileOptions& options = {}) noexcept;
 
-enum class EventType : std::uint8_t { note_on, note_off, sustain_pedal, all_notes_off };
+inline constexpr std::uint8_t kAllSourceSlots = kUnspecifiedMidiSourceSlot;
+static_assert(kMidiSourceSlotCount <= 64U, "sustain snapshot mask covers at most 64 MIDI sources");
+enum class EventType : std::uint8_t {
+    note_on, note_off, sustain_pedal, all_notes_off, all_sound_off, sustain_pedal_state
+};
 struct MidiEvent {
     EventType type{EventType::note_on};
     std::uint32_t sampleOffset{}; // offset within this render call, in [0, frameCount)
     NoteId noteId{};              // exact note lifetime token for note_on/note_off
     std::uint8_t channel{};
     std::uint8_t note{};
-    float value{};                // note-on velocity [0,1]; sustain pedal is 0 or 1
+    float value{};                // note-on velocity [0,1]; pedal states are 0 or 1
     bool performanceSource{};     // keep live performance controls separate from arrangement
+    std::uint8_t sourceSlot{kAllSourceSlots}; // note/pedal source; sentinel matches every source
+    std::uint64_t sourceMask{};   // pedal snapshot bits 0..63 for sustain_pedal_state
 };
 
 // Stateful fixed-polyphony renderer. prepare() is a non-realtime operation; render() does not
@@ -178,8 +186,12 @@ public:
     void all_notes_off() noexcept;
     // Channel-scoped MIDI all-notes-off; channels outside [0, 15] are ignored.
     void all_notes_off(std::uint8_t channel) noexcept;
-    // Source-scoped channel all-notes-off, preserving the other source's held voices.
-    void all_notes_off(std::uint8_t channel, bool performanceSource) noexcept;
+    // Source-scoped channel all-notes-off; kAllSourceSlots matches every MIDI source.
+    void all_notes_off(std::uint8_t channel, bool performanceSource,
+                       std::uint8_t sourceSlot = kAllSourceSlots) noexcept;
+    // Immediately stop matching channel/source voices; kAllSourceSlots matches all slots.
+    void all_sound_off(std::uint8_t channel, bool performanceSource,
+                       std::uint8_t sourceSlot = kAllSourceSlots) noexcept;
     void reset() noexcept;
     // Events must be sorted by sampleOffset. An invalid event list within the compiled block bound
     // zeroes output and returns false; callers must discard any output when render() fails.
@@ -206,6 +218,7 @@ private:
         NoteId noteId{};
         std::uint64_t age{};
         std::uint8_t channel{};
+        std::uint8_t sourceSlot{kAllSourceSlots};
         std::uint8_t midiNote{};
         float velocity{};
         bool performanceSource{};
@@ -215,8 +228,12 @@ private:
     };
 
     void note_on(const MidiEvent& event) noexcept;
-    void note_off(NoteId noteId, std::uint8_t channel, bool performanceSource) noexcept;
-    void pedal(std::uint8_t channel, bool down, bool performanceSource) noexcept;
+    void note_off(NoteId noteId, std::uint8_t channel, bool performanceSource,
+                  std::uint8_t sourceSlot = kAllSourceSlots) noexcept;
+    void pedal(std::uint8_t channel, bool down, bool performanceSource,
+               std::uint8_t sourceSlot) noexcept;
+    void restore_pedal_state(std::uint8_t channel, bool performanceSource,
+                             bool unspecifiedDown, std::uint64_t sourceMask) noexcept;
     void begin_release(VoiceState& voice) noexcept;
     void trigger_envelopes(VoiceState& voice) noexcept;
     void release_envelopes(VoiceState& voice) noexcept;
@@ -224,7 +241,8 @@ private:
 
     CompiledPatch patch_{};
     std::array<VoiceState, kMaxVoices> voices_{};
-    std::array<std::array<bool, kMaxChannels>, 2> sustainPedal_{};
+    std::array<std::array<std::array<bool, kMaxChannels>, kMidiSourceSlotCount + 1U>, 2>
+        sustainPedal_{};
     std::uint64_t ageCounter_{};
     float gainNormalization_{1.0F};
     float gainSmoothingCoefficient_{};

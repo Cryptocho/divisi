@@ -11,7 +11,7 @@ enum class MidiInputKind : std::uint8_t {
     noteOn,
     noteOff,
     sustain,
-    allNotesOff,
+    allNotesOff, // Also carries CC120; data1 distinguishes hard sound-off from CC123.
     controlChange,
     pitchBend,
     watermark,

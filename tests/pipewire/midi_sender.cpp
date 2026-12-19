@@ -61,6 +61,7 @@ struct Sender {
     const std::array<std::uint8_t, 3> zero_velocity_off{0x99, 61, 0};
     const std::array<std::uint8_t, 3> sustain_off{0xb9, 64, 0};
     const std::array<std::uint8_t, 3> all_notes_off{0xb9, 123, 0};
+    const std::array<std::uint8_t, 3> all_sound_off{0xb9, 120, 0};
     const std::array<std::uint8_t, 2> partial_note{0x91, 60};
     const std::array<std::uint8_t, 4> finish_running{0xf8, 100, 61, 0};
     const std::array<std::uint8_t, 6> poly_pressure_then_off{
@@ -202,7 +203,8 @@ struct Sender {
                         append(48, SPA_CONTROL_Midi, self.note_off) &&
                         append(56, SPA_CONTROL_Midi, self.zero_velocity_off) &&
                         append(64, SPA_CONTROL_Midi, self.sustain_off) &&
-                        append(80, SPA_CONTROL_Midi, self.all_notes_off);
+                        append(80, SPA_CONTROL_Midi, self.all_notes_off) &&
+                        append(88, SPA_CONTROL_Midi, self.all_sound_off);
                 }
                 spa_pod_builder_pop(&builder, &sequence_frame);
                 if (success && builder.state.offset <= data.maxsize) {

@@ -181,6 +181,8 @@ enum class PerformanceEventKind : std::uint8_t {
     pitchBend,
 };
 
+/// MIDI CC123 is a musical note-off (one-shot samples continue); CC120 is an
+/// immediate channel/source hard stop, represented by controller=120.
 
 /// A sample-offset event for one render block. `token` is a caller-assigned
 /// identity in [1,2^63), paired unchanged across note-on/off; Engine sets the
@@ -201,6 +203,7 @@ struct PerformanceEvent {
     std::uint8_t controller{}; // 7-bit MIDI CC number; zero for pitch bend
     std::uint16_t value{}; // 7-bit CC value or raw 14-bit pitch bend
     bool internalControlReset{}; // valid only for internally generated CC121, not external MIDI
+    std::uint8_t sourceSlot{kUnspecifiedMidiSourceSlot}; // live MIDI origin; sentinel = unspecified/all
 };
 
 

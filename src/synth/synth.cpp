@@ -596,9 +596,12 @@ bool Synthesizer::can_copy_performance_voices_from(const Synthesizer& source,
 
     for (std::size_t channel = 0; channel < affectedChannels.size(); ++channel) {
         if (!affectedChannels[channel]) continue;
-        const bool sourcePedal = source.channelSustain_[1][channel] ||
-            source.sustainPedalDown_;
-        const bool targetPedal = channelSustain_[1][channel] || sustainPedalDown_;
+        bool sourcePedal = source.sustainPedalDown_;
+        bool targetPedal = sustainPedalDown_;
+        for (std::size_t slot = 0; slot <= kMidiSourceSlotCount; ++slot) {
+            sourcePedal = sourcePedal || source.channelSustain_[1][slot][channel];
+            targetPedal = targetPedal || channelSustain_[1][slot][channel];
+        }
         if (sustainPedalDown_ && !sourcePedal) return false;
         if (targetPedal == sourcePedal) continue;
         for (std::size_t i = 0; i < maxVoices_; ++i) {
@@ -676,21 +679,34 @@ bool Synthesizer::copy_performance_voices_from(const Synthesizer& source,
     }
     if (copyFullPerformanceBank) {
         channelControls_[1] = source.channelControls_[1];
+        channelSustain_[1] = source.channelSustain_[1];
     } else {
-        for (std::size_t channel = 0; channel < affectedChannels.size(); ++channel)
-            if (affectedChannels[channel])
+        for (std::size_t channel = 0; channel < affectedChannels.size(); ++channel) {
+            if (affectedChannels[channel]) {
                 channelControls_[1][channel] = source.channelControls_[1][channel];
+                for (std::size_t slot = 0; slot <= kMidiSourceSlotCount; ++slot)
+                    channelSustain_[1][slot][channel] =
+                        source.channelSustain_[1][slot][channel];
+            }
+        }
     }
     ageCounter_ = newestAge;
     for (std::size_t channel = 0; channel < affectedChannels.size(); ++channel) {
         if (affectedChannels[channel]) {
             if (sharedChannelSustain_[channel]) {
-                channelSustain_[0][channel] = source.channelSustain_[1][channel] ||
-                    source.sustainPedalDown_;
-                sharedChannelSustain_[channel] = channelSustain_[0][channel];
+                bool sharedDown = source.sustainPedalDown_;
+                for (std::size_t slot = 0; slot <= kMidiSourceSlotCount; ++slot) {
+                    channelSustain_[0][slot][channel] =
+                        source.channelSustain_[1][slot][channel] ||
+                        source.sustainPedalDown_;
+                    sharedDown = sharedDown || channelSustain_[0][slot][channel];
+                }
+                sharedChannelSustain_[channel] = sharedDown;
             }
-            channelSustain_[1][channel] = source.channelSustain_[1][channel] ||
-                source.sustainPedalDown_;
+            for (std::size_t slot = 0; slot <= kMidiSourceSlotCount; ++slot)
+                channelSustain_[1][slot][channel] =
+                    source.channelSustain_[1][slot][channel] ||
+                    source.sustainPedalDown_;
         }
     }
     return true;

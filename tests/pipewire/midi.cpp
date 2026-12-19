@@ -245,6 +245,7 @@ TEST_CASE("PipeWireMidi: private software source preserves channel, packet offse
     CHECK(has_event(events, divisi::MidiInputKind::noteOff, 61, 0));
     CHECK(has_event(events, divisi::MidiInputKind::sustain, 64, 0));
     CHECK(has_event(events, divisi::MidiInputKind::allNotesOff, 123, 0));
+    CHECK(has_event(events, divisi::MidiInputKind::allNotesOff, 120, 0));
     CHECK(events.front().sourceSequence > 0);
     CHECK(std::any_of(events.begin(), events.end(), [](const auto& event) {
         return event.kind == divisi::MidiInputKind::watermark;

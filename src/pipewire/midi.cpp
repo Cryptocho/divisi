@@ -385,6 +385,8 @@ struct MidiInput::Impl {
                            offset, cycle_start, rate, clock_id,
                            events_this_cycle, panic_channels);
             } else if ((data1 & 0x7fU) == 120 || (data1 & 0x7fU) == 123) {
+                // Share the command kind; data1 distinguishes hard sound-off (120)
+                // from musical note-off (123) at the live dispatcher.
                 (void)emit(MidiInputKind::allNotesOff, channel, data1 & 0x7fU,
                            data2 & 0x7fU, offset, cycle_start, rate, clock_id,
                            events_this_cycle, panic_channels);

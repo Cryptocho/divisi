@@ -1,4 +1,5 @@
 #include <divisi/sampler.hpp>
+#include <divisi/modular.hpp>
 #include <divisi/synth.hpp>
 
 #include <doctest/doctest.h>
@@ -346,6 +347,148 @@ TEST_CASE("source-scoped sustain and reset release only their own synth and samp
     channelPanic.noteOn(15, 0x616U, 69, 1.0F);
     channelPanic.all_notes_off(15, false);
     CHECK(channelPanic.inspectVoice(0).stage == SynthEnvelopeStage::release);
+}
+
+TEST_CASE("synth CC123 and ordinary key-up release while CC120 hard-stops scoped tails") {
+    constexpr NoteToken firstSource = kPerformanceTokenBit | 0x621U;
+    constexpr NoteToken secondSource = kPerformanceTokenBit | 0x622U;
+    constexpr NoteToken otherChannel = kPerformanceTokenBit | 0x623U;
+    constexpr NoteToken arrangement = 0x624U;
+    constexpr std::uint8_t firstSlot = 2;
+    constexpr std::uint8_t secondSlot = 4;
+    Synthesizer synth({48'000.0, 8, 0x624});
+    SynthParameters parameters = testSynthParameters();
+    parameters.releaseMs = 100.0F;
+    synth.setParameters(parameters);
+    synth.noteOn(3, firstSource, 69, 1.0F, firstSlot);
+    synth.noteOn(3, secondSource, 65, 1.0F, secondSlot);
+    synth.noteOn(6, otherChannel, 60, 1.0F, secondSlot);
+    synth.noteOn(3, arrangement, 72, 1.0F);
+    synth.noteOff(firstSource, 3);
+    REQUIRE(synth.inspectVoice(0).stage == SynthEnvelopeStage::release);
+
+    REQUIRE(synth.set_channel_control(3, MidiControlKind::controlChange, 123, 0,
+                                      true, true, secondSlot));
+    CHECK(synth.inspectVoice(1).stage == SynthEnvelopeStage::release);
+    CHECK(synth.inspectVoice(2).active);
+    CHECK(synth.inspectVoice(3).active);
+    REQUIRE(synth.set_channel_control(3, MidiControlKind::controlChange, 120, 0,
+                                      true, true, firstSlot));
+    CHECK_FALSE(synth.inspectVoice(0).active); // CC120 removes even an ordinary release tail.
+    CHECK(synth.inspectVoice(1).active);      // Same channel, unrelated source survives.
+    CHECK(synth.inspectVoice(2).active);      // Other channel survives.
+    CHECK(synth.inspectVoice(3).active);      // Arrangement source survives.
+    REQUIRE(synth.set_channel_control(3, MidiControlKind::controlChange, 120, 0, true));
+    CHECK_FALSE(synth.inspectVoice(1).active);
+    CHECK(synth.inspectVoice(3).active);
+}
+
+TEST_CASE("CC123 is musical note-off for one-shot drums; CC120 silences only its source") {
+    constexpr NoteToken firstSource = kPerformanceTokenBit | 0x631U;
+    constexpr NoteToken secondSource = kPerformanceTokenBit | 0x632U;
+    constexpr NoteToken secondGate = kPerformanceTokenBit | 0x635U;
+    constexpr NoteToken otherChannel = kPerformanceTokenBit | 0x633U;
+    constexpr NoteToken arrangement = 0x634U;
+    constexpr std::uint8_t firstSlot = 3;
+    constexpr std::uint8_t secondSlot = 8;
+    std::array<Stereo, 256> samples{};
+    samples.fill({1.0F, 1.0F});
+    SamplerSlice slice = testSlice(samples.size());
+    slice.loop = true;
+    slice.loopStartFrame = 0;
+    slice.loopEndFrame = samples.size();
+    slice.releaseMs = 100.0F;
+
+    DrumRack drums({48'000.0, 8});
+    REQUIRE(drums.setPad({60, 0, 0, 0, true},
+                         {samples.data(), samples.size(), 48'000}, slice));
+    REQUIRE(drums.setPad({61, 0, 0, 0, false},
+                         {samples.data(), samples.size(), 48'000}, slice));
+    drums.noteOn(4, firstSource, 60, 1.0F, firstSlot);
+    drums.noteOff(firstSource, 4); // Ordinary key-up intentionally leaves one-shot audio playing.
+    drums.noteOn(4, firstSource + 0x10U, 61, 1.0F, firstSlot);
+    drums.noteOn(4, secondSource, 60, 1.0F, secondSlot);
+    REQUIRE(drums.set_channel_control(4, MidiControlKind::controlChange, 64, 127,
+                                      true, true, secondSlot));
+    drums.noteOn(4, secondGate, 61, 1.0F, secondSlot);
+    drums.noteOff(secondGate, 4);
+    drums.noteOn(7, otherChannel, 60, 1.0F, firstSlot);
+    drums.noteOn(4, arrangement, 60, 1.0F);
+
+    REQUIRE(drums.set_channel_control(4, MidiControlKind::controlChange, 123, 0,
+                                      true, true, firstSlot));
+    const auto hasVoice = [&drums](NoteToken token) {
+        for (std::size_t index = 0; index < drums.maxVoices(); ++index) {
+            const SamplerVoiceInfo voice = drums.inspectVoice(index);
+            if (voice.active && voice.token == token) return true;
+        }
+        return false;
+    };
+    CHECK(hasVoice(firstSource)); // CC123, like ordinary key-up, does not cut a one-shot.
+    CHECK(drums.inspectVoice(1).stage == SamplerEnvelopeStage::release);
+    CHECK(hasVoice(secondSource));
+    CHECK(hasVoice(secondGate));
+    CHECK(hasVoice(arrangement));
+
+    REQUIRE(drums.set_channel_control(4, MidiControlKind::controlChange, 120, 0,
+                                      true, true, firstSlot));
+    CHECK_FALSE(hasVoice(firstSource)); // Includes already-key-up and releasing voices.
+    CHECK_FALSE(hasVoice(firstSource + 0x10U));
+    CHECK(hasVoice(secondSource));      // Same channel, different input source survives.
+    CHECK(hasVoice(secondGate));        // Its held pedal is not cleared by the other source's CC120.
+    CHECK(drums.inspectVoice(3).sustained);
+    CHECK(hasVoice(otherChannel));      // Other channel from first source survives.
+    CHECK(hasVoice(arrangement));       // Arrangement source survives.
+    drums.noteOn(4, secondGate + 1U, 61, 1.0F, secondSlot);
+    drums.noteOff(secondGate + 1U, 4);
+    CHECK(drums.inspectVoice(0).sustained);
+
+    Sampler sampler({48'000.0, 4});
+    REQUIRE(sampler.setSlice(0, {samples.data(), samples.size(), 48'000}, slice));
+    sampler.noteOn(4, firstSource, 60, 1.0F, 0, firstSlot);
+    sampler.noteOn(4, secondSource, 60, 1.0F, 0, secondSlot);
+    sampler.noteOff(firstSource, 4);
+    CHECK(sampler.inspectVoice(0).stage == SamplerEnvelopeStage::release);
+    REQUIRE(sampler.set_channel_control(4, MidiControlKind::controlChange, 120, 0,
+                                        true, true, firstSlot));
+    CHECK_FALSE(sampler.inspectVoice(0).active);
+    CHECK(sampler.inspectVoice(1).active);
+}
+
+TEST_CASE("modular CC120 hard-stops only its source; note-off and CC123 release envelopes") {
+    modular::CompileOptions options;
+    options.sampleRate = 48'000.0;
+    options.maxBlockFrames = 1024;
+    options.maxVoices = 4;
+    const auto compiled = modular::compile(modular::PatchGraph::default_patch(), options);
+    REQUIRE(compiled);
+    modular::Renderer renderer;
+    REQUIRE(renderer.prepare(compiled.patch));
+
+    const std::array<modular::MidiEvent, 3> starts{{
+        {modular::EventType::note_on, 0, 1, 0, 60, 1.0F, true, 2},
+        {modular::EventType::note_on, 0, 2, 0, 64, 1.0F, true, 7},
+        {modular::EventType::note_on, 0, 3, 2, 67, 1.0F, true, 2},
+    }};
+    std::array<float, 1024> output{};
+    REQUIRE(renderer.render(output.data(), 1, starts));
+    CHECK(renderer.active_voices() == 3);
+
+    renderer.all_sound_off(0, true, 2);
+    CHECK(renderer.active_voices() == 2); // Source slot 2 on another channel survives.
+    const modular::MidiEvent ordinaryOff{
+        modular::EventType::note_off, 0, 2, 0, 64, 0.0F, true, 7};
+    REQUIRE(renderer.render(output.data(), 1,
+                            std::span<const modular::MidiEvent>(&ordinaryOff, 1)));
+    CHECK(renderer.active_voices() == 2);
+    renderer.all_notes_off(0, true, 7);
+    CHECK(renderer.active_voices() == 2); // CC123-style release, not a hard cut.
+    renderer.all_sound_off(0, true, 7);
+    CHECK(renderer.active_voices() == 1);
+    renderer.all_notes_off(2, true, 2);
+    for (int block = 0; block < 9; ++block)
+        REQUIRE(renderer.render(output.data(), static_cast<std::uint32_t>(output.size())));
+    CHECK(renderer.active_voices() == 0);
 }
 
 TEST_CASE("performance voice migration can clear a replaced channel's pedal") {

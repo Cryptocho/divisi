@@ -21,7 +21,7 @@
 
 namespace divisi::live_detail {
 
-inline constexpr std::size_t kMidiSourceCapacity = 64;
+inline constexpr std::size_t kMidiSourceCapacity = kMidiSourceSlotCount;
 inline constexpr std::size_t kMidiPendingCapacity = 4096;
 inline constexpr std::size_t kMidiCriticalCapacity = 512;
 inline constexpr std::size_t kMidiActiveNoteCapacity = 2048;

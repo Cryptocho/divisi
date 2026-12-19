@@ -624,6 +624,83 @@ TEST_CASE("paused structural adoption ignores frozen main-engine release tails")
     CHECK(live.transport().timelineFrame == pausedTimeline);
 }
 
+TEST_CASE("live CC120 canonical forms clear scoped input and pedal state without pause replay") {
+    Project project = makeLiveProject(1.0);
+    project.clips.clear();
+    project.patterns.clear();
+    project.modulations.clear();
+    LiveRuntime live;
+    REQUIRE(live.publish_committed_snapshot(snapshot(std::move(project), "live-cc120-r1")));
+    REQUIRE(waitForActive(live, live.graph_status().request, "live-cc120-r1"));
+    REQUIRE(live.set_active_input_track("live.voice"));
+    REQUIRE(live.set_midi_monitor_enabled(true));
+    REQUIRE(live.play());
+    std::array<float, kBlock> left{};
+    std::array<float, kBlock> right{};
+    REQUIRE(processBlock(live, left, right));
+
+    const auto sendAndProcess = [&](std::uint32_t sourceSlot, std::uint64_t sequence,
+                                   MidiInputKind kind, std::uint8_t pitch,
+                                   std::uint8_t velocity) {
+        const auto frame = static_cast<std::uint32_t>(live.transport().monotonicFrame);
+        return live.submit_midi_input(midiInput(sourceSlot, frame, 0, sequence,
+                   kind, 2, pitch, velocity)) &&
+            live.submit_midi_input(midiInput(sourceSlot, frame, kBlock, sequence + 1U,
+                   MidiInputKind::watermark)) &&
+            processBlock(live, left, right);
+    };
+    REQUIRE(sendAndProcess(0, 1, MidiInputKind::noteOn, 60, 108));
+    REQUIRE(sendAndProcess(1, 1, MidiInputKind::noteOn, 64, 108));
+    REQUIRE(live.stats().midiActiveNotes == 2);
+    REQUIRE(sendAndProcess(0, 3, MidiInputKind::sustain, 64, 127));
+
+    auto frame = static_cast<std::uint32_t>(live.transport().monotonicFrame);
+    REQUIRE(live.submit_midi_input(midiInput(
+        0, frame, 0, 5, MidiInputKind::controlChange, 2, 120, 0)));
+    REQUIRE(live.submit_midi_input(midiInput(
+        0, frame, 0, 6, MidiInputKind::sustain, 2, 64, 127)));
+    REQUIRE(live.submit_midi_input(midiInput(
+        0, frame, kBlock, 7, MidiInputKind::watermark)));
+    REQUIRE(processBlock(live, left, right));
+    CHECK(live.stats().midiActiveNotes == 1); // Same-channel slot 1 survives slot 0's CC120.
+
+    REQUIRE(live.pause());
+    REQUIRE(processBlock(live, left, right));
+    REQUIRE(live.transport().state == LiveTransportSnapshot::State::paused);
+    REQUIRE(live.play());
+    REQUIRE(processBlock(live, left, right));
+    CHECK(live.stats().midiActiveNotes == 1); // Paused replay restores only the surviving source.
+
+    REQUIRE(sendAndProcess(1, 3, MidiInputKind::noteOff, 64, 0));
+    CHECK(live.stats().midiActiveNotes == 0);
+    frame = static_cast<std::uint32_t>(live.transport().monotonicFrame);
+    REQUIRE(live.submit_midi_input(midiInput(
+        0, frame, 0, 8, MidiInputKind::controlChange, 2, 120, 0)));
+    REQUIRE(live.submit_midi_input(midiInput(
+        0, frame, 0, 9, MidiInputKind::sustain, 2, 64, 127)));
+    REQUIRE(live.submit_midi_input(midiInput(
+        0, frame, kBlock, 10, MidiInputKind::watermark)));
+    REQUIRE(processBlock(live, left, right));
+    REQUIRE(sendAndProcess(0, 11, MidiInputKind::noteOn, 61, 108));
+    REQUIRE(sendAndProcess(0, 13, MidiInputKind::noteOff, 61, 0));
+    CHECK(live.stats().midiActiveNotes == 0);
+    CHECK(std::any_of(left.begin(), left.end(), [](float sample) {
+        return std::abs(sample) > 1.0e-6F;
+    })); // CC64 after CC120 stays ordered and sustains the subsequent note.
+
+    REQUIRE(sendAndProcess(0, 15, MidiInputKind::allNotesOff, 120, 0));
+    CHECK(live.stats().midiActiveNotes == 0);
+    REQUIRE(live.pause());
+    REQUIRE(processBlock(live, left, right));
+    CHECK(live.transport().state == LiveTransportSnapshot::State::paused);
+    REQUIRE(live.play());
+    REQUIRE(processBlock(live, left, right));
+    CHECK(live.stats().midiActiveNotes == 0);
+    CHECK_FALSE(std::any_of(left.begin(), left.end(), [](float sample) {
+        return std::abs(sample) > 1.0e-6F;
+    })); // A hard-stopped note is not replayed from stale Live key bookkeeping.
+}
+
 TEST_CASE("late structural edit catches up off-thread without rewinding live timeline") {
     LiveRuntime live;
     REQUIRE(live.publish_committed_snapshot(snapshot(makeLiveProject(1.0), "r1")));

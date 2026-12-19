@@ -162,6 +162,7 @@ std::size_t MidiRuntime::midiKeyIndex(std::uint32_t sourceSlot,
     PerformanceEvent event{0, handle, token, sequence, kind, channel, pitch,
         static_cast<float>(velocity) / 127.0F, controlValue, controller, value};
     event.internalControlReset = internalControlReset;
+    event.sourceSlot = static_cast<std::uint8_t>(sourceSlot);
     events.push_back(event);
     return true;
 }
@@ -574,7 +575,7 @@ void MidiRuntime::capturePausedLiveChannels(Graph& graph) noexcept {
             complete = appendPerformance(graph, trackSlot,
                 PerformanceEventKind::allNotesOff, 0, kReplayPreludeSequence,
                 channel, 0, 0, 0.0F,
-                liveKeyboardSourceSlot) && complete;
+                kUnspecifiedMidiSourceSlot) && complete;
         }
     }
     monitorTarget_ = previousTarget;
@@ -1223,10 +1224,41 @@ void MidiRuntime::dispatchMidiEvent(const QueuedMidiEvent& queued, Graph* graph,
         take_.recordMidi(queued, 0, timeline, pass, sampleRate);
         return;
     }
+    const bool allSoundOff =
+        (kind == MidiInputKind::allNotesOff && queued.data1 == 120U) ||
+        (kind == MidiInputKind::controlChange && queued.data1 == 120U);
+    if (allSoundOff) {
+        bool releasedKeyboardNote = false;
+        for (std::size_t index = 0; index < activeNotes_.size(); ++index) {
+            const MidiActiveNote& note = activeNotes_[index];
+            if (!note.active || note.sourceSlot != queued.sourceSlot ||
+                note.trackSlot != route || note.channel != queued.channel) continue;
+            releasedKeyboardNote = releasedKeyboardNote ||
+                note.sourceSlot == liveKeyboardSourceSlot;
+            removeActiveMidiNote(static_cast<std::int32_t>(index));
+            panicReleases_.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (releasedKeyboardNote) armKeyboardAuditionTail();
+        MidiSourceClock& source = sourceClocks_[queued.sourceSlot];
+        if (source.sustainDown[queued.channel] &&
+            source.sustainTrackSlot[queued.channel] == route) {
+            source.sustainDown[queued.channel] = false;
+            source.sustainTrackSlot[queued.channel] =
+                std::numeric_limits<std::uint32_t>::max();
+        }
+        if (graph != nullptr && eventMonitor &&
+            !appendPerformance(*graph, route, PerformanceEventKind::allNotesOff, 0,
+                queued.sequence, queued.channel, 0, 0, 0.0F,
+                queued.sourceSlot, 120U, queued.data2)) {
+            panicPending_[queued.sourceSlot].store(true, std::memory_order_release);
+        }
+        take_.recordMidi(queued, 0, timeline, pass, sampleRate);
+        return;
+    }
     if (kind == MidiInputKind::allNotesOff) {
         releaseSourceMidi(queued.sourceSlot, queued.channel, graph, eventMonitor, false, false,
-                              queued.frame, blockStart, timelineStart, blockLoopPass,
-                              loop, playing, sampleRate, 0);
+                          queued.frame, blockStart, timelineStart, blockLoopPass,
+                          loop, playing, sampleRate, 0);
         take_.recordMidi(queued, 0, timeline, pass, sampleRate);
         return;
     }
@@ -1395,8 +1427,11 @@ void MidiRuntime::applyPendingMidi(std::uint64_t currentFrame, std::size_t& curs
         eventSequence_.fetch_add(1, std::memory_order_relaxed) + 1U;
     const bool controlReset = event.kind == MidiInputKind::controlChange &&
                               event.data1 == 121;
+    const bool allSoundOff = event.kind == MidiInputKind::controlChange &&
+                             event.data1 == 120;
     const bool critical = event.kind == MidiInputKind::noteOff ||
         event.kind == MidiInputKind::allNotesOff ||
+        allSoundOff ||
         (event.kind == MidiInputKind::sustain && event.data2 < 64) ||
         controlReset || event.kind == MidiInputKind::watermark ||
         event.kind == MidiInputKind::captureLoss ||
@@ -1545,6 +1580,7 @@ void MidiRuntime::collectMidiInputs(std::uint64_t blockStart, std::uint32_t outp
             disconnectPending_[lost.sourceSlot].store(true, std::memory_order_release);
         } else if (lost.kind == MidiInputKind::noteOff ||
                    lost.kind == MidiInputKind::allNotesOff ||
+                   (lost.kind == MidiInputKind::controlChange && lost.data1 == 120) ||
                    (lost.kind == MidiInputKind::sustain && lost.data2 < 64)) {
             panicPending_[lost.sourceSlot].store(true, std::memory_order_release);
         } else if (lost.kind != MidiInputKind::watermark) {
@@ -1595,6 +1631,8 @@ void MidiRuntime::collectMidiInputs(std::uint64_t blockStart, std::uint32_t outp
                 rejectedEvents_.fetch_add(1, std::memory_order_relaxed);
                 if (input.kind == MidiInputKind::noteOff ||
                     input.kind == MidiInputKind::allNotesOff ||
+                    (input.kind == MidiInputKind::controlChange &&
+                     input.data1 == 120) ||
                     (input.kind == MidiInputKind::sustain && input.data2 < 64))
                     panicPending_[input.sourceSlot].store(true, std::memory_order_release);
                 continue;
@@ -1631,6 +1669,8 @@ void MidiRuntime::collectMidiInputs(std::uint64_t blockStart, std::uint32_t outp
                 disconnectPending_[input.sourceSlot].store(true, std::memory_order_release);
             } else if (input.kind == MidiInputKind::noteOff ||
                        input.kind == MidiInputKind::allNotesOff ||
+                       (input.kind == MidiInputKind::controlChange &&
+                        input.data1 == 120) ||
                        (input.kind == MidiInputKind::sustain && input.data2 < 64)) {
                 panicPending_[input.sourceSlot].store(true, std::memory_order_release);
             } else if (input.kind != MidiInputKind::watermark) {

@@ -597,20 +597,45 @@ void Renderer::all_notes_off() noexcept {
 }
 void Renderer::all_notes_off(std::uint8_t channel) noexcept {
     if (channel >= kMaxChannels) return;
-    sustainPedal_[0][channel] = false;
-    sustainPedal_[1][channel] = false;
+    for (auto& source : sustainPedal_)
+        for (auto& slot : source) slot[channel] = false;
     for (std::uint8_t i = 0; i < patch_.maxVoices; ++i) {
         if (voices_[i].active && voices_[i].channel == channel) begin_release(voices_[i]);
     }
 }
-void Renderer::all_notes_off(std::uint8_t channel, bool performanceSource) noexcept {
-    if (channel >= kMaxChannels) return;
+void Renderer::all_notes_off(std::uint8_t channel, bool performanceSource,
+                             std::uint8_t sourceSlot) noexcept {
+    if (channel >= kMaxChannels ||
+        (sourceSlot != kAllSourceSlots && sourceSlot >= kMidiSourceSlotCount)) return;
     const std::size_t source = performanceSource ? 1U : 0U;
-    sustainPedal_[source][channel] = false;
+    if (sourceSlot == kAllSourceSlots) {
+        for (auto& slot : sustainPedal_[source]) slot[channel] = false;
+    } else {
+        sustainPedal_[source][sourceSlot][channel] = false;
+    }
     for (std::uint8_t i = 0; i < patch_.maxVoices; ++i) {
         VoiceState& voice = voices_[i];
         if (voice.active && voice.channel == channel &&
-            voice.performanceSource == performanceSource) begin_release(voice);
+            voice.performanceSource == performanceSource &&
+            (sourceSlot == kAllSourceSlots || voice.sourceSlot == sourceSlot))
+            begin_release(voice);
+    }
+}
+void Renderer::all_sound_off(std::uint8_t channel, bool performanceSource,
+                             std::uint8_t sourceSlot) noexcept {
+    if (channel >= kMaxChannels ||
+        (sourceSlot != kAllSourceSlots && sourceSlot >= kMidiSourceSlotCount)) return;
+    auto& sourcePedals = sustainPedal_[performanceSource ? 1U : 0U];
+    if (sourceSlot == kAllSourceSlots) {
+        for (auto& slot : sourcePedals) slot[channel] = false;
+    } else {
+        sourcePedals[sourceSlot][channel] = false;
+    }
+    for (VoiceState& voice : voices_) {
+        if (voice.active && voice.channel == channel &&
+            voice.performanceSource == performanceSource &&
+            (sourceSlot == kAllSourceSlots || voice.sourceSlot == sourceSlot))
+            voice = {};
     }
 }
 bool Renderer::consume_non_finite_fault() noexcept {
@@ -672,14 +697,15 @@ void Renderer::begin_release(VoiceState& voice) noexcept {
 
 void Renderer::note_on(const MidiEvent& event) noexcept {
     if (event.value == 0.0F) {
-        note_off(event.noteId, event.channel, event.performanceSource);
+        note_off(event.noteId, event.channel, event.performanceSource, event.sourceSlot);
         return;
     }
     VoiceState* selected = nullptr;
     for (std::uint8_t i = 0; i < patch_.maxVoices; ++i) {
         if (voices_[i].active && voices_[i].noteId == event.noteId &&
             voices_[i].channel == event.channel &&
-            voices_[i].performanceSource == event.performanceSource) {
+            voices_[i].performanceSource == event.performanceSource &&
+            voices_[i].sourceSlot == event.sourceSlot) {
             selected = &voices_[i];
             break;
         }
@@ -694,6 +720,7 @@ void Renderer::note_on(const MidiEvent& event) noexcept {
     *selected = {};
     selected->noteId = event.noteId;
     selected->channel = event.channel;
+    selected->sourceSlot = event.sourceSlot;
     selected->midiNote = event.note;
     selected->velocity = event.value;
     selected->performanceSource = event.performanceSource;
@@ -713,12 +740,15 @@ void Renderer::note_on(const MidiEvent& event) noexcept {
     trigger_envelopes(*selected);
 }
 
-void Renderer::note_off(NoteId noteId, std::uint8_t channel, bool performanceSource) noexcept {
+void Renderer::note_off(NoteId noteId, std::uint8_t channel, bool performanceSource,
+                         std::uint8_t sourceSlot) noexcept {
     for (std::uint8_t i = 0; i < patch_.maxVoices; ++i) {
         VoiceState& voice = voices_[i];
         if (!voice.active || !voice.keyDown || voice.noteId != noteId ||
-            voice.channel != channel || voice.performanceSource != performanceSource) continue;
-        if (sustainPedal_[performanceSource ? 1U : 0U][channel]) {
+            voice.channel != channel || voice.performanceSource != performanceSource ||
+            (sourceSlot != kAllSourceSlots && voice.sourceSlot != sourceSlot)) continue;
+        if (sustainPedal_[performanceSource ? 1U : 0U]
+                         [midiSourceIndex(voice.sourceSlot)][channel]) {
             voice.keyDown = false;
             voice.sustained = true;
         } else {
@@ -728,15 +758,51 @@ void Renderer::note_off(NoteId noteId, std::uint8_t channel, bool performanceSou
     }
 }
 
-void Renderer::pedal(std::uint8_t channel, bool down, bool performanceSource) noexcept {
+void Renderer::pedal(std::uint8_t channel, bool down, bool performanceSource,
+                     std::uint8_t sourceSlot) noexcept {
     const std::size_t source = performanceSource ? 1U : 0U;
-    if (sustainPedal_[source][channel] == down) return;
-    sustainPedal_[source][channel] = down;
+    bool changed = false;
+    if (sourceSlot == kAllSourceSlots) {
+        for (auto& slot : sustainPedal_[source]) {
+            changed = changed || slot[channel] != down;
+            slot[channel] = down;
+        }
+    } else {
+        bool& pedalDown = sustainPedal_[source][sourceSlot][channel];
+        changed = pedalDown != down;
+        pedalDown = down;
+    }
+    if (!changed) return;
     if (down) return;
     for (std::uint8_t i = 0; i < patch_.maxVoices; ++i) {
         VoiceState& voice = voices_[i];
         if (voice.active && voice.channel == channel &&
             voice.performanceSource == performanceSource &&
+            (sourceSlot == kAllSourceSlots || voice.sourceSlot == sourceSlot) &&
+            voice.sustained && !voice.keyDown) begin_release(voice);
+    }
+}
+
+void Renderer::restore_pedal_state(std::uint8_t channel, bool performanceSource,
+                                   bool unspecifiedDown, std::uint64_t sourceMask) noexcept {
+    if (channel >= kMaxChannels) return;
+    const std::size_t source = performanceSource ? 1U : 0U;
+    bool changed = false;
+    for (std::uint8_t slot = 0; slot < kMidiSourceSlotCount; ++slot) {
+        const bool down = (sourceMask & (std::uint64_t{1} << slot)) != 0;
+        bool& pedalDown = sustainPedal_[source][slot][channel];
+        changed = changed || pedalDown != down;
+        pedalDown = down;
+    }
+    bool& unspecifiedPedalDown = sustainPedal_[source][kMidiSourceSlotCount][channel];
+    changed = changed || unspecifiedPedalDown != unspecifiedDown;
+    unspecifiedPedalDown = unspecifiedDown;
+    if (!changed) return;
+    for (std::uint8_t i = 0; i < patch_.maxVoices; ++i) {
+        VoiceState& voice = voices_[i];
+        if (voice.active && voice.channel == channel &&
+            voice.performanceSource == performanceSource &&
+            !sustainPedal_[source][midiSourceIndex(voice.sourceSlot)][channel] &&
             voice.sustained && !voice.keyDown) begin_release(voice);
     }
 }
@@ -843,7 +909,9 @@ bool Renderer::render(float* output, std::uint32_t frames, std::span<const MidiE
     bool first = true;
     for (const MidiEvent& event : events) {
         if (event.sampleOffset >= frames || (!first && event.sampleOffset < previousOffset) ||
-            event.channel >= kMaxChannels) {
+            event.channel >= kMaxChannels ||
+            (event.sourceSlot != kAllSourceSlots &&
+             event.sourceSlot >= kMidiSourceSlotCount)) {
             eventsValid = false;
             break;
         }
@@ -854,11 +922,20 @@ bool Renderer::render(float* output, std::uint32_t frames, std::span<const MidiE
             eventsValid = false;
         if (event.type == EventType::sustain_pedal && event.value != 0.0F && event.value != 1.0F)
             eventsValid = false;
+        if (event.type == EventType::sustain_pedal_state &&
+            (event.value != 0.0F && event.value != 1.0F))
+            eventsValid = false;
         if (event.type == EventType::all_notes_off && event.value != 0.0F)
             eventsValid = false;
-        if (event.type != EventType::note_on && event.type != EventType::note_off &&
-            event.type != EventType::sustain_pedal && event.type != EventType::all_notes_off)
+        if (event.type == EventType::all_sound_off && event.value != 0.0F)
             eventsValid = false;
+        if (event.type != EventType::note_on && event.type != EventType::note_off &&
+            event.type != EventType::sustain_pedal && event.type != EventType::all_notes_off &&
+            event.type != EventType::all_sound_off &&
+            event.type != EventType::sustain_pedal_state)
+            eventsValid = false;
+        if (event.type == EventType::sustain_pedal_state &&
+            event.sourceSlot != kAllSourceSlots) eventsValid = false;
         if (!eventsValid) break;
         first = false;
         previousOffset = event.sampleOffset;
@@ -874,13 +951,21 @@ bool Renderer::render(float* output, std::uint32_t frames, std::span<const MidiE
             switch (event.type) {
             case EventType::note_on: note_on(event); break;
             case EventType::note_off:
-                note_off(event.noteId, event.channel, event.performanceSource);
+                note_off(event.noteId, event.channel, event.performanceSource, event.sourceSlot);
                 break;
             case EventType::sustain_pedal:
-                pedal(event.channel, event.value != 0.0F, event.performanceSource);
+                pedal(event.channel, event.value != 0.0F, event.performanceSource,
+                      event.sourceSlot);
+                break;
+            case EventType::sustain_pedal_state:
+                restore_pedal_state(event.channel, event.performanceSource,
+                                    event.value != 0.0F, event.sourceMask);
                 break;
             case EventType::all_notes_off:
-                all_notes_off(event.channel, event.performanceSource);
+                all_notes_off(event.channel, event.performanceSource, event.sourceSlot);
+                break;
+            case EventType::all_sound_off:
+                all_sound_off(event.channel, event.performanceSource, event.sourceSlot);
                 break;
             }
         }

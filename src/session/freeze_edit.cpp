@@ -416,9 +416,12 @@ prepare_track_freeze(const Project& snapshot,
                                                 "eligible project input contains non-finite samples"));
         }
         const auto views = make_audio_asset_views(*decoded);
+        const std::string tapName = request.trackId + "/pre";
+        const std::array<std::string_view, 1> requestedTapIds{tapName};
         EngineCompileOptions compileOptions;
         compileOptions.assets = views;
         compileOptions.includeReferenceTracks = false;
+        compileOptions.requestedTapIds = requestedTapIds;
         compileOptions.ignoreFrozenProgramEndTrackIds = unrelatedFrozenTracks;
         EngineConfig engineConfig;
         engineConfig.sampleRate = static_cast<double>(snapshot.sampleRate);
@@ -451,7 +454,6 @@ prepare_track_freeze(const Project& snapshot,
             return std::unexpected(freezeError(FreezeEditError::Code::invalidRequest,
                                                 error.what()));
         }
-        const std::string tapName = request.trackId + "/pre";
         const TapHandle preTap = engine->find_tap(tapName);
         if (!preTap) {
             return std::unexpected(freezeError(FreezeEditError::Code::unsupportedTopology,

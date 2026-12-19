@@ -615,6 +615,84 @@ TEST_CASE("A05: envelope octave modulation is accurate and leaves Sub/gain autom
     CHECK(std::abs(sendEngine->parameter_target(sendCutoff) - 12'000.0 * std::exp2(-3.0 * sendEnvelope)) < 1.0);
 }
 
+TEST_CASE("direct routing omits muted post-fader output while retaining pre-fader sends") {
+    Project project;
+    project.id = "engine.test.muted-routing";
+    project.name = "muted routing regression";
+    project.sampleRate = 48'000;
+    project.tempoMap = {{MusicalTime{0, 1}, 120.0, {}}};
+
+    Track master;
+    master.id = "muted.master";
+    master.kind = TrackKind::master;
+    master.order = 100;
+    Track bus;
+    bus.id = "muted.bus";
+    bus.kind = TrackKind::bus;
+    bus.order = 20;
+    bus.outputId = master.id;
+    Track preSource;
+    preSource.id = "muted.pre-source";
+    preSource.kind = TrackKind::audio;
+    preSource.order = 0;
+    preSource.outputId = master.id;
+    preSource.muted = true;
+    preSource.faderDb = -6.0;
+    Send preSend;
+    preSend.id = "muted.pre-send";
+    preSend.targetTrackId = bus.id;
+    preSend.gain = 0.5;
+    preSend.preFader = true;
+    preSource.sends.push_back(preSend);
+    Track postSource;
+    postSource.id = "muted.post-source";
+    postSource.kind = TrackKind::audio;
+    postSource.order = 1;
+    postSource.outputId = master.id;
+    postSource.muted = true;
+    project.tracks = {master, bus, preSource, postSource};
+
+    std::vector<Stereo> prePcm(512, Stereo{0.2F, -0.2F});
+    std::vector<Stereo> postPcm(512, Stereo{0.8F, 0.8F});
+    project.assets = {
+        {"muted.pre.asset", "muted-pre-hash", "audio/wav", "memory:muted-pre",
+         48'000, 2, prePcm.size(), {}},
+        {"muted.post.asset", "muted-post-hash", "audio/wav", "memory:muted-post",
+         48'000, 2, postPcm.size(), {}},
+    };
+    const std::array<AudioAssetView, 2> assets{{
+        {"muted.pre.asset", prePcm.data(), prePcm.size(), 48'000},
+        {"muted.post.asset", postPcm.data(), postPcm.size(), 48'000},
+    }};
+    const auto addClip = [&](std::string_view assetId, const std::string& trackId,
+                             std::uint64_t endFrame) {
+        Clip clip;
+        clip.id = std::string(assetId) + ".clip";
+        clip.trackId = trackId;
+        clip.timebase = ClipTimebase::absolute;
+        clip.assetId = assetId;
+        clip.sourceEndFrame = endFrame;
+        clip.absoluteDurationFrames = endFrame;
+        project.clips.push_back(std::move(clip));
+    };
+    addClip("muted.pre.asset", preSource.id, prePcm.size());
+    addClip("muted.post.asset", postSource.id, postPcm.size());
+
+    EngineCompileOptions options;
+    options.assets = assets;
+    EngineConfig config;
+    config.maxFrames = 128;
+    std::string error;
+    auto engine = Engine::compile(project, config, options, &error);
+    REQUIRE_MESSAGE(engine != nullptr, error);
+    CHECK(engine->latency_frames() == 0);
+    const auto output = render(*engine, 256, config.maxFrames);
+    for (const Stereo sample : output) {
+        CHECK(sample.l == doctest::Approx(0.1F).epsilon(1.0e-6));
+        CHECK(sample.r == doctest::Approx(-0.1F).epsilon(1.0e-6));
+    }
+}
+
 TEST_CASE("solo bus retains exact send/lane inputs and detector continuity without dry or sibling bleed") {
     Project project = makeSynthProject(120.0, {});
     project.tracks.clear();

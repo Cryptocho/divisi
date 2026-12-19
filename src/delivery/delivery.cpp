@@ -1260,9 +1260,15 @@ ExportResultValue export_snapshot(const Project& project,
             return error_result(DeliveryError::Code::cancelled, "export cancelled during asset loading");
         }
         const auto assetViews = make_audio_asset_views(*loadedAssets);
+        std::vector<std::string_view> requestedTapIds;
+        requestedTapIds.reserve(specs.size());
+        for (const AudioSinkSpec& spec : specs) {
+            if (!spec.tapId.empty()) requestedTapIds.emplace_back(spec.tapId);
+        }
         EngineCompileOptions compileOptions;
         compileOptions.includeReferenceTracks = false;
         compileOptions.assets = assetViews;
+        compileOptions.requestedTapIds = requestedTapIds;
         compileOptions.externalDevicePolicy = plan.useFrozenExternalSources
             ? ExternalDevicePolicy::validatedFrozenSources
             : ExternalDevicePolicy::rejectUnresolved;

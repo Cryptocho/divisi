@@ -108,6 +108,35 @@ void addAudioClip(Fixture& fixture, std::string assetId, std::string trackId,
     fixture.project.clips.push_back(std::move(clip));
 }
 
+[[nodiscard]] Fixture makeMuteRoutingFixture(bool childMuted, bool preSend) {
+    Fixture fixture;
+    fixture.project = emptyProject("p3.pdc.mute-routing");
+    Track master = makeTrack("mute.master", TrackKind::master, 100);
+    Track parent = makeTrack("mute.parent", TrackKind::bus, 20, master.id,
+                             {"mute.parent.limiter"});
+    Track active = makeTrack("mute.active", TrackKind::audio, 0, parent.id);
+    Track child = makeTrack("mute.child", TrackKind::audio, 1, parent.id,
+                            {"mute.child.limiter"});
+    child.muted = childMuted;
+    if (preSend) {
+        Send send;
+        send.id = "mute.child.pre-send";
+        send.targetTrackId = parent.id;
+        send.gain = 1.0;
+        send.preFader = true;
+        child.sends.push_back(send);
+    }
+    fixture.project.tracks = {master, parent, active, child};
+    fixture.project.devices = {makeLimiter("mute.parent.limiter", 37),
+                               makeLimiter("mute.child.limiter", 2'048)};
+    constexpr std::uint64_t sourceFrames = 4'096;
+    addAudioClip(fixture, "mute.active.asset", active.id,
+                 std::vector<Stereo>(sourceFrames, Stereo{0.1F, -0.1F}), sourceFrames);
+    addAudioClip(fixture, "mute.child.asset", child.id,
+                 std::vector<Stereo>(sourceFrames, Stereo{0.4F, 0.4F}), sourceFrames);
+    return fixture;
+}
+
 [[nodiscard]] std::vector<AudioAssetView> makeAssetViews(const Project& project,
                                                           const Fixture& fixture) {
     std::vector<AudioAssetView> views;
@@ -122,7 +151,8 @@ void addAudioClip(Fixture& fixture, std::string assetId, std::string trackId,
 [[nodiscard]] std::unique_ptr<Engine> compileFixture(
     const Fixture& fixture, std::uint32_t maxFrames = 256,
     std::span<const std::string_view> probeIds = {}, bool monitorOnly = false,
-    std::string* error = nullptr) {
+    std::string* error = nullptr,
+    std::span<const std::string_view> requestedTapIds = {}) {
     EngineConfig config;
     config.sampleRate = kRate;
     config.maxFrames = maxFrames;
@@ -130,6 +160,7 @@ void addAudioClip(Fixture& fixture, std::string assetId, std::string trackId,
     const auto views = makeAssetViews(fixture.project, fixture);
     options.assets = views;
     options.probeSources = probeIds;
+    options.requestedTapIds = requestedTapIds;
     options.monitorOnly = monitorOnly;
     return Engine::compile(fixture.project, config, options, error);
 }
@@ -137,7 +168,8 @@ void addAudioClip(Fixture& fixture, std::string assetId, std::string trackId,
 [[nodiscard]] std::unique_ptr<Engine> compileProject(
     const Project& project, const Fixture& fixture, std::uint32_t maxFrames = 256,
     std::span<const std::string_view> probeIds = {}, bool monitorOnly = false,
-    std::string* error = nullptr) {
+    std::string* error = nullptr,
+    std::span<const std::string_view> requestedTapIds = {}) {
     EngineConfig config;
     config.sampleRate = kRate;
     config.maxFrames = maxFrames;
@@ -145,8 +177,22 @@ void addAudioClip(Fixture& fixture, std::string assetId, std::string trackId,
     const auto views = makeAssetViews(project, fixture);
     options.assets = views;
     options.probeSources = probeIds;
+    options.requestedTapIds = requestedTapIds;
     options.monitorOnly = monitorOnly;
     return Engine::compile(project, config, options, error);
+}
+
+[[nodiscard]] std::unique_ptr<Engine> compileMuteRoutingFixture(
+    const Fixture& fixture, bool muteByOption, std::string* error = nullptr) {
+    EngineConfig config;
+    config.sampleRate = kRate;
+    config.maxFrames = 128;
+    EngineCompileOptions options;
+    const auto views = makeAssetViews(fixture.project, fixture);
+    options.assets = views;
+    const std::array<std::string_view, 1> mutedTrackIds{"mute.child"};
+    if (muteByOption) options.mutedTrackIds = mutedTrackIds;
+    return Engine::compile(fixture.project, config, options, error);
 }
 
 [[nodiscard]] std::vector<Stereo> renderFrames(Engine& engine, std::uint64_t frames,
@@ -1117,4 +1163,434 @@ TEST_CASE("P3 PDC validates limiter lookahead bounds and reports the actual grap
         CHECK(compileProject(project, fixture, 64, {}, false, &error) == nullptr);
         CHECK_FALSE(error.empty());
     }
+}
+
+TEST_CASE("P3 PDC derives shared route latency from master and explicitly observed taps") {
+    Fixture fixture;
+    fixture.project = emptyProject("p3.pdc.effective-routes");
+    Track master = makeTrack("routing.master", TrackKind::master, 100);
+    Track muted = makeTrack("routing.muted", TrackKind::audio, 1, master.id,
+                            {"routing.muted.limiter"});
+    muted.muted = true;
+    Track soloExcluded = makeTrack("routing.solo-excluded", TrackKind::audio, 2, master.id,
+                                   {"routing.solo-excluded.limiter"});
+    Track mutedBus = makeTrack("routing.muted.bus", TrackKind::bus, 20, master.id);
+    mutedBus.muted = true;
+    Track disconnected = makeTrack("routing.disconnected", TrackKind::audio, 3,
+                                   mutedBus.id, {"routing.disconnected.limiter"});
+    Track main = makeTrack("routing.main", TrackKind::audio, 0, master.id);
+    fixture.project.tracks = {master, mutedBus, main, muted, soloExcluded, disconnected};
+    fixture.project.devices = {
+        makeLimiter("routing.muted.limiter", 2'048),
+        makeLimiter("routing.solo-excluded.limiter", 2'048),
+        makeLimiter("routing.disconnected.limiter", 2'048),
+    };
+    constexpr std::uint64_t sourceFrames = 8'192;
+    addAudioClip(fixture, "routing.main.asset", main.id,
+                 std::vector<Stereo>(sourceFrames, Stereo{0.2F, -0.1F}), sourceFrames);
+    addAudioClip(fixture, "routing.muted.asset", muted.id,
+                 std::vector<Stereo>(sourceFrames, Stereo{0.6F, 0.6F}), sourceFrames);
+    addAudioClip(fixture, "routing.solo.asset", soloExcluded.id,
+                 std::vector<Stereo>(sourceFrames, Stereo{0.4F, 0.4F}), sourceFrames);
+    addAudioClip(fixture, "routing.disconnected.asset", disconnected.id,
+                 std::vector<Stereo>(sourceFrames, Stereo{0.8F, 0.8F}), sourceFrames);
+
+    Fixture directFixture = fixture;
+    for (Device& device : directFixture.project.devices)
+        device.parameters["lookahead_frames"] = 0.0;
+    const auto views = makeAssetViews(fixture.project, fixture);
+    const std::array<std::string_view, 1> soloIds{main.id};
+    EngineConfig config;
+    config.sampleRate = kRate;
+    config.maxFrames = 128;
+    EngineCompileOptions options;
+    options.assets = views;
+    options.soloTrackIds = soloIds;
+    std::string error;
+    auto actual = Engine::compile(fixture.project, config, options, &error);
+    REQUIRE_MESSAGE(actual != nullptr, error);
+    auto direct = Engine::compile(directFixture.project, config, options, &error);
+    REQUIRE_MESSAGE(direct != nullptr, error);
+    CHECK(actual->latency_frames() == 0);
+    auto actualClone = Engine::compile(fixture.project, config, options, &error);
+    REQUIRE_MESSAGE(actualClone != nullptr, error);
+    CHECK(actual->prepare_live_performance_state_transfer_from(
+        actualClone->performance_state_metadata()));
+    CHECK(actual->can_apply_live_performance_state_transfer_from(*actualClone));
+    const TapHandle mutedPost = actual->find_tap("routing.muted");
+    REQUIRE(mutedPost);
+    for (const std::string_view id : {
+             "routing.muted.limiter", "routing.solo-excluded.limiter",
+             "routing.disconnected.limiter"}) {
+        CHECK_FALSE(actual->find_tap(id));
+    }
+    REQUIRE(actual->prepare_playback(0));
+    REQUIRE(direct->prepare_playback(0));
+    constexpr std::uint64_t renderedFrames = 8'192;
+    const std::array<TapHandle, 1> mutedPostTaps{mutedPost};
+    const Capture actualCapture =
+        renderWithTaps(*actual, renderedFrames, 128, mutedPostTaps);
+    const auto directMaster = renderFrames(*direct, renderedFrames, 128);
+    CHECK(residualRms(actualCapture.master, directMaster) == 0.0);
+    CHECK(maxAbs(actualCapture.taps.front()) == 0.0F);
+    for (const std::string_view id : {
+             "routing.muted", "routing.solo-excluded", "routing.disconnected"}) {
+        const TrackHandle track = actual->find_track(id);
+        REQUIRE(track);
+        CHECK(actual->track_execution_stats(track).deviceCalls == 0);
+    }
+
+    std::string requestedPost = "routing.muted";
+    std::string requestedPre = "routing.muted/pre";
+    std::string requestedDeviceDry = "routing.muted.limiter/dry";
+    std::string requestedDeviceOutput = "routing.muted.limiter";
+    const std::array<std::string_view, 4> requestedTaps{
+        requestedPost, requestedPre, requestedDeviceDry, requestedDeviceOutput};
+    options.requestedTapIds = requestedTaps;
+    auto observed = Engine::compile(fixture.project, config, options, &error);
+    REQUIRE_MESSAGE(observed != nullptr, error);
+    requestedPost = requestedPre = requestedDeviceDry = requestedDeviceOutput = "changed";
+    CHECK(observed->latency_frames() == 2'048);
+    const TapHandle observedMutedPost = observed->find_tap("routing.muted");
+    const TapHandle mutedPre = observed->find_tap("routing.muted/pre");
+    const TapHandle limiterDry = observed->find_tap("routing.muted.limiter/dry");
+    const TapHandle limiterOutput = observed->find_tap("routing.muted.limiter");
+    REQUIRE(observedMutedPost);
+    REQUIRE(mutedPre);
+    REQUIRE(limiterDry);
+    REQUIRE(limiterOutput);
+    CHECK(observed->tap_latency(observedMutedPost) == 2'048);
+    CHECK(observed->tap_latency(mutedPre) == 2'048);
+    CHECK(observed->tap_latency(limiterDry) == 0);
+    CHECK(observed->tap_latency(limiterOutput) == 2'048);
+    REQUIRE(observed->prepare_playback(0));
+    REQUIRE(observed->set_loop({0, 4'096, LoopMode::restartFromPreRoll}));
+    const std::array<TapHandle, 4> observedTaps{
+        observedMutedPost, mutedPre, limiterDry, limiterOutput};
+    const Capture observedCapture =
+        renderWithTaps(*observed, renderedFrames, 128, observedTaps);
+    CHECK(residualRms(observedCapture.master, directMaster) == 0.0);
+    CHECK(maxAbs(observedCapture.taps[0]) == 0.0F);
+    CHECK(maxAbs(observedCapture.taps[1]) > 0.5F);
+    CHECK(maxAbs(observedCapture.taps[2]) > 0.5F);
+    CHECK(maxAbs(observedCapture.taps[3]) > 0.5F);
+    CHECK(observed->latency_frames() == 2'048);
+}
+
+TEST_CASE("P3 PDC muted post-fader track does not delay parent, but pre-send does") {
+    const Fixture modelMuted = makeMuteRoutingFixture(true, false);
+    const Fixture modelMutedPre = makeMuteRoutingFixture(true, true);
+    std::string error;
+    auto modelMute = compileMuteRoutingFixture(modelMuted, false, &error);
+    REQUIRE_MESSAGE(modelMute != nullptr, error);
+    auto modelMutePre = compileMuteRoutingFixture(modelMutedPre, false, &error);
+    REQUIRE_MESSAGE(modelMutePre != nullptr, error);
+    const TapHandle parentTap = modelMute->find_tap("mute.parent");
+    const TapHandle parentPreTap = modelMutePre->find_tap("mute.parent");
+    REQUIRE(parentTap);
+    REQUIRE(parentPreTap);
+    CHECK(modelMute->latency_frames() == 37);
+    CHECK(modelMute->tap_latency(parentTap) == 37);
+    CHECK(modelMutePre->latency_frames() == 2'085);
+    CHECK(modelMutePre->tap_latency(parentPreTap) == 2'085);
+}
+
+TEST_CASE("P3 PDC mutedTrackIds mute post and pre sends without solo") {
+    const Fixture optionMuted = makeMuteRoutingFixture(false, false);
+    const Fixture optionMutedPre = makeMuteRoutingFixture(false, true);
+    std::string error;
+    auto optionMute = compileMuteRoutingFixture(optionMuted, true, &error);
+    REQUIRE_MESSAGE(optionMute != nullptr, error);
+    auto optionMutePre = compileMuteRoutingFixture(optionMutedPre, true, &error);
+    REQUIRE_MESSAGE(optionMutePre != nullptr, error);
+    const TapHandle parentTap = optionMute->find_tap("mute.parent");
+    const TapHandle parentPreTap = optionMutePre->find_tap("mute.parent");
+    REQUIRE(parentTap);
+    REQUIRE(parentPreTap);
+    CHECK(optionMute->latency_frames() == 37);
+    CHECK(optionMute->tap_latency(parentTap) == 37);
+    CHECK(optionMutePre->latency_frames() == 37);
+    CHECK(optionMutePre->tap_latency(parentPreTap) == 37);
+}
+
+TEST_CASE("P3 PDC excludes muted post-fader detector dependencies but keeps pre-fader input") {
+    const auto makeDetectorFixture = [](bool directSidechain, bool preFader,
+                                        bool modelMuted, bool connectSidechain) {
+        Fixture fixture;
+        fixture.project = emptyProject("p3.pdc.muted-detector");
+        Track master = makeTrack("detector.master", TrackKind::master, 100,
+                                 {}, {"detector.compressor", "detector.limiter"});
+        Track active = makeTrack("detector.active", TrackKind::audio, 0, master.id);
+        Track source = makeTrack("detector.source", TrackKind::audio, 1, master.id,
+                                 {"detector.source.limiter"});
+        source.muted = modelMuted;
+        if (connectSidechain && !directSidechain) {
+            Send send;
+            send.id = "detector.source.send";
+            send.targetTrackId = master.id;
+            send.preFader = preFader;
+            send.sidechain = true;
+            source.sends.push_back(send);
+        }
+        fixture.project.tracks = {master, active, source};
+
+        Device compressor;
+        compressor.id = "detector.compressor";
+        compressor.kind = "compressor";
+        compressor.parameters = {{"threshold_db", -60.0}, {"ratio", 20.0},
+                                 {"attack_ms", 0.1}, {"release_ms", 50.0},
+                                 {"makeup_db", 0.0}};
+        if (connectSidechain && directSidechain) {
+            compressor.sidechainTrackId = source.id;
+            compressor.sidechainPreFader = preFader;
+        }
+        fixture.project.devices = {
+            compressor,
+            makeLimiter("detector.limiter", 1'024),
+            makeLimiter("detector.source.limiter", 1'024),
+        };
+        constexpr std::uint64_t sourceFrames = 4'096;
+        addAudioClip(fixture, "detector.active.asset", active.id,
+                     std::vector<Stereo>(sourceFrames, Stereo{0.8F, 0.8F}),
+                     sourceFrames);
+        addAudioClip(fixture, "detector.source.asset", source.id,
+                     std::vector<Stereo>(sourceFrames, Stereo{0.5F, 0.5F}),
+                     sourceFrames);
+        return fixture;
+    };
+
+    const std::array<std::string_view, 1> observedSourcePre{"detector.source/pre"};
+    const auto compile = [&](const Fixture& fixture, bool muteByOption) {
+        EngineConfig config;
+        config.sampleRate = kRate;
+        config.maxFrames = 128;
+        EngineCompileOptions options;
+        const auto views = makeAssetViews(fixture.project, fixture);
+        options.assets = views;
+        options.requestedTapIds = observedSourcePre;
+        const std::array<std::string_view, 1> mutedTrackIds{"detector.source"};
+        if (muteByOption) options.mutedTrackIds = mutedTrackIds;
+        std::string error;
+        auto engine = Engine::compile(fixture.project, config, options, &error);
+        REQUIRE_MESSAGE(engine != nullptr, error);
+        return engine;
+    };
+    const auto checkLatency = [&](Engine& engine, std::uint32_t expected) {
+        const TapHandle sourcePre = engine.find_tap("detector.source/pre");
+        const TapHandle masterTap = engine.find_tap("detector.master");
+        REQUIRE(sourcePre);
+        REQUIRE(masterTap);
+        CHECK(engine.tap_latency(sourcePre) == 1'024);
+        CHECK(engine.latency_frames() == expected);
+        CHECK(engine.tap_latency(masterTap) == expected);
+    };
+
+    for (const bool directSidechain : {false, true}) {
+        for (const bool preFader : {false, true}) {
+            const Fixture modelMuted =
+                makeDetectorFixture(directSidechain, preFader, true, true);
+            auto modelMuteEngine = compile(modelMuted, false);
+            checkLatency(*modelMuteEngine, preFader ? 2'048 : 1'024);
+
+            const Fixture optionMuted =
+                makeDetectorFixture(directSidechain, preFader, false, true);
+            auto optionMuteEngine = compile(optionMuted, true);
+            checkLatency(*optionMuteEngine, preFader ? 2'048 : 1'024);
+        }
+    }
+
+    const Fixture noDetector =
+        makeDetectorFixture(false, false, true, false);
+    auto noDetectorEngine = compile(noDetector, false);
+    REQUIRE(noDetectorEngine->prepare_playback(0));
+    const auto noDetectorOutput = renderFrames(*noDetectorEngine, 256, 128);
+    for (const bool directSidechain : {false, true}) {
+        const Fixture configuredZero =
+            makeDetectorFixture(directSidechain, false, true, true);
+        auto zeroDetectorEngine = compile(configuredZero, false);
+        REQUIRE(zeroDetectorEngine->prepare_playback(0));
+        const auto zeroDetectorOutput = renderFrames(*zeroDetectorEngine, 256, 128);
+        CHECK(maxAbs(zeroDetectorOutput) > maxAbs(noDetectorOutput));
+    }
+}
+
+TEST_CASE("P3 PDC closes incidental taps from already-retained source prefixes") {
+    Fixture fixture;
+    fixture.project = emptyProject("p3.pdc.incidental-tap-closure");
+    Track master = makeTrack("incidental.master", TrackKind::master, 100);
+    Track active = makeTrack("incidental.active", TrackKind::audio, 0, master.id,
+                             {"incidental.active.limiter"});
+    Track source = makeTrack("incidental.source", TrackKind::audio, 1,
+                             "incidental.bus", {"incidental.source.gain"});
+    Track bus = makeTrack("incidental.bus", TrackKind::bus, 20,
+                          "incidental.disabled");
+    Track disabled = makeTrack("incidental.disabled", TrackKind::bus, 30, master.id);
+    disabled.enabled = false;
+    Track unrelated = makeTrack("incidental.unrelated", TrackKind::audio, 2,
+                                disabled.id, {"incidental.unrelated.limiter"});
+    fixture.project.tracks = {master, active, source, bus, disabled, unrelated};
+    Device gain;
+    gain.id = "incidental.source.gain";
+    gain.kind = "gain";
+    gain.parameters = {{"gain_db", 0.0}};
+    fixture.project.devices = {
+        makeLimiter("incidental.active.limiter", 37), gain,
+        makeLimiter("incidental.unrelated.limiter", 2'048),
+    };
+    constexpr std::uint64_t sourceFrames = 1'024;
+    addAudioClip(fixture, "incidental.active.asset", active.id,
+                 std::vector<Stereo>(sourceFrames, Stereo{0.1F, -0.1F}), sourceFrames);
+    addAudioClip(fixture, "incidental.source.asset", source.id,
+                 std::vector<Stereo>(sourceFrames, Stereo{0.4F, 0.4F}), sourceFrames);
+    addAudioClip(fixture, "incidental.unrelated.asset", unrelated.id,
+                 std::vector<Stereo>(sourceFrames, Stereo{0.8F, 0.8F}), sourceFrames);
+
+    const auto compile = [&](bool observeSourceDry) {
+        EngineConfig config;
+        config.sampleRate = kRate;
+        config.maxFrames = 128;
+        EngineCompileOptions options;
+        const auto views = makeAssetViews(fixture.project, fixture);
+        options.assets = views;
+        const std::array<std::string_view, 1> roots{"incidental.source/dry"};
+        if (observeSourceDry) options.requestedTapIds = roots;
+        std::string error;
+        auto engine = Engine::compile(fixture.project, config, options, &error);
+        REQUIRE_MESSAGE(engine != nullptr, error);
+        return engine;
+    };
+    auto ordinary = compile(false);
+    auto observed = compile(true);
+    CHECK(ordinary->latency_frames() == 37);
+    CHECK(observed->latency_frames() == 37);
+    const TapHandle ordinaryBus = ordinary->find_tap("incidental.bus");
+    const TapHandle observedBus = observed->find_tap("incidental.bus");
+    REQUIRE(ordinaryBus);
+    REQUIRE(observedBus);
+    CHECK_FALSE(ordinary->find_tap("incidental.unrelated.limiter"));
+    CHECK_FALSE(observed->find_tap("incidental.unrelated.limiter"));
+    REQUIRE(ordinary->prepare_playback(0));
+    REQUIRE(observed->prepare_playback(0));
+    const std::array<TapHandle, 1> ordinaryTaps{ordinaryBus};
+    const std::array<TapHandle, 1> observedTaps{observedBus};
+    const Capture ordinaryCapture = renderWithTaps(*ordinary, 512, 128, ordinaryTaps);
+    const Capture observedCapture = renderWithTaps(*observed, 512, 128, observedTaps);
+    CHECK(maxAbs(ordinaryCapture.taps.front()) > 0.3F);
+    CHECK(maxAbs(observedCapture.taps.front()) > 0.3F);
+    CHECK(residualRms(ordinaryCapture.taps.front(), observedCapture.taps.front()) == 0.0);
+}
+
+TEST_CASE("P3 PDC reports pruned audible taps unavailable until requested as roots") {
+    Fixture fixture;
+    fixture.project = emptyProject("p3.pdc.pruned-tap");
+    Track master = makeTrack("pruned.master", TrackKind::master, 100);
+    Track audible = makeTrack("pruned.audible", TrackKind::audio, 0, master.id,
+                              {"pruned.master.limiter"});
+    Track disabledBus = makeTrack("pruned.disabled.bus", TrackKind::bus, 30, master.id);
+    disabledBus.enabled = false;
+    Track bus = makeTrack("pruned.bus", TrackKind::bus, 20, disabledBus.id);
+    Track source = makeTrack("pruned.source", TrackKind::audio, 1, bus.id,
+                             {"pruned.source.gain", "pruned.source.limiter"});
+    fixture.project.tracks = {master, disabledBus, bus, audible, source};
+    Device prunedGain;
+    prunedGain.id = "pruned.source.gain";
+    prunedGain.kind = "gain";
+    prunedGain.parameters = {{"gain_db", 0.0}};
+    fixture.project.devices = {
+        makeLimiter("pruned.master.limiter", 37),
+        prunedGain,
+        makeLimiter("pruned.source.limiter", 2'048),
+    };
+    constexpr std::uint64_t sourceFrames = 4'096;
+    addAudioClip(fixture, "pruned.audible.asset", audible.id,
+                 std::vector<Stereo>(sourceFrames, Stereo{0.2F, -0.1F}), sourceFrames);
+    addAudioClip(fixture, "pruned.source.asset", source.id,
+                 std::vector<Stereo>(sourceFrames, Stereo{0.5F, 0.5F}), sourceFrames);
+
+    std::string error;
+    auto unrequested = compileFixture(fixture, 128, {}, false, &error);
+    REQUIRE_MESSAGE(unrequested != nullptr, error);
+    CHECK(unrequested->latency_frames() == 37);
+    CHECK_FALSE(unrequested->find_tap("pruned.bus"));
+    CHECK_FALSE(unrequested->find_tap("pruned.source"));
+    CHECK_FALSE(unrequested->find_tap("pruned.source.limiter"));
+    const TapHandle intentionallyDisabled = unrequested->find_tap("pruned.disabled.bus");
+    REQUIRE(intentionallyDisabled);
+    auto controlled = compileFixture(fixture, 128);
+    REQUIRE(controlled);
+    const ParameterHandle hiddenGain =
+        controlled->find_parameter("pruned.source.gain", "gain_db");
+    REQUIRE(hiddenGain);
+    REQUIRE(controlled->enqueue_parameter(hiddenGain, 0, -6.0));
+    std::array<float, 128> controlLeft{}, controlRight{};
+    REQUIRE(controlled->render(controlLeft.data(), controlRight.data(), controlLeft.size()));
+    CHECK(controlled->parameter_target(hiddenGain) == doctest::Approx(-6.0));
+    REQUIRE(unrequested->prepare_playback(0));
+
+    const std::array<std::string_view, 1> requestedIds{"pruned.bus"};
+    auto requested = compileFixture(fixture, 128, {}, false, &error, requestedIds);
+    REQUIRE_MESSAGE(requested != nullptr, error);
+    CHECK(requested->latency_frames() == 2'048);
+    const TapHandle busTap = requested->find_tap("pruned.bus");
+    REQUIRE(busTap);
+    CHECK(requested->tap_latency(busTap) == 2'048);
+    REQUIRE(requested->prepare_playback(0));
+
+    constexpr std::uint64_t renderedFrames = 4'096;
+    const auto unrequestedMaster = renderFrames(*unrequested, renderedFrames, 128);
+    const std::array<TapHandle, 1> taps{busTap};
+    const Capture requestedCapture =
+        renderWithTaps(*requested, renderedFrames, 128, taps);
+    CHECK(residualRms(unrequestedMaster, requestedCapture.master) == 0.0);
+    CHECK(maxAbs(requestedCapture.taps.front()) > 0.4F);
+}
+
+TEST_CASE("P3 PDC-pruned MIDI tracks do not dispatch arrangement or live voices") {
+    Project project = emptyProject("p3.pdc.pruned-midi");
+    Track master = makeTrack("test.master", TrackKind::master, 100);
+    Track voiceTrack = makeTrack("test.voice", TrackKind::instrument, 0, master.id,
+                                 {"test.synth", "pruned.midi.limiter"});
+    Track disabledBus = makeTrack("pruned.midi.bus", TrackKind::bus, 20, master.id);
+    disabledBus.enabled = false;
+    voiceTrack.outputId = disabledBus.id;
+    project.tracks = {master, voiceTrack, disabledBus};
+    project.devices = {makeSynth("test.synth"),
+                       makeLimiter("pruned.midi.limiter", 2'048)};
+    Pattern pattern;
+    pattern.id = "pruned.midi.pattern";
+    pattern.loopDuration = MusicalTime{32, 1};
+    pattern.notes = {
+        makeNote("pruned.midi.note", MusicalTime{0, 1}, MusicalTime{4, 1})};
+    project.patterns.push_back(pattern);
+    Clip clip;
+    clip.id = "pruned.midi.clip";
+    clip.trackId = voiceTrack.id;
+    clip.length = MusicalTime{32, 1};
+    clip.patternId = pattern.id;
+    project.clips.push_back(clip);
+
+    EngineConfig config;
+    config.maxFrames = 128;
+    std::string error;
+    auto engine = Engine::compile(project, config, {}, &error);
+    REQUIRE_MESSAGE(engine != nullptr, error);
+    CHECK(engine->latency_frames() == 0);
+    const TrackHandle voice = engine->find_track("test.voice");
+    REQUIRE(voice);
+    CHECK_FALSE(engine->accepts_live_performance(voice));
+    CHECK_FALSE(engine->find_tap("test.voice"));
+
+    PerformanceEvent event;
+    event.frameOffset = 0;
+    event.track = voice;
+    event.token = 1;
+    event.kind = PerformanceEventKind::noteOn;
+    event.pitch = 60;
+    event.velocity = 0.8F;
+    std::array<float, 128> left{}, right{};
+    REQUIRE(engine->render(left.data(), right.data(), 128,
+                           std::span<const PerformanceEvent>(&event, 1)));
+    CHECK_FALSE(engine->has_live_performance_for_track(voice));
+    CHECK(engine->track_execution_stats(voice).dispatchedEvents == 0);
+    CHECK(engine->track_execution_stats(voice).deviceCalls == 0);
 }

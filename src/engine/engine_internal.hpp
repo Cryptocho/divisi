@@ -145,9 +145,14 @@ struct RuntimeDevice {
     std::size_t tapIndex{};
     std::size_t dryTapIndex{};
     std::size_t chainPosition{};
+    std::uint32_t limiterLookaheadFrames{};
+    std::vector<std::uint8_t> laneOutputEnabled;
+    bool pdcDryTapRequired{};
     std::string sidechainTrackId;
     std::size_t sidechainTrack{kInvalid};
     bool hasSidechain{};
+    bool consumesDetector{};
+    bool sidechainEnabled{};
     bool sidechainPreFader{true};
     float latestOutput{};
     std::vector<SynthVoiceInfo> probeVoiceCache;
@@ -214,6 +219,8 @@ struct Route {
     bool sidechain{};
     std::string id;
     bool soloAudioPath{true};
+    bool audioEnabled{};
+    bool detectorEnabled{};
 };
 
 struct ChannelControlState {
@@ -250,6 +257,13 @@ struct RuntimeTrack {
     std::vector<Route> sends;
     std::size_t outputTrack{kInvalid};
     bool soloOutputPath{true};
+    bool audioOutputEnabled{};
+    bool pdcRequired{};
+    bool pdcNeedsInput{};
+    bool pdcComplete{};
+    bool pdcDetectorNeeded{};
+    bool pdcDryTapRequired{};
+    std::size_t pdcProcessCount{};
     bool master{};
     bool soloPath{true};
     bool mutedByOption{};
@@ -309,6 +323,7 @@ struct ScheduledEvent {
 struct TapStorage {
     std::string id;
     std::vector<Stereo> samples;
+    bool available{true};
 };
 
 enum class ProbeSourceKind : std::uint8_t { tap, voice, envelopeOut, gainReduction };
@@ -417,6 +432,8 @@ struct Engine::Impl {
     EngineCompileOptions options;
     std::vector<std::string> soloIds;
     std::vector<std::string> mutedIds;
+    std::vector<std::string> requestedTapIds;
+    std::vector<std::size_t> pdcObservationPorts;
     std::vector<std::string> ignoreFrozenProgramEndTrackIds;
     std::vector<std::string> assetIds;
     std::vector<AudioAssetView> assetViews;
@@ -502,10 +519,14 @@ struct Engine::Impl {
     bool preparingCheckpoint{};
     std::optional<std::uint64_t> exclusiveEnd;
     std::unique_ptr<PdcPlan> pdc;
+    bool pdcPrunedRoutes{};
     RuntimeTrack* midiTarget{};
     RuntimeTrack& midiTrack(std::size_t track) noexcept {
         return midiTarget ? *midiTarget : tracks[track];
     }
+    [[nodiscard]] bool shouldProcessTrack(std::size_t track) const noexcept;
+    [[nodiscard]] bool shouldProcessDevice(std::size_t device) const noexcept;
+    [[nodiscard]] bool shouldProcessPerformance(std::size_t track) const noexcept;
     bool buildPdc(std::string& error);
     void resetPdc() noexcept;
     void beginTick(std::uint32_t offset, bool monitor) noexcept;

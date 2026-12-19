@@ -127,7 +127,10 @@ TEST_CASE("P3 frozen kernel: pre-fader stem absorbs incoming audio and retains o
     std::string error;
     auto engine = Engine::compile(p, {}, options, &error);
     REQUIRE_MESSAGE(engine, error);
-    CHECK(engine->latency_frames() == 16); // parallel input's 5 plus master's 11
+    CHECK(engine->latency_frames() == 11); // muted post-fader input adds no latency
+    const TapHandle masterTap = engine->find_tap("out");
+    REQUIRE(masterTap);
+    CHECK(engine->tap_latency(masterTap) == 11);
     CHECK(engine->tap_latency(engine->find_tap("bound/pre")) == 0);
     CHECK_FALSE(engine->find_tap("bound/dry"));
     CHECK_FALSE(engine->find_device("source"));

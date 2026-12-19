@@ -438,9 +438,12 @@ struct RenderedTap {
     const auto decoded = load_project_assets(std::span<const Asset>(projection.assets), root);
     if (!decoded) throw std::runtime_error(decoded.error().message);
     const auto assetViews = make_audio_asset_views(*decoded);
+    const std::string tapId = std::string(trackId) + "/pre";
+    const std::array<std::string_view, 1> requestedTapIds{tapId};
     EngineCompileOptions options;
     options.assets = assetViews;
     options.includeReferenceTracks = false;
+    options.requestedTapIds = requestedTapIds;
     EngineConfig config;
     config.sampleRate = static_cast<double>(source.sampleRate);
     config.seed = seed;
@@ -452,7 +455,6 @@ struct RenderedTap {
         throw std::runtime_error("latency fixture did not compile a nonzero-latency graph");
     if (!engine->prepare_playback(0, programEndFrame))
         throw std::runtime_error("could not prepare the exact fenced freeze interval");
-    const std::string tapId = std::string(trackId) + "/pre";
     const TapHandle tap = engine->find_tap(tapId);
     if (!tap) throw std::runtime_error("pre-fader tap unavailable in direct fixture render");
 

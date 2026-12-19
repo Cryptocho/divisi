@@ -217,7 +217,6 @@ struct WetTailMonitor {
     std::uint64_t quietFramesRequired{};
     std::uint64_t maximumTailFrames{};
     std::vector<WetTailTap> taps;
-    bool tapsComplete{true};
 };
 struct MetronomeTick {
     std::uint32_t frameOffset{};

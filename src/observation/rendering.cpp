@@ -483,11 +483,17 @@ private:
         std::vector<std::string_view> probeViews;
         probeViews.reserve(probeIds.size());
         for (const auto& id : probeIds) probeViews.emplace_back(id);
+        std::string_view requestedTapView;
         EngineCompileOptions compileOptions;
         compileOptions.soloTrackIds = soloViews;
         compileOptions.includeReferenceTracks = includeReferences;
         compileOptions.assets = rendered.assetViews;
         compileOptions.probeSources = probeViews;
+        if (!selected.probe && selected.tapId != "master") {
+            requestedTapView = selected.tapId;
+            compileOptions.requestedTapIds =
+                std::span<const std::string_view>(&requestedTapView, 1);
+        }
         EngineConfig config;
         config.sampleRate = static_cast<double>(sampleRate);
         config.maxFrames = kRenderBlockFrames;
@@ -1489,10 +1495,16 @@ private:
         std::vector<std::string_view> soloViews;
         soloViews.reserve(soloIds.size());
         for (const auto& id : soloIds) soloViews.emplace_back(id);
+        std::string_view requestedTapView;
         EngineCompileOptions compileOptions;
         compileOptions.soloTrackIds = soloViews;
         compileOptions.includeReferenceTracks = includeReferences;
         compileOptions.assets = assets;
+        if (tapId != "master") {
+            requestedTapView = tapId;
+            compileOptions.requestedTapIds =
+                std::span<const std::string_view>(&requestedTapView, 1);
+        }
         bridge_.progress(0.08);
 
         EngineConfig config;

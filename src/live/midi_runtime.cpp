@@ -707,7 +707,7 @@ void MidiRuntime::updateWetLiveTailState(Graph& graph, Engine& engine, bool moni
             continue;
         }
 
-        bool audibleTail = !monitor->tapsComplete;
+        bool audibleTail = false;
         std::uint64_t requiredQuietFrames = monitor->quietFramesRequired;
         std::uint64_t dynamicEffectIncrease = 0;
         for (const WetTailTap& tap : monitor->taps) {
@@ -727,10 +727,11 @@ void MidiRuntime::updateWetLiveTailState(Graph& graph, Engine& engine, bool moni
                 monitorEngine ? tap.monitorDivisionParameter : tap.divisionParameter;
             const ParameterHandle roomSizeHandle =
                 monitorEngine ? tap.monitorRoomSizeParameter : tap.roomSizeParameter;
+            if (!effectHandle) continue;
             const std::span<const Stereo> input = engine.tap_buffer(inputHandle);
             const std::span<const Stereo> output = engine.tap_buffer(effectHandle);
             const double wetValue = engine.parameter_target(wetHandle);
-            if (input.size() < frames || output.size() < frames ||
+            if (!inputHandle || !wetHandle || input.size() < frames || output.size() < frames ||
                 !std::isfinite(wetValue)) {
                 audibleTail = true;
             } else {

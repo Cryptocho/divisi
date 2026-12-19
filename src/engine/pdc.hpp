@@ -60,6 +60,7 @@ struct PdcInput {
 };
 struct PdcPort {
     std::uint32_t arrival{};
+    bool active{};
     PdcHistory<Stereo> history;
 };
 struct PdcTrack {
@@ -67,6 +68,8 @@ struct PdcTrack {
     std::vector<std::size_t> events; // stable subsequence of the global schedule
     std::uint64_t performanceTail{};
     std::uint32_t input{}, detectorInput{};
+    bool active{};
+    bool complete{};
     bool hasPerformanceConsumer{};
 };
 constexpr auto kNoPerformance = std::numeric_limits<std::uint64_t>::max();
@@ -85,6 +88,8 @@ struct PdcMidi {
 struct PdcStage {
     std::uint32_t input{}, output{};
     bool detector{};
+    bool active{};
+    bool observeInput{};
     PdcHistory<Stereo> feed;
     std::size_t firstLane{};
     std::unique_ptr<PdcMidi> midi;

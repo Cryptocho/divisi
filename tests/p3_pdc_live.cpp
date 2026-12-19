@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <stdexcept>
 #include <thread>
 #include <string_view>
 #include <utility>
@@ -161,6 +162,73 @@ TEST_CASE("Live reports actual graph delay without shifting transport and recomp
     REQUIRE(waitForRevision(live, "r2"));
     CHECK(live.graph_status().delayCompensationFrames == 0);
     CHECK_FALSE(live.graph_status().renderingOriginalSources);
+}
+
+TEST_CASE("pruned wet effects do not delay live graph adoption after note release") {
+    const auto addMutedWetBus = [](Project project) {
+        const auto voice = std::find_if(project.tracks.begin(), project.tracks.end(),
+            [](const Track& track) { return track.id == "p3.pdc.voice"; });
+        if (voice == project.tracks.end())
+            throw std::runtime_error("PDC fixture lost its voice track");
+        voice->sends.push_back(Send{
+            "p3.pdc.zero-send", "p3.pdc.muted-bus", 0.0, false, {}, false});
+
+        Track bus;
+        bus.id = "p3.pdc.muted-bus";
+        bus.kind = TrackKind::bus;
+        bus.order = 1;
+        bus.muted = true;
+        bus.outputId = "p3.pdc.master";
+        bus.deviceIds = {"p3.pdc.muted-delay", "p3.pdc.muted-limiter"};
+        project.tracks.push_back(std::move(bus));
+
+        Device delay;
+        delay.id = "p3.pdc.muted-delay";
+        delay.kind = "delay";
+        delay.parameters = {{"wet", 1.0}, {"time_ms", 200.0},
+                            {"feedback", 0.95}, {"sync", 0.0}};
+        Device limiter;
+        limiter.id = "p3.pdc.muted-limiter";
+        limiter.kind = "limiter";
+        limiter.parameters = {{"ceiling_db", -6.0}, {"lookahead_frames", 64.0}};
+        project.devices.push_back(std::move(delay));
+        project.devices.push_back(std::move(limiter));
+        return project;
+    };
+
+    LiveRuntime live;
+    REQUIRE(live.publish_committed_snapshot(
+        snapshot(addMutedWetBus(liveProject(kLookaheadFrames, "pruned-wet-r1")))));
+    REQUIRE(waitForRevision(live, "pruned-wet-r1"));
+    REQUIRE(live.set_active_input_track("p3.pdc.voice"));
+    REQUIRE(live.play());
+    REQUIRE(renderBlock(live));
+    REQUIRE(sendNoteOn(live, 1));
+    REQUIRE(renderBlock(live));
+    REQUIRE(live.stats().midiActiveNotes == 1);
+
+    MidiInputEvent noteOff;
+    noteOff.sourceFrame = live.transport().monotonicFrame;
+    noteOff.cycleStartFrame = static_cast<std::uint32_t>(noteOff.sourceFrame);
+    noteOff.sourceSequence = 3;
+    noteOff.sourceSampleRate = kOutputRate;
+    noteOff.sourceClockId = 1;
+    noteOff.kind = MidiInputKind::noteOff;
+    noteOff.channel = 2;
+    noteOff.data1 = 60;
+    REQUIRE(live.submit_midi_input(noteOff));
+    noteOff.kind = MidiInputKind::watermark;
+    noteOff.frameOffset = kBlockFrames;
+    noteOff.sourceFrame += kBlockFrames;
+    ++noteOff.sourceSequence;
+    REQUIRE(live.submit_midi_input(noteOff));
+    REQUIRE(renderBlock(live));
+    REQUIRE(live.stats().midiActiveNotes == 0);
+
+    REQUIRE(live.publish_committed_snapshot(
+        snapshot(addMutedWetBus(liveProject(0, "pruned-wet-r2")))));
+    REQUIRE(waitForRevision(live, "pruned-wet-r2"));
+    CHECK(live.graph_status().delayCompensationFrames == 0);
 }
 
 TEST_CASE("Live PDC graph replacement drains live performance without stopping transport") {

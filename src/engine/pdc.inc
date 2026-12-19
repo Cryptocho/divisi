@@ -46,17 +46,25 @@ bool Engine::Impl::buildPdc(std::string& error) {
     auto connect = [&](std::size_t target, std::size_t port, double gain, bool detector) {
         // A frozen pre-fader stem already contains all of its routed inputs.
         // Its downstream arrival is zero, independent of their current latency.
-        if (!tracks[target].processingEnabled || tracks[target].stats.frozen) return;
+        if (!tracks[target].processingEnabled || !plan.tracks[target].active ||
+            !tracks[target].pdcNeedsInput || tracks[target].stats.frozen) return;
         auto& bus = plan.tracks[target];
+        plan.ports[port].active = true;
         auto& arrival = detector ? bus.detectorInput : bus.input;
         arrival = std::max(arrival, plan.ports[port].arrival);
         budget.charge(2, sizeof(PdcInput)); // include geometric growth
         (detector ? bus.detectors : bus.inputs).push_back({port, gain});
     };
+    for (std::size_t i = 0; i < tracks.size(); ++i) {
+        plan.tracks[i].active = tracks[i].pdcRequired;
+        plan.tracks[i].complete = tracks[i].pdcComplete;
+    }
+    if (masterTapIndex < taps.size())
+        plan.ports[masterTapIndex].active = tracks[masterTrack].pdcComplete;
     for (const auto index : topoOrder) {
         const auto& track = tracks[index];
-        const auto& bus = plan.tracks[index];
-        if (!track.processingEnabled) {
+        auto& bus = plan.tracks[index];
+        if (!track.processingEnabled || !bus.active) {
             for (const auto id : track.devices) {
                 const auto& device = devices[id];
                 auto& stage = plan.stages[id];
@@ -65,50 +73,67 @@ bool Engine::Impl::buildPdc(std::string& error) {
             }
             continue;
         }
-        const bool audible = track.soloPath && !track.mutedByOption &&
-            (track.model.kind != TrackKind::reference || options.includeReferenceTracks);
         auto phase = bus.input;
         bool dry = false;
         for (const auto id : track.devices) {
             const auto& device = devices[id];
             auto& stage = plan.stages[id];
+            stage.firstLane = nextLane;
+            nextLane += device.laneOutput.size();
             const bool instrument = device.kind == RuntimeKind::synth ||
                 device.kind == RuntimeKind::modular || device.kind == RuntimeKind::drums ||
                 device.kind == RuntimeKind::sampler;
+            stage.active = device.chainPosition < track.pdcProcessCount;
+            stage.observeInput = device.pdcDryTapRequired;
+            if (!stage.active && !stage.observeInput) {
+                continue;
+            }
             stage.input = phase;
             // Track detector sends fan out only to effects that actually
             // consume a sidechain. A limiter before a compressor must not
             // serialize its own latency behind the compressor's detector.
-            stage.detector = device.hasSidechain &&
-                (device.kind == RuntimeKind::envelope || device.kind == RuntimeKind::filter ||
-                 device.kind == RuntimeKind::gain || device.kind == RuntimeKind::compressor);
+            stage.detector = stage.active && device.consumesDetector;
             if (stage.detector) {
                 stage.input = std::max(stage.input, bus.detectorInput);
-                if (device.sidechainTrack != kInvalid &&
-                    tracks[device.sidechainTrack].processingEnabled)
+                if (device.sidechainEnabled) {
+                    const std::size_t sourcePort = device.sidechainPreFader
+                        ? tracks[device.sidechainTrack].preTapIndex
+                        : tracks[device.sidechainTrack].tapIndex;
+                    plan.ports[sourcePort].active = true;
                     stage.input = std::max(stage.input,
-                        plan.ports[tracks[device.sidechainTrack].tapIndex].arrival);
+                        plan.ports[sourcePort].arrival);
+                }
             }
-            for (const auto param : device.sampleParameters) {
-                for (const auto edge : parameters[param].modulations)
-                    if (tracks[devices[modulations[edge].sourceDevice].track].processingEnabled)
+            if (stage.active) {
+                for (const auto param : device.sampleParameters) {
+                    for (const auto edge : parameters[param].modulations)
                         stage.input = std::max(stage.input,
                             plan.stages[modulations[edge].sourceDevice].output);
+                }
             }
-            if (stage.input > phase) stage.feed.prepare(budget, stage.input - phase);
+            if (stage.active && stage.input > phase)
+                stage.feed.prepare(budget, stage.input - phase);
             const auto* limiter = std::get_if<Limiter>(&device.state);
-            stage.output = stage.input + (limiter ? limiter->latency_frames() : 0);
+            stage.output = stage.input +
+                (stage.active && limiter ? limiter->latency_frames() : 0);
             if (stage.output > kMaxGraphLatency) {
                 error = "PDC path exceeds 8192 frames at " + device.id;
                 return false;
             }
             plan.ports[device.dryTapIndex].arrival = stage.input;
-            plan.ports[device.tapIndex].arrival = stage.output;
+            plan.ports[device.dryTapIndex].active = stage.active || stage.observeInput;
+            if (stage.active) {
+                plan.ports[device.tapIndex].arrival = stage.output;
+                plan.ports[device.tapIndex].active = true;
+            }
             if (!instrument && !dry) {
                 plan.ports[track.dryTapIndex].arrival = stage.input;
+                plan.ports[track.dryTapIndex].active =
+                    track.pdcDryTapRequired || track.pdcComplete;
                 dry = true;
             }
             phase = stage.output;
+            if (!stage.active) continue;
             if (!instrument) continue;
             budget.charge(1, sizeof(PdcMidi));
             budget.charge(kMaxLivePerformanceVoices, sizeof(LivePerformanceVoice));
@@ -116,28 +141,37 @@ bool Engine::Impl::buildPdc(std::string& error) {
             stage.midi->target.devices.push_back(id);
             stage.midi->voices.reserve(kMaxLivePerformanceVoices);
             midiDelay = std::max(midiDelay, stage.input);
-            stage.firstLane = nextLane;
-            nextLane += device.laneOutput.size();
             for (std::size_t lane = 1; lane < device.laneOutput.size(); ++lane) {
                 const auto port = stage.firstLane + lane;
                 plan.ports[port].arrival = phase;
-                if (audible && !track.model.muted &&
-                    (!hasSolo || device.soloLaneOutputPath[lane]))
+                if (lane < device.laneOutputEnabled.size() &&
+                    device.laneOutputEnabled[lane])
                     connect(device.laneTargetTracks[lane], port, 1.0, false);
             }
         }
-        if (!dry && !track.stats.frozen) plan.ports[track.dryTapIndex].arrival = phase;
-        plan.ports[track.preTapIndex].arrival = phase;
-        plan.ports[track.tapIndex].arrival = phase;
-        plan.latency = std::max(plan.latency, phase);
+        if (!dry && !track.stats.frozen) {
+            plan.ports[track.dryTapIndex].arrival = phase;
+            plan.ports[track.dryTapIndex].active =
+                track.pdcDryTapRequired || track.pdcComplete;
+        }
+        if (bus.complete) {
+            plan.ports[track.preTapIndex].arrival = phase;
+            plan.ports[track.tapIndex].arrival = phase;
+            plan.ports[track.preTapIndex].active = true;
+            plan.ports[track.tapIndex].active = true;
+        }
         // Append in original summation order (independent lanes, sends, main).
         for (const auto& route : track.sends) {
-            if (route.sidechain || (audible && (!hasSolo || route.soloAudioPath) &&
-                (!track.model.muted || route.preFader)))
+            if (route.detectorEnabled &&
+                plan.tracks[route.target].active &&
+                tracks[route.target].pdcDetectorNeeded)
                 connect(route.target, route.preFader ? track.preTapIndex : track.tapIndex,
-                        route.gain, route.sidechain);
+                        route.gain, true);
+            else if (route.audioEnabled)
+                connect(route.target, route.preFader ? track.preTapIndex : track.tapIndex,
+                        route.gain, false);
         }
-        if (track.outputTrack != kInvalid && audible && (!hasSolo || track.soloOutputPath))
+        if (track.audioOutputEnabled)
             connect(track.outputTrack, track.tapIndex, 1.0, false);
     }
     for (std::size_t track = 0; track < tracks.size(); ++track) {
@@ -148,21 +182,37 @@ bool Engine::Impl::buildPdc(std::string& error) {
             }
         }
     }
+    for (const std::size_t port : pdcObservationPorts)
+        if (port < plan.ports.size() && plan.ports[port].active)
+            plan.latency = std::max(plan.latency, plan.ports[port].arrival);
+    if (masterTapIndex < plan.ports.size())
+        plan.latency = std::max(plan.latency, plan.ports[masterTapIndex].arrival);
+    for (const auto& port : plan.ports) {
+        if (port.active && port.arrival > plan.latency) {
+            error = "PDC output root is earlier than one of its required inputs";
+            return false;
+        }
+    }
+    std::size_t activeEvents = 0;
     for (std::size_t i = 0; i < events.size(); ++i) {
         if (events[i].track >= plan.tracks.size()) {
             error = "PDC scheduled event references an unknown track";
             return false;
         }
+        if (plan.tracks[events[i].track].hasPerformanceConsumer) ++activeEvents;
     }
-    budget.charge(events.size(), 2 * sizeof(std::size_t));
+    budget.charge(activeEvents, 2 * sizeof(std::size_t));
     for (std::size_t i = 0; i < events.size(); ++i)
-        plan.tracks[events[i].track].events.push_back(i);
+        if (plan.tracks[events[i].track].hasPerformanceConsumer)
+            plan.tracks[events[i].track].events.push_back(i);
     plan.tags.prepare(budget, plan.latency);
-    for (auto& port : plan.ports) port.history.prepare(budget, plan.latency - port.arrival);
+    for (auto& port : plan.ports)
+        if (port.active)
+            port.history.prepare(budget, plan.latency - port.arrival);
     for (std::size_t i = 0; i < devices.size(); ++i) {
         const auto& device = devices[i];
-        if (!tracks[device.track].processingEnabled) continue;
         const auto& stage = plan.stages[i];
+        if (!stage.active) continue;
         for (const auto param : device.parameters)
             plan.values[param].history.prepare(budget, plan.latency - stage.input);
         for (std::size_t j = 0; j < device.globalSourceIds.size(); ++j)
@@ -171,15 +221,18 @@ bool Engine::Impl::buildPdc(std::string& error) {
     for (std::size_t i = 0; i < probes.size(); ++i) {
         const auto& probe = *probes[i];
         if (probe.sourceKind != ProbeSourceKind::tap &&
-            tracks[devices[probe.deviceIndex].track].processingEnabled &&
+            plan.stages[probe.deviceIndex].active &&
             plan.stages[probe.deviceIndex].output < plan.latency)
             plan.probes[i].prepare(budget, plan.latency - plan.stages[probe.deviceIndex].output);
     }
     // Bound memory independently of the host's block size. The ring holds up
     // to 128 full-capacity event batches (or the complete delayed-window
     // worst case when smaller); denser input is rejected before render.
-    const auto worstCase =
-        (static_cast<std::size_t>(midiDelay) + 1) * config.performanceEventCapacity;
+    const bool hasPerformanceConsumers = std::any_of(
+        plan.tracks.begin(), plan.tracks.end(),
+        [](const PdcTrack& track) { return track.hasPerformanceConsumer; });
+    const auto worstCase = hasPerformanceConsumers
+        ? (static_cast<std::size_t>(midiDelay) + 1) * config.performanceEventCapacity : 0;
     const auto bounded = kMaxPerformanceHistoryBatches * config.performanceEventCapacity;
     const auto count = std::min(worstCase, bounded);
     budget.charge(count, sizeof(PdcPerformance));
@@ -206,6 +259,7 @@ void Engine::Impl::resetPdc() noexcept {
         midi.target.arrangementControls = {};
         midi.target.performanceControls = {};
         midi.target.performanceSustain.fill(false);
+        midi.target.performanceSustainBySource = {};
         midi.voices.clear();
         midi.cursor = 0;
         midi.head = kNoPerformance;
@@ -228,8 +282,7 @@ Stereo Engine::Impl::alignedDetector(std::size_t id) const noexcept {
     const auto& device = devices[id];
     const auto phase = pdc->stages[id].input;
     auto detector = mixInputs(pdc->tracks[device.track].detectors, phase);
-    if (device.sidechainTrack != kInvalid &&
-        tracks[device.sidechainTrack].processingEnabled) {
+    if (device.sidechainEnabled) {
         const auto& track = tracks[device.sidechainTrack];
         const auto& port = pdc->ports[device.sidechainPreFader ? track.preTapIndex : track.tapIndex];
         const auto sample = port.history.read(pdc->tick, phase - port.arrival);
@@ -405,6 +458,10 @@ void Engine::Impl::finishTick(Stereo& sample, std::uint32_t offset) noexcept {
     for (std::size_t i = 0; i < taps.size(); ++i) {
         auto& audio = taps[i].samples[offset];
         auto& port = plan.ports[i];
+        if (!port.active) {
+            audio = {};
+            continue;
+        }
         const auto value = port.history.align(plan.tick, audio);
         audio = valid ? value : Stereo{};
     }

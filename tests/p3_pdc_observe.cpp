@@ -30,6 +30,7 @@ constexpr std::uint64_t kShortCropFrames = 16; // shorter than L=37
 constexpr std::uint64_t kCropStart = kBoundaryFrame - kCropFrames;
 constexpr std::uint32_t kLookahead = 37;
 constexpr std::string_view kEnvelopeProbe = "demo.chord_bus.envelope/out";
+constexpr std::string_view kLookaheadDevice = "demo.chord_bus.pdc_limiter";
 
 class TemporaryRepository {
 public:
@@ -477,4 +478,76 @@ TEST_CASE("offline observation excludes reference audio unless explicitly reques
                                                 repository.path() / "reference-included.wav");
     CHECK(samePcm(excludedPcm, noReferencePcm));
     CHECK_FALSE(samePcm(includedPcm, noReferencePcm));
+}
+
+TEST_CASE("explicit observations retain alignment for a muted track on demand") {
+    TemporaryRepository repository;
+    IndependentObservationProvider provider;
+    const ClientContext client = observer();
+    Project muted = observationProject(kLookahead, "pdc-observe-muted-track");
+    Project audible = observationProject(kLookahead, "pdc-observe-audible-track");
+    Track* mutedBus = findTrack(muted, kDemoChordBusTrackId);
+    REQUIRE(mutedBus != nullptr);
+    mutedBus->muted = true;
+
+    const CompletedJob master = analyze(provider, muted, repository.path(), client,
+        analyzeParams(muted, "pdc-observe-muted-master", kBoundaryFrame,
+                      kBoundaryFrame + kCropFrames, true, false));
+    CHECK(master.result.at("delay_compensation_frames") == 0);
+
+    const auto deviceParams = [](const Project& project, std::string key) {
+        Json params = analyzeParams(project, std::move(key), kBoundaryFrame,
+                                    kBoundaryFrame + kCropFrames, true, false);
+        params["signal"] = {{"kind", "device"},
+                            {"device_id", std::string{kLookaheadDevice}},
+                            {"stage", "after"}, {"solo", false}};
+        return params;
+    };
+    const CompletedJob mutedDevice = analyze(provider, muted, repository.path(), client,
+        deviceParams(muted, "pdc-observe-muted-device"));
+    const CompletedJob audibleDevice = analyze(provider, audible, repository.path(), client,
+        deviceParams(audible, "pdc-observe-audible-device"));
+    CHECK(mutedDevice.result.at("delay_compensation_frames") == kLookahead);
+    CHECK(audibleDevice.result.at("delay_compensation_frames") == kLookahead);
+    const AudioBuffer mutedDevicePcm = decodeWav(fetchWav(
+        provider, mutedDevice, muted, repository.path(), client),
+        repository.path() / "muted-device.wav");
+    const AudioBuffer audibleDevicePcm = decodeWav(fetchWav(
+        provider, audibleDevice, audible, repository.path(), client),
+        repository.path() / "audible-device.wav");
+    REQUIRE(mutedDevicePcm.samples.size() == kCropFrames);
+    CHECK(samePcm(mutedDevicePcm, audibleDevicePcm));
+    CHECK(std::any_of(mutedDevicePcm.samples.begin(), mutedDevicePcm.samples.end(),
+        [](Stereo sample) { return sample.l != 0.0F || sample.r != 0.0F; }));
+
+    const auto listenParams = [](const Project& project) {
+        return Json{{"branch", "main"}, {"revision", project.revisionId},
+                    {"signal", "device"},
+                    {"device_id", std::string{kLookaheadDevice}}, {"stage", "after"},
+                    {"start_frame", kBoundaryFrame},
+                    {"duration_seconds", static_cast<double>(kCropFrames) / kDemoSampleRate},
+                    {"sample_rate", kDemoSampleRate}, {"format", "float32"},
+                    {"channel", "stereo"}, {"include_reference", true}};
+    };
+    const Json mutedListenAccepted = provider.submit("listen",
+        listenParams(muted),
+        muted, repository.path(), client);
+    REQUIRE(mutedListenAccepted.value("accepted", false));
+    const Json mutedListen = waitFor(provider, mutedListenAccepted, muted,
+                                     repository.path(), client);
+    const Json audibleListenAccepted = provider.submit("listen",
+        listenParams(audible),
+        audible, repository.path(), client);
+    REQUIRE(audibleListenAccepted.value("accepted", false));
+    const Json audibleListen = waitFor(provider, audibleListenAccepted, audible,
+                                       repository.path(), client);
+    CHECK(mutedListen.at("delay_compensation_frames") == kLookahead);
+    CHECK(audibleListen.at("delay_compensation_frames") == kLookahead);
+    const auto mutedListenPcm = decode_audio_file(
+        mutedListen.at("media").at("path").get<std::string>());
+    const auto audibleListenPcm = decode_audio_file(
+        audibleListen.at("media").at("path").get<std::string>());
+    REQUIRE(mutedListenPcm);
+    REQUIRE(audibleListenPcm);
+    CHECK(samePcm(*mutedListenPcm, *audibleListenPcm));
 }

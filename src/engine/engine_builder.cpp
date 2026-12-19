@@ -42,6 +42,7 @@ private:
     void buildTransferEligibility();
     bool buildTaps(std::string& error);
     bool buildProbes(std::string& error);
+    bool compileEffectiveRoutes(std::string& error);
 };
 
 namespace {
@@ -148,7 +149,7 @@ bool Engine::Impl::GraphBuilder::build(std::string& error) {
     if (!buildDevices(error) || !buildParameters(error) || !buildRoutes(error) ||
         !buildEventsAndClips(error) || !prepareModularEventBuffers(error) ||
         !buildAutomationAndModulation(error) || !sortGraph(error) ||
-        !buildTaps(error) || !buildProbes(error)) {
+        !buildTaps(error) || !buildProbes(error) || !compileEffectiveRoutes(error)) {
         return false;
     }
     for (std::size_t index = 0; index < graph_.devices.size(); ++index)
@@ -634,13 +635,11 @@ bool Engine::Impl::GraphBuilder::buildDevices(std::string& error) {
                                 error = "invalid limiter lookahead_frames on " + model.id;
                                 return false;
                             }
-                            const auto delay = static_cast<std::uint32_t>(frames);
-                            if (delay && track.processingEnabled) {
-                                if (!graph_.pdc) graph_.pdc = std::make_unique<PdcPlan>();
-                                // BufferedFrame + a power-of-two peak tree (<4 floats per slot).
-                                graph_.pdc->budget.charge(delay + 1, 32);
-                            }
-                            if (!node.prepare(graph_.config.sampleRate, delay)) {
+                            runtime.limiterLookaheadFrames = track.processingEnabled
+                                ? static_cast<std::uint32_t>(frames) : 0U;
+                            // Routing decides whether the delay is reachable before
+                            // its node buffer or PDC budget is allocated.
+                            if (!node.prepare(graph_.config.sampleRate, 0)) {
                                 error = "cannot prepare limiter lookahead on " + model.id;
                                 return false;
                             }
@@ -2017,6 +2016,401 @@ bool Engine::Impl::GraphBuilder::buildProbes(std::string& error) {
             }
         }
         graph_.probes.push_back(std::move(probe));
+    }
+    return true;
+}
+
+bool Engine::Impl::GraphBuilder::compileEffectiveRoutes(std::string& error) {
+    const bool hadPdc = std::any_of(
+        graph_.devices.begin(), graph_.devices.end(),
+        [](const RuntimeDevice& device) { return device.limiterLookaheadFrames != 0; });
+    const auto detectorConsumer = [](RuntimeKind kind) {
+        return kind == RuntimeKind::envelope || kind == RuntimeKind::filter ||
+               kind == RuntimeKind::gain || kind == RuntimeKind::compressor;
+    };
+    const auto isDetectorConsumer = [&](const RuntimeDevice& device) {
+        return detail::supports_direct_device_sidechain(device.kindName) &&
+               detectorConsumer(device.kind);
+    };
+    std::vector<std::uint8_t> hasDetectorSend(graph_.tracks.size());
+    for (const RuntimeTrack& source : graph_.tracks)
+        for (const Route& route : source.sends)
+            if (route.sidechain && route.target < hasDetectorSend.size())
+                hasDetectorSend[route.target] = 1U;
+    for (RuntimeTrack& track : graph_.tracks) {
+        track.audioOutputEnabled = track.processingEnabled &&
+            track.outputTrack != kInvalid &&
+            graph_.tracks[track.outputTrack].processingEnabled &&
+            track.soloPath && track.soloOutputPath && !track.model.muted &&
+            !track.mutedByOption;
+        for (Route& route : track.sends) {
+            const bool targetEnabled = route.target < graph_.tracks.size() &&
+                graph_.tracks[route.target].processingEnabled;
+            route.audioEnabled = !route.sidechain && track.processingEnabled &&
+                targetEnabled && track.soloPath && route.soloAudioPath &&
+                !track.mutedByOption && (!track.model.muted || route.preFader);
+            route.detectorEnabled = route.sidechain && track.processingEnabled &&
+                targetEnabled && (route.preFader ||
+                    (!track.model.muted && !track.mutedByOption)) &&
+                std::any_of(
+                    graph_.tracks[route.target].devices.begin(),
+                    graph_.tracks[route.target].devices.end(),
+                    [&](std::size_t device) {
+                        return isDetectorConsumer(graph_.devices[device]);
+                    });
+        }
+    }
+    for (RuntimeDevice& device : graph_.devices) {
+        const RuntimeTrack& track = graph_.tracks[device.track];
+        device.consumesDetector = (device.hasSidechain ||
+            hasDetectorSend[device.track] != 0U) &&
+            isDetectorConsumer(device) &&
+            track.processingEnabled;
+        device.sidechainEnabled = device.hasSidechain && device.consumesDetector &&
+            device.sidechainTrack != kInvalid &&
+            graph_.tracks[device.sidechainTrack].processingEnabled &&
+            (device.sidechainPreFader ||
+             (!graph_.tracks[device.sidechainTrack].model.muted &&
+              !graph_.tracks[device.sidechainTrack].mutedByOption));
+        device.laneOutputEnabled.assign(device.laneTargetTracks.size(), 0U);
+        for (std::size_t lane = 1; lane < device.laneTargetTracks.size(); ++lane) {
+            const std::size_t target = device.laneTargetTracks[lane];
+            if (target < graph_.tracks.size() && graph_.tracks[target].processingEnabled &&
+                track.processingEnabled && track.soloPath &&
+                lane < device.soloLaneOutputPath.size() &&
+                device.soloLaneOutputPath[lane] != 0U &&
+                !track.model.muted && !track.mutedByOption)
+                device.laneOutputEnabled[lane] = 1U;
+        }
+    }
+
+    graph_.pdcObservationPorts.clear();
+    auto addObservationPort = [&](std::size_t port) {
+        if (port < graph_.taps.size() &&
+            std::find(graph_.pdcObservationPorts.begin(),
+                      graph_.pdcObservationPorts.end(), port) ==
+                graph_.pdcObservationPorts.end())
+            graph_.pdcObservationPorts.push_back(port);
+    };
+    auto requireTrack = [&](std::size_t index) {
+        if (index >= graph_.tracks.size()) return false;
+        RuntimeTrack& track = graph_.tracks[index];
+        if (!track.processingEnabled) return false;
+        const bool changed = !track.pdcRequired;
+        track.pdcRequired = true;
+        return changed;
+    };
+    auto requireInput = [&](std::size_t index) {
+        RuntimeTrack& track = graph_.tracks[index];
+        bool changed = requireTrack(index);
+        if (!track.pdcNeedsInput) changed = true;
+        track.pdcNeedsInput = true;
+        return changed;
+    };
+    auto requireThrough = [&](std::size_t index, std::size_t count) {
+        if (index >= graph_.tracks.size()) return false;
+        RuntimeTrack& track = graph_.tracks[index];
+        if (!track.processingEnabled) return false;
+        bool changed = requireInput(index);
+        count = std::min(count, track.devices.size());
+        if (count > track.pdcProcessCount) {
+            track.pdcProcessCount = count;
+            changed = true;
+        }
+        return changed;
+    };
+    auto requireComplete = [&](std::size_t index, bool preFader) {
+        if (index >= graph_.tracks.size()) return false;
+        RuntimeTrack& track = graph_.tracks[index];
+        if (!track.processingEnabled) return false;
+        if (!preFader && (track.model.muted || track.mutedByOption)) return false;
+        bool changed = requireThrough(index, track.devices.size());
+        if (!track.pdcComplete) {
+            track.pdcComplete = true;
+            changed = true;
+        }
+        return changed;
+    };
+    auto requireDeviceOutput = [&](std::size_t deviceIndex) {
+        if (deviceIndex >= graph_.devices.size()) return false;
+        const RuntimeDevice& device = graph_.devices[deviceIndex];
+        return requireThrough(device.track, device.chainPosition + 1U);
+    };
+    auto requireDeviceInput = [&](std::size_t deviceIndex) {
+        if (deviceIndex >= graph_.devices.size()) return false;
+        RuntimeDevice& device = graph_.devices[deviceIndex];
+        bool changed = requireThrough(device.track, device.chainPosition);
+        if (!device.pdcDryTapRequired) {
+            device.pdcDryTapRequired = true;
+            changed = true;
+        }
+        return changed;
+    };
+    auto requireTap = [&](std::size_t port) {
+        addObservationPort(port);
+        for (std::size_t trackIndex = 0; trackIndex < graph_.tracks.size(); ++trackIndex) {
+            RuntimeTrack& track = graph_.tracks[trackIndex];
+            if (port == track.tapIndex) return requireComplete(trackIndex, false);
+            if (port == track.preTapIndex) return requireComplete(trackIndex, true);
+            if (port == track.dryTapIndex) {
+                std::size_t firstEffect = track.devices.size();
+                for (std::size_t position = 0; position < track.devices.size(); ++position) {
+                    const RuntimeKind kind = graph_.devices[track.devices[position]].kind;
+                    const bool instrument = kind == RuntimeKind::synth ||
+                        kind == RuntimeKind::modular || kind == RuntimeKind::drums ||
+                        kind == RuntimeKind::sampler;
+                    if (!instrument) {
+                        firstEffect = position;
+                        break;
+                    }
+                }
+                bool changed = requireThrough(trackIndex, firstEffect);
+                if (firstEffect == track.devices.size()) {
+                    track.pdcComplete = true;
+                }
+                if (!track.pdcDryTapRequired) {
+                    track.pdcDryTapRequired = true;
+                    changed = true;
+                }
+                return changed;
+            }
+        }
+        for (std::size_t deviceIndex = 0; deviceIndex < graph_.devices.size(); ++deviceIndex) {
+            RuntimeDevice& device = graph_.devices[deviceIndex];
+            if (port == device.tapIndex) return requireDeviceOutput(deviceIndex);
+            if (port == device.dryTapIndex) return requireDeviceInput(deviceIndex);
+        }
+        return false;
+    };
+
+    const RuntimeTrack& master = graph_.tracks[graph_.masterTrack];
+    requireTap(master.tapIndex); // Master render output is always an observation root.
+    for (const std::string& id : graph_.requestedTapIds) {
+        const auto found = graph_.tapLookup.find(id);
+        if (found == graph_.tapLookup.end()) {
+            error = "unsupported requested tap: " + id;
+            return false;
+        }
+        (void)requireTap(found->second);
+    }
+    for (const auto& probePtr : graph_.probes) {
+        const RuntimeProbe& probe = *probePtr;
+        if (probe.sourceKind == ProbeSourceKind::tap) {
+            (void)requireTap(probe.tapIndex);
+        } else {
+            if (probe.deviceIndex >= graph_.devices.size()) {
+                error = "probe source references an unknown device: " + probe.id;
+                return false;
+            }
+            (void)requireDeviceOutput(probe.deviceIndex);
+            addObservationPort(graph_.devices[probe.deviceIndex].tapIndex);
+        }
+    }
+
+    enum class DependencyKind : std::uint8_t {
+        audio, detectorSend, samplerLane, deviceSidechain, modulation
+    };
+    struct Dependency {
+        std::size_t sourceTrack{};
+        std::size_t sourceDevice{kInvalid};
+        std::size_t targetDevice{kInvalid};
+        DependencyKind kind{};
+        bool preFader{};
+    };
+    std::vector<std::vector<Dependency>> incoming(graph_.tracks.size());
+    for (std::size_t sourceIndex = 0; sourceIndex < graph_.tracks.size(); ++sourceIndex) {
+        const RuntimeTrack& source = graph_.tracks[sourceIndex];
+        if (source.audioOutputEnabled)
+            incoming[source.outputTrack].push_back(
+                {sourceIndex, kInvalid, kInvalid, DependencyKind::audio, false});
+        for (const Route& route : source.sends) {
+            if (route.audioEnabled || route.detectorEnabled)
+                incoming[route.target].push_back({
+                    sourceIndex, kInvalid, kInvalid,
+                    route.detectorEnabled ? DependencyKind::detectorSend
+                                          : DependencyKind::audio,
+                    route.preFader});
+        }
+        for (const std::size_t deviceIndex : source.devices) {
+            const RuntimeDevice& device = graph_.devices[deviceIndex];
+            for (std::size_t lane = 1; lane < device.laneTargetTracks.size(); ++lane) {
+                if (lane < device.laneOutputEnabled.size() &&
+                    device.laneOutputEnabled[lane])
+                    incoming[device.laneTargetTracks[lane]].push_back({
+                        sourceIndex, deviceIndex, kInvalid,
+                        DependencyKind::samplerLane, false});
+            }
+        }
+    }
+    for (std::size_t targetDevice = 0; targetDevice < graph_.devices.size(); ++targetDevice) {
+        const RuntimeDevice& device = graph_.devices[targetDevice];
+        if (device.sidechainEnabled)
+            incoming[device.track].push_back({
+                device.sidechainTrack, kInvalid, targetDevice,
+                DependencyKind::deviceSidechain, device.sidechainPreFader});
+    }
+    for (const ModulationRuntime& modulation : graph_.modulations) {
+        const std::size_t sourceDevice = modulation.sourceDevice;
+        const std::size_t targetDevice = graph_.parameters[modulation.targetParameter].device;
+        const std::size_t sourceTrack = graph_.devices[sourceDevice].track;
+        const std::size_t targetTrack = graph_.devices[targetDevice].track;
+        if (sourceTrack != targetTrack)
+            incoming[targetTrack].push_back({
+                sourceTrack, sourceDevice, targetDevice,
+                DependencyKind::modulation, false});
+    }
+
+    // Audio dependencies are topologically ordered at compile time. Walking
+    // that order backwards visits each effective incoming edge once.
+    for (auto position = graph_.topoOrder.rbegin();
+         position != graph_.topoOrder.rend(); ++position) {
+        const std::size_t target = *position;
+        RuntimeTrack& targetTrack = graph_.tracks[target];
+        if (!targetTrack.processingEnabled || !targetTrack.pdcNeedsInput ||
+            targetTrack.stats.frozen) continue;
+        targetTrack.pdcDetectorNeeded = std::any_of(
+            targetTrack.devices.begin(), targetTrack.devices.end(),
+            [&](std::size_t deviceIndex) {
+                const RuntimeDevice& device = graph_.devices[deviceIndex];
+                return device.consumesDetector &&
+                    device.chainPosition < targetTrack.pdcProcessCount;
+            });
+        for (const Dependency& dependency : incoming[target]) {
+            switch (dependency.kind) {
+            case DependencyKind::audio:
+            case DependencyKind::detectorSend:
+                if (dependency.kind == DependencyKind::audio ||
+                    targetTrack.pdcDetectorNeeded)
+                    (void)requireComplete(dependency.sourceTrack, dependency.preFader);
+                break;
+            case DependencyKind::samplerLane:
+                (void)requireThrough(dependency.sourceTrack,
+                    graph_.devices[dependency.sourceDevice].chainPosition + 1U);
+                break;
+            case DependencyKind::deviceSidechain: {
+                const RuntimeDevice& consumer = graph_.devices[dependency.targetDevice];
+                if (consumer.chainPosition < targetTrack.pdcProcessCount)
+                    (void)requireComplete(dependency.sourceTrack, dependency.preFader);
+                break;
+            }
+            case DependencyKind::modulation: {
+                const RuntimeDevice& targetDevice = graph_.devices[dependency.targetDevice];
+                if (targetDevice.chainPosition < targetTrack.pdcProcessCount)
+                    (void)requireThrough(dependency.sourceTrack,
+                        graph_.devices[dependency.sourceDevice].chainPosition + 1U);
+                break;
+            }
+            }
+        }
+    }
+
+    // Retain zero-latency incidental paths and complete any already-retained
+    // prefixes whose full dependency closure is safe. Prefix safety matters for
+    // sampler lanes and modulators that bypass later source-track devices.
+    std::vector<std::vector<std::uint8_t>> safePrefix(graph_.tracks.size());
+    for (const std::size_t trackIndex : graph_.topoOrder) {
+        const RuntimeTrack& track = graph_.tracks[trackIndex];
+        bool safeInput = track.processingEnabled;
+        if (!track.stats.frozen) {
+            for (const Dependency& dependency : incoming[trackIndex]) {
+                std::size_t sourcePrefix = graph_.tracks[dependency.sourceTrack].devices.size();
+                if (dependency.kind == DependencyKind::samplerLane ||
+                    dependency.kind == DependencyKind::modulation)
+                    sourcePrefix = graph_.devices[dependency.sourceDevice].chainPosition + 1U;
+                if (dependency.sourceTrack >= safePrefix.size() ||
+                    sourcePrefix >= safePrefix[dependency.sourceTrack].size() ||
+                    safePrefix[dependency.sourceTrack][sourcePrefix] == 0U) {
+                    safeInput = false;
+                    break;
+                }
+            }
+        }
+        auto& prefix = safePrefix[trackIndex];
+        prefix.resize(track.devices.size() + 1U);
+        prefix[0] = safeInput ? 1U : 0U;
+        for (std::size_t count = 1; count < prefix.size(); ++count) {
+            const RuntimeDevice& device = graph_.devices[track.devices[count - 1U]];
+            prefix[count] = safeInput && prefix[count - 1U] != 0U &&
+                device.limiterLookaheadFrames == 0 ? 1U : 0U;
+        }
+        if (track.processingEnabled && prefix.back() != 0U) {
+            RuntimeTrack& incidental = graph_.tracks[trackIndex];
+            incidental.pdcRequired = true;
+            incidental.pdcNeedsInput = true;
+            incidental.pdcComplete = true;
+            incidental.pdcProcessCount = incidental.devices.size();
+            incidental.pdcDetectorNeeded = std::any_of(
+                incidental.devices.begin(), incidental.devices.end(),
+                [&](std::size_t deviceIndex) {
+                    return graph_.devices[deviceIndex].consumesDetector;
+                });
+        }
+    }
+
+    if (hadPdc) {
+        for (RuntimeTrack& track : graph_.tracks) {
+            if (!track.processingEnabled) {
+                graph_.taps[track.tapIndex].available = true;
+                graph_.taps[track.preTapIndex].available = true;
+                if (track.dryTapIndex != kInvalid)
+                    graph_.taps[track.dryTapIndex].available = true;
+            } else {
+                graph_.taps[track.tapIndex].available =
+                    track.pdcComplete || track.model.muted || track.mutedByOption;
+                graph_.taps[track.preTapIndex].available = track.pdcComplete;
+                if (track.dryTapIndex != kInvalid)
+                    graph_.taps[track.dryTapIndex].available =
+                        track.pdcComplete || track.pdcDryTapRequired;
+            }
+            for (const std::size_t deviceIndex : track.devices) {
+                const RuntimeDevice& device = graph_.devices[deviceIndex];
+                const bool activeOutput = track.processingEnabled &&
+                    device.chainPosition < track.pdcProcessCount;
+                graph_.taps[device.tapIndex].available =
+                    !track.processingEnabled || activeOutput;
+                graph_.taps[device.dryTapIndex].available =
+                    !track.processingEnabled || activeOutput ||
+                    device.pdcDryTapRequired;
+            }
+        }
+        const bool hasRoutedLookahead = [&] {
+            for (const RuntimeTrack& track : graph_.tracks) {
+                if (!track.pdcRequired) continue;
+                for (const std::size_t deviceIndex : track.devices) {
+                    const RuntimeDevice& device = graph_.devices[deviceIndex];
+                    if (device.chainPosition >= track.pdcProcessCount) continue;
+                    if (device.limiterLookaheadFrames != 0) return true;
+                }
+            }
+            return false;
+        }();
+        if (hasRoutedLookahead) {
+            for (RuntimeTrack& track : graph_.tracks) {
+                if (!track.pdcRequired) continue;
+                for (const std::size_t deviceIndex : track.devices) {
+                    RuntimeDevice& device = graph_.devices[deviceIndex];
+                    const std::uint32_t delay = device.limiterLookaheadFrames;
+                    if (delay == 0 || device.chainPosition >= track.pdcProcessCount) continue;
+                    auto* limiter = std::get_if<Limiter>(&device.state);
+                    if (limiter == nullptr) continue;
+                    if (!graph_.pdc) graph_.pdc = std::make_unique<PdcPlan>();
+                    // BufferedFrame plus a power-of-two peak tree (<4 floats per slot).
+                    graph_.pdc->budget.charge(delay + 1U, 32);
+                    if (!limiter->prepare(graph_.config.sampleRate, delay)) {
+                        error = "cannot prepare active limiter lookahead on " + device.id;
+                        return false;
+                    }
+                }
+            }
+        } else if (hadPdc) {
+            graph_.pdcPrunedRoutes = true;
+        }
+    }
+
+    // Materialize the active input taps once. These bits are consumed by both
+    // processSample and buildPdc rather than recomputing mute/solo predicates.
+    for (RuntimeTrack& track : graph_.tracks) {
+        track.pdcRequired = track.pdcRequired && track.processingEnabled;
     }
     return true;
 }

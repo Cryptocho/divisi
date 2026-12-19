@@ -71,6 +71,10 @@ struct EngineCompileOptions {
     /// Worker-only render-target proof: frozen tracks listed here are outside
     /// that target's input closure and must not constrain a shorter finite fence.
     std::span<const std::string_view> ignoreFrozenProgramEndTrackIds{};
+    /// Tap IDs whose processing paths must remain available and latency-aligned even
+    /// when they do not contribute to the master output. IDs use find_tap() syntax.
+    /// The IDs are copied during compile.
+    std::span<const std::string_view> requestedTapIds{};
 };
 
 /// Quiescent-owner inspection only. Counts include worker preroll and are
@@ -440,8 +444,10 @@ public:
     [[nodiscard]] double modulation_source_value(std::string_view sourceDeviceId,
                                                  std::string_view sourcePort) const noexcept;
 
-    /// Resolve track or device ID. Returned latest-block view remains valid until
-    /// the next render(), reset() or seek(); invalid handles return an empty span.
+    /// Resolve track or device ID. A source pruned from a PDC graph is unavailable
+    /// unless requestedTapIds or probeSources retained it; disabled/reference
+    /// sources remain available as intentional silence. find_tap() returns an
+    /// invalid handle for unavailable taps; tap_buffer() returns an empty span.
     /// Tap aliases: track ID = post-fader; `<trackId>/dry` = before first FX;
     /// `<trackId>/pre` = post-chain/pre-fader; device ID = post-device;
     /// `<deviceId>/dry` = device input; `master` = master post-fader.
@@ -450,6 +456,8 @@ public:
     [[nodiscard]] TapHandle find_tap(std::string_view nodeId) const noexcept;
     /// Cumulative delay at this tap, before the final alignment to latency_frames().
     [[nodiscard]] std::uint32_t tap_latency(TapHandle handle) const noexcept;
+    /// Latest-block samples; empty for invalid or unavailable handles. The view
+    /// remains valid until the next render(), reset() or seek().
     [[nodiscard]] std::span<const Stereo> tap_buffer(TapHandle handle) const noexcept;
 
     /// Internal sample probes. Predeclare source IDs in compile options; unsupported

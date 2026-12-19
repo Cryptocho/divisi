@@ -1689,13 +1689,6 @@ struct LiveRuntime::Impl {
                     if (found == devices.end()) continue;
                     const Device& device = *found->second;
                     if (hasWetDelayOrReverb(device)) {
-                        graph.liveWetTrackSlots[sourceSlot] = true;
-                        const auto [period, tail] = timing(device);
-                        monitor.quietFramesRequired =
-                            std::max(monitor.quietFramesRequired, period);
-                        pathTail = addSaturated(pathTail, tail);
-                        monitor.maximumTailFrames =
-                            std::max(monitor.maximumTailFrames, pathTail);
                         WetTailTap tap;
                         tap.inputTap = graph.engine->find_tap(device.id + "/dry");
                         tap.effectTap = graph.engine->find_tap(device.id);
@@ -1722,16 +1715,20 @@ struct LiveRuntime::Impl {
                         tap.monitorRoomSizeParameter =
                             graph.monitorEngine->find_parameter(device.id, "room_size");
                         tap.minimumTempoBpm = minimumTempo;
+                        tap.delay = device.kind == "delay";
+                        // A missing output tap means the effect was pruned from that
+                        // physical graph, not that its wet tail is unobservable.
+                        if (!tap.effectTap && !tap.monitorEffectTap) continue;
+                        graph.liveWetTrackSlots[sourceSlot] = true;
+                        const auto [period, tail] = timing(device);
                         tap.periodFrames = period;
                         tap.tailFrames = tail;
-                        tap.delay = device.kind == "delay";
-                        if (tap.inputTap && tap.effectTap && tap.wetParameter &&
-                            tap.monitorInputTap && tap.monitorEffectTap &&
-                            tap.monitorWetParameter) {
-                            monitor.taps.push_back(tap);
-                        } else {
-                            monitor.tapsComplete = false;
-                        }
+                        monitor.quietFramesRequired =
+                            std::max(monitor.quietFramesRequired, period);
+                        pathTail = addSaturated(pathTail, tail);
+                        monitor.maximumTailFrames =
+                            std::max(monitor.maximumTailFrames, pathTail);
+                        monitor.taps.push_back(tap);
                     }
                     for (const SamplePad& pad : device.pads) {
                         if (pad.outputTrackId.empty()) continue;
